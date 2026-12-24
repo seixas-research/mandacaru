@@ -8,7 +8,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 0, "integration_level": 0}
+BASIS = {"name": "NAO-AE", "size": "SZ", "integration_level": 0}
 HARTREE = 27.211386245988
 
 
@@ -21,12 +21,12 @@ def helium(size=4.5, copies=1, pbc=True, **options):
 
 
 @pytest.mark.parametrize("name,options,method", [
-    ("vdw", {"vdw": "ts"}, "dft"),
+    ("vdw", {"vdw": "mbd", "xc": "pbe"}, "dft"),
     ("periodic_scf_options", {"periodic_scf_options": {"mixing": 0.3}}, "dft"),
-    ("smearing", {"smearing": "gaussian"}, "dft"),
+    ("tetrahedron", {"smearing": "tetrahedron"}, "dft"),
     ("active_space", {"active_space": {"orbitals": 1}}, "dft"),
     ("localization", {"embedding": {"active_atoms": [0], "localization": "spade"}}, "vqe"),
-    ("ghf", {}, "ghf"),
+    ("gygi-baldereschi", {"xc": "pbe0", "exxdiv_treatment": "gygi-baldereschi"}, "dft"),
 ])
 def test_an_option_a_crystal_does_not_build_raises_naming_it(name, options, method):
     atoms = helium(kpts=(1, 1, 1), method=method, **options)
@@ -85,7 +85,7 @@ def test_a_free_moment_crystal_keeps_the_moment_of_its_start():
 
 def test_the_band_structure_along_a_path_through_the_scf_k_points_gives_the_scf_levels():
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[3.0, 3.0, 3.0], pbc=True)
-    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis={"name": "NAO-AE", "tier": 0, "integration_level": 0}, kpts=(3, 1, 1), trace=False)
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0}, kpts=(3, 1, 1), trace=False)
     atoms.get_potential_energy()
     levels = atoms.calc.get_eigenvalues(kpt=0)
     bands = atoms.calc.band_structure(path=[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]], npoints=2)
@@ -111,3 +111,53 @@ def test_the_density_of_a_crystal_integrates_to_its_electrons_and_the_spin_densi
     assert density.integral == pytest.approx(2.0, abs=0.02) and spin.integral == pytest.approx(2.0, abs=0.02)
     density.write(str(tmp_path / "rho.cube"))
     assert (tmp_path / "rho.cube").stat().st_size > 1000
+
+
+def test_gaussian_and_methfessel_paxton_smearing_fill_a_closed_shell_like_fermi_dirac():
+    """A gapped cell has no partial occupation: every occupation function gives its Fermi-Dirac energy."""
+    energies = []
+    for smearing in ("fermi-dirac", {"method": "gaussian", "width": 0.1}, {"method": "methfessel-paxton", "width": 0.1}):
+        energies.append(helium(kpts=(1, 1, 1), smearing=smearing).get_potential_energy())
+    assert abs(energies[1] - energies[0]) < 1e-5
+    assert abs(energies[2] - energies[0]) < 2e-2  # the Fermi-level search of the Methfessel-Paxton count is the PAW-LCAO one: a root inside the 1s tail
+
+
+def test_a_ghf_crystal_of_a_closed_shell_is_the_restricted_hartree_fock_crystal():
+    ghf = helium(kpts=(1, 1, 1), method="ghf").get_potential_energy()
+    assert ghf == pytest.approx(helium(kpts=(1, 1, 1), method="rhf").get_potential_energy(), abs=1e-6)
+
+
+def test_tkatchenko_scheffler_dispersion_of_a_crystal_adds_a_binding_energy_force_and_stress():
+    def pair(**options):
+        atoms = Atoms("He2", positions=[[0, 0, 0], [2.6, 0.4, 0.2]], cell=[6.0, 4.5, 4.5], pbc=True)
+        atoms.calc = Mandacaru(method="dft", xc="pbe", grid_spacing=0.3, basis=BASIS, kpts=(1, 1, 1), trace=False, **options)
+        return atoms
+
+    atoms, plain = pair(vdw="ts"), pair()
+    shift = atoms.get_potential_energy() - plain.get_potential_energy()
+    assert shift < 0
+    assert atoms.calc.result.dispersion["energy_ha"] * HARTREE == pytest.approx(shift, abs=1e-6)
+    assert np.abs(atoms.get_forces() - plain.get_forces()).max() > 1e-6
+    assert np.abs(atoms.get_stress() - plain.get_stress()).max() > 1e-9
+
+
+def test_an_hse06_crystal_takes_the_voronoi_sphere_divergence_treatment():
+    """The screened exchange of H2 in a small cell has another G = 0 value in each treatment; a full-range hybrid raises."""
+    energies = []
+    for treatment in ("none", "gygi-baldereschi"):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[7.0] * 3, pbc=True)
+        atoms.center()
+        atoms.calc = Mandacaru(method="dft", xc="hse06", exxdiv_treatment=treatment, grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False)
+        energies.append(atoms.get_potential_energy())
+    assert energies[1] - energies[0] > 0.1  # eV: the point limit and the sphere average differ at G = 0
+
+
+def test_a_double_hybrid_crystal_adds_its_second_order_correlation_and_refuses_its_forces():
+    atoms = Atoms("He", positions=[[0, 0, 0]], cell=[7.0] * 3, pbc=True)
+    atoms.center()
+    atoms.calc = Mandacaru(method="dft", xc="b2plyp", grid_spacing=0.4, basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0}, kpts=(1, 1, 1), trace=False)
+    energy = atoms.get_potential_energy()
+    correlation = atoms.calc.result._raw["second_order_hartree"]
+    assert -0.1 < correlation < -0.01 and np.isfinite(energy)
+    with pytest.raises(NotImplementedError, match="second-order gradient"):
+        atoms.calc.result.forces()

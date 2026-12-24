@@ -23,7 +23,6 @@ pub(crate) fn recipe_of(ds: &PawDataset) -> Result<Recipe> {
     let treatment = Treatment::parse(&ds.relativity)?;
     match ds.family {
         Family::PawLcao => Recipe::for_dataset(&ds.symbol, &ds.xc, treatment),
-        Family::UpawLcao => Recipe::upaw(&ds.symbol, &ds.xc, treatment),
     }
 }
 

@@ -79,6 +79,12 @@ pub(crate) fn evaluate<R: MolecularReal>(
         .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
     let definition = mandacaru_models::functional(name)?;
     let exact = definition.screened_exchange;
+    if exact.is_none() && integrals.basis.fit.is_some() {
+        return Err(invalid(format!(
+            "a density fit (two_body ri-v, ri-lvl) fits the exact exchange, and the functional \
+             '{name}' has none"
+        )));
+    }
     let m = integrals.m();
     let l = &integrals.lowdin;
     let ao = |density: &Matrix<R>| -> DMatrix<R> {
@@ -195,14 +201,30 @@ pub(crate) fn short_range_eri<R: MolecularReal>(
             return Ok(eri);
         }
     }
-    let kernel = engine.kernel(omega);
-    let values = engine.pair_matrix_with(&integrals.context, &integrals.lowdin, Some(&kernel))?;
-    let packed = crate::integrals::Eri::Packed {
-        m: integrals.m(),
-        values,
+    let eri = if integrals.basis.fit.is_some() {
+        drop(held);
+        let eri = std::sync::Arc::new(super::ri::fitted_eri(
+            &integrals.context,
+            engine,
+            &integrals.basis,
+            &integrals.lowdin,
+            omega,
+        )?);
+        held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+        eri
+    } else {
+        let _stage = integrals
+            .context
+            .stage("exact-exchange factors (pair-density Cholesky)");
+        let kernel = engine.kernel(omega);
+        let values =
+            engine.pair_matrix_with(&integrals.context, &integrals.lowdin, Some(&kernel))?;
+        let packed = crate::integrals::Eri::Packed {
+            m: integrals.m(),
+            values,
+        };
+        std::sync::Arc::new(packed.cholesky(&integrals.context, integrals.cholesky_tolerance())?)
     };
-    let eri =
-        std::sync::Arc::new(packed.cholesky(&integrals.context, integrals.cholesky_tolerance())?);
     held.retain(|(bits, _)| *bits != key);
     held.push((key, eri.clone()));
     Ok(eri)

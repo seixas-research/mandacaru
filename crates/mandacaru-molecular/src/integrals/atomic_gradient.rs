@@ -98,7 +98,17 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 })
                 .collect();
             let spin_weight = R::constant(if restricted { 2. } else { 1. });
-            let (exchange_pulay, exchange_grid) =
+            let (exchange_pulay, exchange_grid) = if basis.fit.is_some() {
+                crate::atom_centered::ri_gradient::fitted_exchange_gradient(
+                    &self.context,
+                    engine,
+                    basis,
+                    &orbitals,
+                    spin_weight,
+                    fraction,
+                    omega,
+                )?
+            } else {
                 crate::atom_centered::exchange::exchange_gradient(
                     engine,
                     basis,
@@ -106,7 +116,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     spin_weight,
                     fraction,
                     omega,
-                )?;
+                )?
+            };
             for i in 0..pulay.len() {
                 pulay[i] += exchange_pulay[i];
                 grid_term[i] += exchange_grid[i];

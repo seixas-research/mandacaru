@@ -83,10 +83,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         opts = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         # What `set` merges new options into: the constructor's own arguments.
         self._constructor_options = dict(opts)
-        defaults = {
-            k: p.default for k, p in inspect.signature(Mandacaru.__init__).parameters.items()
-            if p.default is not inspect.Parameter.empty
-        }
+        defaults = {k: p.default for k, p in inspect.signature(Mandacaru.__init__).parameters.items() if p.default is not inspect.Parameter.empty}
         self._session = _native.Session(opts, defaults)
         self._method = self._session.method
         self._capabilities = METHODS[self._method]
@@ -110,9 +107,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             transfer_steps=opts["transfer_steps"], update_between_geometries=opts["update_between_geometries"], resume=opts["resume"],
             transfer_from=opts["transfer_from"],
         )
-        self._pool, self._hva = self._session.ansatz(
-            opts["mapping"], opts["pool"], opts["ansatz"], opts["sector"], opts["project_translation"],
-        )
+        self._pool, self._hva = self._session.ansatz(opts["mapping"], opts["pool"], opts["ansatz"], opts["sector"], opts["project_translation"])
         self._given, self._project_translation = (opts["pool"], opts["sector"]), opts["project_translation"]
 
     def _init_resources_and_basis(self, opts, xc, vdw_norm):
@@ -151,7 +146,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         self._basis_spec = None if (family is not None or self._plane_waves is not None) else basis_specification(basis)
         if opts["paw_dataset"] is not None:
             if self._basis_spec is not None:
-                raise ValueError("paw_dataset applies to a PAW-LCAO or UPAW-LCAO basis")
+                raise ValueError("paw_dataset applies to a PAW-LCAO basis")
             selected = {"name": basis} if isinstance(basis, str) else dict(basis)
             if "paw_dataset" in selected and selected["paw_dataset"] != opts["paw_dataset"]:
                 raise ValueError("basis and calculator specify different PAW datasets")
@@ -160,16 +155,15 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         if family is not None:
             family.validate_options({} if isinstance(basis, str) else {k: v for k, v in basis.items() if k != "name"})
         self._vdw, self._requested_xc, self._xc, self._mbd_options = vdw_norm, xc, ("lda" if xc is None else xc), _native.Session.mbd_options(xc=xc, vdw=vdw_norm, **{k: opts[k] for k in opts if k.startswith("mbd_")})
+        self._basis_spec = json.loads(_native.nao_ae_reference_functional(json.dumps(self._basis_spec), self._xc))
         self._unrestricted, self._n_electrons = opts["spin"] or opts["unrestricted"], opts["n_electrons"]
         self._scf_options = dict(opts["scf_options"] or {}, **_native.Session.excited_state_options(opts["excited_state"]))
         self._mapping, self._requested_mapping = opts["mapping"] or "jordan_wigner", opts["mapping"]
         self._active_spec, self._explicit_grid, self._kinetic, self._loaded_two_body = opts["active_space"], opts["grid"], opts["kinetic"], None
         self._init_embedding(opts)
-        (
-            self._two_body_representation, self._two_body_truncation_ev,
-            self._two_body_truncation_ha, self._two_body_tolerance_ev, self._cholesky_tolerance,
-        ) = self._session.two_body(opts["two_body"])
-        self._two_body_requested = opts["two_body"] is not None
+        (self._two_body_representation, self._two_body_truncation_ev, self._two_body_truncation_ha,
+         self._two_body_tolerance_ev, self._cholesky_tolerance) = self._session.two_body(opts["two_body"])
+        self._two_body_requested, self._two_body_fit = opts["two_body"] is not None, self._session.two_body_fit(opts["two_body"])
         self._load_hamiltonian, self._save_hamiltonian = opts["load_hamiltonian"], opts["save_hamiltonian"]
         # A supplied model holds the integrals of its orbitals, so an active space is chosen among
         # them here (the frozen core folded in); the model given is not changed.
@@ -191,9 +185,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         self._checkpoint_every, self._scf_checkpoint = _native.Session.checkpoint_every(opts["checkpoint_every"], opts["checkpoint"]), _native.Session.scf_checkpoint(self._capabilities.quantum, opts["checkpoint"], opts["checkpoint_every"], opts["resume"])
         self._trotter = opts["trotter"] or self._hva is not None or self._execute_circuits or self._capabilities.solver == "search"
         self._include_singles = opts["include_singles"]
-        self._taper = tapering.validate(
-            opts["taper"], transfer=self._transfer, save_hamiltonian=opts["save_hamiltonian"],
-        )
+        self._taper = tapering.validate(opts["taper"], transfer=self._transfer, save_hamiltonian=opts["save_hamiltonian"])
         self._measurement_scheme = scheme_options.validate(
             opts["measurement_scheme"], execute_circuits=self._execute_circuits,
             hamiltonian=opts["hamiltonian"], load_hamiltonian=opts["load_hamiltonian"],
@@ -247,10 +239,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         self._periodic_symmetry = opts["symmetry"]
         self._solvent_options = {k: opts[k] for k in ("solvent", "solvent_optical_mode", "electrolyte_conc", "ionic_valence", "electrolyte_temperature", "pb_mode", "ion_exclusion_scale") if opts[k] is not None}
         self._charge_analysis = opts["charge_analysis"]
-        self._electric_field_options = {
-            k: opts[k] for k in ("electric_field", "dipole_correction", "sawtooth_center")
-            if opts[k] not in (None, False)
-        }
+        self._electric_field_options = {k: opts[k] for k in ("electric_field", "dipole_correction", "sawtooth_center") if opts[k] not in (None, False)}
         if self._electric_field_options.get("electric_field") is not None:
             self._periodic_symmetry = False
         self._hubbard_u = hubbard.validate(opts["hubbard_u"], xc=self._xc, precision=opts["precision"])
@@ -439,13 +428,14 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 geometry.moment_vectors is not None, bool(self._molecular_smearing),
                 self._has_spin_orbit_dataset(geometry), (int(particles[0]), int(particles[1])), self._unrestricted, bool(self._scf_checkpoint),
             )
+            wedge = self._session.wedge_scf_options(json.dumps(self._basis_spec), self._scf_options, self._periodic_symmetry)
             if route == "spinor_noncollinear":
                 self.native_reference = self.integrals.spinor_kohn_sham_noncollinear(
-                    self.xc, geometry.moment_vectors.tolist(), charge=self._charge, n_electrons=self._n_electrons, **self._scf_options, **self._molecular_smearing)
+                    self.xc, geometry.moment_vectors.tolist(), charge=self._charge, n_electrons=self._n_electrons, **wedge, **self._molecular_smearing)
             elif route == "spinor_ks":
-                self.native_reference = self.integrals.spinor_kohn_sham(self.xc, int(sum(particles)), **self._scf_options, **self._molecular_smearing)
+                self.native_reference = self.integrals.spinor_kohn_sham(self.xc, int(sum(particles)), **wedge, **self._molecular_smearing)
             elif route == "kohn_sham":
-                self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), **self._scf_options, **self._molecular_smearing)
+                self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), **wedge, **self._molecular_smearing)
             else:
                 extra = {"moment_vectors": geometry.moment_vectors.tolist(), "charge": self._charge, "n_electrons": self._n_electrons} if arg == "ghf" and geometry.moment_vectors is not None else {}
                 self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra, **self._scf_checkpoint)
@@ -480,8 +470,9 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             from .integrations.paw_molecular import build
 
             return build(self, geometry)
+        spec = self._session.molecular_basis_spec(json.dumps(self._basis_spec), self._hubbard_u, self._scf_options, self._periodic_symmetry, self._two_body_fit)
         return self.context.molecular_integrals(
-            geometry.native(), basis_spec=json.dumps(self._basis_spec if self._hubbard_u is None else {**self._basis_spec, "hubbard": self._hubbard_u}),
+            geometry.native(), basis_spec=spec,
             spacing_bohr=to_bohr(float(self._grid_spacing)), grid=self._grid(geometry),
             kinetic=self._kinetic, cholesky_tolerance=self._cholesky_tolerance, precision=self._precision,
         )
@@ -674,6 +665,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         return result
 
     def _periodic(self, geometry):
+        if self._two_body_fit is not None and not nao_ae_crystal.is_route(self, geometry):
+            raise ValueError('two_body methods "ri-v" and "ri-lvl" are for molecules and NAO-AE crystals; this periodic system has no density fit')
         if self._plane_waves is not None or nao_ae_crystal.is_route(self, geometry):
             return (plane_waves if self._plane_waves is not None else nao_ae_crystal).solve(self, geometry)
         self._session.validate_periodic_entry("excited_state" in self._scf_options, self.xc)
@@ -848,12 +841,10 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 list(properties), is_periodic=periodic_geometry, precision=self._precision,
                 kinetic=self._kinetic,
                 project_translation_false=self._project_translation is False,
-                n_atoms=len(geometry.numbers), is_paw_basis=self._basis_spec is None,
+                n_atoms=len(geometry.numbers), is_paw_basis=self._basis_spec is None, xc=self.xc,
             )
             if plan["stress_nonperiodic"]:
                 raise PropertyNotImplementedError("stress is only available for periodic structures")
-            if self.xc in ("b2plyp", "pbe0-dh", "hse06-dh") and (plan["want_forces"] or plan["want_stress"]):
-                raise NotImplementedError(f"analytical forces and stress are not implemented for double-hybrid functional {self.xc!r}; use single-point energy calculations")
             if periodic_geometry and self.capabilities.quantum:
                 from .integrations.bloch import check_derivatives
 
@@ -985,6 +976,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 spread_tolerance=None if spread_tolerance is None else float(spread_tolerance),
                 atomic_units=self._atomic_units,
             )
+            if isinstance(self.result, nao_ae_crystal.NaoAeCrystalResult):
+                return nao_ae_crystal.hubbard_response(self, self.result, alphas_ha[0], energy_scale, unit, self_consistent)
             if self.result.periodic is not None:
                 resp = self.result.periodic.hubbard_response(
                     alphas=alphas_ha, self_consistent=bool(self_consistent), damping=float(damping),
@@ -1004,25 +997,21 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
     def reset(self):
         with self.resources.lock:
-            self.atoms = self.result = self._geometry = self.integrals = None
-            self.native_reference = self.problem = self.solver = self._force_grid = None
+            self.atoms = self.result = self._geometry = self.integrals = self.native_reference = self.problem = self.solver = self._force_grid = None
             self.results = {}
             self._drop_crystal()
 
     def _drop_crystal(self):
-        if hasattr(self, "periodic_problem"):
-            del self.periodic_problem
+        self.__dict__.pop("periodic_problem", None)
         if hasattr(self, "context") and self.context is not None:
             self.context.release_freed_memory()
 
     def close(self):
         with self.resources.lock:
             self.reset()
-            if hasattr(self, "_optimization_history"):
-                hist = getattr(self, "_optimization_history", None)
-                if hasattr(hist, "close"):
-                    hist.close()
-                delattr(self, "_optimization_history")
+            hist = self.__dict__.pop("_optimization_history", None)
+            if hasattr(hist, "close"):
+                hist.close()
             self._attached_atoms = None
             self.resources.close()
 

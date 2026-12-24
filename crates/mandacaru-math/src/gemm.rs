@@ -138,6 +138,9 @@ pub trait Real:
     /// The value as the `f64` an outside format holds (a Python `float`, a JSON number): the one
     /// way out of a calculation, never a step inside one.
     fn report(self) -> f64;
+    /// The largest integer not above the value (saturating, zero for NaN), taken in this
+    /// precision: the bin of a coordinate in a cell list, with no step through `f64`.
+    fn floor_index(self) -> i64;
     /// The absolute value.
     fn mag(self) -> Self;
     /// The square root.
@@ -338,6 +341,9 @@ macro_rules! real_scalar {
             }
             fn report(self) -> f64 {
                 f64::from(self)
+            }
+            fn floor_index(self) -> i64 {
+                $t::floor(self) as i64
             }
             fn mag(self) -> Self {
                 $t::abs(self)

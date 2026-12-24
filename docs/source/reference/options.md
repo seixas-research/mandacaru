@@ -165,17 +165,13 @@ bytes.
 The basis. A name, a dict with a `"name"` key and options, or a
 mapping from element (symbol, atomic number or `"*"`) to such a name
 or dict, to mix bases per element. Names: `"HAO"` (hydrogenic atomic
-orbitals; the only option is `virtual_orbitals`), `"NAO"` (options
-`size` with default `"DZP"`, `r_c` in Bohr, `n_grid` with
-default 2000, `energy_shift` in eV with default 0.03, which sets the
-default `r_c` as pi over the square root of twice the shift in
-Hartree, and `zeta_split`), `"NAO-AE"` (all-electron numerical
-orbitals; options `tier`, `onset` and `width` in Angstrom,
+orbitals; the only option is `virtual_orbitals`), `"NAO-AE"` (all-electron numerical
+orbitals; options `size` (as for `NAO`, default `"DZP"`),
+`diffuse` (number of diffuse shells for anions, default 0), `onset` and `width` in Angstrom,
 `scale`, `extra`, `linear_dependence_tol`, `tail_norm`,
 `points`, `r_max`), a Gaussian recipe name such as `"STO-3G"` (no
-extra options), and the pseudopotential families `"PAW-LCAO"` and
-`"UPAW-LCAO"`. An unknown name or option raises `ValueError` or
-`TypeError` at construction. The PAW-LCAO and UPAW-LCAO dict options
+extra options), and the pseudopotential family `"PAW-LCAO"`. An unknown name or option raises `ValueError` or
+`TypeError` at construction. The PAW-LCAO dict options
 are: `size` (one of SZ, SZP, DZ, DZP, DZ2P, TZ, TZP, TZ2P, QZ, QZP,
 QZ2P, or an `(n_zeta, n_polarization)` pair; default `"DZP"`);
 `zeta_split` (`"first_zeta"`, the default, or `"last_zeta"`; a
@@ -200,7 +196,7 @@ with the spin-orbit term, for a molecule and for a crystal, with
 `method="dft"`. A molecule also runs `"ghf"` and the quantum
 methods (`"vqe"`, `"adapt-vqe"`) on the spinor reference;
 `"rhf"` and `"uhf"` raise `NotImplementedError`. A crystal
-accepts only PAW-LCAO or UPAW-LCAO (`NotImplementedError` at
+accepts only PAW-LCAO (`NotImplementedError` at
 `run()`).
 
 ### `grid_spacing`
@@ -1568,9 +1564,9 @@ two-body tensor.
 
 *str, optional*
 
-Name of the PAW-LCAO or UPAW-LCAO dataset folder in the pseudopotential
+Name of the PAW-LCAO dataset folder in the pseudopotential
 library, for example `"pbe-sr"`. Without it the folder follows the
-functional (see `xc`). Valid only with a PAW-LCAO or UPAW-LCAO basis
+functional (see `xc`). Valid only with a PAW-LCAO basis
 (`ValueError` otherwise, and when the basis dict names another
 folder).
 
@@ -1582,7 +1578,7 @@ How the forces treat rigid translation. `False` returns the raw
 negative energy gradient (the net force is then a measure of the grid
 error). `True` and `"auto"` behave identically, and for a
 single atom nothing is projected: otherwise the mean force is removed.
-For the variational methods with a PAW-LCAO or UPAW-LCAO basis the
+For the variational methods with a PAW-LCAO basis the
 gradient is instead evaluated along the internal directions only, removing rotations as
 well as translations. Any other value raises `ValueError`.
 
@@ -1761,7 +1757,7 @@ than `s`, `p`, `d`, or `f`, a negative or non-finite energy, `J` above
 `U` for `form="dudarev"` (`J > U >= 0` is admitted for `form="liechtenstein"`
 and `form="amf"`),
 `precision="float32"`, a molecule with a method other than
-`"dft"`, a basis that is not PAW-LCAO or UPAW-LCAO (the shell is a projection on a
+`"dft"`, a basis that is not PAW-LCAO (the shell is a projection on a
 PAW partial wave), an element missing from the geometry, and a dataset
 without the shell or whose reference atom holds no electron in it
 (Ba `d`, Au `f` in `lda-sr`). A k mesh reduced by symmetry is
@@ -2007,6 +2003,6 @@ ground state. Used by `method="dft"`, `"rhf"` and `"uhf"`.
 ## Notes
 
 A `method="dft"` crystal calculation (any periodic direction, or
-`load_crystal`) needs a PAW-LCAO or UPAW-LCAO basis. It refuses
+`load_crystal`) needs a PAW-LCAO basis. It refuses
 `active_space`, `save_hamiltonian`, `scf_options`, `n_electrons`,
 `mapping` and `kinetic="fd"` with `ValueError`.

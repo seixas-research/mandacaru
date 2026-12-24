@@ -343,6 +343,14 @@ pub(crate) fn check<R: MolecularReal>(
     request: &Request,
 ) -> Result<Model> {
     let unsupported = |what: &str| Err(mandacaru_math::Error::Unsupported(what.into()));
+    if integrals.atomic.is_some() {
+        if request.coupling != realtime::Kernel::Adiabatic {
+            return Err(invalid(
+                "excited-state forces follow the adiabatic kernel of the functional (kernel='adiabatic')",
+            ));
+        }
+        return atomic::check_atomic(integrals, reference).map(Model::Semilocal);
+    }
     if integrals.paw_setup.is_none() {
         return unsupported(
             "excited-state forces need a PAW-LCAO basis (the analytic force contraction of the ground state)",
@@ -1791,6 +1799,8 @@ pub fn followed_excited_state<R: MolecularReal>(
         .gradient(integrals, reference)
 }
 
+mod atomic;
+mod hubbard;
 mod picked;
 #[doc(hidden)]
 pub use picked::seams;

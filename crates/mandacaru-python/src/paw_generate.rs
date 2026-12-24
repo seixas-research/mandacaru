@@ -1,4 +1,4 @@
-//! Binding of the PAW-LCAO / UPAW-LCAO generator. The options a caller names are copied into
+//! Binding of the PAW-LCAO generator. The options a caller names are copied into
 //! `mandacaru_paw::generate::request::Overrides`; the policy tables, the construction and
 //! the ghost search run in the core crate. The result is the record in the layout of a dataset
 //! file ([`super::paw_record`]) plus what the search noted; a refusal of the search is returned
@@ -124,7 +124,7 @@ fn text<'py>(options: &Bound<'py, PyDict>, name: &str) -> PyResult<String> {
 
 /// Generate a dataset and return it with the outcome of the search.
 ///
-/// `options` carries the family (`"paw-lcao"` / `"upaw-lcao"`), `xc`, `relativity`, `ghosts`
+/// `options` carries the family (`"paw-lcao"`), `xc`, `relativity`, `ghosts`
 /// (`"repair"`, `"refuse"`, `"keep"`, `"flag"`) and the overrides of the recipe by name.
 /// The result holds `payload` and `tables` (the record), `index`, `label`, `tried`, `flagged`,
 /// `built`, `notes` and `missing`; when the search refuses it holds `refusal` (the text) and

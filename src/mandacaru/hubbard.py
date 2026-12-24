@@ -75,11 +75,11 @@ def paw_basis(spec, basis):
 
     name, options = resolve_basis(basis)
     family = pseudopotential_family(name)
-    if name != "NAO-AE" and (family is None or family.name not in ("paw-lcao", "upaw-lcao")):
+    if name != "NAO-AE" and (family is None or family.name != "paw-lcao"):
         raise ValueError(
-            "hubbard_u needs a PAW-LCAO or UPAW-LCAO basis: the correlated shell is the "
+            "hubbard_u needs a PAW-LCAO basis: the correlated shell is the "
             f"projection on a PAW partial wave of the dataset, and basis {name!r} has none; "
-            "give basis='PAW-LCAO' (or 'UPAW-LCAO')"
+            "give basis='PAW-LCAO'"
         )
     return None if name == "NAO-AE" else (family.name, dict(options))
 
@@ -112,14 +112,13 @@ def check_atoms(spec, context, atoms, paw, xc):
         return
     from .pseudopotentials.environment import with_functional_set
     from .pseudopotentials.families import resolve_family
-    from .pseudopotentials.paw import get_paw, get_upaw
+    from .pseudopotentials.paw import get_paw
 
     family, options = paw
     options = with_functional_set(family, resolve_family(family).resolved_options(options), xc)
     folder = options.get("paw_dataset")
-    load = get_upaw if family == "upaw-lcao" else get_paw
     symbols = sorted(set(atoms.get_chemical_symbols()))
-    datasets = [load(symbol, folder) for symbol in symbols]
+    datasets = [get_paw(symbol, folder) for symbol in symbols]
     _native.hubbard_check_atoms(
         context, spec, any(getattr(d, "has_spin_orbit", False) for d in datasets),
         symbols, [str(getattr(d, "source", "")) for d in datasets], [_channels(d) for d in datasets],

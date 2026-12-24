@@ -150,7 +150,7 @@ def save_pseudopotential(pp: PseudoPotential, path, stride: int = 1,
 
     if not isinstance(pp, PAWDataset):
         raise TypeError(
-            f"cannot write a {type(pp).__name__}: only PAW-LCAO and UPAW-LCAO "
+            f"cannot write a {type(pp).__name__}: only PAW-LCAO "
             "datasets have a file layout")
     return write_dataset(pp, path, stride=stride, format=format)
 
@@ -242,12 +242,12 @@ def load_library_dataset(symbol: str, folder: str, family: str, cache: dict,
                 f"the {label} library at {folder!r} holds no datasets.  Update "
                 "the repository checkout the library variable names "
                 "(`mandacaru-paw --status` shows it), or generate the "
-                f"datasets there: mandacaru-build --pp {family} --all "
+                f"datasets there: mandacaru-build --all "
                 "--install")
         raise FileNotFoundError(
             f"no {label} {noun} for {symbol!r} at {path!r}. "
             f"Available: {', '.join(available)}. "
-            f"Generate it with mandacaru-build --pp {family} --element {symbol} --install.")
+            f"Generate it with mandacaru-build --element {symbol} --install.")
     # The content, identified: a path names a checkout that can change under
     # it, so the run log records this digest beside the file's name.
     from .native_context import context

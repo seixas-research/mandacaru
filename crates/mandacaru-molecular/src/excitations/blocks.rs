@@ -15,7 +15,7 @@
 //! * the **packed application** runs the same search on an operator that takes each trial vector
 //!   apart by irrep ([`Packed`]): the orbital-pair passes run over each irrep's own pairs, and one
 //!   whole-grid pass (the Hartree solve and the exchange-correlation kernel, both linear in the
-//!   density change) carries one slice of every irrep. It is the same calculation: it needs the
+//!   density) runs once. It needs the molecule's
 //!   orbitals to have signatures and the grid passes not to couple the irreps, which it measures
 //!   before the search ([`PACK_LEAKAGE`]).
 //!
@@ -32,7 +32,7 @@ use super::restricted::Part;
 use super::{check_count, Blocking, Operator, Request, Solved};
 use crate::real::MolecularReal;
 use crate::{irreps::OrbitalIrreps, MolecularIntegrals};
-use mandacaru_math::{Error, Result};
+use mandacaru_math::{raised_tolerance, Error, Result};
 use nalgebra::DMatrix;
 
 /// The weight of a root's amplitudes outside its dominant irrep, relative to the whole, above
@@ -247,6 +247,56 @@ pub(super) fn partition<R: MolecularReal, O: Operator<R>>(
     }))
 }
 
+/// Turns every cluster of degenerate roots among the first `count` of `solved` into the irreps of
+/// `partition`: inside a cluster any orthogonal combination is a root, and an eigensolver returns
+/// an arbitrary one (a pi pair of a linear molecule comes out as two mixtures of the `B1` and
+/// `B2` roots). The rotation diagonalizes the irrep-weighted sum of the cluster's weights
+/// `sum_t plus[t, r] minus[t, s]` over the transitions of each irrep, and is orthogonal on the
+/// amplitudes, so the roots and their normalization are unchanged. A cluster that reaches past
+/// `count` is left alone.
+fn separate_degenerate_roots<R: MolecularReal>(
+    partition: &Partition,
+    solved: &mut Solved<R>,
+    count: usize,
+) -> Result<()> {
+    let groups = partition.groups();
+    let tolerance = raised_tolerance::<R>(1e-6, 256);
+    let mut start = 0;
+    while start < count {
+        let mut end = start + 1;
+        while end < solved.values.len()
+            && (solved.values[end] - solved.values[start]).mag()
+                <= tolerance * (R::ONE + solved.values[start].mag())
+        {
+            end += 1;
+        }
+        if end - start > 1 && end <= count {
+            let k = end - start;
+            let mut combined = DMatrix::<R>::zeros(k, k);
+            for (index, (_, members)) in groups.iter().enumerate() {
+                let weight = R::constant(1. + 2. * index as f64);
+                for r in 0..k {
+                    for s in 0..k {
+                        let mut sum = R::ZERO;
+                        for &t in members {
+                            sum += solved.plus[(t, start + r)] * solved.minus[(t, start + s)]
+                                + solved.plus[(t, start + s)] * solved.minus[(t, start + r)];
+                        }
+                        combined[(r, s)] += weight * sum * R::constant(0.5);
+                    }
+                }
+            }
+            let (_, vectors) = mandacaru_math::linalg::real_eigen(combined)?;
+            let plus = solved.plus.columns(start, k) * &vectors;
+            let minus = solved.minus.columns(start, k) * &vectors;
+            solved.plus.columns_mut(start, k).copy_from(&plus);
+            solved.minus.columns_mut(start, k).copy_from(&minus);
+        }
+        start = end;
+    }
+    Ok(())
+}
+
 /// The record of a solve: the labels of the first `count` roots of `solved` over the irreps of
 /// `partition`, and `not_blocked`, the reason the solve was not by irrep (`None` when it was).
 fn record<R: MolecularReal>(
@@ -324,6 +374,9 @@ pub(super) fn resolve<R: MolecularReal, O: Group<R>>(
             solved.products = operator.products() - start;
             solved.work = operator.work().since(work_start);
             operator.release();
+            if let Some(plan) = plan {
+                separate_degenerate_roots(plan, &mut solved, count)?;
+            }
             let symmetry = match plan {
                 Some(plan) => record(plan, &solved, count, Some(why)),
                 None => ExcitationSymmetry::unavailable(why),
@@ -371,6 +424,7 @@ pub(super) fn resolve<R: MolecularReal, O: Group<R>>(
     solved.products = operator.products() - start;
     solved.work = operator.work().since(work_start);
     operator.release();
+    separate_degenerate_roots(&plan, &mut solved, count)?;
     let mut symmetry = record(&plan, &solved, count, None);
     symmetry.leakage = Some(leak.report());
     Ok((solved, count, symmetry))

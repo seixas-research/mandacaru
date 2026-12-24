@@ -281,7 +281,7 @@ class TestMemoryBudget:
     def _run(precision, limit):
         atoms = molecule("H2O")
         atoms.center(vacuum=4.0)
-        with Mandacaru(method="rhf", basis={"name": "NAO", "size": "DZ"},
+        with Mandacaru(method="rhf", basis="HAO",
                        grid_spacing=.25, precision=precision,
                        parallelization={"threads": 1}, resources={"memory_limit_bytes": limit}) as calc:
             atoms.calc = calc

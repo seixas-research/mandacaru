@@ -1,7 +1,6 @@
 //! Checked uniform-grid radial eigensolves and not-a-knot cubic interpolation.
 use super::invalid;
-use mandacaru_math::{kernels, product, spline::Cubic, Buffer, Context, Result};
-use mandacaru_models::atom::MAX_L;
+use mandacaru_math::{product, spline::Cubic, Buffer, Context, Result};
 
 #[derive(Debug)]
 pub struct Table {
@@ -168,67 +167,6 @@ impl Table {
         )
     }
 }
-pub fn confined(
-    ctx: &Context,
-    n: usize,
-    l: usize,
-    z: f64,
-    radius: f64,
-    intervals: usize,
-) -> Result<Table> {
-    if n == 0
-        || n >= intervals
-        || intervals > i32::MAX as usize
-        || l >= n
-        || l > MAX_L
-        || !z.is_finite()
-        || z <= 0.
-        || !radius.is_finite()
-        || radius <= 0.
-        || intervals < 4
-        || intervals <= n - l + 1
-    {
-        return Err(invalid(
-            "invalid confined radial state, charge, radius or grid",
-        ));
-    }
-    let step = radius / intervals as f64;
-    let mut diagonal = ctx.allocate::<f64>(intervals - 1)?;
-    let mut off = ctx.allocate::<f64>(intervals - 2)?;
-    for i in 0..intervals - 1 {
-        let r = (i + 1) as f64 * step;
-        diagonal.as_mut_slice()[i] =
-            1. / (step * step) - z / r + (l * (l + 1)) as f64 / (2. * r * r);
-    }
-    off.as_mut_slice().fill(-0.5 / (step * step));
-    let (energy, u) = kernels::eigenpair(ctx, diagonal.as_slice(), off.as_slice(), n - l - 1)?;
-    let norm = (u
-        .as_slice()
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            v * v
-                * if i == 0 || i == intervals - 2 {
-                    0.5
-                } else {
-                    1.
-                }
-        })
-        .sum::<f64>()
-        * step)
-        .sqrt()
-        .copysign(u.as_slice()[0]);
-    let mut values = ctx.allocate::<f64>(
-        intervals
-            .checked_add(1)
-            .ok_or(mandacaru_math::Error::Overflow)?,
-    )?;
-    for i in 1..intervals {
-        values.as_mut_slice()[i] = u.as_slice()[i - 1] / (norm * i as f64 * step);
-    }
-    values.as_mut_slice()[0] = 2. * values.as_slice()[1] - values.as_slice()[2];
-    Table::new(ctx, step, values, energy, l)
-}
 /// The extra zetas of a first-zeta table `(r, first)` by the split-valence
 /// construction; `r` is any increasing grid with `r[0] >= 0` (a PAW table starts
 /// at its step, not at zero). The result holds a copy of `first` followed by up to
@@ -342,36 +280,6 @@ pub fn zeta_values_by_fraction(
         }
         out.push(values);
         fraction *= 0.5;
-    }
-    Ok(out)
-}
-/// [`zeta_values`] on the uniform grid `i * step` of a table, as spline tables.
-pub fn zetas(
-    ctx: &Context,
-    first: Table,
-    l: usize,
-    count: usize,
-    split_norm: f64,
-    tail_norms: Option<&[f64]>,
-) -> Result<Vec<std::sync::Arc<Table>>> {
-    let n = first.values.as_slice().len();
-    let h = first.step;
-    if first.radius() != (n - 1) as f64 * h {
-        return Err(invalid("the zeta split needs a table on a uniform grid"));
-    }
-    let r = (0..n).map(|i| i as f64 * h).collect::<Vec<_>>();
-    let refined = zeta_values(
-        ctx,
-        &r,
-        first.values.as_slice(),
-        l,
-        count,
-        split_norm,
-        tail_norms,
-    )?;
-    let mut out = vec![std::sync::Arc::new(first)];
-    for values in refined.into_iter().skip(1) {
-        out.push(std::sync::Arc::new(Table::new(ctx, h, values, 0., l)?));
     }
     Ok(out)
 }

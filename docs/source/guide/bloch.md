@@ -129,7 +129,7 @@ On a molecule the option is refused.
 | --- | --- |
 | `kpts` | Gamma-centered: `{"size": (n1, n2, n3), "gamma": True}`, or an all-odd bare triple; the Gamma point when left out. A shifted mesh is not a supercell and raises. A size above 1 along a non-periodic lattice vector raises. |
 | `crystal_orbitals` | `"k-space"` (the default) or `"real-space"`. Any other value raises `ValueError`. |
-| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). A UPAW-LCAO basis raises `NotImplementedError`; on a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
+| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). On a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
@@ -507,7 +507,7 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
 - the spectral function between mesh points (`get_spectral_function` is resolved at the mesh
   points only, and another k raises `ValueError`; `band_structure(correlated=True)` runs on any
   path, by interpolation of the quasiparticle shift, [above](#bloch-band-structure-correlated));
-- a UPAW-LCAO supercell, and a PAW-LCAO supercell with `hubbard_u` or `precision="float32"`
+- a PAW-LCAO supercell with `hubbard_u` or `precision="float32"`
   (each raises; the PAW-LCAO supercell with the other options runs);
 - on the PAW-LCAO supercell of a spin-orbit dataset (`lda-fr`, `pbe-fr`): the crystal point
   symmetry of the spinor model (not attached, but for the double-group labels of the active space,

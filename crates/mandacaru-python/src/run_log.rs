@@ -81,6 +81,7 @@ fn cholesky(integrals: &PyIntegrals) -> PyResult<run_log::Cholesky> {
         rank: factors.map(|(rank, _)| rank),
         residual_ha: factors.and_then(|(_, residual)| residual),
         basis_functions: inner.m(),
+        fit: inner.fit_options(),
     })
     })
 }
@@ -409,6 +410,23 @@ fn run_log_hubbard<'py>(
     let block =
         run_log::hubbard(get(raw, "hubbard_energy")?, shells.as_deref(), unit).map_err(error)?;
     lines(py, block)
+}
+
+/// The exact-exchange line of `[SCF SUMMARY]` in `unit`: the exact-exchange energy (Hartree) of
+/// the molecular mean-field `reference` when it has one; empty for a reference without exact
+/// exchange (a pure functional, a crystal, a quantum solver).
+#[pyfunction]
+fn run_log_exact_exchange<'py>(
+    py: Python<'py>,
+    reference: &Bound<'py, PyAny>,
+    unit: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let energy_ha: Option<f64> = if reference.hasattr("exact_exchange_energy")? {
+        reference.call_method0("exact_exchange_energy")?.extract()?
+    } else {
+        None
+    };
+    lines(py, run_log::exact_exchange(energy_ha, unit).map_err(error)?)
 }
 
 /// The dispersion correction lines of `[SCF SUMMARY]` from `result.dispersion` in `unit`;
@@ -1142,6 +1160,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_rows, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_hubbard, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_exact_exchange, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_dispersion, m)?)?;
     m.add_function(wrap_pyfunction!(
         crate::run_log_render::run_log_hubbard_response,

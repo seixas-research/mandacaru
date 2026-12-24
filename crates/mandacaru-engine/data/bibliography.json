@@ -827,6 +827,50 @@
   },
   {
     "category": "algorithms",
+    "key": "Whitten1973",
+    "entry": "@article{Whitten1973,\n  author  = {Whitten, J. L.},\n  title   = {Coulombic potential energy integrals and approximations},\n  journal = {J. Chem. Phys.},\n  volume  = {58},\n  pages   = {4496--4501},\n  year    = {1973},\n  doi     = {10.1063/1.1679012}\n}",
+    "note": "the fit of a pair density by an auxiliary basis (two_body ri-v)",
+    "verified": true,
+    "topics": [
+      "ri",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Vahtras1993",
+    "entry": "@article{Vahtras1993,\n  author  = {Vahtras, Olav and Alml{\\\"o}f, Jan and Feyereisen, M. W.},\n  title   = {Integral approximations for {LCAO-SCF} calculations},\n  journal = {Chem. Phys. Lett.},\n  volume  = {213},\n  pages   = {514--518},\n  year    = {1993},\n  doi     = {10.1016/0009-2614(93)89151-7}\n}",
+    "note": "the Coulomb-metric resolution of the identity of the two-electron integrals (two_body ri-v)",
+    "verified": true,
+    "topics": [
+      "ri",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Ren2012",
+    "entry": "@article{Ren2012,\n  author  = {Ren, Xinguo and Rinke, Patrick and Blum, Volker and\n             Wieferink, J{\\\"u}rgen and Tkatchenko, Alexandre and\n             Sanfilippo, Andrea and Reuter, Karsten and Scheffler, Matthias},\n  title   = {Resolution-of-identity approach to {H}artree--{F}ock, hybrid\n             density functionals, {RPA}, {MP2} and {GW} with numeric\n             atom-centered orbital basis functions},\n  journal = {New J. Phys.},\n  volume  = {14},\n  pages   = {053020},\n  year    = {2012},\n  doi     = {10.1088/1367-2630/14/5/053020}\n}",
+    "note": "the resolution of the identity with numeric atom-centered orbitals, an auxiliary basis of on-site orbital products (two_body ri-v)",
+    "verified": true,
+    "topics": [
+      "ri",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
+    "key": "Ihrig2015",
+    "entry": "@article{Ihrig2015,\n  author  = {Ihrig, Arvid Conrad and Wieferink, J{\\\"u}rgen and Zhang, Igor Ying\n             and Ropo, Matti and Ren, Xinguo and Rinke, Patrick and\n             Scheffler, Matthias and Blum, Volker},\n  title   = {Accurate localized resolution of identity approach for\n             linear-scaling hybrid density functionals and for many-body\n             perturbation theory},\n  journal = {New J. Phys.},\n  volume  = {17},\n  pages   = {093020},\n  year    = {2015},\n  doi     = {10.1088/1367-2630/17/9/093020}\n}",
+    "note": "the localized resolution of the identity: each orbital pair fitted by the auxiliary functions on its two atoms in the Coulomb metric (two_body ri-lvl)",
+    "verified": true,
+    "topics": [
+      "ri",
+      "integrals"
+    ]
+  },
+  {
+    "category": "algorithms",
     "key": "Aquilante2008",
     "entry": "@article{Aquilante2008,\n  author  = {Aquilante, Francesco and Lindh, Roland and Pedersen, Thomas\n             Bondo},\n  title   = {Analytic derivatives for the {C}holesky representation of the\n             two-electron integrals},\n  journal = {J. Chem. Phys.},\n  volume  = {129},\n  pages   = {034106},\n  year    = {2008},\n  doi     = {10.1063/1.2955755}\n}",
     "note": "fixed Cholesky pivots as a Coulomb-metric fitting basis, smooth in the nuclear positions (two_body cholesky forces)",
@@ -1460,32 +1504,20 @@
     "category": "bases",
     "key": "Bloechl1994",
     "entry": "@article{Bloechl1994,\n  author  = {Bl{\\\"o}chl, P. E.},\n  title   = {Projector augmented-wave method},\n  journal = {Phys. Rev. B},\n  volume  = {50},\n  pages   = {17953--17979},\n  year    = {1994},\n  doi     = {10.1103/PhysRevB.50.17953}\n}",
-    "note": "the PAW-LCAO / UPAW-LCAO basis",
+    "note": "the PAW-LCAO basis",
     "verified": true,
     "topics": [
-      "paw-lcao",
-      "upaw-lcao"
-    ]
-  },
-  {
-    "category": "bases",
-    "key": "Ivanov2025",
-    "entry": "@article{Ivanov2025,\n  author  = {Ivanov, Aleksei V. and Patterson, Andrew and Bothe, Marius and\n             S{\\\"u}nderhauf, Christoph and Berntson, Bjorn K. and\n             Mortensen, Jens J{\\o}rgen and Kuisma, Mikael and\n             Campbell, Earl and Izs{\\'a}k, R{\\'o}bert},\n  title   = {Quantum computation of electronic structure with projector\n             augmented-wave method and plane wave basis set},\n  journal = {J. Chem. Theory Comput.},\n  volume  = {21},\n  pages   = {7360--7377},\n  year    = {2025},\n  doi     = {10.1021/acs.jctc.5c00551}\n}",
-    "note": "unitary PAW-LCAO (basis='UPAW-LCAO')",
-    "verified": true,
-    "topics": [
-      "upaw-lcao"
+      "paw-lcao"
     ]
   },
   {
     "category": "bases",
     "key": "Hamann2013",
     "entry": "@article{Hamann2013,\n  author  = {Hamann, D. R.},\n  title   = {Optimized norm-conserving {V}anderbilt pseudopotentials},\n  journal = {Phys. Rev. B},\n  volume  = {88},\n  pages   = {085117},\n  year    = {2013},\n  doi     = {10.1103/PhysRevB.88.085117}\n}",
-    "note": "the optimized smooth partial waves of PAW-LCAO and UPAW-LCAO",
+    "note": "the optimized smooth partial waves of PAW-LCAO",
     "verified": true,
     "topics": [
-      "paw-lcao",
-      "upaw-lcao"
+      "paw-lcao"
     ]
   },
   {

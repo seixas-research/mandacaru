@@ -1,0 +1,725 @@
+//! The analytic forces and stress of a converged spinor (noncollinear, spin-orbit) crystal on the
+//! atom-centered grid: the spinor version of [`super::gradient`].
+//!
+//! At the converged spinors the derivative of the energy with respect to an atom is that of the
+//! functional at fixed coefficients with the orthonormality term (the energy-weighted overlap).
+//! Per point and band the two components `psi_s` of the spinor and their gradients give the
+//! charge, the kinetic term with the scalar-relativistic kernel `k`, the `2 x 2` potential
+//! `W = v_0 + sum_c v_c sigma_c` and flux `U_a = u_0a + sum_c u_ca sigma_c` of the four-component
+//! functional, and the spin-orbit density `sum_c Im[psi^+ sigma_c (G x grad psi)_c]` with
+//! `G = grad K = k^2 grad V / (4 c^2)`. The basis images move (value, gradient and Hessian of
+//! every function in reach, with its Bloch phase), the points move with their owner, `G` and `k`
+//! follow the free-atom potentials of the atoms (their gradients and Hessians), the partition
+//! weights move among the lattice images, and the Ewald repulsion of the nuclei is added. The sums
+//! over the irreducible k-points are completed by the average over the group.
+use super::bloch::{self, Cx};
+use super::gradient::{
+    nuclear_repulsion_forces, nuclear_repulsion_virial, weight_derivatives, SweepSet,
+};
+use super::grid::PeriodicGrid;
+use super::solid::{Solid, SpinorState};
+use crate::real::MolecularReal;
+use mandacaru_basis::{zora_kernel_slope, zora_source, zora_source_hessian, Basis, TWO_C2};
+use mandacaru_math::Result;
+use nalgebra::DMatrix;
+use num_complex::Complex;
+use rayon::prelude::*;
+use std::f64::consts::PI;
+
+type C<R> = Complex<R>;
+type Bands<R> = (DMatrix<R>, DMatrix<R>);
+
+/// The Levi-Civita triples `(c, i, j, sign)` of `(K x v)_c = eps_cij K_i v_j`.
+const CROSS: [(usize, usize, usize, f64); 6] = [
+    (0, 1, 2, 1.),
+    (1, 2, 0, 1.),
+    (2, 0, 1, 1.),
+    (0, 2, 1, -1.),
+    (1, 0, 2, -1.),
+    (2, 1, 0, -1.),
+];
+
+fn scaled<R: MolecularReal>(z: C<R>, s: R) -> C<R> {
+    C::new(z.re * s, z.im * s)
+}
+
+fn zero<R: MolecularReal>() -> C<R> {
+    C::new(R::ZERO, R::ZERO)
+}
+
+/// `sigma_c y` for the Pauli matrix `c` (x, y, z) acting on the two components of `y`.
+fn pauli<R: MolecularReal>(c: usize, y: [C<R>; 2]) -> [C<R>; 2] {
+    let i = C::new(R::ZERO, R::ONE);
+    match c {
+        0 => [y[1], y[0]],
+        1 => [-(i * y[1]), i * y[0]],
+        _ => [y[0], -y[1]],
+    }
+}
+
+/// `(s_0 + sum_c s_c sigma_c) y`.
+fn matrix_times<R: MolecularReal>(s: [R; 4], y: [C<R>; 2]) -> [C<R>; 2] {
+    let mut out = [scaled(y[0], s[0]), scaled(y[1], s[0])];
+    for c in 0..3 {
+        let p = pauli(c, y);
+        out[0] += scaled(p[0], s[c + 1]);
+        out[1] += scaled(p[1], s[c + 1]);
+    }
+    out
+}
+
+/// Whether a level of `state` is partly occupied next to an empty or fuller one of (nearly) the
+/// same energy: the aufbau then picks one combination of a multiplet, which the space group does
+/// not map onto itself.
+fn splits_a_multiplet<R: MolecularReal>(state: &SpinorState<R>) -> bool {
+    state
+        .occupations
+        .iter()
+        .zip(&state.eigenvalues)
+        .any(|(f, e)| {
+            f.windows(2).zip(e.windows(2)).any(|(f, e)| {
+                (f[0] - f[1]).report().abs() > 1e-8 && (e[1] - e[0]).report().abs() < 1e-5
+            })
+        })
+}
+
+/// The forces (Hartree/Bohr) and, when asked, the stress `(1/V) dE/d eps` (Hartree/Bohr^3) of the
+/// converged spinor `state`.
+pub fn derivatives<R: MolecularReal>(
+    solid: &Solid<R>,
+    state: &SpinorState<R>,
+    basis: &Basis,
+    stress: bool,
+) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
+    let grid: &PeriodicGrid = &solid.grid;
+    let atoms = grid.rules.len();
+    let m = basis.orbitals.len();
+    let nk = solid.kpoints.len();
+    let n = grid.len();
+    // The points the sweep visits: on a space group (the antiunitary operations of a magnetic one
+    // included: the energy densities, the forces and the stress are even under time reversal)
+    // whose k-points are their own stars, the irreducible points with their orbit weights (the
+    // group average below completes the tensors); every point otherwise.
+    let sweep: Option<&super::grid::Symmetric> = solid
+        .symmetry_table()
+        .filter(|_| solid.kpoints.len() == solid.full_kpoints.len() && !splits_a_multiplet(state));
+    // A k mesh of the group: the blocks whose little group the spinors keep sweep the points
+    // irreducible under it (antiunitary operations included), and the terms of the whole density
+    // sweep the irreducible points of the space group on the density of the bands.
+    let split = (sweep.is_none()
+        && solid.symmetry_table().is_some()
+        && state.exchange_fraction == 0.
+        && !solid.has_hubbard()
+        && solid.flip.is_none())
+    .then(|| solid.active_k_groups_spinor(&state.coefficients, &state.occupations))
+    .filter(|active| active.iter().any(|g| g.is_some()));
+    let bands_rho: Option<Vec<R>> = split
+        .as_ref()
+        .map(|active| solid.spinor_bands_density(&state.coefficients, &state.occupations, active));
+    let gsym: Option<&super::grid::Symmetric> = if split.is_some() {
+        solid.symmetry_table()
+    } else {
+        sweep
+    };
+    let np = gsym.map_or(n, |s| s.irr.len());
+    let sets: Vec<SweepSet<'_>> = match &split {
+        None => vec![SweepSet {
+            sym: sweep,
+            blocks: (0..nk).collect(),
+            global: true,
+        }],
+        Some(active) => {
+            let mut sets = vec![SweepSet {
+                sym: gsym,
+                blocks: vec![],
+                global: true,
+            }];
+            let plain: Vec<usize> = (0..nk).filter(|&k| active[k].is_none()).collect();
+            if !plain.is_empty() {
+                sets.push(SweepSet {
+                    sym: None,
+                    blocks: plain,
+                    global: false,
+                });
+            }
+            for (k, entry) in active.iter().enumerate() {
+                if let Some((kg, _)) = entry {
+                    sets.push(SweepSet {
+                        sym: Some(&kg.sub),
+                        blocks: vec![k],
+                        global: false,
+                    });
+                }
+            }
+            sets
+        }
+    };
+    let gradient = state
+        .flux
+        .first()
+        .is_some_and(|f| f.iter().all(|c| c.len() == n));
+    let relativistic = !solid.kernel.is_empty();
+    let two = R::constant(2.);
+    let half = R::constant(0.5);
+    let ctx_radius: Vec<f64> = basis
+        .orbitals
+        .iter()
+        .map(|o| match &o.radial {
+            mandacaru_basis::Radial::Numerical(t) => t.radius(),
+            _ => f64::INFINITY,
+        })
+        .collect();
+    let mut by_atom: Vec<Vec<usize>> = vec![vec![]; atoms];
+    for (o, orbital) in basis.orbitals.iter().enumerate() {
+        by_atom[orbital.atom].push(o);
+    }
+    let largest: Vec<f64> = (0..atoms)
+        .map(|a| {
+            let r = by_atom[a].iter().map(|&o| ctx_radius[o]).fold(0., f64::max);
+            match basis.zora.get(a) {
+                Some(Some(v)) => r.max(v.radius()),
+                _ => r,
+            }
+        })
+        .collect();
+    let nuclear_fields = solid.es.nuclear_fields_at(grid, &solid.charges, gsym);
+    let hartree_fields = solid
+        .es
+        .hartree_fields_at(grid, &state.adjoint_density, gsym);
+    let field: Vec<[f64; 3]> = bloch::zora_gradient(basis, grid);
+    // The bands in use of each k-point with their weights, split into the two spinor components.
+    let used: Vec<Vec<usize>> = (0..nk)
+        .map(|k| {
+            (0..state.coefficients[k].ncols())
+                .filter(|&i| state.occupations[k][i] > R::constant(1e-14))
+                .collect()
+        })
+        .collect();
+    let wf: Vec<Vec<R>> = (0..nk)
+        .map(|k| {
+            used[k]
+                .iter()
+                .map(|&i| R::constant(solid.kpoints[k].weight) * state.occupations[k][i])
+                .collect()
+        })
+        .collect();
+    let comp: Vec<[DMatrix<C<R>>; 2]> = (0..nk)
+        .map(|k| {
+            std::array::from_fn(|s| {
+                DMatrix::from_fn(m, used[k].len(), |a, i| {
+                    state.coefficients[k][(s * m + a, used[k][i])]
+                })
+            })
+        })
+        .collect();
+    // The exact exchange of a hybrid: the action of the operator on the bands, the explicit
+    // fields of the pair potentials and the strain derivative of its image sums.
+    let exact = if state.exchange_fraction > 0. {
+        Some(solid.spinor_exchange_terms(
+            &state.coefficients,
+            &state.occupations,
+            (state.exchange_fraction, state.exchange_omega),
+            sweep,
+            stress,
+        )?)
+    } else {
+        None
+    };
+    // The overlap response of the `+U` energy (`dE_U = sum tr[Z dS]` per k-point): it joins the
+    // energy-weighted density with the opposite sign.
+    let hubbard_z = solid.hubbard_spinor_response(
+        &state.coefficients,
+        &state.occupations,
+        state.exchange_fraction,
+    )?;
+    let chunk = 256;
+    type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3]);
+    let tasks: Vec<(usize, usize)> = sets
+        .iter()
+        .enumerate()
+        .flat_map(|(s, set)| {
+            let points = set.sym.map_or(n, |y| y.irr.len());
+            (0..points.div_ceil(chunk)).map(move |c| (s, c))
+        })
+        .collect();
+    let parts: Vec<Result<Out<R>>> = tasks
+        .into_par_iter()
+        .map(|(set_index, block_index)| {
+            let set = &sets[set_index];
+            let sweep = set.sym;
+            let np = sweep.map_or(n, |s| s.irr.len());
+            let mut in_set = vec![false; nk];
+            set.blocks.iter().for_each(|&b| in_set[b] = true);
+            let first = block_index * chunk;
+            let count = chunk.min(np - first);
+            let mut dedr = vec![[R::ZERO; 3]; atoms];
+            let mut dedr_other = vec![[R::ZERO; 3]; atoms];
+            let mut vir = [[R::ZERO; 3]; 3];
+            let chosen: Option<Vec<usize>> = sweep.map(|s| {
+                s.irr[first..first + count]
+                    .iter()
+                    .map(|&p| p as usize)
+                    .collect()
+            });
+            let sub = |c: &Cx<R>| match &chosen {
+                Some(columns) => Cx {
+                    re: c.re.select_columns(columns),
+                    im: c.im.as_ref().map(|i| i.select_columns(columns)),
+                },
+                None => Cx {
+                    re: c.re.columns(first, count).into_owned(),
+                    im: c.im.as_ref().map(|i| i.columns(first, count).into_owned()),
+                },
+            };
+            // Band values and gradients of both components at the chunk, per k-point.
+            let mut psi: Vec<[Bands<R>; 2]> = vec![];
+            let mut dpsi: Vec<[[Bands<R>; 3]; 2]> = vec![];
+            for k in 0..nk {
+                if !in_set[k] {
+                    psi.push(std::array::from_fn(|_| (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0))));
+                    dpsi.push(std::array::from_fn(|_| {
+                        std::array::from_fn(|_| (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0)))
+                    }));
+                    continue;
+                }
+                let bl = &solid.bloch[k];
+                let value = sub(&bl.value);
+                let grads: [Cx<R>; 3] = std::array::from_fn(|a| sub(&bl.gradient[a]));
+                psi.push(std::array::from_fn(|s| value.bands(&comp[k][s])));
+                dpsi.push(std::array::from_fn(|s| {
+                    std::array::from_fn(|a| grads[a].bands(&comp[k][s]))
+                }));
+            }
+            // The `+U` overlap response at the chunk: the Bloch sums of every function and
+            // `Z conj(phi)` per k-point.
+            let hubbard_sums: Option<Vec<(DMatrix<C<R>>, DMatrix<C<R>>)>> =
+                hubbard_z.as_ref().map(|z| {
+                    (0..nk)
+                        .map(|k| {
+                            let value = sub(&solid.bloch[k].value);
+                            let phi = DMatrix::from_fn(m, count, |i, g| {
+                                C::new(
+                                    value.re[(i, g)],
+                                    value.im.as_ref().map_or(R::ZERO, |im| im[(i, g)]),
+                                )
+                            });
+                            let conjugate = phi.map(|v| v.conj());
+                            let zphi = &z[k] * conjugate;
+                            (phi, zphi)
+                        })
+                        .collect()
+                });
+            for g in 0..count {
+                // The position in the sweep (the index of the fields) and the grid point.
+                let pos = first + g;
+                let point = sweep.map_or(pos, |s| s.irr[pos] as usize);
+                let owner = grid.owner[point] as usize;
+                let p = grid.points[point];
+                // An irreducible point stands for its whole orbit.
+                let orbit = sweep.map_or(1., |s| s.mult[pos]);
+                let w = R::constant(grid.weight[point] * orbit);
+                let kernel_g = if relativistic {
+                    solid.kernel[point]
+                } else {
+                    R::ONE
+                };
+                let nuclear_g = solid.es.nuclear[point];
+                // The potential (charge channel with the Hartree and nuclear fields) and flux.
+                let s_pot: [R; 4] = [
+                    state.potential[0][point] + state.hartree[point] + nuclear_g,
+                    state.potential[1][point],
+                    state.potential[2][point],
+                    state.potential[3][point],
+                ];
+                let flux: [[R; 4]; 3] = std::array::from_fn(|a| {
+                    std::array::from_fn(|c| {
+                        if gradient {
+                            state.flux[c][a][point]
+                        } else {
+                            R::ZERO
+                        }
+                    })
+                });
+                // G = grad K at the point (K = k / 2).
+                let gvec: [R; 3] = if relativistic {
+                    let scale = kernel_g * kernel_g * R::constant(0.5 / TWO_C2);
+                    std::array::from_fn(|a| scale * R::constant(field[point][a]))
+                } else {
+                    [R::ZERO; 3]
+                };
+                let tpot: Option<[R; 4]> = if state.tau.is_empty() {
+                    None
+                } else {
+                    Some(std::array::from_fn(|c| state.tau[c][point]))
+                };
+                let mut xs: Vec<Vec<C<R>>> = vec![vec![zero(); m]; nk];
+                let mut ys: Vec<[Vec<C<R>>; 3]> = (0..nk)
+                    .map(|_| std::array::from_fn(|_| vec![zero(); m]))
+                    .collect();
+                let (mut rho_g, mut kin, mut ovl, mut e_so) = (R::ZERO, R::ZERO, R::ZERO, R::ZERO);
+                let mut q = [R::ZERO; 3];
+                for b in 0..nk {
+                    if !in_set[b] {
+                        continue;
+                    }
+                    for (i, &band) in used[b].iter().enumerate() {
+                        let f = wf[b][i];
+                        let eps = state.eigenvalues[b][band];
+                        let v: [C<R>; 2] = std::array::from_fn(|s| {
+                            C::new(psi[b][s].0[(g, i)], psi[b][s].1[(g, i)])
+                        });
+                        let dv: [[C<R>; 2]; 3] = std::array::from_fn(|a| {
+                            std::array::from_fn(|s| {
+                                C::new(dpsi[b][s][a].0[(g, i)], dpsi[b][s][a].1[(g, i)])
+                            })
+                        });
+                        let density = v[0].norm_sqr() + v[1].norm_sqr();
+                        rho_g += f * density;
+                        ovl += f * eps * density;
+                        for a in 0..3 {
+                            kin += half * f * (dv[a][0].norm_sqr() + dv[a][1].norm_sqr());
+                        }
+                        // The action on the band: potential, flux through the gradient, energy.
+                        let mut z = matrix_times(s_pot, v);
+                        for a in 0..3 {
+                            let u = matrix_times(flux[a], dv[a]);
+                            z[0] += u[0];
+                            z[1] += u[1];
+                        }
+                        z[0] -= scaled(v[0], eps);
+                        z[1] -= scaled(v[1], eps);
+                        if let Some(ex) = &exact {
+                            // The exchange operator acting on the band, both components.
+                            for s in 0..2 {
+                                z[s] += C::new(
+                                    ex.action[2 * b + s].0[(point, i)],
+                                    ex.action[2 * b + s].1[(point, i)],
+                                );
+                            }
+                        }
+                        let mut zy: [[C<R>; 2]; 3] = std::array::from_fn(|a| {
+                            let u = matrix_times(flux[a], v);
+                            let mut d = [
+                                scaled(dv[a][0], kernel_g) + scaled(u[0], two),
+                                scaled(dv[a][1], kernel_g) + scaled(u[1], two),
+                            ];
+                            if let Some(t) = tpot {
+                                let tw = matrix_times(t, dv[a]);
+                                d[0] += tw[0];
+                                d[1] += tw[1];
+                            }
+                            d
+                        });
+                        if relativistic {
+                            // x_c = (G x grad psi)_c, X = sum_c sigma_c x_c, Y_b = sum G_i sigma_c psi.
+                            let mut x = [[zero::<R>(); 2]; 3];
+                            let mut y = [[zero::<R>(); 2]; 3];
+                            for &(c, i_, j, sign) in &CROSS {
+                                let sg = R::constant(sign) * gvec[i_];
+                                for s in 0..2 {
+                                    x[c][s] += scaled(dv[j][s], sg);
+                                }
+                                let sp = pauli(c, v);
+                                for s in 0..2 {
+                                    y[j][s] += scaled(sp[s], sg);
+                                }
+                                // Q_i = sum Im[psi^+ sigma_c d_j psi].
+                                let sd = pauli(c, dv[j]);
+                                q[i_] += f
+                                    * R::constant(sign)
+                                    * (v[0].conj() * sd[0] + v[1].conj() * sd[1]).im;
+                            }
+                            let mut big = [zero::<R>(); 2];
+                            for c in 0..3 {
+                                let t = pauli(c, x[c]);
+                                big[0] += t[0];
+                                big[1] += t[1];
+                            }
+                            e_so += f * (v[0].conj() * big[0] + v[1].conj() * big[1]).im;
+                            // Z1 = -i X / 2 joins the action; Z2_b = i Y_b joins the gradient part.
+                            let minus_i = C::new(R::ZERO, -R::ONE);
+                            let plus_i = C::new(R::ZERO, R::ONE);
+                            for s in 0..2 {
+                                z[s] += scaled(minus_i * big[s], half);
+                            }
+                            for a in 0..3 {
+                                for s in 0..2 {
+                                    zy[a][s] += plus_i * y[a][s];
+                                }
+                            }
+                        }
+                        for mu in 0..m {
+                            let c = [comp[b][0][(mu, i)], comp[b][1][(mu, i)]];
+                            let mut t = zero::<R>();
+                            for s in 0..2 {
+                                t += c[s] * z[s].conj();
+                            }
+                            xs[b][mu] += scaled(t, f);
+                            for a in 0..3 {
+                                let mut t = zero::<R>();
+                                for s in 0..2 {
+                                    t += c[s] * zy[a][s].conj();
+                                }
+                                ys[b][a][mu] += scaled(t, f);
+                            }
+                        }
+                    }
+                }
+                if let Some(sums) = &hubbard_sums {
+                    for (b, (phi, zphi)) in sums.iter().enumerate() {
+                        for mu in 0..m {
+                            // `xs` carries `-W` (the action holds `-eps v`): `W - Z` adds `Z`.
+                            xs[b][mu] += zphi[(mu, g)];
+                            ovl -= (phi[(mu, g)] * zphi[(mu, g)]).re;
+                        }
+                    }
+                }
+                // The images: phase, gradient and Hessian of every function in reach, and the
+                // kernel and spin-orbit field following the atom images.
+                for at in 0..(if set.blocks.is_empty() { 0 } else { atoms }) {
+                    let c = &grid.rules[at].center;
+                    let delta: [f64; 3] =
+                        std::array::from_fn(|k| grid.rules[owner].center[k] - c[k]);
+                    for t in grid
+                        .cell
+                        .translations_around(delta, grid.rules[owner].reach + largest[at])
+                    {
+                        let qv: [f64; 3] = std::array::from_fn(|k| p[k] - t.vector[k]);
+                        if let (true, Some(Some(potential))) = (relativistic, basis.zora.get(at)) {
+                            let image: [f64; 3] =
+                                std::array::from_fn(|k| grid.rules[at].center[k] + t.vector[k]);
+                            let (_, dv) = zora_source(potential, p, image);
+                            let hess = zora_source_hessian(potential, p, image);
+                            let slope = zora_kernel_slope(kernel_g.report());
+                            let dslope = 2. * kernel_g.report() * slope / TWO_C2;
+                            for j in 0..3 {
+                                let mut so = R::ZERO;
+                                for i in 0..3 {
+                                    let dg = 0.5
+                                        * (-dslope * dv[j] * field[point][i] - slope * hess[i][j]);
+                                    so += q[i] * R::constant(dg);
+                                }
+                                let term = w * (kin * R::constant(-slope * dv[j]) + so);
+                                dedr[at][j] += term;
+                                dedr_other[owner][j] -= term;
+                                if stress {
+                                    for l in 0..3 {
+                                        let sep = image[l] - grid.rules[owner].center[l];
+                                        vir[j][l] += term * R::constant(sep);
+                                    }
+                                }
+                            }
+                        }
+                        for &o in &by_atom[at] {
+                            let orbital = &basis.orbitals[o];
+                            let d2: f64 =
+                                (0..3).map(|k| (qv[k] - orbital.center[k]).powi(2)).sum();
+                            if d2 > ctx_radius[o] * ctx_radius[o] {
+                                continue;
+                            }
+                            let qr = qv.map(R::constant);
+                            let Some((gr, hs)) = orbital.derivatives_in(qr) else {
+                                return Err(crate::invalid(
+                                    "the second derivatives of this basis function are not available",
+                                ));
+                            };
+                            for &b in &set.blocks {
+                                let k = &solid.kpoints[b];
+                                let angle = 2.
+                                    * PI
+                                    * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
+                                let e = C::new(R::constant(angle.cos()), R::constant(angle.sin()));
+                                let xe = xs[b][o] * e;
+                                let ye: [C<R>; 3] = std::array::from_fn(|i| ys[b][i][o] * e);
+                                for j in 0..3 {
+                                    let mut term = -two * (xe.re * gr[j]);
+                                    for i in 0..3 {
+                                        term -= ye[i].re * hs[i][j];
+                                    }
+                                    dedr[orbital.atom][j] += w * term;
+                                    dedr_other[owner][j] -= w * term;
+                                    if stress {
+                                        for l in 0..3 {
+                                            let sep = grid.rules[at].center[l] + t.vector[l]
+                                                - grid.rules[owner].center[l];
+                                            vir[j][l] += w * term * R::constant(sep);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // The explicit fields of the nuclei and the Hartree potential (on a k mesh with
+                // block sweeps, the whole-density sweep takes the density of the bands).
+                let rho_g = bands_rho.as_ref().map_or(rho_g, |r| r[point]);
+                let wr = w * rho_g;
+                if set.global {
+                    for j in 0..3 {
+                        let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
+                        for a in 0..atoms {
+                            nuc_total += nuclear_fields[a][pos][j];
+                            hart_total += hartree_fields[a][pos][j];
+                            dedr[a][j] -= wr * nuclear_fields[a][pos][j]
+                                + half * wr * hartree_fields[a][pos][j];
+                        }
+                        dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
+                    }
+                    if let Some(ex) = &exact {
+                        for j in 0..3 {
+                            let mut sum = R::ZERO;
+                            for a in 0..atoms {
+                                sum += ex.field[a][point][j];
+                                dedr[a][j] -= half * w * ex.field[a][point][j];
+                            }
+                            dedr_other[owner][j] += half * w * sum;
+                        }
+                    }
+                }
+                // The partition weights: the integrand against the derivative of the weight.
+                let f_g = if set.global {
+                    state.energy_density[point]
+                        + exact.as_ref().map_or(R::ZERO, |ex| ex.density[point])
+                        + kernel_g * kin
+                        + (nuclear_g + state.hartree[point]) * rho_g
+                        + e_so
+                        - ovl
+                } else {
+                    kernel_g * kin + e_so - ovl
+                };
+                let factor = R::constant(orbit * grid.weight[point] / grid.share[point]) * f_g;
+                for (j, d) in weight_derivatives(&grid.images, p, owner) {
+                    let a = grid.image_of[j] as usize;
+                    for k in 0..3 {
+                        dedr[a][k] += factor * R::constant(d[k]);
+                        if stress {
+                            for l in 0..3 {
+                                let sep = grid.images[j][l] - grid.rules[owner].center[l];
+                                vir[k][l] += factor * R::constant(d[k] * sep);
+                            }
+                        }
+                    }
+                }
+            }
+            for a in 0..atoms {
+                for k in 0..3 {
+                    dedr[a][k] += dedr_other[a][k];
+                }
+            }
+            Ok((dedr, vir))
+        })
+        .collect();
+    let mut total = vec![[R::ZERO; 3]; atoms];
+    let mut vir = [[R::ZERO; 3]; 3];
+    for part in parts {
+        let (d, v) = part?;
+        for a in 0..atoms {
+            for k in 0..3 {
+                total[a][k] += d[a][k];
+            }
+        }
+        for i in 0..3 {
+            for j in 0..3 {
+                vir[i][j] += v[i][j];
+            }
+        }
+    }
+    // The terms of a density fit that the point sweep does not see.
+    if let Some(ex) = &exact {
+        for (t, d) in total.iter_mut().zip(&ex.direct) {
+            for k in 0..3 {
+                t[k] += d[k];
+            }
+        }
+    }
+    // The rVV10 pair term: the explicit derivative of the double sum over the points.
+    let mut pair_virial = [[R::ZERO; 3]; 3];
+    if let Some(b) = state.nonlocal_b {
+        let sigma: Vec<R> = (0..n)
+            .map(|g| {
+                (0..3)
+                    .map(|a| state.total_gradient[a][g] * state.total_gradient[a][g])
+                    .sum()
+            })
+            .collect();
+        let owner: Vec<usize> = grid.owner.iter().map(|&o| o as usize).collect();
+        let centers: Vec<[f64; 3]> = grid.rules.iter().map(|r| r.center).collect();
+        let (pair, virial) = super::nonlocal::pair_derivatives(
+            &grid.points,
+            &solid.weight,
+            (&state.adjoint_density, &sigma),
+            (b, R::WEIGHT_CUTOFF),
+            (&grid.cell, state.nonlocal_reach),
+            (&owner, &centers),
+        );
+        for a in 0..atoms {
+            for k in 0..3 {
+                total[a][k] += pair[3 * a + k];
+            }
+        }
+        pair_virial = virial;
+    }
+    let enn = nuclear_repulsion_forces(solid, grid);
+    // The sums over the irreducible k-points are completed by the group average: the force on
+    // atom `g a` is the rotated force on atom `a`, the tensor is rotated both ways.
+    let group = solid.symmetry_table();
+    if let Some(sym) = group {
+        let inverse = R::constant(1. / sym.len() as f64);
+        let mut mean = vec![[R::ZERO; 3]; atoms];
+        for (s, partner) in sym.rotations.iter().zip(&sym.atom) {
+            for a in 0..atoms {
+                let b = partner[a] as usize;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        mean[b][i] += R::constant(s[i][j]) * total[a][j];
+                    }
+                }
+            }
+        }
+        for (t, mn) in total.iter_mut().zip(&mean) {
+            for k in 0..3 {
+                t[k] = mn[k] * inverse;
+            }
+        }
+    }
+    let forces = (0..atoms)
+        .map(|a| std::array::from_fn(|k| -total[a][k].report() + enn[a][k]))
+        .collect();
+    if !stress {
+        return Ok((forces, None));
+    }
+    let explicit = solid
+        .es
+        .virial_at(grid, &state.adjoint_density, &solid.charges, gsym);
+    let exchange_virial = exact.as_ref().map_or([[R::ZERO; 3]; 3], |ex| {
+        std::array::from_fn(|i| std::array::from_fn(|j| ex.virial[i][j] + ex.direct_virial[i][j]))
+    });
+    let mut partial: [[R; 3]; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            vir[i][j] + explicit[i][j] + exchange_virial[i][j] + pair_virial[i][j]
+        })
+    });
+    if let Some(sym) = group {
+        let inverse = R::constant(1. / sym.len() as f64);
+        let mut mean = [[R::ZERO; 3]; 3];
+        for s in &sym.rotations {
+            for i in 0..3 {
+                for j in 0..3 {
+                    for k in 0..3 {
+                        for l in 0..3 {
+                            mean[i][j] += R::constant(s[i][k] * s[j][l]) * partial[k][l];
+                        }
+                    }
+                }
+            }
+        }
+        partial = mean.map(|row| row.map(|v| v * inverse));
+    }
+    let enn = nuclear_repulsion_virial(solid, grid);
+    let volume = grid.cell.volume;
+    let raw: [[f64; 3]; 3] =
+        std::array::from_fn(|i| std::array::from_fn(|j| partial[i][j].report() + enn[i][j]));
+    let sigma =
+        std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (raw[i][j] + raw[j][i]) / volume));
+    Ok((forces, Some(sigma)))
+}

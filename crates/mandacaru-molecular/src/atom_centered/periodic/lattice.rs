@@ -141,6 +141,16 @@ pub fn mesh(n: [usize; 3]) -> Result<Vec<KPoint>> {
 /// The `n1 x n2 x n3` mesh with the axes of `shifted` moved by half a spacing (the even
 /// Monkhorst-Pack meshes), `k` and `-k` merged by time reversal, weights summing to one.
 pub fn mesh_with(n: [usize; 3], shifted: [bool; 3]) -> Result<Vec<KPoint>> {
+    mesh_merged(n, shifted, true)
+}
+
+/// The same mesh with every point kept, equal weights: for a state time reversal does not hold
+/// for (a noncollinear magnetization with spin-orbit coupling), where `k` and `-k` differ.
+pub fn mesh_unreduced(n: [usize; 3], shifted: [bool; 3]) -> Result<Vec<KPoint>> {
+    mesh_merged(n, shifted, false)
+}
+
+fn mesh_merged(n: [usize; 3], shifted: [bool; 3], merge: bool) -> Result<Vec<KPoint>> {
     if n.contains(&0) {
         return Err(invalid("a k-point mesh needs at least one point per axis"));
     }
@@ -159,7 +169,11 @@ pub fn mesh_with(n: [usize; 3], shifted: [bool; 3]) -> Result<Vec<KPoint>> {
     for i in 0..n[0] {
         for j in 0..n[1] {
             for k in 0..n[2] {
-                let mate = [mate(i, 0), mate(j, 1), mate(k, 2)];
+                let mate = if merge {
+                    [mate(i, 0), mate(j, 1), mate(k, 2)]
+                } else {
+                    [i, j, k]
+                };
                 if seen.contains(&[i, j, k]) {
                     continue;
                 }

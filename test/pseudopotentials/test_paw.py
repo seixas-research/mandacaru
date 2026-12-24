@@ -954,7 +954,7 @@ class TestResolution:
         assert "paw-lcao" in family_names()
 
     def test_unknown_family_lists_them_all(self):
-        with pytest.raises(ValueError, match="'paw-lcao'.*'upaw-lcao'"):
+        with pytest.raises(ValueError, match="'paw-lcao'"):
             resolve_family("gth")
 
 

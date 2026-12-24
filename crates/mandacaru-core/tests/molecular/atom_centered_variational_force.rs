@@ -17,7 +17,7 @@ fn integrals(ctx: &Context, numbers: &[u8], positions: &[[f64; 3]]) -> Molecular
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","tier":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1500,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1500,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None).unwrap()
 }
 

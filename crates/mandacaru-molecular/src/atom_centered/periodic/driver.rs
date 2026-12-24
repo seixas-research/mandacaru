@@ -1,6 +1,7 @@
 //! A periodic all-electron calculation from a geometry and a basis recipe: the basis, the grid and
-//! the solution, with the derivatives of the energy by central differences of the solved energy
-//! (the basis functions are fixed in Bohr, so the strain derivative carries every Pulay term).
+//! the solution, with the analytic forces and stress of the converged state (the basis functions
+//! are fixed in Bohr, so the strain derivative carries every Pulay term), and the linear-response
+//! `U` of the `+U` shells of an insulating cell.
 use super::{lattice::Cell, solid::Options, solid::Output, solid::Solid};
 use crate::{atom_centered::grid::Level, invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
@@ -60,6 +61,55 @@ pub fn solve_with_forces<R: MolecularReal>(
     {
         return folded::<R>(ctx, problem, forces, stress);
     }
+    let t_dbg = std::time::Instant::now();
+    let (basis, solid) = crystal_solid::<R>(ctx, problem)?;
+    eprintln!("DBG build {:.2}", t_dbg.elapsed().as_secs_f64());
+    if problem.options.spinor {
+        let (output, state) =
+            solid.solve_spinor_state(&basis, &problem.options, &problem.options.spinor_starts)?;
+        let forces = if forces || stress {
+            Some(super::spinor_gradient::derivatives(
+                &solid, &state, &basis, stress,
+            )?)
+        } else {
+            None
+        };
+        return Ok((output, forces));
+    }
+    let definition = mandacaru_models::functional(&problem.options.functional)?;
+    let double_hybrid = definition
+        .double_hybrid
+        .zip(definition.screened_exchange.map(|(_, fraction)| fraction));
+    if double_hybrid.is_some() && (forces || stress) {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the forces and stress of a double-hybrid NAO-AE crystal need the analytic second-order gradient, which is not built: use a hybrid or a semilocal functional, or the energy"
+                .into(),
+        ));
+    }
+    let mut options = problem.options.clone();
+    options.second_order = double_hybrid.is_some();
+    let (mut output, state) = solid.solve_state(&options)?;
+    eprintln!("DBG solved {:.2}", t_dbg.elapsed().as_secs_f64());
+    if let Some((scale, fraction)) = double_hybrid {
+        let (opposite, same) = solid.second_order(ctx, &state, fraction)?;
+        output.second_order = (R::constant(scale) * (opposite + same)).report();
+        output.energy += output.second_order;
+    }
+    let forces = if forces || stress {
+        Some(super::gradient::derivatives(
+            &solid, &state, &basis, stress,
+        )?)
+    } else {
+        None
+    };
+    eprintln!("DBG derivatives {:.2}", t_dbg.elapsed().as_secs_f64());
+    Ok((output, forces))
+}
+
+/// The basis and the solid of a problem on its own k mesh (the space group of the symmetry option,
+/// the magnetic space group of a magnetic spinor start, the `+U` shells of the request).
+fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(Basis, Solid<R>)> {
+    let shifted = problem.options.shifted;
     let cell = Cell::new(problem.cell)?;
     let geometry = Geometry::new(
         problem.numbers.clone(),
@@ -82,30 +132,63 @@ pub fn solve_with_forces<R: MolecularReal>(
         .iter()
         .map(|&z| Level::preset(level, z))
         .collect::<Result<Vec<_>>>()?;
-    let solid = Solid::<R>::with_symmetry(
-        ctx,
-        &basis,
-        &cell,
-        (&problem.numbers, &geometry.charges()),
-        &problem.positions,
-        &levels,
-        super::lattice::mesh_with(problem.options.mesh, shifted)?,
-        symmetry_request(&problem.options)?,
-    )?;
-    let (output, state) = solid.solve_state(&problem.options)?;
-    let forces = if forces || stress {
-        Some(super::gradient::derivatives(
-            &solid, &state, &basis, stress,
-        )?)
+    let charges = geometry.charges();
+    let magnetic = problem.options.spinor
+        && problem
+            .options
+            .spinor_starts
+            .iter()
+            .any(|v| v.iter().any(|c| c.abs() > 1e-12));
+    // Time reversal pairs k and -k only for a state without a noncollinear magnetization (with
+    // spin-orbit coupling a magnetized crystal has E(k) != E(-k)): a magnetic spinor state keeps
+    // the whole mesh and the antiunitary operations of its group reduce it.
+    let kpoints = if magnetic {
+        super::lattice::mesh_unreduced(problem.options.mesh, shifted)?
     } else {
-        None
+        super::lattice::mesh_with(problem.options.mesh, shifted)?
     };
-    Ok((output, forces))
+    let none: &[f64] = &[];
+    let request = if problem.options.spinor {
+        // The double group acts on a non-magnetic spinor state, the magnetic space group of the
+        // start moment vectors on a magnetic one.
+        symmetry_request(&problem.options)?.map(|(tolerance, _)| (tolerance, none))
+    } else {
+        symmetry_request(&problem.options)?
+    };
+    let solid = match request {
+        Some((tolerance, _)) if magnetic => Solid::<R>::with_magnetic_symmetry(
+            ctx,
+            &basis,
+            &cell,
+            (&problem.numbers, &charges),
+            &problem.positions,
+            &levels,
+            kpoints,
+            (tolerance, &problem.options.spinor_starts),
+        )?,
+        request => Solid::<R>::with_symmetry(
+            ctx,
+            &basis,
+            &cell,
+            (&problem.numbers, &charges),
+            &problem.positions,
+            &levels,
+            kpoints,
+            request,
+        )?,
+    };
+    let solid = match &problem.options.hubbard {
+        Some(request) => solid.with_hubbard(&basis, request)?,
+        None => solid,
+    };
+    Ok((basis, solid))
 }
 
-/// The tolerance (Bohr) of the space group the grid is made invariant under, or `None` when the
-/// option is off or the functional is a hybrid (its exact exchange runs on the full grid).
-fn symmetry_request(options: &super::Options) -> Result<Option<f64>> {
+/// The tolerance (Bohr) of the space group the grid is made invariant under and the start moments
+/// its operations keep, or `None` when the option is off. A hybrid keeps the group: its exact
+/// exchange is built on the pair classes of the group (the whole grid when the occupied space
+/// breaks it), the electrostatics and the exchange potential and gradient use the group.
+fn symmetry_request(options: &super::Options) -> Result<Option<(f64, &[f64])>> {
     if !options.symmetry {
         return Ok(None);
     }
@@ -113,10 +196,7 @@ fn symmetry_request(options: &super::Options) -> Result<Option<f64>> {
     if !(tolerance > 0. && tolerance <= 1e-3) {
         return Err(invalid("the symmetry tolerance must lie in (0, 1e-3] Bohr"));
     }
-    let hybrid = mandacaru_models::functional(&options.functional)?
-        .screened_exchange
-        .is_some();
-    Ok((!hybrid).then_some(tolerance))
+    Ok(Some((tolerance, options.starts.as_slice())))
 }
 
 /// The basis, the cell and its levels of a problem, and the solid on its own k mesh.
@@ -131,6 +211,17 @@ struct Built<R: MolecularReal> {
 /// `symmetric` builds the grid invariant under the space group (when the option asks for it); the
 /// bands along a path need the plain grid, the one the path's own solid builds.
 fn built<R: MolecularReal>(ctx: &Context, problem: &Problem, symmetric: bool) -> Result<Built<R>> {
+    built_on(ctx, problem, symmetric, true)
+}
+
+/// [`built`] with `merged` choosing whether `k` and `-k` are one point of the mesh (time reversal)
+/// or two (a field that is odd under time reversal, as the vector potential of a kick, needs both).
+fn built_on<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    symmetric: bool,
+    merged: bool,
+) -> Result<Built<R>> {
     let cell = Cell::new(problem.cell)?;
     let geometry = Geometry::new(
         problem.numbers.clone(),
@@ -161,13 +252,21 @@ fn built<R: MolecularReal>(ctx: &Context, problem: &Problem, symmetric: bool) ->
         (&problem.numbers, &charges),
         &problem.positions,
         &levels,
-        super::lattice::mesh_with(problem.options.mesh, problem.options.shifted)?,
+        if merged {
+            super::lattice::mesh_with(problem.options.mesh, problem.options.shifted)?
+        } else {
+            super::lattice::mesh_unreduced(problem.options.mesh, problem.options.shifted)?
+        },
         if symmetric {
             symmetry_request(&problem.options)?
         } else {
             None
         },
     )?;
+    let solid = match &problem.options.hubbard {
+        Some(request) => solid.with_hubbard(&basis, request)?,
+        None => solid,
+    };
     Ok(Built {
         basis,
         cell,
@@ -257,6 +356,8 @@ fn supercell(problem: &Problem) -> Problem {
     let atoms = problem.numbers.len();
     let mut big = problem.clone();
     big.options.mesh = [1, 1, 1];
+    // The charge of the problem is per cell: the supercell holds one per copy.
+    big.options.charge *= (n[0] * n[1] * n[2]) as f64;
     big.numbers.clear();
     big.positions.clear();
     big.ghosts.clear();
@@ -310,11 +411,15 @@ fn folded<R: MolecularReal>(
         &mut output.exchange_correlation,
         &mut output.nuclear_repulsion,
         &mut output.entropy_term,
+        &mut output.second_order,
         &mut output.exact_exchange,
+        &mut output.hubbard_energy,
         &mut output.grid_electrons,
     ] {
         *v /= copies;
     }
+    // The `+U` shells of the first copy of the cell.
+    output.hubbard.retain(|shell| shell.atom < atoms);
     output.kpoints = vec![([0.; 3], 1.)];
     let analytic = analytic.map(|(f, s)| (f[..atoms].to_vec(), s));
     Ok((output, analytic))
@@ -550,4 +655,272 @@ fn model_of<R: MolecularReal>(
         return Ok(((model, output.energy), Some(report)));
     }
     Ok(((solid.model(ctx, &state)?, output.energy), None))
+}
+
+/// The linear response of the occupations of the correlated shells of one element.
+#[derive(Clone, Debug)]
+pub struct ShellResponse {
+    pub symbol: String,
+    pub l: usize,
+    /// The shells of the element in the cell (one per atom).
+    pub shells: usize,
+    /// `dn/dalpha` per shell (1/Hartree) of the Kohn-Sham states at fixed potentials (with the
+    /// Fermi-surface term of a smeared state).
+    pub bare: f64,
+    /// The same of the self-consistent response: the coupled-perturbed solve where it covers the
+    /// state, else the central difference of two runs at `+-alpha`.
+    pub screened: f64,
+    /// `1/bare - 1/screened` (Hartree): the linear-response `U` of the shell.
+    pub u: f64,
+    /// The screened response is the coupled-perturbed one (no shift, no difference of runs).
+    pub analytic: bool,
+}
+
+/// The linear-response `U` (Cococcioni) of every element of the `hubbard_u` request of `problem`
+/// (its `U` and `J` values are ignored: the shells are the bare Loewdin shells). The bare response
+/// is the sum over states at the converged potentials (the Fermi-surface term and the shift of the
+/// chemical potential of a smeared state included). The screened response is the
+/// coupled-perturbed one for a restricted, collinear or spinor state (magnetized included) of a
+/// semilocal, meta-GGA, hybrid or rVV10 functional ([`Solid::hubbard_coupled_response`]: no
+/// shift, no difference of runs, so float32 follows float64); any other state (a magnetized
+/// spinor meta-GGA) takes the
+/// central difference of two self-consistent runs with every shell of the element shifted by
+/// `alpha` (Hartree) at once, so the shifted cell keeps the space group of the crystal, converged
+/// to `problem.options.tolerance`. The cell is the periodic image of the perturbation (a
+/// supercell isolates it). A vanishing response (shells that span the basis) raises.
+/// Everything is accumulated in `R`; only the returned rows are `f64`.
+pub fn hubbard_response<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    alpha: f64,
+) -> Result<Vec<ShellResponse>> {
+    response_rows::<R>(ctx, problem, alpha, true)
+}
+
+/// [`hubbard_response`] with the screened response always the central difference of two shifted
+/// runs (the reference the coupled-perturbed one is checked against).
+pub fn hubbard_response_difference<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    alpha: f64,
+) -> Result<Vec<ShellResponse>> {
+    response_rows::<R>(ctx, problem, alpha, false)
+}
+
+fn response_rows<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    alpha: f64,
+    allow_coupled: bool,
+) -> Result<Vec<ShellResponse>> {
+    if !(alpha > 0. && alpha <= 0.05) {
+        return Err(invalid(
+            "the shift of the linear response of U must lie in (0, 0.05] Hartree",
+        ));
+    }
+    let Some(request) = problem.options.hubbard.as_ref() else {
+        return Err(invalid(
+            "the linear response of U names its shells through the hubbard_u request (its U values are ignored)",
+        ));
+    };
+    let mut bare_request = request.clone();
+    for entry in &mut bare_request.entries {
+        entry.u = 0.;
+        entry.j = 0.;
+    }
+    // A hybrid functional on a k mesh is solved in the Gamma supercell of the mesh (as the SCF
+    // is); a uniform shift of every shell of the supercell is the shift of the crystal, so the
+    // response per shell is the same.
+    let hybrid = mandacaru_models::functional(&problem.options.functional)?
+        .screened_exchange
+        .is_some();
+    if hybrid && problem.options.mesh != [1, 1, 1] && problem.options.shifted.iter().any(|&s| s) {
+        return Err(invalid(
+            "a hybrid functional on a k mesh folds into a Gamma-centered supercell: use kpts={'size': ..., 'gamma': True}",
+        ));
+    }
+    let mut base = if hybrid && problem.options.mesh != [1, 1, 1] {
+        supercell(problem)
+    } else {
+        problem.clone()
+    };
+    base.options.hubbard = Some(bare_request);
+    base.options.hubbard_shift = vec![];
+    let spinor = base.options.spinor;
+    let (basis, solid) = if spinor {
+        crystal_solid::<R>(ctx, &base)?
+    } else {
+        let Built { basis, solid, .. } = built::<R>(ctx, &base, true)?;
+        (basis, solid)
+    };
+    // The unperturbed state: its bare response and, when the coupled-perturbed solve covers it,
+    // the screened one.
+    let (bare, coupled) = if spinor {
+        let (output, state) =
+            solid.solve_spinor_state(&basis, &base.options, &base.options.spinor_starts)?;
+        if !output.converged {
+            return Err(invalid(
+                "the unperturbed state of the linear response did not converge",
+            ));
+        }
+        let bare = solid.hubbard_spinor_bare_response(
+            (&state.coefficients, &state.occupations, &state.eigenvalues),
+            &base.options,
+        )?;
+        let coupled = if allow_coupled
+            && solid
+                .hubbard_spinor_coupled_refusal(&base.options)
+                .is_none()
+        {
+            Some(solid.hubbard_spinor_coupled_response(
+                &state,
+                &base.options,
+                &base.options.spinor_starts,
+            )?)
+        } else {
+            None
+        };
+        (bare, coupled)
+    } else {
+        let (output, state) = solid.solve_state(&base.options)?;
+        if !output.converged {
+            return Err(invalid(
+                "the unperturbed state of the linear response did not converge",
+            ));
+        }
+        let bare = solid.hubbard_bare_response(&state, &base.options)?;
+        let coupled = if allow_coupled
+            && solid
+                .hubbard_coupled_refusal(&state, &base.options)
+                .is_none()
+        {
+            Some(solid.hubbard_coupled_response(&state, &base.options)?)
+        } else {
+            None
+        };
+        (bare, coupled)
+    };
+    let groups = solid.hubbard_groups();
+    let mut out = Vec::with_capacity(groups.len());
+    for (g, group) in groups.iter().enumerate() {
+        let size = R::constant(group.shells.len() as f64);
+        let screened = match &coupled {
+            Some(chi) => chi[g] / size,
+            None => {
+                let mut n = [R::ZERO; 2];
+                for (i, sign) in [1., -1.].iter().enumerate() {
+                    let mut options = base.options.clone();
+                    options.hubbard_shift = vec![(group.symbol.clone(), sign * alpha)];
+                    let shifted = if spinor {
+                        solid
+                            .solve_spinor_state(&basis, &options, &options.spinor_starts)?
+                            .0
+                    } else {
+                        solid.solve_state(&options)?.0
+                    };
+                    if !shifted.converged {
+                        return Err(invalid(
+                            "a shifted state of the linear response of U did not converge",
+                        ));
+                    }
+                    let mut population = R::ZERO;
+                    for &s in &group.shells {
+                        let shell = &shifted.hubbard[s];
+                        let p = 2 * shell.l + 1;
+                        let spins = R::constant(if shell.occupations.len() == 1 { 2. } else { 1. });
+                        for m in &shell.occupations {
+                            for a in 0..p {
+                                population += spins * R::constant(m[a * p + a]);
+                            }
+                        }
+                    }
+                    n[i] = population / size;
+                }
+                (n[0] - n[1]) / R::constant(2. * alpha)
+            }
+        };
+        let bare = bare[g] / size;
+        let floor = R::constant(1e-6);
+        if !(bare.abs() > floor && screened.abs() > floor) {
+            return Err(invalid(format!(
+                "the shells of {} have no response to a uniform shift (bare {:.3e}, screened {:.3e} per Hartree): they span the whole basis, so U is undefined; use a basis with more functions than the shell",
+                group.symbol,
+                bare.report(),
+                screened.report()
+            )));
+        }
+        out.push(ShellResponse {
+            symbol: group.symbol.clone(),
+            l: group.l,
+            shells: group.shells.len(),
+            bare: bare.report(),
+            screened: screened.report(),
+            u: (R::ONE / bare - R::ONE / screened).report(),
+            analytic: coupled.is_some(),
+        });
+    }
+    Ok(out)
+}
+
+/// The solution and the linear response (Tamm-Dancoff or Casida excitations, optical moments) of
+/// the crystal at `q = 0`. A hybrid functional on a k mesh runs on the Gamma supercell that mesh
+/// folds into (its roots are the zone-folded ones of the cell).
+pub fn excitations<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    request: &super::response::Request,
+) -> Result<(Output, super::response::Response)> {
+    if problem.options.spinor {
+        return Err(invalid(
+            "the response of a spinor (spin-orbit or noncollinear) NAO-AE crystal is not built",
+        ));
+    }
+    if problem.options.hubbard.is_some() {
+        return Err(invalid(
+            "the response of a NAO-AE crystal with a +U shell is not built",
+        ));
+    }
+    let mesh = problem.options.mesh;
+    let hybrid = mandacaru_models::functional(&problem.options.functional)?
+        .screened_exchange
+        .is_some();
+    let (problem, points) = if hybrid && mesh != [1, 1, 1] {
+        (supercell(problem), 1)
+    } else {
+        (problem.clone(), mesh[0] * mesh[1] * mesh[2])
+    };
+    let Built { solid, .. } = built::<R>(ctx, &problem, false)?;
+    let (output, state) = solid.solve_state(&problem.options)?;
+    let mut request = request.clone();
+    request.mesh_points = points;
+    let response = solid.response(&state, &problem.options.functional, &request)?;
+    Ok((output, response))
+}
+
+/// The solution and the real-time propagation of the crystal under a step of the vector
+/// potential (velocity gauge) on the whole k mesh (both `k` and `-k`). A hybrid functional on a
+/// k mesh runs on the Gamma supercell.
+pub fn real_time<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    request: &super::solid::realtime::Request,
+) -> Result<(Output, super::solid::realtime::RealTime)> {
+    if problem.options.spinor || problem.options.hubbard.is_some() {
+        return Err(invalid(
+            "the real-time propagation of a spinor or +U NAO-AE crystal is not built",
+        ));
+    }
+    let mesh = problem.options.mesh;
+    let hybrid = mandacaru_models::functional(&problem.options.functional)?
+        .screened_exchange
+        .is_some();
+    let problem = if hybrid && mesh != [1, 1, 1] {
+        supercell(problem)
+    } else {
+        problem.clone()
+    };
+    let Built { solid, .. } = built_on::<R>(ctx, &problem, false, false)?;
+    let (output, state) = solid.solve_state(&problem.options)?;
+    let run = solid.real_time(&state, &problem.options, request)?;
+    Ok((output, run))
 }

@@ -35,7 +35,7 @@ analytic stress, is `examples/dft/10_dft_si_planewave_eos.py`.
 | Option | Meaning |
 | --- | --- |
 | `basis["cutoff_energy"]` | The kinetic-energy cutoff in eV. Required: a bare `"planewave"` raises `ValueError` naming it, and a value that is not a positive finite number raises too. |
-| `basis["family"]` | `"PAW-LCAO"` (the default) or `"UPAW-LCAO"`: the family of the datasets. The unitary family (overlap the identity) is generated on demand, or read from its library (`MANDACARU_UPAW_PATH`), and needs a higher cutoff (below). Any other family raises `ValueError`. |
+| `basis["family"]` | `"PAW-LCAO"` (the default): the family of the datasets. Any other family raises `ValueError`. |
 | `basis["paw_dataset"]` | The dataset folder of the PAW-LCAO library, as for a PAW-LCAO basis. By default the functional's set is read (`pbe-sr` for PBE, r2SCAN and HSE06, `lda-sr` otherwise; a `-fr` set runs as a spinor, see below). |
 | `grid` or `grid_spacing` | The density grid. Left alone, the grid is the smallest that holds the cutoff; a grid too coarse for it raises with the spacing that fits. |
 | `xc` | `"lda"`, `"pbe"`, `"r2scan"`, `"pbe+rvv10"`, `"r2scan+rvv10"`, `"hse06"` and `"hse06+rvv10"`. Any other raises `NotImplementedError` naming the functional. |
@@ -70,10 +70,6 @@ datasets), against the same run at 1200 eV:
 
 The plane waves of the first k-point are counted. Above 400 eV the total energy moves by tenths of a
 millielectronvolt, which is the density grid growing with the cutoff, not the basis of the orbitals.
-The unitary family (`"family": "UPAW-LCAO"`) has smooth waves that keep the full inner norm of the
-all-electron ones, so it converges more slowly: for silicon (LDA, generated datasets, the same mesh) it
-is 36 meV above its 900 eV value at 400 eV, 8 meV at 500 eV and 2 meV at 700 eV, against 0.3, 0.2 and
-0.1 meV for PAW-LCAO. Take about 700 eV where PAW-LCAO needs 300 to 400 eV, and converge it per element.
 Harder datasets (the transition metals, the first-row elements, a semicore shell) need more: repeat
 the scan for each element of the system before trusting a number.
 
@@ -132,7 +128,7 @@ list is in [not yet available](#not-yet-available) and in the capability census;
 
 ## Plane waves or PAW-LCAO
 
-The two bases solve the same PAW Hamiltonian from the same datasets (PAW-LCAO or UPAW-LCAO), so a calculation converged in
+The two bases solve the same PAW Hamiltonian from the same PAW-LCAO datasets, so a calculation converged in
 both agrees to the accuracy of the LCAO basis set. Use the plane-wave basis for a systematically
 convergeable total energy and stress (equations of state, cell relaxation of a bulk crystal, a
 check of an LCAO basis); use PAW-LCAO for molecules, large cells, and every analysis in the list

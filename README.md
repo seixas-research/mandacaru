@@ -7,10 +7,9 @@
 <div align="center">
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-red?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
-[![Python 3.14+](https://img.shields.io/badge/Python-3.14+-fcbc2c.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Rust 1.85+](https://img.shields.io/badge/Rust-1.85+-b7410e.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Python 3.14+](https://img.shields.io/badge/Python-3.14+-fcbc2c.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PyPI version](https://img.shields.io/pypi/v/mandacaru.svg?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/mandacaru/)
-[![Documentation Status](https://img.shields.io/readthedocs/mandacaru?style=for-the-badge&logo=readthedocs&logoColor=white&label=Docs)](https://mandacaru.readthedocs.io/en/latest/)
 [![GitHub](https://img.shields.io/badge/GitHub-mandacaru-181717?style=for-the-badge&logo=github)](https://github.com/seixas-research/mandacaru)
 
 </div>
@@ -78,7 +77,7 @@ command line. A calculation that needs an unset library raises
 | `lda-fr/` | LDA with the spin-orbit term | only when named with `paw_dataset="lda-fr"` |
 | `pbe-fr/` | PBE with the spin-orbit term | only when named with `paw_dataset="pbe-fr"` |
 
-The `HAO`, `NAO` and Gaussian bases read no data and need none of this.
+The `HAO`, `NAO-AE` and Gaussian bases read no data and need none of this.
 
 ### Check the install
 
@@ -102,7 +101,7 @@ atoms.center(vacuum=5.0)                         # the cell is the box the real-
 atoms.calc = Mandacaru(
     method="dft",                                # alternatives: "rhf", "uhf" (without xc, which only dft uses)
     xc="pbe",                                    # alternatives: "lda" (default), "r2scan", "hse06"
-    basis={"name": "PAW-LCAO", "size": "DZP"},   # sizes: "SZ", "SZP", "DZ", "DZP" (default), "TZP", ...; other bases: "HAO", "NAO"
+    basis={"name": "PAW-LCAO", "size": "DZP"},   # sizes: "SZ", "SZP", "DZ", "DZP" (default), "TZP", ...; other bases: "HAO", "NAO-AE"
     paw_dataset=None,                            # None: the set of xc (pbe-sr here); "pbe-fr" adds spin-orbit coupling
     grid_spacing=0.15,                           # angstrom; converge it before comparing energies
     charge=0,                                    # total charge

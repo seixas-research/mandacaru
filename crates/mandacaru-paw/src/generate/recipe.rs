@@ -1,7 +1,7 @@
-//! The recipe of a PAW-LCAO or UPAW-LCAO dataset: every choice the generator makes before it
+//! The recipe of a PAW-LCAO dataset: every choice the generator makes before it
 //! looks at the solved reference atom, resolved from the policy tables of the dataset.
 //!
-//! A [`Recipe`] is fully resolved: `for_dataset` / `upaw` lay the per-dataset repairs, the
+//! A [`Recipe`] is fully resolved: `for_dataset` lays the per-dataset repairs, the
 //! per-element defaults and the generic defaults over one another in that order (the order of
 //! the generator this replaces), and a caller who wants something else assigns the field. What
 //! cannot be known without the atom (a cutoff from the peak of a reference orbital, the local
@@ -12,7 +12,7 @@
 //! reference atom solved with the Dirac equation.
 use super::{
     tables_cutoffs, tables_elements as elements, tables_elements::Subshell, tables_hardness,
-    tables_repairs as repairs, tables_upaw,
+    tables_repairs as repairs,
 };
 use crate::{invalid, record::Family};
 use mandacaru_math::Result;
@@ -155,7 +155,7 @@ impl Recipe {
 
     /// The recipe with the dataset's entry of [`tables_hardness`] laid over it: the radii, the
     /// first reference of the empty channels and the second-reference offset that keep every
-    /// smooth partial wave soft. The PAW-LCAO family only: the UPAW-LCAO tables are its own.
+    /// smooth partial wave soft.
     pub(crate) fn hardened(mut self) -> Self {
         if let Some(entry) =
             tables_hardness::entry(&self.symbol, policy_functional(&self.functional))
@@ -180,7 +180,7 @@ impl Recipe {
 
     /// The policy tables of `symbol`, with or without the empty d channel of the PAW-LCAO files
     /// of the sp elements. A caller who names `extra_l` chooses the channels of the file himself
-    /// and the UPAW-LCAO family keeps its own table: both take the recipe without it.
+    /// takes the recipe without it.
     pub(crate) fn tabulated(
         symbol: &str,
         functional: &str,
@@ -267,37 +267,6 @@ impl Recipe {
         Ok(recipe)
     }
 
-    /// The UPAW-LCAO recipe: the PAW-LCAO one at norm deficit zero, with the family's own
-    /// per-dataset options laid over the defaults.
-    pub fn upaw(symbol: &str, functional: &str, relativity: Treatment) -> Result<Self> {
-        let mut recipe = Self::tabulated(symbol, functional, relativity, false)?;
-        let own = tables_upaw::recipe(symbol, functional);
-        recipe.family = Family::UpawLcao;
-        recipe.norm_deficit = Some(0.);
-        if let Some(extra_l) = own.extra_l {
-            recipe.extra_l = extra_l;
-        }
-        if let Some(shift) = own.local_shift {
-            recipe.local_shift = shift;
-        }
-        if let Some(offset) = own.energy_offset {
-            recipe.energy_offset = offset;
-        }
-        if let Some(count) = own.n_bessel {
-            recipe.n_bessel = count;
-        }
-        if let Some(semicore) = own.semicore_subshells {
-            recipe.semicore_subshells = semicore.to_vec();
-        }
-        if let Some(table) = own.radii {
-            recipe.cutoffs = Cutoffs::PerChannel(radii(table));
-        }
-        if let Some(configuration) = own.reference_configuration {
-            recipe.reference_configuration = configuration.to_vec();
-        }
-        Ok(recipe)
-    }
-
     /// Refuse a recipe the generator cannot honor.
     pub fn validate(&self) -> Result<()> {
         let positive = |name: &str, value: f64| -> Result<()> {
@@ -331,15 +300,6 @@ impl Recipe {
             if !(0. ..1.).contains(&deficit) {
                 return Err(invalid("norm_deficit must lie in [0, 1)"));
             }
-            if self.family == Family::UpawLcao && deficit != 0. {
-                return Err(invalid(
-                    "a UPAW-LCAO dataset is defined by norm_deficit = 0; a nonzero value is a PAW-LCAO dataset",
-                ));
-            }
-        } else if self.family == Family::UpawLcao {
-            return Err(invalid(
-                "a UPAW-LCAO dataset is defined by norm_deficit = 0; free waves (norm_deficit = None) are not UPAW-LCAO",
-            ));
         }
         match &self.cutoffs {
             Cutoffs::Uniform(radius) => positive("r_cut", *radius)?,

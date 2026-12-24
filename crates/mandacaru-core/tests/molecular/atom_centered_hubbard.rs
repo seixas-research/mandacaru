@@ -16,7 +16,7 @@ fn dihydrogen(ctx: &Context, request: Option<&str>) -> MolecularIntegrals {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     let integrals = MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None).unwrap();
     match request {
         Some(text) => integrals
@@ -69,7 +69,7 @@ fn dihydrogen_at(ctx: &Context, z: [f64; 2], request: &str) -> MolecularIntegral
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None)
         .unwrap()
         .with_atomic_hubbard(&Request::parse(request).unwrap())
@@ -176,6 +176,11 @@ fn the_unrestricted_hubbard_gradient_restores_the_bond_of_a_hydrogen_molecule_io
 /// Water on the atom-centered grid with `+U` shells of zero `U` on the oxygen 2p and the two
 /// hydrogen 1s (the reference of a linear response); the hydrogens are mirror images.
 fn water_with_shells(ctx: &Context) -> MolecularIntegrals {
+    water_with_u(ctx, 0.0)
+}
+
+/// [`water_with_shells`] with the on-site `U` (eV) of the three shells.
+fn water_with_u(ctx: &Context, u: f64) -> MolecularIntegrals {
     let (r, half) = (1.8088, 104.52f64.to_radians() / 2.);
     let c = 7.;
     let geometry = Geometry::new(
@@ -191,11 +196,11 @@ fn water_with_shells(ctx: &Context) -> MolecularIntegrals {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
-    let request = r#"{"O": {"l": "p", "U": 0.0}, "H": {"l": "s", "U": 0.0}}"#;
+    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let request = format!(r#"{{"O": {{"l": "p", "U": {u}}}, "H": {{"l": "s", "U": {u}}}}}"#);
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None)
         .unwrap()
-        .with_atomic_hubbard(&Request::parse(request).unwrap())
+        .with_atomic_hubbard(&Request::parse(&request).unwrap())
         .unwrap()
 }
 
@@ -257,4 +262,76 @@ fn the_float32_linear_response_hubbard_u_of_water_is_positive_and_the_hydrogens_
     }
     assert!((u[(1, 1)] - u[(2, 2)]).abs() < 5e-3, "hydrogen swap: {u}");
     assert!((u[(0, 1)] - u[(0, 2)]).abs() < 5e-3, "oxygen row: {u}");
+}
+
+#[test]
+fn the_unrestricted_linear_response_of_closed_shell_water_is_the_restricted_one() {
+    use mandacaru_molecular::hubbard_response::hubbard_response;
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = water_with_shells(&ctx);
+    let options = ScfOptions {
+        tolerance: 1e-10,
+        ..Default::default()
+    };
+    let shift = 0.05 / 27.211_386_245_988;
+    let closed = integrals.kohn_sham("lda", [5, 5], false, &options).unwrap();
+    let open = integrals.kohn_sham("lda", [5, 5], true, &options).unwrap();
+    assert!(closed.converged && open.converged);
+    let a = hubbard_response(&integrals, &closed, "lda", &[shift]).unwrap();
+    let b = hubbard_response(&integrals, &open, "lda", &[shift]).unwrap();
+    println!(
+        "restricted u {}\nunrestricted charge u {}",
+        a.u_charge, b.u_charge
+    );
+    for i in 0..3 {
+        for j in 0..3 {
+            let (x, y) = (a.u_charge[(i, j)], b.u_charge[(i, j)]);
+            assert!((x - y).abs() < 1e-5, "u[{i},{j}]: {x} against {y}");
+        }
+    }
+}
+
+#[test]
+fn the_pbe_response_of_water_with_u_shells_is_positive_and_the_hydrogens_are_equivalent() {
+    use mandacaru_molecular::hubbard_response::hubbard_response;
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = water_with_u(&ctx, 4.0);
+    let options = ScfOptions {
+        tolerance: 1e-10,
+        ..Default::default()
+    };
+    let state = integrals.kohn_sham("pbe", [5, 5], false, &options).unwrap();
+    assert!(state.converged);
+    let shift = 0.05 / 27.211_386_245_988;
+    let response = hubbard_response(&integrals, &state, "pbe", &[shift]).unwrap();
+    let u = &response.u_matrix;
+    println!("pbe u (Ha) {u}");
+    for i in 0..3 {
+        assert!(u[(i, i)] > 0. && u[(i, i)] < 2., "U of shell {i}: {u}");
+    }
+    assert!((u[(1, 1)] - u[(2, 2)]).abs() < 1e-6, "hydrogen swap: {u}");
+    assert!((u[(0, 1)] - u[(0, 2)]).abs() < 1e-6, "oxygen row: {u}");
+}
+
+#[test]
+fn the_unrestricted_response_of_the_water_cation_is_positive_and_the_hydrogens_are_equivalent() {
+    use mandacaru_molecular::hubbard_response::hubbard_response;
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = water_with_shells(&ctx);
+    let options = ScfOptions {
+        tolerance: 1e-10,
+        max_iterations: 200,
+        ..Default::default()
+    };
+    let state = integrals.kohn_sham("lda", [5, 4], true, &options).unwrap();
+    assert!(state.converged);
+    let shift = 0.05 / 27.211_386_245_988;
+    let response = hubbard_response(&integrals, &state, "lda", &[shift]).unwrap();
+    let u = &response.u_charge;
+    println!("cation charge u (Ha) {u}");
+    for i in 0..3 {
+        assert!(u[(i, i)] > 0. && u[(i, i)] < 2., "U of shell {i}: {u}");
+    }
+    assert!((u[(1, 1)] - u[(2, 2)]).abs() < 1e-6, "hydrogen swap: {u}");
+    assert!((u[(0, 1)] - u[(0, 2)]).abs() < 1e-6, "oxygen row: {u}");
 }

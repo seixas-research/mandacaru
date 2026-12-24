@@ -1,7 +1,7 @@
 """The all-electron ``NAO-AE`` ground state of a crystal: the request, the result views.
 
 ``Mandacaru(method="dft", basis="NAO-AE", kpts=...)`` on a periodic structure solves the Kohn-Sham
-problem in the tiered numerical orbitals on the atom-centered grid of one cell (cell functions
+problem in the numerical orbitals on the atom-centered grid of one cell (cell functions
 among the lattice images, Bloch sums, the lattice multipole/Ewald electrostatics). The numerics are
 in Rust (``mandacaru_molecular::atom_centered::periodic``); this module builds the request and
 hands the solution back as a result. What the route does not build raises by name.
@@ -37,7 +37,9 @@ def route(driver, geometry, base):
     if not is_route(driver, geometry):
         return base
     _native.nao_ae_crystal_refusals(driver._constructor_options, driver.method, driver._periodic_options.get("smearing", "fermi-dirac"), list(geometry.pbc), list(geometry.magnetic_moments))
-    if driver.method in ("dft", "rhf", "uhf"):
+    if (driver._basis_spec.get("spin_orbit") or geometry.moment_vectors is not None) and driver.method not in ("dft", "ghf"):
+        raise NotImplementedError("the spin-orbit and noncollinear NAO-AE crystal is a method='dft' state (semilocal functional)")
+    if driver.method in ("dft", "rhf", "uhf", "ghf"):
         return "periodic_dft"
     check_geometry(driver, geometry)
     request = {k: v for k, v in _request(driver, geometry).items() if k in ("numbers", "positions", "cell", "spec_json", "mesh", "charge", "precision", "ghosts", "gamma")}
@@ -54,11 +56,11 @@ def _request(driver, geometry):
     atoms, (size, gamma, _), options = atoms_from_geometry(geometry), monkhorst_pack_kpts(driver._kpts_spec), driver._periodic_options
     return dict(
         numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(),
-        spec_json=json.dumps(driver._basis_spec), functional="hf" if driver.method in ("rhf", "uhf") else driver.xc,
+        spec_json=json.dumps({**driver._basis_spec, **({"fit": json.loads(driver._two_body_fit)} if driver._two_body_fit and driver.method in ("dft", "rhf", "uhf") else {})}), functional="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc,
         mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=driver.method == "uhf" or driver._unrestricted,
         charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, symmetry=bool(driver._periodic_symmetry), free_moment=bool(driver._periodic_options.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments],
-        **({"smearing_ha": float(options["width_ha"])} if "width_ha" in options else {}), **{k: options[k] for k in ("tolerance", "max_iterations") if k in options},
-        **({"ghosts": list(geometry.ghosts)} if geometry.ghosts else {}),  # only an extension that knows ghosts takes it
+        **({"spin_orbit": True} if driver._basis_spec.get("spin_orbit") else {}), **({"ghf": True} if driver.method == "ghf" else {}), **({"moment_vectors": geometry.moment_vectors.tolist()} if geometry.moment_vectors is not None else {}), **({"smearing_ha": float(options["width_ha"])} if "width_ha" in options else {}), **{k: options[k] for k in ("tolerance", "max_iterations", "smearing", "exxdiv_treatment") if k in options},
+        **({"ghosts": list(geometry.ghosts)} if geometry.ghosts else {}), **({"hubbard_u": driver._hubbard_u} if driver._hubbard_u is not None else {}),  # ghosts and the JSON text of the validated hubbard_u
     )
 
 
@@ -68,7 +70,12 @@ class NaoAeCrystalResult(CalculationResult):
     def _refused(self, *args, **kwargs):
         raise NotImplementedError("this analysis of a NAO-AE crystal is not built")
 
-    natural_orbitals, default_charge_method, volumetric_field = _refused, "mulliken", lambda self, *a, **k: volumetric_field(self, *a, **k)  # noqa: E731
+    natural_orbitals, dipole_moment, default_charge_method, volumetric_field = _refused, _refused, "mulliken", lambda self, *a, **k: volumetric_field(self, *a, **k)  # noqa: E731
+    _run, response, dielectric, propagate = (  # noqa: E731  the response and the propagation re-solve the state of the request
+        lambda self, atomic_units, **o: _native.nao_ae_crystal_excitations(self.context, **{**o, **self._request}, energy_scale=_native.to_user_units(1.0, "energy", atomic_units=atomic_units), unit="Ha" if atomic_units else "eV"),
+        lambda self, _r, atomic_units, **o: self._run(atomic_units, **o)["excitations"],
+        lambda self, _r, atomic_units, **o: self._run(atomic_units, dielectric=True, **{"approximation": "casida", **o})["dielectric"],
+        lambda self, _r, atomic_units, **o: _native.nao_ae_crystal_real_time(self.context, **{**o, **self._request}, atomic_units=atomic_units))
     magnetic_moments, partial_charges = (lambda self, **_: moments(self)), (lambda self, method="mulliken", **_: partial_charges(self, method))  # noqa: E731
 
     def _derivatives(self, key):
@@ -79,10 +86,10 @@ class NaoAeCrystalResult(CalculationResult):
     def forces(self, *, internal=False, project_translation=False, root=0):
         if internal or root:
             raise NotImplementedError("the forces of a NAO-AE crystal are Cartesian, of the ground state")
-        return _native.to_user_units(np.ascontiguousarray(self._derivatives("forces_hartree_bohr"), dtype=float), "force", atomic_units=self.energy_unit == "Ha")
+        return _native.to_user_units(np.ascontiguousarray(self._derivatives("forces_hartree_bohr"), dtype=float), "force", atomic_units=self.energy_unit == "Ha", plus=self._dispersion_forces())
 
     def stress(self, voigt=True):
-        full = np.asarray(_native.to_user_units(np.ascontiguousarray(self._derivatives("stress_hartree_bohr3"), dtype=float), "stress"))
+        full = np.asarray(_native.to_user_units(np.ascontiguousarray(self._derivatives("stress_hartree_bohr3"), dtype=float), "stress", plus=self._dispersion_stress()))
         return np.array([full[0, 0], full[1, 1], full[2, 2], full[1, 2], full[0, 2], full[0, 1]]) if voigt else np.array(full, copy=True)
 
     @property
@@ -92,12 +99,15 @@ class NaoAeCrystalResult(CalculationResult):
 
 def solve(driver, geometry):
     """Solve the ``NAO-AE`` ground state of the crystal ``geometry`` and return the result."""
-    request = _request(driver, geometry)
-    solved = _native.nao_ae_crystal(driver.context, **request)
-    result = NaoAeCrystalResult(method=driver.method, context=driver.context, atomic_units=driver._atomic_units,
-                                raw=dict(solved, energy=solved["energy_hartree"], free_energy=solved["energy_hartree"]))
+    request = _request(driver, geometry); solved = _native.nao_ae_crystal(driver.context, **request)  # noqa: E702
+    result = NaoAeCrystalResult(method=driver.method, context=driver.context, atomic_units=driver._atomic_units, raw=dict(solved, energy=solved["energy_hartree"], free_energy=solved["energy_hartree"]), dispersion=driver._dispersion(geometry))
     result._request = request
     return result
+
+
+def hubbard_response(driver, result, alpha, scale, unit, self_consistent):
+    """The linear-response ``U`` per element of the ``hubbard_u`` shells of the crystal's state (``u`` in ``unit``): the coupled-perturbed response where it covers the state, a metal's Fermi-surface term included."""
+    return _native.nao_ae_crystal_hubbard_response(driver.context, hubbard_u=driver._hubbard_u, alpha_hartree=float(alpha), energy_scale=scale, unit=unit, self_consistent=bool(self_consistent), **{k: v for k, v in result._request.items() if k not in ("project_translation", "ghosts", "hubbard_u")})
 
 
 def write_log(targets, driver, result, geometry):
@@ -108,7 +118,4 @@ def write_log(targets, driver, result, geometry):
 
     with Logger(targets, n_qubits=None) as log:
         log.write_system(symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions, units=geometry.units, cell=geometry.cell, pbc=geometry.pbc, magmoms=geometry.magnetic_moments)
-        log.write_block("SCF SUMMARY", {
-            "converged": result.success, "iterations": result._raw["iterations"],
-            f"energy_{result.energy_unit}": result.optimal_energy,
-        }, framed=True)
+        log.write_block("SCF SUMMARY", {"converged": result.success, "iterations": result._raw["iterations"], f"energy_{result.energy_unit}": result.optimal_energy}, framed=True)

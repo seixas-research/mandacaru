@@ -51,6 +51,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             basis: {
                 let mut basis = Basis::from_orbitals(ctx, self.basis.orbitals.clone())?;
                 basis.atomic_grid = self.basis.atomic_grid;
+                basis.oriented_grid = self.basis.oriented_grid;
                 basis.zora = self.basis.zora.clone();
                 basis
             },

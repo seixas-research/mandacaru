@@ -5,9 +5,11 @@
 use super::{
     bloch::{self, Bloch, Cx},
     ewald::Electrostatics,
+    flip::Flip,
     grid::PeriodicGrid,
     lattice::{self, Cell, KPoint},
     nonlocal,
+    symmetry::{spin_class, Stars},
 };
 use crate::atom_centered::grid::Level;
 use crate::{invalid, real::MolecularReal};
@@ -29,6 +31,17 @@ pub struct Options {
     pub mesh: [usize; 3],
     /// Fermi-Dirac width (Hartree); zero fills the lowest bands (an even electron count).
     pub smearing: f64,
+    /// The occupation function the width `smearing` belongs to (Fermi-Dirac, Gaussian or
+    /// Methfessel-Paxton); the energy is the matching free energy and the forces and stress follow it.
+    pub scheme: Smearing,
+    /// The divergence treatment of a screened exact exchange: `true` averages the kernel over the
+    /// Voronoi sphere of the cell's k-point (Gygi-Baldereschi) where the default takes its point
+    /// limit; the two approach the isolated-system limit from either side of it.
+    pub gygi_baldereschi: bool,
+    /// The caller adds the second-order correlation of a double-hybrid functional
+    /// (`Solid::second_order`) to the energy of the converged state; without it a double hybrid
+    /// raises, so that no energy leaves without its correlation.
+    pub second_order: bool,
     pub tolerance: f64,
     pub max_iterations: usize,
     pub charge: f64,
@@ -38,11 +51,14 @@ pub struct Options {
     /// The reach of the rVV10 pair sum over the lattice images (Bohr; the kernel is switched off
     /// over its last two).
     pub nonlocal_reach: f64,
-    /// Use the space group of the crystal: the grid is invariant under it, the density is averaged
-    /// over its operations, and the Hartree potential and its adjoint are evaluated at the
-    /// irreducible points only. The solution is the symmetric one (a spin-polarized state that
-    /// would break the group is kept symmetric); a start moment that differs between atoms of an
-    /// orbit, or a hybrid functional, runs on the full set of points.
+    /// Use the space group of the crystal: the grid is invariant under it, only the irreducible
+    /// k-points are solved, the density is averaged over the operations, the Hartree potential and
+    /// its adjoint are evaluated at the irreducible points only, and the forces and stress sweep
+    /// them too. The solution is the symmetric one (a spin-polarized state that would break the
+    /// group is kept symmetric; the group is the operations that keep the start moments); a
+    /// hybrid functional (one k-point) builds its exact exchange and Hartree map on the pair
+    /// classes and irreducible points of the group while its occupied space is invariant. The driver reads this option when it
+    /// builds the solid (`Solid::with_symmetry`).
     pub symmetry: bool,
     /// The distance (Bohr) within which an operation must map every atom onto an atom.
     pub symmetry_tolerance: f64,
@@ -56,6 +72,19 @@ pub struct Options {
     pub free_moment: bool,
     /// The axes of the mesh shifted by half a spacing (an even Monkhorst-Pack mesh).
     pub shifted: [bool; 3],
+    /// The spinor (noncollinear, spin-orbit) solution: two-component bands on every k-point
+    /// with the scalar-relativistic spin-orbit operator (`Solid::solve_spinor`). A solid built
+    /// with the space group uses the double group (irreducible k-points, the space-group
+    /// average of the scalar density) when no moment is started.
+    pub spinor: bool,
+    /// The starting magnetic moment vector of each atom of a spinor solution (empty: none).
+    pub spinor_starts: Vec<[f64; 3]>,
+    /// The `hubbard_u` request: the Loewdin shells of the named elements get the `+U` correction
+    /// (`Solid::with_hubbard` builds them; the driver applies this field).
+    pub hubbard: Option<mandacaru_models::hubbard_request::Request>,
+    /// A uniform shift (Hartree) of every shell of an element (the symbol): the perturbation of
+    /// the linear response of `U` (`driver::hubbard_response`). Empty: none.
+    pub hubbard_shift: Vec<(String, f64)>,
 }
 
 impl Default for Options {
@@ -64,6 +93,9 @@ impl Default for Options {
             functional: "lda".into(),
             mesh: [1, 1, 1],
             smearing: 0.,
+            scheme: Smearing::FermiDirac,
+            gygi_baldereschi: false,
+            second_order: false,
             tolerance: 1e-8,
             max_iterations: 60,
             charge: 0.,
@@ -74,6 +106,10 @@ impl Default for Options {
             starts: vec![],
             free_moment: false,
             shifted: [false; 3],
+            spinor: false,
+            spinor_starts: vec![],
+            hubbard: None,
+            hubbard_shift: vec![],
         }
     }
 }
@@ -88,8 +124,13 @@ pub struct Output {
     pub exchange_correlation: f64,
     pub nuclear_repulsion: f64,
     pub entropy_term: f64,
+    /// The scaled second-order correlation of a double-hybrid functional, included in `energy`.
+    pub second_order: f64,
     /// The exact-exchange energy of a hybrid functional (Hartree), isolated-hole term included.
     pub exact_exchange: f64,
+    /// The `+U` energy (Hartree; zero without a request) and the occupation matrices of its shells.
+    pub hubbard_energy: f64,
+    pub hubbard: Vec<HubbardOccupation>,
     /// The density integrated on the grid: the electron count the quadrature sees.
     pub grid_electrons: f64,
     /// The partial charge of each atom of the cell: its nuclear charge minus the density integrated
@@ -104,12 +145,31 @@ pub struct Output {
     pub magnetic_moment: f64,
     pub fermi: f64,
     pub iterations: usize,
-    /// The operations of the space group the solution used (1: the full set of points).
+    /// The operations of the space group the solution used (1: the full set of points); for a
+    /// hybrid, the order of the group of the grid (its exact exchange runs on the pair classes of
+    /// the group while the occupied space is invariant, its derivatives sweep the irreducible
+    /// points).
     pub symmetry_operations: usize,
+    /// The spin-flip operations of the magnetic space group (operations that reverse every moment
+    /// and relate the two spin channels) the solution used: 0 when the down channel was solved
+    /// by itself.
+    pub spin_flip_operations: usize,
+    /// The operations combined with time reversal (antiunitary) of the magnetic space group of a
+    /// noncollinear state the solution used (`symmetry_operations` counts the unitary ones).
+    pub antiunitary_operations: usize,
+    /// The spin-orbit energy `sum f <psi| H_so |psi>` of a spinor state (zero otherwise).
+    pub spin_orbit: f64,
+    /// What the spinor eigensolves of a crystal did (blocks of the double group of each k-point,
+    /// Kramers pairs, the seconds of the blocked and the whole solves; empty for other routes).
+    pub eigensolve: crate::atom_centered::double_group::EigensolveReport,
     pub converged: bool,
-    /// The eigenvalues of every k-point (Hartree).
+    /// The eigenvalues of every k-point of the list the solid was built on (Hartree), channel
+    /// major; a point the space group relates to another takes that point's levels.
     pub eigenvalues: Vec<Vec<f64>>,
+    /// That k list with its weights.
     pub kpoints: Vec<([f64; 3], f64)>,
+    /// The irreducible k-points the orbitals were solved at, with the weight of their stars.
+    pub irreducible_kpoints: Vec<([f64; 3], f64)>,
     /// The scaled-ZORA levels and total-energy correction of a scalar-relativistic basis.
     pub scaled_zora: Option<ScaledZora>,
 }
@@ -155,10 +215,16 @@ pub struct Solid<R: MolecularReal> {
     pub grid: PeriodicGrid,
     pub numbers: Vec<u8>,
     /// The atom each basis function sits on.
-    function_atom: Vec<usize>,
+    pub(super) function_atom: Vec<usize>,
     /// The nuclear charge of each atom (zero for a ghost atom).
     pub charges: Vec<f64>,
+    /// The k-points the orbitals are solved at: the irreducible ones of the space group, with the
+    /// weight of their stars (the whole list when the group is the identity).
     pub kpoints: Vec<KPoint>,
+    /// The k list the solid was built on.
+    pub full_kpoints: Vec<KPoint>,
+    /// For each point of `full_kpoints`, the index into `kpoints` of its star.
+    pub star: Vec<usize>,
     pub(super) weight: Vec<R>,
     pub(super) bloch: Vec<Bloch<R>>,
     /// The atomic ZORA kernel at the points (empty: nonrelativistic).
@@ -172,10 +238,29 @@ pub struct Solid<R: MolecularReal> {
     /// The space group the grid is invariant under, with the images of the points (None: the
     /// plain grid).
     pub(super) sym: Option<super::grid::Symmetric>,
+    /// The operations of the rows of `sym` (the lattice data the double group's Bloch
+    /// representation is built from).
+    pub(super) operations: Vec<super::symmetry::Operation>,
+    /// The shells of the basis by atom (None: no group, or the basis is not laid out in shells):
+    /// the layout the orbital lift of an operation is built on.
+    pub(super) lift_shells: Option<Vec<Vec<Vec<usize>>>>,
+    /// The spin-flip operations of an antiferromagnet (None: the group has none, or the basis is
+    /// not laid out in shells).
+    pub(super) flip: Option<Flip<R>>,
     /// The context the lazily built atomic sizes of the charge partition are solved in.
-    ctx: Context,
+    pub(super) ctx: Context,
+    /// The density fit of the exact exchange (the `"fit"` entry of the basis): its auxiliary
+    /// functions and their tables.
+    pub(super) fit: Option<super::ri::Fit<R>>,
     /// The size of each cell atom for the charge partition (built at first use).
     radii: std::sync::OnceLock<Vec<f64>>,
+    /// The space group was built for start moment vectors (`with_magnetic_symmetry`): its
+    /// unitary operations keep them as axial vectors.
+    axial: bool,
+    /// The `+U` shells of the cell (None: no request).
+    hubbard: Option<hubbard::CrystalHubbard<R>>,
+    /// The little group of each k-point on the point sweeps (built at first use).
+    k_groups: std::sync::OnceLock<Vec<Option<kgroups::KGroup<R>>>>,
 }
 
 mod bands;
@@ -184,8 +269,58 @@ mod embedding;
 pub use embedding::EmbeddingReport;
 mod field;
 mod fock;
+mod hubbard;
+mod kgroups;
+pub(in crate::atom_centered::periodic) use kgroups::KGroup;
+pub use hubbard::{HubbardOccupation, ShellGroup};
 mod model;
+pub(in crate::atom_centered::periodic) mod blocks;
+mod spinor;
+pub use spinor::SpinorState;
 mod variational;
+pub mod realtime;
+
+/// The start moments an operation of the space group is tested against.
+#[derive(Clone, Copy)]
+enum Moments<'a> {
+    /// One signed moment per atom (a collinear state).
+    Collinear(&'a [f64]),
+    /// One moment vector per atom (a noncollinear state).
+    Vector(&'a [[f64; 3]]),
+}
+
+impl Moments<'_> {
+    /// `Some(false)`: the operation keeps the moments (unitary); `Some(true)`: it reverses them
+    /// (a spin flip, or the operation combined with time reversal); `None`: it breaks the state.
+    fn class(&self, op: &super::symmetry::Operation) -> Option<bool> {
+        match self {
+            Moments::Collinear(starts) => spin_class(op, starts),
+            Moments::Vector(starts) => {
+                if starts.len() != op.partner.len() {
+                    return Some(false);
+                }
+                let s = op.rotation;
+                let det = s[0][0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
+                    - s[0][1] * (s[1][0] * s[2][2] - s[1][2] * s[2][0])
+                    + s[0][2] * (s[1][0] * s[2][1] - s[1][1] * s[2][0]);
+                let axial = |m: [f64; 3]| -> [f64; 3] {
+                    std::array::from_fn(|i| det * (0..3).map(|j| s[i][j] * m[j]).sum::<f64>())
+                };
+                let maps = |sign: f64| {
+                    op.partner.iter().enumerate().all(|(i, p)| {
+                        let r = axial(starts[i]);
+                        (0..3).all(|c| (starts[*p][c] - sign * r[c]).abs() < 1e-12)
+                    })
+                };
+                if maps(1.) {
+                    Some(false)
+                } else {
+                    maps(-1.).then_some(true)
+                }
+            }
+        }
+    }
+}
 
 fn hermitian<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
     (a + a.adjoint()).map(|z| z * Complex::new(R::constant(0.5), R::ZERO))
@@ -281,8 +416,64 @@ impl<R: MolecularReal> Solid<R> {
     /// the k list invariant and map the angular rule onto itself; the identity alone gives the
     /// plain grid (and the same numbers as without the group). The positions of the atoms of an
     /// orbit are replaced by the exact images of the first one (a change below the tolerance).
+    /// `symmetry` is the tolerance and the initial magnetic moment of each atom (empty: none): two
+    /// atoms with different starts are not equivalent. The k-points the solid holds are then the
+    /// irreducible ones of the group, each with the weight of its star (`full_kpoints` keeps the
+    /// list given and `star` maps it onto them).
     #[allow(clippy::too_many_arguments)]
     pub fn with_symmetry(
+        ctx: &Context,
+        basis: &Basis,
+        cell: &Cell,
+        labels: (&[u8], &[f64]),
+        positions: &[[f64; 3]],
+        levels: &[Level],
+        kpoints: Vec<lattice::KPoint>,
+        symmetry: Option<(f64, &[f64])>,
+    ) -> Result<Self> {
+        Self::with_moments(
+            ctx,
+            basis,
+            cell,
+            labels,
+            positions,
+            levels,
+            kpoints,
+            symmetry.map(|(t, s)| (t, Moments::Collinear(s))),
+        )
+    }
+
+    /// [`Self::with_symmetry`] for a noncollinear (spinor) state with the start moment vector of
+    /// each atom: the magnetic space group. A lattice operation is kept when it carries the
+    /// moments onto themselves as an axial vector (`m' = det(S) S m`, a unitary operation) or onto
+    /// their reverse (`m' = -det(S) S m`, an antiunitary one: the operation combined with time
+    /// reversal). The grid is invariant under both kinds; the k-star, the density average and the
+    /// electrostatics use the unitary ones, which `Output::symmetry_operations` counts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_magnetic_symmetry(
+        ctx: &Context,
+        basis: &Basis,
+        cell: &Cell,
+        labels: (&[u8], &[f64]),
+        positions: &[[f64; 3]],
+        levels: &[Level],
+        kpoints: Vec<lattice::KPoint>,
+        (tolerance, moments): (f64, &[[f64; 3]]),
+    ) -> Result<Self> {
+        Self::with_moments(
+            ctx,
+            basis,
+            cell,
+            labels,
+            positions,
+            levels,
+            kpoints,
+            Some((tolerance, Moments::Vector(moments))),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_moments(
         ctx: &Context,
         basis: &Basis,
         cell: &Cell,
@@ -290,11 +481,11 @@ impl<R: MolecularReal> Solid<R> {
         positions: &[[f64; 3]],
         levels: &[Level],
         kpoints: Vec<lattice::KPoint>,
-        symmetry: Option<f64>,
+        symmetry: Option<(f64, Moments)>,
     ) -> Result<Self> {
         let (grid, sym) = match symmetry {
             None => (PeriodicGrid::new(cell, numbers, positions, levels)?, None),
-            Some(tolerance) => {
+            Some((tolerance, starts)) => {
                 let signature: Vec<Vec<(usize, i32)>> = (0..positions.len())
                     .map(|a| {
                         basis
@@ -305,19 +496,81 @@ impl<R: MolecularReal> Solid<R> {
                             .collect()
                     })
                     .collect();
+                // Atoms are equivalent by species, charge, basis and grid level; an operation
+                // must keep every start moment (a unitary one) or reverse every one (a spin-flip
+                // operation of an antiferromagnet, which relates the two spin channels).
                 let same = |i: usize, j: usize| {
                     numbers[i] == numbers[j]
                         && charges[i] == charges[j]
                         && levels[i] == levels[j]
                         && signature[i] == signature[j]
                 };
+                let admit = |o: &super::symmetry::Operation| starts.class(o).is_some();
                 let (grid, sym) = PeriodicGrid::symmetric(
-                    cell, numbers, positions, levels, &same, &kpoints, tolerance,
+                    cell, numbers, positions, levels, &same, &admit, &kpoints, tolerance,
                 )?;
-                (grid, sym.map(|(table, _)| table))
+                (grid, sym)
             }
         };
-        let bloch = bloch::build::<R>(ctx, basis, &grid, &kpoints)?;
+        // The unitary operations (they keep the moments) give the table; the spin-flip ones (a
+        // lattice operation with reversed moments) give the down channel from the up channel.
+        let starts_given: Option<Moments> = symmetry.map(|(_, s)| s);
+        let collinear = matches!(starts_given, None | Some(Moments::Collinear(_)));
+        // `operations` are the operations of the table's rows (the Bloch representation of the
+        // double group is built from them).
+        let (sym, flip_source, operations) = match sym {
+            None => (None, None, vec![]),
+            Some((table, group)) => {
+                let class: Vec<bool> = group
+                    .ops
+                    .iter()
+                    .map(|o| starts_given.and_then(|s| s.class(o)).unwrap_or(false))
+                    .collect();
+                if class.iter().any(|&f| f) && !collinear {
+                    // A noncollinear magnetic state: the operations combined with time reversal
+                    // stay in the table (the charge fields do not see the reversal; the
+                    // magnetization, the k-star and the bands do).
+                    let mut full = table;
+                    full.reversal = class;
+                    (Some(full), None, group.ops.clone())
+                } else if class.iter().any(|&f| f) {
+                    let unitary: Vec<usize> = (0..class.len()).filter(|&g| !class[g]).collect();
+                    let reduced = table.restrict(&unitary);
+                    let kept: Vec<_> = unitary.iter().map(|&g| group.ops[g].clone()).collect();
+                    (
+                        Some(reduced),
+                        collinear.then_some((table, group, class)),
+                        kept,
+                    )
+                } else {
+                    let all = group.ops.clone();
+                    (Some(table), None, all)
+                }
+            }
+        };
+        // The k-points of the solid: one of every star of the group (the density of the others
+        // follows by the group average of the density at the points).
+        let stars = match &sym {
+            // Time reversal pairs k and -k unless the state is magnetic and noncollinear: a
+            // magnetization breaks it, only the unitary operations then relate k-points.
+            Some(table) => Stars::of_group(
+                cell,
+                &table.rotations,
+                &table.reversal,
+                !matches!(starts_given, Some(Moments::Vector(_))),
+                &kpoints,
+            ),
+            None => Stars::identity(&kpoints),
+        };
+        let flip = flip_source.and_then(|(table, group, class)| {
+            let flips: Vec<(&super::symmetry::Operation, &[u32])> = (0..class.len())
+                .filter(|&g| class[g])
+                .map(|g| (&group.ops[g], table.perm[g].as_slice()))
+                .collect();
+            Flip::<R>::build(cell, basis, &stars.points, &flips)
+        });
+        let sym_present = sym.is_some();
+        let bloch = bloch::build::<R>(ctx, basis, &grid, &stars.points)?;
         let lmax = levels.iter().map(|l| l.lmax).max().unwrap_or(0);
         let es = match &sym {
             Some(table) => Electrostatics::<R>::new_symmetric(&grid, lmax, charges, table)?,
@@ -356,7 +609,9 @@ impl<R: MolecularReal> Solid<R> {
             numbers: numbers.to_vec(),
             function_atom: basis.orbitals.iter().map(|o| o.atom).collect(),
             charges: charges.to_vec(),
-            kpoints,
+            kpoints: stars.points,
+            full_kpoints: kpoints,
+            star: stars.of,
             weight,
             bloch,
             kernel,
@@ -366,8 +621,19 @@ impl<R: MolecularReal> Solid<R> {
             kinetic,
             nuclear,
             sym,
+            lift_shells: if sym_present {
+                super::flip::shells(basis, numbers.len())
+            } else {
+                None
+            },
+            operations,
+            flip,
+            axial: matches!(starts_given, Some(Moments::Vector(_))),
             ctx: ctx.clone(),
+            fit: super::ri::Fit::new(ctx, basis, numbers)?,
             radii: std::sync::OnceLock::new(),
+            hubbard: None,
+            k_groups: std::sync::OnceLock::new(),
         })
     }
     /// The operations of the space group the grid is invariant under (1: the plain grid).
@@ -375,22 +641,37 @@ impl<R: MolecularReal> Solid<R> {
         self.sym.as_ref().map_or(1, |s| s.len())
     }
 
-    /// The group a Fock build averages over: the grid's when the option asks for it, the
-    /// functional is semilocal and every atom of an orbit starts with the same moment.
-    pub(super) fn active_symmetry(
-        &self,
-        options: &Options,
-        exact: f64,
-    ) -> Option<&super::grid::Symmetric> {
-        let sym = self.sym.as_ref()?;
-        let uniform = sym.atom.iter().all(|partner| {
-            options.starts.is_empty()
-                || partner
-                    .iter()
-                    .enumerate()
-                    .all(|(a, &b)| options.starts.get(a) == options.starts.get(b as usize))
-        });
-        (options.symmetry && exact == 0. && uniform).then_some(sym)
+    /// The group a Fock build averages over: the grid's (the solid was built with the group, whose
+    /// operations keep the start moments) when the functional is semilocal.
+    pub(super) fn active_symmetry(&self, exact: f64) -> Option<&super::grid::Symmetric> {
+        self.sym.as_ref().filter(|_| exact == 0.)
+    }
+
+    /// The per-atom sums of the k-points of the star representatives, completed over the group:
+    /// the value of atom `partner(a)` under an operation is that of `a` rotated, so the sum over
+    /// the whole star is the average over the operations of the sums with the atoms permuted.
+    pub(super) fn average_atoms(&self, values: &mut [f64], exact: f64) {
+        let Some(sym) = self.active_symmetry(exact) else {
+            return;
+        };
+        let source = values.to_vec();
+        values.iter_mut().for_each(|v| *v = 0.);
+        let inverse = 1. / sym.len() as f64;
+        for partner in &sym.atom {
+            for (a, s) in source.iter().enumerate() {
+                values[partner[a] as usize] += s * inverse;
+            }
+        }
+    }
+
+    /// A per-block quantity of the irreducible k-points (channel-major) on the full k list: each
+    /// point takes the value of its star's representative.
+    pub(super) fn unfold_blocks<T: Clone>(&self, blocks: &[T], channels: usize) -> Vec<T> {
+        let nk = self.kpoints.len();
+        (0..channels)
+            .flat_map(|c| self.star.iter().map(move |&s| c * nk + s))
+            .map(|b| blocks[b].clone())
+            .collect()
     }
     /// The Hartree map of a density at the points and its adjoint (for the self-adjointness test).
     pub fn hartree_pair(&self, rho: &[R]) -> Result<(Vec<R>, Vec<R>)> {
@@ -452,19 +733,35 @@ impl<R: MolecularReal> Solid<R> {
         let n = self.grid.len();
         let nk = self.kpoints.len();
         let definition = mandacaru_models::functional(&options.functional)?;
-        if definition.double_hybrid.is_some() {
+        if definition.double_hybrid.is_some() && !options.second_order {
             return Err(invalid(
-                "the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional is not built for a crystal",
+                "this route of the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional runs the energy of a restricted closed-shell crystal at Gamma (a k mesh folded into its supercell)",
             ));
         }
         let nonlocal_b = definition.nonlocal_b;
         let mut omega = 0.;
         let exact = match definition.screened_exchange {
+            None if self.fit.is_some() => {
+                return Err(invalid(
+                    "a density fit (two_body ri-v, ri-lvl) fits the exact exchange, and the functional has none: use a hybrid",
+                ))
+            }
             None => 0.,
             Some((range, fraction)) => {
                 omega = range;
                 if omega > 0. && self.screened.get().is_none() {
-                    let kernel = Electrostatics::<R>::screened(&self.grid, self.es.lmax, omega)?;
+                    // On a grid with a space group the kernel evaluates the pair potentials at
+                    // the irreducible points (the exchange on the pair classes of the group).
+                    let mut kernel = match self.sym.as_ref() {
+                        Some(sym) => Electrostatics::<R>::screened_symmetric(
+                            &self.grid,
+                            self.es.lmax,
+                            omega,
+                            sym,
+                        )?,
+                        None => Electrostatics::<R>::screened(&self.grid, self.es.lmax, omega)?,
+                    };
+                    kernel.gygi_baldereschi = options.gygi_baldereschi;
                     let _ = self.screened.set(kernel);
                 }
                 if nk != 1 {
@@ -488,6 +785,11 @@ impl<R: MolecularReal> Solid<R> {
             1
         };
         let degeneracy = if channels == 2 { 1. } else { 2. };
+        // The two spin channels of a state with equal populations and a spin-flip operation are
+        // images of one another: the down one is derived from the up one.
+        let flip = self.flip.as_ref().filter(|_| {
+            channels == 2 && !free && exact == 0. && options.moment.is_some_and(|v| v.abs() < 1e-12)
+        });
         let populations: Vec<f64> = match options.moment {
             None if free => vec![electrons / 2.; 2],
             None => vec![electrons],
@@ -544,7 +846,10 @@ impl<R: MolecularReal> Solid<R> {
             exchange_correlation: 0.,
             nuclear_repulsion: self.es.nuclear_repulsion,
             entropy_term: 0.,
+            second_order: 0.,
             exact_exchange: 0.,
+            hubbard_energy: 0.,
+            hubbard: vec![],
             grid_electrons: 0.,
             atomic_charges: vec![],
             mulliken_charges: vec![],
@@ -553,16 +858,28 @@ impl<R: MolecularReal> Solid<R> {
             fermi: 0.,
             iterations: 0,
             symmetry_operations: 1,
+            spin_flip_operations: 0,
+            antiunitary_operations: 0,
+            spin_orbit: 0.,
+            eigensolve: Default::default(),
             converged: false,
             eigenvalues: vec![],
             kpoints: self
+                .full_kpoints
+                .iter()
+                .map(|k| (k.fraction, k.weight))
+                .collect(),
+            irreducible_kpoints: self
                 .kpoints
                 .iter()
                 .map(|k| (k.fraction, k.weight))
                 .collect(),
             scaled_zora: None,
         };
-        out.symmetry_operations = self.active_symmetry(options, exact).map_or(1, |s| s.len());
+        // A hybrid solves the full set of k-points, but its grid is invariant under the group and
+        // the exchange derivatives sweep the irreducible points: the group's order is reported.
+        out.symmetry_operations = self.symmetry_operations();
+        out.spin_flip_operations = flip.map_or(0, |f| f.count);
         for iteration in 0..options.max_iterations {
             // Diagonalize.
             let damped: Vec<Matrix<R>> = match (&previous, iteration) {
@@ -592,7 +909,9 @@ impl<R: MolecularReal> Solid<R> {
             }
             coefficients.clear();
             eigenvalues.clear();
-            for b in 0..blocks {
+            // With a spin-flip operation only the up blocks are diagonalized: the down orbitals
+            // are the rotated up orbitals of the same state.
+            for b in 0..(if flip.is_some() { nk } else { blocks }) {
                 let k = nk_of(b);
                 let transformed = hermitian(&(x[k].adjoint() * &damped[b] * &x[k]));
                 let (values, vectors) = eigen(transformed)?;
@@ -602,6 +921,13 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 coefficients.push(orbitals);
                 eigenvalues.push(values);
+            }
+            if let Some(f) = flip {
+                let down = f.coefficients(&coefficients);
+                let levels: Vec<Vec<R>> =
+                    (0..nk).map(|r| eigenvalues[f.source(r)].clone()).collect();
+                coefficients.extend(down);
+                eigenvalues.extend(levels);
             }
             // Occupations (including the spin degeneracy).
             let weights: Vec<R> = self.kpoints.iter().map(|k| R::constant(k.weight)).collect();
@@ -615,7 +941,7 @@ impl<R: MolecularReal> Solid<R> {
                             &eigenvalues[..2 * nk],
                             &both,
                             R::constant(electrons),
-                            Smearing::FermiDirac,
+                            options.scheme,
                             R::constant(options.smearing),
                             R::constant(degeneracy),
                         )?
@@ -624,7 +950,7 @@ impl<R: MolecularReal> Solid<R> {
                             own,
                             &weights,
                             R::constant(populations[c]),
-                            Smearing::FermiDirac,
+                            options.scheme,
                             R::constant(options.smearing),
                             R::constant(degeneracy),
                         )?
@@ -634,7 +960,7 @@ impl<R: MolecularReal> Solid<R> {
                             e.iter()
                                 .map(|&v| {
                                     R::constant(degeneracy)
-                                        * Smearing::FermiDirac.occupation(
+                                        * options.scheme.occupation(
                                             (v - mus[c]) / R::constant(options.smearing),
                                         )
                                 })
@@ -685,6 +1011,8 @@ impl<R: MolecularReal> Solid<R> {
                 e_exact,
                 e_kin,
                 e_en,
+                e_hubbard,
+                hubbard_n,
                 grid_electrons,
             } = self.fock_pass(
                 options,
@@ -692,6 +1020,7 @@ impl<R: MolecularReal> Solid<R> {
                 &coefficients,
                 &occupations,
                 (channels, degeneracy),
+                flip,
             )?;
             out.grid_electrons = grid_electrons;
             out.atomic_charges = self.becke_charges(&rho)?;
@@ -723,12 +1052,32 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
+            // The k-points are one of each star: complete the populations over the group.
+            if self.active_symmetry(exact).is_some() {
+                let mut population: Vec<f64> = self
+                    .charges
+                    .iter()
+                    .zip(&out.mulliken_charges)
+                    .map(|(z, q)| z - q)
+                    .collect();
+                self.average_atoms(&mut population, exact);
+                for ((q, z), p) in out
+                    .mulliken_charges
+                    .iter_mut()
+                    .zip(&self.charges)
+                    .zip(&population)
+                {
+                    *q = z - p;
+                }
+                self.average_atoms(&mut out.mulliken_spin, exact);
+            }
             let mut entropy = R::ZERO;
             if smeared {
                 for b in 0..blocks {
                     let wk = R::constant(self.kpoints[nk_of(b)].weight);
                     for v in &eigenvalues[b] {
-                        let s = Smearing::FermiDirac
+                        let s = options
+                            .scheme
                             .entropy((*v - mus[b / nk]) / R::constant(options.smearing));
                         entropy += wk * R::constant(degeneracy) * s;
                     }
@@ -736,10 +1085,13 @@ impl<R: MolecularReal> Solid<R> {
                 entropy *= R::constant(options.smearing);
             }
             let total =
-                e_kin + e_en + e_h + e_xc + e_exact + R::constant(self.es.nuclear_repulsion)
+                e_kin + e_en + e_h + e_xc + e_exact + e_hubbard
+                    + R::constant(self.es.nuclear_repulsion)
                     - entropy;
             out.energy = total.report();
             out.exact_exchange = e_exact.report();
+            out.hubbard_energy = e_hubbard.report();
+            out.hubbard = self.hubbard_report(&hubbard_n);
             out.kinetic = e_kin.report();
             out.electron_nuclear = e_en.report();
             out.hartree = e_h.report();
@@ -797,7 +1149,7 @@ impl<R: MolecularReal> Solid<R> {
                 // Fock matrix, which the commutator cannot tell apart when every band is filled:
                 // the density matrix is then the inverse overlap and commutes with any Fock matrix).
                 if let Some(state) = captured.as_mut() {
-                    for b in 0..blocks {
+                    for b in 0..(if flip.is_some() { nk } else { blocks }) {
                         let k = nk_of(b);
                         let transformed = hermitian(&(x[k].adjoint() * &next[b] * &x[k]));
                         let (values, vectors) = eigen(transformed)?;
@@ -806,6 +1158,13 @@ impl<R: MolecularReal> Solid<R> {
                             real_phase(&mut state.coefficients[b]);
                         }
                         state.eigenvalues[b] = values;
+                    }
+                    if let Some(f) = flip {
+                        let down = f.coefficients(&state.coefficients[..nk]);
+                        for (r, c) in down.into_iter().enumerate() {
+                            state.eigenvalues[nk + r] = state.eigenvalues[f.source(r)].clone();
+                            state.coefficients[nk + r] = c;
+                        }
                     }
                 }
                 break;
@@ -869,11 +1228,15 @@ impl<R: MolecularReal> Solid<R> {
         } else {
             &eigenvalues
         };
-        out.eigenvalues = levels
+        let reported: Vec<Vec<f64>> = levels
             .iter()
             .map(|e| e.iter().map(|v| v.report()).collect())
             .collect();
-        out.scaled_zora = self.scaled_zora(&state);
+        out.eigenvalues = self.unfold_blocks(&reported, channels);
+        out.scaled_zora = self.scaled_zora(&state).map(|mut z| {
+            z.eigenvalues = self.unfold_blocks(&z.eigenvalues, channels);
+            z
+        });
         Ok((out, state))
     }
 

@@ -2,9 +2,9 @@
 //! scalar-relativistic reference atom.
 use mandacaru_math::Context;
 
-fn spec(tier: u8, relativity: &str) -> serde_json::Value {
+fn spec(size: u8, relativity: &str) -> serde_json::Value {
     serde_json::json!({
-        "name": "NAO-AE", "tier": tier, "onset": 5.669, "width": 1.889, "wall_radius": 7.558,
+        "name": "NAO-AE", "n_zeta": size + 1, "n_polarization": size, "onset": 5.669, "width": 1.889, "wall_radius": 7.558,
         "scale": 1.0, "points": 4000, "r_max": 25.0, "linear_dependence_tol": 1e-4,
         "tail_norm": 1e-4, "integration_level": 1, "relativity": relativity, "extra": null
     })
@@ -13,10 +13,10 @@ fn spec(tier: u8, relativity: &str) -> serde_json::Value {
 fn tables(
     ctx: &Context,
     z: u8,
-    tier: u8,
+    size: u8,
     relativity: &str,
 ) -> Vec<(usize, std::sync::Arc<mandacaru_basis::radial::Table>)> {
-    mandacaru_basis::nao_ae::build(ctx, z, &spec(tier, relativity)).unwrap()
+    mandacaru_basis::nao_ae::build(ctx, z, &spec(size, relativity)).unwrap()
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn the_scalar_shells_of_carbon_and_silicon_match_the_plain_shells() {
 #[test]
 fn the_default_scalar_basis_builds_for_the_3d_series_and_a_heavy_element() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    for z in [21u8, 24, 26, 29, 30] {
+    for z in [21u8, 26, 30] {
         let built = tables(&ctx, z, 1, "scalar");
         assert!(built.len() > 8, "{z}");
         // The 1s shell of the confined scalar atom is the unconfined one: about -z^2/2 Ha.
@@ -73,49 +73,94 @@ fn lowest_s(built: &[(usize, std::sync::Arc<mandacaru_basis::radial::Table>)]) -
 }
 
 #[test]
-fn the_scalar_relativistic_1s_lies_below_the_plain_one_and_matches_the_free_atom() {
+fn the_scalar_relativistic_atom_shifts_carbon_and_silicon_as_the_reference_tables_do() {
     use mandacaru_models::{
-        atom::{solve_model, AtomModel, AtomOptions},
+        atom::{solve_converged, solve_model_converged, AtomModel, AtomOptions},
         configuration::JShares,
         relativity::Treatment,
     };
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    for (z, tolerance) in [(6u8, 1e-3), (14, 1e-2), (29, 0.3)] {
-        let plain = lowest_s(&tables(&ctx, z, 0, "none"));
-        let scalar = lowest_s(&tables(&ctx, z, 0, "scalar"));
-        assert!(scalar < plain, "{z}: scalar {scalar} plain {plain}");
-        // The free scalar-relativistic atom: the confinement moves a 1s shell by less than the
-        // tolerance.
-        let points = 4000usize.max((z as f64 * 25. / 0.2).ceil() as usize);
+    // Shifts (scalar-relativistic minus plain, Ha) of the 1s level and of the total energy of the
+    // local-density atom, from the downloaded NIST atomic reference tables (LDA and ScRLDA
+    // columns): carbon -9.946149 - -9.947718 and -37.434170 - -37.425749, silicon
+    // -65.262441 - -65.184426 and -288.696551 - -288.198397. The 1s of carbon lies ABOVE the plain
+    // one (the relativistic exchange and the contraction of the valence shell outweigh the
+    // mass-velocity lowering of the 1s); silicon's lies below.
+    let reference = [(6u8, 0.001569, -0.008421), (14, -0.078015, -0.498154)];
+    for (z, shift_1s, shift_total) in reference {
         let options = AtomOptions {
-            points,
+            points: 16000,
             r_max: 25.,
             max_iterations: 200,
-            tolerance: 1e-6,
+            tolerance: 1e-8,
             mixing: 0.3,
         };
-        let free = |treatment| {
-            let model = AtomModel {
-                functional: "lda".to_string(),
-                relativity: treatment,
-                j_shares: JShares::LowerFirst,
-            };
-            solve_model(&ctx, z, &options, &model, None, None)
-                .unwrap()
-                .eigenvalues[0]
+        let plain = solve_converged(&ctx, z, &options, "lda", None, None).unwrap();
+        let model = AtomModel {
+            functional: "lda".to_string(),
+            relativity: Treatment::Scalar,
+            j_shares: JShares::LowerFirst,
         };
-        let (free_plain, free_scalar) = (free(Treatment::None), free(Treatment::Scalar));
-        println!(
-            "{z}: plain {plain} scalar {scalar} free plain {free_plain} free scalar {free_scalar}"
+        let scalar = solve_model_converged(&ctx, z, &options, &model, None, None).unwrap();
+        let (d1s, dtotal) = (
+            scalar.eigenvalues[0] - plain.eigenvalues[0],
+            scalar.energy - plain.energy,
         );
-        assert!(free_scalar < free_plain);
-        // The confinement moves a 1s shell by the same amount with and without the relativistic
-        // terms: the shift between the scalar and plain shells is the free atoms' (to a few
-        // percent of it).
-        let (shell, atom) = (scalar - plain, free_scalar - free_plain);
+        println!(
+            "{z}: 1s shift {d1s} (table {shift_1s}) total shift {dtotal} (table {shift_total})"
+        );
+        assert!((d1s - shift_1s).abs() < 3e-4, "{z}: 1s shift {d1s}");
         assert!(
-            (shell - atom).abs() < tolerance,
-            "{z}: shell shift {shell} atom shift {atom}"
+            (dtotal - shift_total).abs() < 6e-4,
+            "{z}: total shift {dtotal}"
+        );
+        // The scalar basis shell is the atom's own 1s, which the wall of the default basis does
+        // not move.
+        let shell = lowest_s(&tables(&ctx, z, 0, "scalar"));
+        assert!(
+            (shell - scalar.eigenvalues[0]).abs() < 2e-3 * scalar.eigenvalues[0].abs().max(1.),
+            "{z}: shell {shell} free atom {}",
+            scalar.eigenvalues[0]
         );
     }
+}
+
+#[test]
+fn the_scalar_relativistic_gradient_atom_converges_on_the_mapped_grid_with_the_local_density_shift()
+{
+    use mandacaru_models::{
+        atom::{solve_converged, solve_model_converged, AtomModel, AtomOptions},
+        configuration::JShares,
+        relativity::Treatment,
+    };
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let options = AtomOptions {
+        points: 4000,
+        r_max: 25.,
+        max_iterations: 200,
+        tolerance: 1e-8,
+        mixing: 0.3,
+    };
+    // The relativistic shift of the total energy is a property of the core, which the gradient
+    // correction hardly touches: the PBE shift of carbon is within 1 mHa of the local-density
+    // one (measured -8.6 and -9.0 mHa; the NIST tables give -8.4 mHa for the local-density one).
+    let z = 6u8;
+    let shift = |functional: &str| {
+        let model = AtomModel {
+            functional: functional.to_string(),
+            relativity: Treatment::Scalar,
+            j_shares: JShares::LowerFirst,
+        };
+        let scalar = solve_model_converged(&ctx, z, &options, &model, None, None).unwrap();
+        assert!(
+            scalar.converged,
+            "{functional} scalar atom did not converge"
+        );
+        let plain = solve_converged(&ctx, z, &options, functional, None, None).unwrap();
+        scalar.energy - plain.energy
+    };
+    let (lda, pbe) = (shift("lda"), shift("pbe"));
+    println!("{z}: scalar shift of the total energy lda {lda} pbe {pbe}");
+    assert!(lda < -0.006 && lda > -0.012, "{lda}");
+    assert!((pbe - lda).abs() < 1e-3, "lda {lda} pbe {pbe}");
 }

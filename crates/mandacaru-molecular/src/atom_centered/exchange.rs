@@ -5,9 +5,12 @@
 //! orbital-motion terms, and its field gives the grid terms exactly as the Hartree energy does in
 //! [`super::gradient`]. With a range-separation parameter the kernel is the short-range
 //! `erfc(w r) / r` of [`super::screened`].
+//!
+//! A state invariant under the point group of the grid sweeps one point of each orbit (the wedge,
+//! [`super::exchange_sweep`]) and completes the per-atom sums by the group average; the result
+//! equals the whole-grid sweep to roundoff.
 use super::engine::Engine;
-use super::hartree;
-use super::partition::{pair_distances, weight_derivatives};
+use super::exchange_sweep::Sweep;
 use mandacaru_basis::Basis;
 use mandacaru_math::{gemm::real_product, Result};
 use mandacaru_models::grid_xc::GridReal;
@@ -25,89 +28,131 @@ pub fn exchange_gradient<R: GridReal>(
     fraction: f64,
     omega: f64,
 ) -> Result<(Vec<R>, Vec<R>)> {
+    let densities: Vec<DMatrix<R>> = orbitals.iter().map(|x| x * x.transpose()).collect();
+    let wedge = engine.symmetric_wedge_force(&densities, &[]);
+    exchange_gradient_on(
+        engine,
+        basis,
+        orbitals,
+        spin_weight,
+        fraction,
+        omega,
+        &Sweep::new(engine, wedge),
+        None,
+    )
+}
+
+/// The gradient of the exchange energy's cross term between two sets of orbitals: with the columns
+/// of `orbitals[s]` holding the first set (`split[s]` columns) and the second after it, the
+/// difference `E[A | B] - E[A] - E[B]` of the exchange energies of the joint set and of the sets
+/// alone, `2 Q(D_A, D_B)` of the bilinear form `Q` of the energy `E[D] = Q(D, D)`. Only the pair
+/// densities of one orbital of each set are formed, so an indefinite change of a density is
+/// contracted with the occupied orbitals at the cost of occupied times rank (the weights of the
+/// second set are the squares of its columns' scales, signs are the caller's).
+pub fn exchange_gradient_cross<R: GridReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    orbitals: &[DMatrix<R>],
+    split: &[usize],
+    fraction: f64,
+    omega: f64,
+) -> Result<(Vec<R>, Vec<R>)> {
+    if split.len() != orbitals.len() {
+        return Err(crate::invalid("one split per spin channel"));
+    }
+    let mut densities: Vec<DMatrix<R>> = Vec::new();
+    for (x, &s) in orbitals.iter().zip(split) {
+        let (a, b) = (x.columns(0, s), x.columns(s, x.ncols() - s));
+        densities.push(a * a.transpose());
+        densities.push(b * b.transpose());
+    }
+    let wedge = engine.symmetric_wedge_force(&densities, &[]);
+    exchange_gradient_on(
+        engine,
+        basis,
+        orbitals,
+        R::ONE,
+        fraction,
+        omega,
+        &Sweep::new(engine, wedge),
+        Some(split),
+    )
+}
+
+/// [`exchange_gradient`] over the points of `sweep`; with `cross` (the first-set size of each
+/// channel's columns) only the pairs of one orbital of each set.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn exchange_gradient_on<R: GridReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    orbitals: &[DMatrix<R>],
+    spin_weight: R,
+    fraction: f64,
+    omega: f64,
+    sweep: &Sweep<R>,
+    cross: Option<&[usize]>,
+) -> Result<(Vec<R>, Vec<R>)> {
     let n = engine.grid.len();
+    let np = sweep.points.len();
     let atoms = engine.grid.centers.len();
     let kernel = (omega > 0.).then(|| engine.kernel(omega));
     let kernel = kernel.as_deref();
-    let weights = &engine.grid.weight;
-    let distances = pair_distances(&engine.grid.centers);
-    let mut owner = vec![0usize; n];
-    for (index, atom) in engine.grid.atoms.iter().enumerate() {
-        for slot in owner
-            .iter_mut()
-            .skip(atom.first)
-            .take(atom.radial.len() * atom.angular)
-        {
-            *slot = index;
-        }
-    }
+    let whole = sweep.wedge.is_none();
     // The derivative of each point's cell weight with respect to every center does not depend on
     // the density.
-    let w0: Vec<R> = (0..n)
-        .map(|p| {
-            if engine.grid.cell[p] > R::ZERO {
-                weights[p] / engine.grid.cell[p]
-            } else {
-                R::ZERO
-            }
-        })
-        .collect();
-    let slopes: Vec<Vec<[f64; 3]>> = (0..n)
-        .map(|p| {
-            if engine.grid.cell[p] > R::ZERO {
-                weight_derivatives(
-                    &engine.grid.centers,
-                    &distances,
-                    engine.grid.points[p],
-                    owner[p],
-                    Some(owner[p]),
-                )
-            } else {
-                vec![]
-            }
-        })
-        .collect();
+    let (owner, w0, slopes) = sweep.partition(engine);
     let c0 = -R::constant(fraction) * spin_weight;
     let half = R::constant(0.5);
     let mut pulay = vec![R::ZERO; 3 * atoms];
     let mut grid_term = vec![R::ZERO; 3 * atoms];
-    let mut value = vec![R::ZERO; n];
-    let mut moved = vec![[R::ZERO; 3]; n];
-    for x in orbitals {
+    let mut value = vec![R::ZERO; np];
+    let mut moved = vec![[R::ZERO; 3]; np];
+    for (channel, x) in orbitals.iter().enumerate() {
         let k = x.ncols();
         if k == 0 {
             continue;
         }
+        let first_set = cross.map(|split| split[channel]);
         let xt = x.transpose();
-        let chi = real_product(&xt, &engine.phi);
-        let dchi: Vec<DMatrix<R>> = (0..3).map(|a| real_product(&xt, &engine.dphi[a])).collect();
-        let mut t = DMatrix::<R>::zeros(k, n);
+        let chi = real_product(&xt, sweep.phi);
+        // The pair densities of the whole grid (their multipole moments need every point).
+        let chi_whole = if whole {
+            None
+        } else {
+            Some(real_product(&xt, &engine.phi))
+        };
+        let full = chi_whole.as_ref().unwrap_or(&chi);
+        let dchi: Vec<DMatrix<R>> = (0..3).map(|a| real_product(&xt, &sweep.dphi[a])).collect();
+        let mut t = DMatrix::<R>::zeros(k, np);
         let mut rho = vec![R::ZERO; n];
         for i in 0..k {
             for j in 0..=i {
-                for g in 0..n {
-                    rho[g] = chi[(i, g)] * chi[(j, g)];
+                if first_set.is_some_and(|s| (i < s) == (j < s)) {
+                    continue;
                 }
-                let (_, mean) = engine.hartree_symmetric_with(&rho, kernel)?;
-                let fields = hartree::atom_gradients_with(&engine.grid, engine.lmax, &rho, kernel)?;
+                for g in 0..n {
+                    rho[g] = full[(i, g)] * full[(j, g)];
+                }
+                let (mean, fields) = sweep.mean_and_fields(engine, &rho, kernel)?;
                 let pair = if i == j { R::ONE } else { R::constant(2.) };
                 let cc = c0 * pair;
-                for g in 0..n {
+                for g in 0..np {
+                    let r = chi[(i, g)] * chi[(j, g)];
                     t[(i, g)] += mean[g] * chi[(j, g)];
                     if i != j {
                         t[(j, g)] += mean[g] * chi[(i, g)];
                     }
-                    let w = weights[g];
-                    value[g] += cc * rho[g] * mean[g];
+                    let w = sweep.weight[g];
+                    value[g] += cc * r * mean[g];
                     for a in 0..3 {
                         let slope = dchi[a][(i, g)] * chi[(j, g)] + chi[(i, g)] * dchi[a][(j, g)];
                         let mut field = R::ZERO;
                         for atom_field in &fields {
                             field += atom_field[g][a];
                         }
-                        moved[g][a] += cc * (mean[g] * slope + half * rho[g] * field);
+                        moved[g][a] += cc * (mean[g] * slope + half * r * field);
                         for (b, atom_field) in fields.iter().enumerate() {
-                            grid_term[3 * b + a] -= cc * half * w * rho[g] * atom_field[g][a];
+                            grid_term[3 * b + a] -= cc * half * w * r * atom_field[g][a];
                         }
                     }
                 }
@@ -117,11 +162,11 @@ pub fn exchange_gradient<R: GridReal>(
         // grad phi_a . dR.
         let mut weighted = t;
         for (g, mut column) in weighted.column_iter_mut().enumerate() {
-            column *= weights[g];
+            column *= sweep.weight[g];
         }
         let wt = weighted.transpose();
         for a in 0..3 {
-            let product = real_product(&engine.dphi[a], &wt);
+            let product = real_product(&sweep.dphi[a], &wt);
             for (index, orbital) in basis.orbitals.iter().enumerate() {
                 let mut sum = R::ZERO;
                 for i in 0..k {
@@ -131,9 +176,9 @@ pub fn exchange_gradient<R: GridReal>(
             }
         }
     }
-    for g in 0..n {
+    for g in 0..np {
         for a in 0..3 {
-            grid_term[3 * owner[g] + a] += weights[g] * moved[g][a];
+            grid_term[3 * owner[g] + a] += sweep.weight[g] * moved[g][a];
         }
         for (b, d) in slopes[g].iter().enumerate() {
             for a in 0..3 {
@@ -141,5 +186,7 @@ pub fn exchange_gradient<R: GridReal>(
             }
         }
     }
+    sweep.complete(engine, &mut pulay);
+    sweep.complete(engine, &mut grid_term);
     Ok((pulay, grid_term))
 }

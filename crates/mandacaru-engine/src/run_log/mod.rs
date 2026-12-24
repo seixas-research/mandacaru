@@ -229,6 +229,10 @@ pub struct Cholesky {
     pub rank: Option<usize>,
     pub residual_ha: Option<f64>,
     pub basis_functions: usize,
+    /// The method and auxiliary basis options `(method, threshold, l_max)` of a density-fit
+    /// route (`two_body` method `"ri-v"` or `"ri-lvl"`), whose factors stand where the Cholesky
+    /// vectors do: `None` for Cholesky.
+    pub fit: Option<(&'static str, f64, usize)>,
 }
 
 /// What a double-factorized active-space tensor kept: eigenpairs, leaves and stored numbers, the
@@ -265,6 +269,22 @@ pub fn two_body_text(
 ) -> Result<String> {
     let atomic = atomic(unit)?;
     let energy = |ha: f64| -> Result<String> { Ok(exponential(from_hartree(ha, unit)?, 3)) };
+    if let Some((method, threshold, l_max)) = cholesky.fit {
+        let kind = if method == "ri-lvl" {
+            "localized density fit in the Coulomb metric"
+        } else {
+            "density fit in the Coulomb metric"
+        };
+        let head = format!("{kind} ({method}), auxiliary threshold {threshold:.1e}, l_max {l_max}");
+        let text = match cholesky.rank {
+            None => format!("{head}, not built"),
+            Some(rank) => format!(
+                "{head}, {rank} auxiliary functions (basis functions {})",
+                cholesky.basis_functions
+            ),
+        };
+        return Ok(text);
+    }
     let head = format!(
         "Cholesky factors, tolerance {} {unit}",
         energy(cholesky.tolerance_ha)?
@@ -664,6 +684,21 @@ pub struct HubbardShell {
     pub u_eff_ha: f64,
     /// Where `U` came from (`"user"`, a linear-response measurement), when recorded.
     pub source: Option<String>,
+}
+
+/// The exact-exchange line of `[SCF SUMMARY]`: `exact_exchange_energy_<unit>`, the term the total
+/// energy of a hybrid carries, as the route that built its factors reports it (left out for a
+/// run without exact exchange).
+pub fn exact_exchange(energy_ha: Option<f64>, unit: &str) -> Result<Fields> {
+    let mut fields = Fields::new();
+    if let Some(energy) = energy_ha {
+        push(
+            &mut fields,
+            format!("exact_exchange_energy_{unit}"),
+            float(in_result_unit(energy, unit)?),
+        );
+    }
+    Ok(fields)
 }
 
 /// The DFT+U lines of `[SCF SUMMARY]`: `hubbard_energy_<unit>` (left out when the result has no

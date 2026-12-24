@@ -8,18 +8,17 @@
 
 """Where the pseudopotential libraries live: one environment variable each.
 
-The PAW-LCAO and UPAW-LCAO datasets are not part of the package.  Each
-family lives in a repository of its own (``mandacaru-paw``,
-``mandacaru-upaw``), and an environment variable names the checkout:
+The PAW-LCAO datasets are not part of the package.  The family lives in a
+repository of its own (``mandacaru-paw``), and an environment variable names
+the checkout:
 
 ====================  ==========================  ==========================
 family                variable                    set it with
 ====================  ==========================  ==========================
 ``paw-lcao``          ``MANDACARU_PAW_PATH``      ``mandacaru-paw --set DIR``
-``upaw-lcao``         ``MANDACARU_UPAW_PATH``     ``mandacaru-paw --set-upaw DIR``
 ====================  ==========================  ==========================
 
-``mandacaru-paw --status`` reports where each variable points
+``mandacaru-paw --status`` reports where the variable points
 (:mod:`mandacaru.pseudopotentials.library_cli`).
 
 Inside a checkout the datasets sit one folder per set, named for its
@@ -31,9 +30,6 @@ reads the set of its functional (:func:`default_library_folder`): ``pbe-sr/``
 for PBE, HSE06, r2SCAN and r2SCAN+rVV10, ``lda-sr/`` for LDA and every
 method without a functional.  A set without an entry sits in the folder
 named for the functional.
-UPAW-LCAO is the one optional library: it holds no format-3 data, so its
-datasets are generated on demand (a few seconds per element), and an unset
-``MANDACARU_UPAW_PATH`` is not an error for it (:data:`OPTIONAL_FAMILIES`).
 
 The variables are read at the moment a dataset is needed, never cached, so a
 calculation that needs a library and cannot find it fails in the
@@ -50,16 +46,11 @@ from functools import lru_cache
 import os
 
 #: Family -> the environment variable naming its repository checkout.
-FAMILY_VARIABLES = {"paw-lcao": "MANDACARU_PAW_PATH",
-                    "upaw-lcao": "MANDACARU_UPAW_PATH"}
+FAMILY_VARIABLES = {"paw-lcao": "MANDACARU_PAW_PATH"}
 #: Family -> the command that sets its variable (``DIR`` is the checkout).
-SET_COMMANDS = {"paw-lcao": "mandacaru-paw --set DIR",
-                "upaw-lcao": "mandacaru-paw --set-upaw DIR"}
+SET_COMMANDS = {"paw-lcao": "mandacaru-paw --set DIR"}
 #: Family -> the repository that holds its datasets.
-REPOSITORIES = {"paw-lcao": "mandacaru-paw", "upaw-lcao": "mandacaru-upaw"}
-#: Families that work without their variable: UPAW-LCAO is generated on
-#: demand when there is no library to read.
-OPTIONAL_FAMILIES = ("upaw-lcao",)
+REPOSITORIES = {"paw-lcao": "mandacaru-paw"}
 #: Exchange-correlation functionals a checkout may hold a folder for.
 FUNCTIONALS = ("lda", "pbe")
 #: The functional of every dataset loaded without saying which.
@@ -69,11 +60,7 @@ DEFAULT_XC = "lda"
 LIBRARY_FOLDERS = {("paw-lcao", "lda", "scalar"): "lda-sr",
                    ("paw-lcao", "lda", "dirac"): "lda-fr",
                    ("paw-lcao", "pbe", "scalar"): "pbe-sr",
-                   ("paw-lcao", "pbe", "dirac"): "pbe-fr",
-                   ("upaw-lcao", "lda", "scalar"): "lda-sr",
-                   ("upaw-lcao", "lda", "dirac"): "lda-fr",
-                   ("upaw-lcao", "pbe", "scalar"): "pbe-sr",
-                   ("upaw-lcao", "pbe", "dirac"): "pbe-fr"}
+                   ("paw-lcao", "pbe", "dirac"): "pbe-fr"}
 #: The folder a calculation without a functional (Hartree-Fock, the
 #: quantum solvers) or with LDA reads, the scalar-relativistic LDA set.
 DEFAULT_LIBRARY_FOLDER = "lda-sr"
@@ -139,7 +126,7 @@ def with_functional_set(family: str, options: dict, functional: str) -> dict:
     ``paw_dataset`` gets :func:`default_library_folder` (``pbe-sr`` for PBE,
     HSE06 and r2SCAN, ``lda-sr`` for LDA).  A named folder (``None`` is not
     one) always wins, and a family that is not PAW-LCAO is returned
-    unchanged: UPAW-LCAO is generated on demand and has no functional sets.
+    unchanged.
     """
     from .families import canonical_family_name
 
@@ -239,13 +226,12 @@ def _paw_dataset_folder(family, xc, paw_dataset, must_exist, relativity,
             f"the {key} library at {root!r} has no {name}/ folder (it has: "
             f"{', '.join(_folders(root)) or 'none'}).  Update the "
             f"{REPOSITORIES[key]} checkout, or generate the datasets into it: "
-            f"mandacaru-build --pp {key} --xc {_functional(xc)} --all --install")
+            f"mandacaru-build --xc {_functional(xc)} --all --install")
     return folder
 
 
 #: Families whose library is laid out as ``<checkout>/<folder>/``, the folder
-#: a calculation selects with ``Mandacaru(paw_dataset=...)``.  UPAW-LCAO is
-#: generated on demand into its own library and is not one of them.
+#: a calculation selects with ``Mandacaru(paw_dataset=...)``.
 FOLDER_FAMILIES = ("paw-lcao",)
 
 
@@ -289,32 +275,8 @@ def _library_folder(family, folder, variable_value) -> str:
             f"the {key} library at {root!r} has no {name}/ folder (it has: "
             f"{', '.join(present) or 'none'}).  Choose one of those with "
             f"paw_dataset=, or generate the datasets into it with "
-            f"mandacaru-build --pp {key} ... --install")
+            f"mandacaru-build ... --install")
     return path
-
-
-def upaw_dataset_folder(xc: str = DEFAULT_XC, paw_dataset=None,
-                        relativity: str = "scalar") -> str | None:
-    """The UPAW-LCAO library folder, ``$MANDACARU_UPAW_PATH/lda-sr`` (the
-    folder :func:`library_folder_name` names for ``xc`` and ``relativity``), or
-    ``None`` when there is none to use.
-
-    UPAW-LCAO is generated on demand, so an unset ``MANDACARU_UPAW_PATH`` is
-    not an error here: it only means there is no library to read from.  A
-    set variable that names no folder still is.
-    """
-    if paw_dataset is not None:
-        p = os.fspath(paw_dataset)
-        if not os.path.isdir(p):
-            try:
-                return library_folder("upaw-lcao", p)
-            except Exception:
-                pass
-        return p
-    if not os.environ.get(FAMILY_VARIABLES["upaw-lcao"], "").strip():
-        return None
-    return os.path.join(repository_path("upaw-lcao"),
-                        library_folder_name("upaw-lcao", xc, relativity))
 
 
 def dataset_count(folder: str) -> int:
@@ -351,15 +313,9 @@ class LibraryStatus:
     sets: tuple[LibrarySet, ...]
 
     @property
-    def optional(self) -> bool:
-        return self.family in OPTIONAL_FAMILIES
-
-    @property
     def ok(self) -> bool:
-        """Whether nothing needs fixing: a folder that holds datasets, or an
-        optional family left unset (it is generated on demand)."""
-        return (self.state == "ok" and bool(self.sets)) or (
-            self.state == "unset" and self.optional)
+        """Whether nothing needs fixing: a folder that holds datasets."""
+        return self.state == "ok" and bool(self.sets)
 
 
 def _set_of(family: str, name: str, count: int) -> LibrarySet:

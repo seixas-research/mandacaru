@@ -1,8 +1,6 @@
 //! The split-valence multiple-zeta construction: grids that start at zero or at
 //! the step, the two splitting schemes, the polynomial match and the refusals.
-use mandacaru_basis::{
-    radial::zeta_values, radial::zeta_values_by_fraction, radial::zetas, radial::Table,
-};
+use mandacaru_basis::{radial::zeta_values, radial::zeta_values_by_fraction};
 use mandacaru_math::Context;
 
 fn context() -> Context {
@@ -100,21 +98,6 @@ fn the_grid_origin_moves_the_split() {
         support(&from_step, a[1].as_slice()),
         support(&from_zero, b[1].as_slice())
     );
-}
-
-#[test]
-fn a_table_from_zero_gives_the_same_zetas_as_its_grid() {
-    let ctx = context();
-    let h = 0.02;
-    let r = grid(0., h, 500);
-    let values = orbital(&r, 2);
-    let direct = zeta_values(&ctx, &r, &values, 2, 3, 0.15, None).unwrap();
-    let table = Table::new(&ctx, h, ctx.copy_slice(&values).unwrap(), 0., 2).unwrap();
-    let tables = zetas(&ctx, table, 2, 3, 0.15, None).unwrap();
-    assert_eq!(tables.len(), direct.len());
-    for (t, d) in tables.iter().zip(&direct) {
-        assert_eq!(t.values.as_slice(), d.as_slice());
-    }
 }
 
 #[test]

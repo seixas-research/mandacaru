@@ -1,7 +1,6 @@
 //! What a caller names of a generation, resolved against the policy tables into a [`Recipe`].
 //!
-//! The tables of the dataset give every choice a default ([`Recipe::for_dataset`],
-//! [`Recipe::upaw`]); a caller overrides single fields by name. Whatever the caller names is
+//! The tables of the dataset give every choice a default ([`Recipe::for_dataset`]); a caller overrides single fields by name. Whatever the caller names is
 //! also *pinned* for the search: a remedy of [`super::search`] must not change a choice the
 //! caller made, so a defect there is refused instead of repaired. A caller cannot be told from
 //! the table when it passes the table's own value, so the pin follows the naming, not the
@@ -152,7 +151,6 @@ pub fn resolve(
             Recipe::tabulated(symbol, functional, treatment, overrides.extra_l.is_none())?
                 .hardened()
         }
-        Family::UpawLcao => Recipe::upaw(symbol, functional, treatment)?,
     };
     let named = overrides.pinned();
     overrides.apply(&mut recipe);

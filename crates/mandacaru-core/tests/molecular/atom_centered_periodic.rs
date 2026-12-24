@@ -17,7 +17,7 @@ fn integrals(
     numbers: &[u8],
     positions: Vec<[f64; 3]>,
     box_size: f64,
-    tier: u8,
+    size: u8,
 ) -> MolecularIntegrals {
     let geometry = Geometry::new(
         numbers.to_vec(),
@@ -28,8 +28,9 @@ fn integrals(
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
+    let (zeta, pol) = (size + 1, size);
     let spec = format!(
-        r#"{{"name":"NAO-AE","tier":{tier},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{LEVEL}}}"#
+        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{LEVEL}}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -148,7 +149,7 @@ fn silicon(a: f64, level: u8, mesh: [usize; 3]) -> Problem {
         positions: vec![[0., 0., 0.], [a / 4., a / 4., a / 4.]],
         cell: [[0., h, h], [h, 0., h], [h, h, 0.]],
         spec: format!(
-            r#"{{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.5,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
+            r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.5,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
         ),
         options: Options {
             mesh,
@@ -160,9 +161,9 @@ fn silicon(a: f64, level: u8, mesh: [usize; 3]) -> Problem {
 #[test]
 fn compressed_silicon_is_pushed_back_toward_its_lattice_constant() {
     // A lattice constant below the experimental 10.26 Bohr has the energy falling as the cell
-    // opens (a positive pressure). Measured on the energy scan (level 0, tier 1, 2x2x2 k-points):
+    // opens (a positive pressure). Measured on the energy scan (level 0, DZP, 2x2x2 k-points):
     // a = 9.8 -576.615006, 10.26 -576.641358, 10.7 -576.648050 (minimum 10.64 Bohr; 10.55 with
-    // tier 2); the tiers' trend toward 10.26 is the basis.
+    // TZ2P); the size trend toward 10.26 is the basis.
     let ctx = Context::new(Some(2), 3 << 30).unwrap();
     let mut energies = vec![];
     for a in [9.8, 10.26] {
@@ -338,7 +339,7 @@ fn h2_cell(a: f64, positions: Vec<[f64; 3]>, functional: &str) -> Problem {
         ghosts: vec![],
         positions,
         cell: [[a, 0., 0.], [0., a, 0.], [0., 0., a]],
-        spec: r#"{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
+        spec: r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
         options: Options {
             functional: functional.into(),
             ..Default::default()
@@ -539,7 +540,7 @@ fn analytic_crystal_forces_of_two_neon_atoms_with_zora_follow_the_central_differ
     let mut problem = h2_cell(7.5, vec![[3.75, 3.75, 2.4], [3.75, 3.75, 5.0]], "lda");
     problem.options.symmetry = true;
     problem.numbers = vec![10, 10];
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0").replace(
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0").replace(
         "\"integration_level\":0",
         "\"integration_level\":0,\"relativity\":\"scalar\"",
     );
@@ -550,11 +551,11 @@ fn analytic_crystal_forces_of_two_neon_atoms_with_zora_follow_the_central_differ
 fn the_scaled_zora_correction_of_a_zinc_atom_in_a_cell_is_the_molecular_one() {
     // A scalar-relativistic atom in a large cell: the correction is positive (unscaled ZORA
     // overbinds the core), lifts the 1s level most, and matches the isolated atom's 8.80 Ha
-    // (`atom_centered_forces`, tier 0, level 0) to the cell and grid differences.
+    // (`atom_centered_forces`, SZ, level 0) to the cell and grid differences.
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let mut problem = h2_cell(12., vec![[6., 6., 6.]], "lda");
     problem.numbers = vec![30];
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0").replace(
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0").replace(
         "\"integration_level\":0",
         "\"integration_level\":0,\"relativity\":\"scalar\"",
     );
@@ -621,7 +622,7 @@ fn a_hybrid_crystal_of_an_isolated_molecule_has_the_molecular_hybrid_energy() {
 #[test]
 fn analytic_hybrid_crystal_forces_follow_the_central_differences() {
     let mut problem = h2_cell(4.5, vec![[1.9, 2.3, 1.7], [2.3, 2.4, 2.8]], "pbe0");
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0");
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     problem.options.tolerance = 1e-7;
     analytic_against_central_difference(&problem, 1e-5);
 }
@@ -630,7 +631,7 @@ fn analytic_hybrid_crystal_forces_follow_the_central_differences() {
 fn analytic_hybrid_crystal_stress_follows_the_central_differences() {
     use mandacaru_molecular::atom_centered::periodic::driver::run;
     let mut problem = h2_cell(4., vec![[1.6, 2.0, 1.4], [2.0, 2.1, 2.5]], "pbe0");
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0");
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     problem.options.tolerance = 1e-7;
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let (_, analytic) = run::<f64>(&ctx, &problem, false, true).unwrap();
@@ -644,7 +645,7 @@ fn float32_hybrid_problem() -> Problem {
     let mut problem = h2_cell(4., vec![[1.6, 2.0, 1.4], [2.0, 2.1, 2.5]], "pbe0");
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":500");
     problem.options.tolerance = 1e-3;
     problem
@@ -695,7 +696,7 @@ fn a_hybrid_on_a_mesh_is_the_folded_supercell_and_has_no_force_on_a_symmetric_at
     problem.numbers = vec![2];
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":150");
     problem.options.tolerance = 1e-3;
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
@@ -773,7 +774,7 @@ fn analytic_screened_hybrid_crystal_forces_follow_the_central_differences() {
     let mut problem = h2_cell(4.5, vec![[1.9, 2.3, 1.7], [2.3, 2.4, 2.8]], "hse06");
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":900");
     problem.options.tolerance = 1e-9;
     // The semilocal HSE06 energy has a bend at the reduced gradient 1 (a slope jump of 5e-4, see
@@ -789,7 +790,7 @@ fn analytic_screened_hybrid_crystal_stress_follows_the_central_differences() {
     let mut problem = h2_cell(3.6, vec![[1.4, 1.8, 1.2], [1.8, 1.9, 2.3]], "hse06");
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":700");
     problem.options.tolerance = 1e-5;
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
@@ -882,7 +883,7 @@ fn rvv10_on_a_crystal_binds_helium_atoms_more_than_pbe_and_is_periodic() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let mut problem = h2_cell(4., vec![[2., 2., 2.]], "pbe");
     problem.numbers = vec![2];
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0");
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     problem.options.tolerance = 1e-6;
     problem.options.nonlocal_reach = 4.;
     let plain = run::<f64>(&ctx, &problem, false, false).unwrap().0.energy;
@@ -898,7 +899,7 @@ fn analytic_rvv10_crystal_stress_follows_the_central_differences() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let mut problem = h2_cell(4., vec![[2., 2., 2.]], "pbe+rvv10");
     problem.numbers = vec![2];
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0");
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     problem.options.tolerance = 1e-6;
     problem.options.nonlocal_reach = 3.;
     let (_, analytic) = run::<f64>(&ctx, &problem, false, true).unwrap();
@@ -985,7 +986,7 @@ fn the_crystal_model_reproduces_the_hartree_fock_energy_of_the_solution() {
     let mut problem = h2_cell(6., vec![[2.7, 3., 2.5], [3.3, 3., 3.5]], "hf");
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":900");
     problem.options.tolerance = 1e-9;
     let (model, energy) = quantum_model::<f64>(&ctx, &problem).unwrap();
@@ -1054,7 +1055,7 @@ fn the_float32_rvv10_crystal_follows_the_float64_one() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let mut problem = h2_cell(4., vec![[2., 2., 2.]], "pbe+rvv10");
     problem.numbers = vec![2];
-    problem.spec = problem.spec.replace("\"tier\":1", "\"tier\":0");
+    problem.spec = problem.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     problem.options.tolerance = 1e-4;
     problem.options.nonlocal_reach = 3.;
     let wide = run::<f64>(&ctx, &problem, false, true).unwrap();
@@ -1081,7 +1082,7 @@ fn analytic_rvv10_crystal_force_follows_the_central_differences_through_the_scf(
     let mut problem = h2_cell(4., vec![[1.6, 2.0, 1.4], [2.0, 2.1, 2.5]], "pbe+rvv10");
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":150");
     problem.options.tolerance = 1e-5;
     problem.options.nonlocal_reach = 2.5;
@@ -1153,7 +1154,7 @@ fn symmetric_solid(ctx: &Context, problem: &Problem) -> Solid<f64> {
         &problem.positions,
         &levels(&numbers),
         mandacaru_molecular::atom_centered::periodic::lattice::mesh([1, 1, 1]).unwrap(),
-        Some(1e-6),
+        Some((1e-6, &[])),
     )
     .unwrap()
 }
@@ -1219,7 +1220,7 @@ fn the_symmetric_hartree_map_and_adjoint_equal_the_full_ones_on_a_symmetric_dens
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     // A molecule in a cube (a point group) and diamond silicon (a non-symmorphic space group).
     let mut h2 = h2_cell(6., vec![[3., 3., 2.3], [3., 3., 3.7]], "lda");
-    h2.spec = h2.spec.replace("\"tier\":1", "\"tier\":0");
+    h2.spec = h2.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     check_symmetric_maps(&symmetric_solid(&ctx, &h2), 16);
     let si = silicon(10.26, 0, [1, 1, 1]);
     check_symmetric_maps(&symmetric_solid(&ctx, &si), 48);
@@ -1234,7 +1235,7 @@ fn the_forces_of_a_symmetric_crystal_are_symmetric() {
     let mut p = h2_cell(6., vec![[3., 3., 2.5], [3., 3., 3.5]], "lda");
     p.spec = p
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":150");
     p.options.tolerance = 1e-8;
     let (plain, plain_forces) = run::<f64>(&ctx, &p, true, false).unwrap();
@@ -1282,7 +1283,7 @@ fn the_float32_symmetric_crystal_follows_the_float64_one() {
     let mut p = h2_cell(6., vec![[3., 3., 2.3], [3., 3., 3.7]], "lda");
     p.spec = p
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":150");
     p.options.symmetry = true;
     p.options.tolerance = 1e-5;
@@ -1294,6 +1295,145 @@ fn the_float32_symmetric_crystal_follows_the_float64_one() {
     );
     assert!(narrow.converged && narrow.symmetry_operations == 16);
     assert!((narrow.energy - wide.energy).abs() < 2e-3);
+}
+
+#[test]
+fn the_irreducible_k_zone_unfolds_to_the_full_mesh_levels() {
+    // A hydrogen molecule on a 2x2x2 mesh: the group maps the points (1/2,0,0) and (0,1/2,0) onto
+    // each other, so six of the eight points are solved and the levels of the other two are their
+    // copies. The levels, the weights and the Mulliken charges are those of the full mesh.
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let reduced = solve::<f64>(&ctx, &symmetric_h2(2, true)).unwrap();
+    let full = solve::<f64>(&ctx, &symmetric_h2(2, false)).unwrap();
+    assert!(reduced.converged && full.converged);
+    assert_eq!(reduced.irreducible_kpoints.len(), 6);
+    assert_eq!(full.irreducible_kpoints.len(), 8);
+    assert_eq!(reduced.kpoints.len(), 8);
+    let weight: f64 = reduced.irreducible_kpoints.iter().map(|k| k.1).sum();
+    assert!((weight - 1.).abs() < 1e-12);
+    let worst = reduced
+        .eigenvalues
+        .iter()
+        .flatten()
+        .zip(full.eigenvalues.iter().flatten())
+        .fold(0f64, |w, (a, b)| w.max((a - b).abs()));
+    let charge = reduced
+        .mulliken_charges
+        .iter()
+        .zip(&full.mulliken_charges)
+        .fold(0f64, |w, (a, b)| w.max((a - b).abs()));
+    println!("levels {worst:e} mulliken {charge:e}");
+    assert!(worst < 1e-6 && charge < 1e-6);
+}
+
+#[test]
+fn the_density_of_the_irreducible_k_zone_at_a_point_is_that_of_the_full_mesh() {
+    use mandacaru_molecular::atom_centered::periodic::driver::solve_density;
+    // The orbitals are those of six of the eight k-points; the density at a point off every
+    // symmetry element is the average of the density at its images.
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let points = [
+        [0.3, 0.7, 1.1],
+        [1.7, 0.2, 0.4],
+        [2.9, 3.1, 2.2],
+        [1.8, 1.8, 1.0],
+    ];
+    let (reduced, a) = solve_density::<f64>(&ctx, &symmetric_h2(2, true), &points).unwrap();
+    let (full, b) = solve_density::<f64>(&ctx, &symmetric_h2(2, false), &points).unwrap();
+    assert!(reduced.irreducible_kpoints.len() < full.irreducible_kpoints.len());
+    let worst = a[0]
+        .iter()
+        .zip(&b[0])
+        .fold(0f64, |w, (x, y)| w.max((x - y).abs()));
+    println!("density {:?} full {:?} worst {worst:e}", a[0], b[0]);
+    assert!(b[0].iter().all(|v| *v > 1e-4));
+    assert!(worst < 1e-6);
+}
+
+fn stretched_h2_mesh(symmetry: bool) -> Problem {
+    let mut p = symmetric_h2(2, symmetry);
+    p.positions[0][2] -= 0.3;
+    p.positions[1][2] += 0.3;
+    p
+}
+
+#[test]
+fn the_forces_and_stress_of_a_symmetric_k_mesh_crystal_are_those_of_the_full_mesh() {
+    use mandacaru_molecular::atom_centered::periodic::driver::run;
+    // A stretched hydrogen molecule on a 2x2x2 mesh: the forces and the stress are summed over the
+    // irreducible k-points and completed by the group, so the transverse force vanishes, the
+    // stress is that of the tetragonal group and both are the full mesh's.
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let (out, d) = run::<f64>(&ctx, &stretched_h2_mesh(true), true, true).unwrap();
+    let (plain, p) = run::<f64>(&ctx, &stretched_h2_mesh(false), true, true).unwrap();
+    let (d, p) = (d.unwrap(), p.unwrap());
+    println!(
+        "forces {:?} plain {:?}\nstress {:?} plain {:?} ({} operations, {} k)",
+        d.forces,
+        p.forces,
+        d.stress,
+        p.stress,
+        out.symmetry_operations,
+        out.irreducible_kpoints.len()
+    );
+    assert!(out.converged && plain.converged);
+    assert!(out.irreducible_kpoints.len() < plain.irreducible_kpoints.len());
+    // The atoms (a chain of molecules, 1.6 Bohr from the next image) push each other along z,
+    // equally and oppositely.
+    assert!(d.forces[0][2].abs() > 0.01);
+    assert!((d.forces[0][2] + d.forces[1][2]).abs() < 1e-9);
+    for f in &d.forces {
+        assert!(f[0].abs() < 1e-9 && f[1].abs() < 1e-9, "transverse {f:?}");
+    }
+    assert!((d.stress[0][0] - d.stress[1][1]).abs() < 1e-10);
+    for (i, row) in d.stress.iter().enumerate() {
+        for (j, v) in row.iter().enumerate() {
+            if i != j {
+                assert!(v.abs() < 1e-10, "off-diagonal {v}");
+            }
+        }
+    }
+    for a in 0..2 {
+        assert!((d.forces[a][2] - p.forces[a][2]).abs() < 1e-5);
+    }
+    for i in 0..3 {
+        assert!((d.stress[i][i] - p.stress[i][i]).abs() < 1e-7);
+    }
+}
+
+#[test]
+fn the_stress_of_diamond_silicon_is_isotropic_and_its_forces_vanish() {
+    use mandacaru_molecular::atom_centered::periodic::driver::run;
+    // The non-symmorphic space group (48 operations, the second atom reached by a translation) on
+    // a 2x2x2 mesh of which three points are solved.
+    let ctx = Context::new(Some(2), 3 << 30).unwrap();
+    let mut p = silicon(10.26, 0, [2, 2, 2]);
+    p.options.symmetry = true;
+    let started = std::time::Instant::now();
+    let (out, d) = run::<f64>(&ctx, &p, true, true).unwrap();
+    let d = d.unwrap();
+    println!(
+        "{:?} s, {} operations, {} k of {}\nforces {:?}\nstress {:?}",
+        started.elapsed(),
+        out.symmetry_operations,
+        out.irreducible_kpoints.len(),
+        out.kpoints.len(),
+        d.forces,
+        d.stress
+    );
+    assert!(out.converged && out.symmetry_operations == 48);
+    assert!(out.irreducible_kpoints.len() < out.kpoints.len());
+    for f in &d.forces {
+        assert!(f.iter().all(|c| c.abs() < 1e-9), "force {f:?}");
+    }
+    for i in 0..3 {
+        assert!((d.stress[i][i] - d.stress[0][0]).abs() < 1e-10);
+        for j in 0..3 {
+            if i != j {
+                assert!(d.stress[i][j].abs() < 1e-10);
+            }
+        }
+    }
 }
 
 #[test]
@@ -1409,6 +1549,42 @@ fn an_antiferromagnetic_start_of_a_stretched_molecule_breaks_the_symmetry_below_
 }
 
 #[test]
+fn opposite_start_moments_keep_only_the_operations_that_preserve_them() {
+    // The same stretched molecule with the crystal symmetry: exchanging the two atoms would flip
+    // the starts, so the group is the 8 operations of the molecule that fix each atom, and the
+    // broken-symmetry solution is the plain one.
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let run_with = |symmetry: bool, starts: Vec<f64>| {
+        let mut p = h2_cell(12., vec![[6., 6., 3.8], [6., 6., 8.2]], "lda");
+        p.spec = p.spec.replace("\"points\":2000", "\"points\":400");
+        p.options.moment = Some(0.);
+        p.options.starts = starts;
+        p.options.symmetry = symmetry;
+        solve::<f64>(&ctx, &p).unwrap()
+    };
+    let plain = run_with(false, vec![1., -1.]);
+    let reduced = run_with(true, vec![1., -1.]);
+    let uniform = run_with(true, vec![]);
+    println!(
+        "plain {} reduced {} ({} operations) uniform {} ({})",
+        plain.energy,
+        reduced.energy,
+        reduced.symmetry_operations,
+        uniform.energy,
+        uniform.symmetry_operations
+    );
+    assert!(plain.converged && reduced.converged && uniform.converged);
+    assert_eq!(reduced.symmetry_operations, 8);
+    // Exchanging the two atoms reverses both moments: the eight rotations that do are the
+    // spin-flip operations that derive the down channel from the up channel.
+    assert_eq!(reduced.spin_flip_operations, 8);
+    assert_eq!(plain.spin_flip_operations, 0);
+    assert_eq!(uniform.symmetry_operations, 16);
+    assert!((reduced.energy - plain.energy).abs() < 1e-6);
+    assert!(reduced.mulliken_spin[0] > 0.3 && reduced.mulliken_spin[1] < -0.3);
+}
+
+#[test]
 fn a_free_magnetic_moment_settles_where_the_fixed_moment_solutions_say() {
     // Stretched H2 (4.4 bohr in a 12 bohr cell), two spin channels sharing one Fermi level: a
     // ferromagnetic start ends at the triplet moment 2 with the energy of the fixed-moment
@@ -1452,7 +1628,7 @@ fn the_bands_on_a_path_through_the_scf_k_points_are_the_scf_eigenvalues() {
     let mut p = h2_cell(5., vec![[0., 0., 0.], [0., 0., 1.4]], "pbe");
     p.spec = p
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":400");
     p.options.mesh = [3, 1, 1];
     let path: Vec<[f64; 3]> = vec![[0., 0., 0.], [1. / 3., 0., 0.], [0.5, 0., 0.]];
@@ -1493,7 +1669,7 @@ fn the_charges_of_a_polar_molecule_in_a_cell_put_the_electrons_on_the_fluorine()
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let mut p = h2_cell(9., vec![[4.5, 4.5, 3.6], [4.5, 4.5, 5.34]], "lda");
     p.numbers = vec![1, 9];
-    p.spec = p.spec.replace("\"tier\":1", "\"tier\":0");
+    p.spec = p.spec.replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0");
     let out = solve::<f64>(&ctx, &p).unwrap();
     println!(
         "becke {:?} mulliken {:?}",
@@ -1529,7 +1705,7 @@ fn an_embedded_hartree_fock_subsystem_in_a_hartree_fock_crystal_returns_the_whol
     problem.cell = [[6., 0., 0.], [0., 6., 0.], [0., 0., 11.]];
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":300");
     problem.options.tolerance = 1e-9;
     // One helium atom active in the other: Huzinaga HF-in-HF returns the whole energy.
@@ -1550,7 +1726,7 @@ fn analytic_hse06_rvv10_crystal_force_follows_the_central_differences() {
     let mut problem = h2_cell(4., vec![[1.6, 2.0, 1.4], [2.0, 2.1, 2.5]], "hse06+rvv10");
     problem.spec = problem
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":150");
     problem.options.tolerance = 1e-8;
     problem.options.nonlocal_reach = 2.5;
@@ -1574,7 +1750,7 @@ fn the_density_on_a_regular_grid_integrates_to_the_electron_count_and_the_spin_d
     let mut p = h2_cell(a, vec![[0., 0., 0.], [0., 0., 1.4]], "lda");
     p.spec = p
         .spec
-        .replace("\"tier\":1", "\"tier\":0")
+        .replace("\"n_zeta\":2,\"n_polarization\":1", "\"n_zeta\":1,\"n_polarization\":0")
         .replace("\"points\":2000", "\"points\":400");
     p.options.mesh = [2, 1, 1];
     let (out, rho) = solve_density::<f64>(&ctx, &p, &points).unwrap();
@@ -1597,4 +1773,71 @@ fn the_density_on_a_regular_grid_integrates_to_the_electron_count_and_the_spin_d
     let total: f64 = (rho[0].iter().sum::<f64>() + rho[1].iter().sum::<f64>()) * dv;
     let moment: f64 = (rho[0].iter().sum::<f64>() - rho[1].iter().sum::<f64>()) * dv;
     assert!((total - 2.).abs() < 2e-3 && (moment - 2.).abs() < 2e-3);
+}
+
+fn antiferromagnetic_chain(symmetry: bool, mesh: [usize; 3]) -> Problem {
+    // A chain of hydrogen atoms along z (3.5 Bohr apart, two per cell) with opposite start
+    // moments: the half-cell translation and the inversion between the atoms reverse every
+    // moment, so the magnetic space group has spin-flip operations.
+    let mut p = h2_cell(3.6, vec![[1.8, 1.8, 0.5], [1.8, 1.8, 4.0]], "lda");
+    p.cell = [[3.6, 0., 0.], [0., 3.6, 0.], [0., 0., 7.]];
+    p.spec = p.spec.replace("\"points\":2000", "\"points\":300");
+    p.options.moment = Some(0.);
+    p.options.starts = vec![1., -1.];
+    p.options.smearing = 0.;
+    p.options.mesh = mesh;
+    p.options.symmetry = symmetry;
+    p
+}
+
+#[test]
+fn an_antiferromagnetic_chain_derives_its_down_channel_from_the_up_channel() {
+    // The spin-flip operations of the magnetic group (half-cell translation, inversion) make the
+    // down orbitals the rotated up orbitals: only the up blocks are diagonalized and the down
+    // levels, density, forces and spins follow, with the energy and levels of the plain run.
+    use mandacaru_molecular::atom_centered::periodic::driver::run;
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let started = std::time::Instant::now();
+    let (out, d) =
+        run::<f64>(&ctx, &antiferromagnetic_chain(true, [1, 1, 4]), true, false).unwrap();
+    let reduced_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let (plain, p) = run::<f64>(
+        &ctx,
+        &antiferromagnetic_chain(false, [1, 1, 4]),
+        true,
+        false,
+    )
+    .unwrap();
+    println!(
+        "seconds: flip {reduced_time:?} plain {:?}\nenergy {} plain {} ({} unitary, {} flips)\nforces {:?} plain {:?}\nspin {:?} plain {:?}",
+        started.elapsed(),
+        out.energy,
+        plain.energy,
+        out.symmetry_operations,
+        out.spin_flip_operations,
+        d.as_ref().unwrap().forces,
+        p.as_ref().unwrap().forces,
+        out.mulliken_spin,
+        plain.mulliken_spin
+    );
+    assert!(out.converged && plain.converged);
+    assert!(out.spin_flip_operations > 0);
+    assert!((out.energy - plain.energy).abs() < 1e-6);
+    let (d, p) = (d.unwrap(), p.unwrap());
+    for a in 0..2 {
+        for c in 0..3 {
+            assert!((d.forces[a][c] - p.forces[a][c]).abs() < 1e-4);
+        }
+    }
+    // The moments are opposite and the forces of the two atoms are those of the exchange.
+    assert!((out.mulliken_spin[0] + out.mulliken_spin[1]).abs() < 1e-8);
+    assert!(out.mulliken_spin[0] > 0.1);
+    assert!((d.forces[0][2] + d.forces[1][2]).abs() < 1e-8);
+    // Every level of both channels of the full k list is the plain run's.
+    for (b, (x, y)) in out.eigenvalues.iter().zip(&plain.eigenvalues).enumerate() {
+        for (u, v) in x.iter().zip(y).take(4) {
+            assert!((u - v).abs() < 1e-4, "block {b}: {u} against {v}");
+        }
+    }
 }

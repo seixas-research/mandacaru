@@ -29,7 +29,7 @@ This module holds what the families have in common: :class:`Channel` (one
 angular-momentum channel) and :class:`PseudoPotential` (the per-element record
 the valence basis, the local potential sampler and the multiple-zeta hierarchy
 read).  The family itself --
-PAW-LCAO and its unitary variant (:mod:`.paw`) -- subclasses both.
+PAW-LCAO (:mod:`.paw`) -- subclasses it.
 """
 
 from __future__ import annotations

@@ -114,8 +114,7 @@ energy per primitive cell. `crystal_orbitals` is `"k-space"` by default (complex
 orbitals with momentum-conserving excitations) or `"real-space"` (the real orbitals of the
 supercell). On a PAW-LCAO supercell `get_forces()` is analytic; on an HAO or Gaussian basis it
 is a central finite difference of the energy per cell (`vasqa` and `valsqa` need `seed=`), and is
-refused when the active space splits an exactly degenerate orbital group. A UPAW-LCAO basis, and a
-PAW-LCAO supercell with `hubbard_u` or `precision="float32"`, raise. A PAW-LCAO supercell of a
+refused when the active space splits an exactly degenerate orbital group. A PAW-LCAO supercell with `hubbard_u` or `precision="float32"`, raise. A PAW-LCAO supercell of a
 spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) is a spinor model on a generalized
 Hartree-Fock reference with the `spin-orbit-generalized` pool by default for `adapt-vqe` and the
 `spin-orbit` pool for the others; its `get_forces()` is analytic, `band_structure()`, `dos()` and

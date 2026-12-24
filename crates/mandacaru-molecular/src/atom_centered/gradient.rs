@@ -108,6 +108,7 @@ pub fn gradient<R: GridReal>(
         energy_weighted,
         None,
         Part::All,
+        None,
     )
 }
 
@@ -139,6 +140,7 @@ pub fn one_body_gradient<R: GridReal>(
         energy_weighted,
         None,
         Part::OneBody,
+        None,
     )
 }
 
@@ -158,6 +160,63 @@ pub fn hartree_gradient<R: GridReal>(
         &[],
         None,
         Part::Hartree,
+        None,
+    )?;
+    Ok((pulay, grid))
+}
+
+/// [`hartree_gradient`] of the short-range interaction `erfc(w r) / r` (the kernel of
+/// [`Engine::kernel`]): the gradient of `1/2 (rho|rho)_w`; `omega` zero is the Coulomb kernel.
+pub fn screened_hartree_gradient<R: GridReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    density: &DMatrix<R>,
+    omega: f64,
+) -> Result<(Vec<R>, Vec<R>)> {
+    let kernel = (omega > 0.).then(|| engine.kernel(omega));
+    let (_, pulay, grid) = gradient_of_terms(
+        engine,
+        basis,
+        None,
+        std::slice::from_ref(density),
+        &[],
+        None,
+        Part::Hartree,
+        kernel.as_deref(),
+    )?;
+    Ok((pulay, grid))
+}
+
+/// The geometry derivative, at fixed density matrices `spins` (one per spin, so two), of the
+/// bilinear form `sum_g w_g [scalar_g rho_g + vector_g . grad rho_g]` of the point fields
+/// `scalar` and `vector` (empty for no gradient term) with the densities, plus the weight
+/// derivative of the energy per volume `eps` (`sum_g w_g eps_g`): the three parts of
+/// [`gradient`] (Hellmann-Feynman zero). The excited-state gradient's exchange-correlation terms
+/// are passes of this with the fields of the ground state and of its first and second change.
+pub fn field_gradient<R: GridReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    spins: &[DMatrix<R>],
+    scalar: &[R],
+    vector: &[Vec<R>; 3],
+    kinetic: &[R],
+    eps: &[R],
+) -> Result<(Vec<R>, Vec<R>)> {
+    let terms = Terms {
+        weight_derivative: eps.to_vec(),
+        scalar: scalar.to_vec(),
+        vector: vector.clone(),
+        kinetic: kinetic.to_vec(),
+    };
+    let (_, pulay, grid) = gradient_of_terms(
+        engine,
+        basis,
+        None,
+        spins,
+        &[],
+        Some(&terms),
+        Part::All,
+        None,
     )?;
     Ok((pulay, grid))
 }
@@ -168,6 +227,8 @@ struct Terms<R> {
     weight_derivative: Vec<R>,
     scalar: Vec<R>,
     vector: [Vec<R>; 3],
+    /// The slope `dE/d tau` of a meta-GGA term (empty for none).
+    kinetic: Vec<R>,
 }
 
 fn gradient_of_terms<R: GridReal>(
@@ -178,6 +239,7 @@ fn gradient_of_terms<R: GridReal>(
     energy_weighted: &[DMatrix<R>],
     only: Option<&Terms<R>>,
     part: Part,
+    screened: Option<&super::screened::Screened<R>>,
 ) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     // A pass over a field-only term has no kinetic energy, nuclear attraction or Hartree term.
     let kinetic = if only.is_some() || part == Part::Hartree {
@@ -214,7 +276,7 @@ fn gradient_of_terms<R: GridReal>(
         let hartree = if part == Part::OneBody {
             vec![R::ZERO; n]
         } else {
-            engine.hartree_symmetric(&rho_total)?.1
+            engine.hartree_symmetric_with(&rho_total, screened)?.1
         };
         let external = if part == Part::Hartree {
             vec![R::ZERO; n]
@@ -224,12 +286,44 @@ fn gradient_of_terms<R: GridReal>(
         (rho_total, hartree, external)
     };
     let weights = &engine.grid.weight;
-    let channels: Vec<DMatrix<R>> = spins.iter().map(|d| real_product(d, &engine.phi)).collect();
+    // A state invariant under the point group of the grid sweeps the orbit representatives with
+    // their orbit weights; the per-atom sums are then averaged over the group (below).
+    let wedge = if only.is_none() && part == Part::All && functional.is_some() {
+        engine.symmetric_wedge_force(spins, energy_weighted)
+    } else {
+        None
+    };
+    let points: Vec<usize> = match wedge {
+        Some(w) => w.rep.clone(),
+        None => (0..n).collect(),
+    };
+    let np = points.len();
+    let phi_sweep = wedge.map_or(&engine.phi, |w| &w.phi);
+    let dphi_sweep = wedge.map_or(&engine.dphi, |w| &w.dphi);
+    // The energy weight of each point of the sweep, at the grid index of the point.
+    let sweep_weight: Vec<R> = match wedge {
+        Some(w) => {
+            let mut v = vec![R::ZERO; n];
+            for (q, &p) in w.rep.iter().enumerate() {
+                v[p] = w.orbit_weight[q];
+            }
+            v
+        }
+        None => vec![],
+    };
+    let sweep = |p: usize| -> R {
+        if wedge.is_some() {
+            sweep_weight[p]
+        } else {
+            weights[p]
+        }
+    };
+    let channels: Vec<DMatrix<R>> = spins.iter().map(|d| real_product(d, phi_sweep)).collect();
     let spin_density: Vec<Vec<R>> = channels
         .iter()
         .map(|c| {
-            (0..n)
-                .map(|g| c.column(g).dot(&engine.phi.column(g)))
+            (0..np)
+                .map(|g| c.column(g).dot(&phi_sweep.column(g)))
                 .collect()
         })
         .collect();
@@ -238,7 +332,11 @@ fn gradient_of_terms<R: GridReal>(
             (_, Some(t)) => (
                 vec![t.scalar.clone(); 2],
                 (0..2).map(|_| t.vector.clone()).collect(),
-                vec![vec![R::ZERO; n]; 2],
+                if t.kinetic.is_empty() {
+                    vec![vec![R::ZERO; n]; 2]
+                } else {
+                    vec![t.kinetic.clone(); 2]
+                },
                 t.weight_derivative.clone(),
             ),
             (functional, None) => match functional {
@@ -249,10 +347,10 @@ fn gradient_of_terms<R: GridReal>(
                             .iter()
                             .map(|c| {
                                 std::array::from_fn(|a| {
-                                    (0..n)
+                                    (0..np)
                                         .map(|g| {
                                             R::constant(2.)
-                                                * c.column(g).dot(&engine.dphi[a].column(g))
+                                                * c.column(g).dot(&dphi_sweep[a].column(g))
                                         })
                                         .collect()
                                 })
@@ -262,13 +360,60 @@ fn gradient_of_terms<R: GridReal>(
                         vec![]
                     };
                     let tau: Vec<Vec<R>> = if kind.meta() {
-                        spins.iter().map(|d| engine.kinetic_density(d)).collect()
+                        match wedge {
+                            None => spins.iter().map(|d| engine.kinetic_density(d)).collect(),
+                            Some(_) => spins
+                                .iter()
+                                .map(|d| {
+                                    let cd: Vec<DMatrix<R>> =
+                                        (0..3).map(|i| real_product(d, &dphi_sweep[i])).collect();
+                                    (0..np)
+                                        .map(|g| {
+                                            (0..3)
+                                                .map(|i| {
+                                                    R::constant(0.5)
+                                                        * dphi_sweep[i]
+                                                            .column(g)
+                                                            .dot(&cd[i].column(g))
+                                                })
+                                                .sum()
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                        }
                     } else {
                         vec![]
                     };
-                    let (_, scalar, vector, slope, eps) =
-                        xc_fields(name, weights, &spin_density, &grho, &tau)?;
-                    (scalar, vector, slope, eps)
+                    match wedge {
+                        None => {
+                            let (_, scalar, vector, slope, eps) =
+                                xc_fields(name, weights, &spin_density, &grho, &tau)?;
+                            (scalar, vector, slope, eps)
+                        }
+                        Some(w) => {
+                            // The fields at the representatives, placed at their grid indices
+                            // (the other points are never read).
+                            let (_, on_scalar, on_vector, on_slope, on_eps) =
+                                xc_fields(name, &w.orbit_weight, &spin_density, &grho, &tau)?;
+                            let place = |values: &[R]| -> Vec<R> {
+                                let mut full = vec![R::ZERO; n];
+                                for (q, &p) in w.rep.iter().enumerate() {
+                                    full[p] = values[q];
+                                }
+                                full
+                            };
+                            (
+                                on_scalar.iter().map(|v| place(v)).collect(),
+                                on_vector
+                                    .iter()
+                                    .map(|v| std::array::from_fn(|a| place(&v[a])))
+                                    .collect(),
+                                on_slope.iter().map(|v| place(v)).collect(),
+                                place(&on_eps),
+                            )
+                        }
+                    }
                 }
                 None => (
                     vec![vec![R::ZERO; n]; 2],
@@ -304,9 +449,9 @@ fn gradient_of_terms<R: GridReal>(
     let fields = if only.is_some() || part == Part::OneBody {
         vec![]
     } else {
-        super::hartree::atom_gradients(&engine.grid, engine.lmax, &rho_total)?
+        super::hartree::atom_gradients_with(&engine.grid, engine.lmax, &rho_total, screened)?
     };
-    let c_total = real_product(&total, &engine.phi);
+    let c_total = real_product(&total, phi_sweep);
     // The orbital-motion terms by blocks of points.
     let mut moving = vec![[R::ZERO; 3]; m];
     let mut overlap = vec![[R::ZERO; 3]; m];
@@ -322,16 +467,16 @@ fn gradient_of_terms<R: GridReal>(
     };
     let half = R::constant(0.5);
     let mut first = 0;
-    while first < n {
-        let count = CHUNK.min(n - first);
-        let phi = engine.phi.columns(first, count).into_owned();
+    while first < np {
+        let count = CHUNK.min(np - first);
+        let phi = phi_sweep.columns(first, count).into_owned();
         let dphi: Vec<DMatrix<R>> = (0..3)
-            .map(|a| engine.dphi[a].columns(first, count).into_owned())
+            .map(|a| dphi_sweep[a].columns(first, count).into_owned())
             .collect();
         let hessian_rows: Vec<Vec<[R; 6]>> = (first..first + count)
             .into_par_iter()
             .map(|g| {
-                let point = engine.grid.points[g].map(R::constant);
+                let point = engine.grid.points[points[g]].map(R::constant);
                 basis
                     .orbitals
                     .iter()
@@ -366,7 +511,7 @@ fn gradient_of_terms<R: GridReal>(
         // Each atom's potential gradient at the points and the kinetic density it multiplies.
         let atom_slopes: Vec<Vec<[f64; 3]>> = if relativistic {
             (0..count)
-                .map(|g| engine.zora_gradients(first + g))
+                .map(|g| engine.zora_gradients(points[first + g]))
                 .collect()
         } else {
             vec![]
@@ -377,9 +522,9 @@ fn gradient_of_terms<R: GridReal>(
             let cd: Vec<DMatrix<R>> = (0..3).map(|i| real_product(d, &dphi[i])).collect();
             let vec_s = &vector[s];
             for g in 0..count {
-                let point = first + g;
+                let point = points[first + g];
                 let u = external[point] + hartree[point] + scalar[s][point];
-                let w = weights[point] * multiplicity;
+                let w = sweep(point) * multiplicity;
                 let v: [R; 3] = if vec_s[0].is_empty() {
                     [R::ZERO; 3]
                 } else {
@@ -451,7 +596,7 @@ fn gradient_of_terms<R: GridReal>(
             }
         }
         for g in 0..count {
-            let w = weights[first + g];
+            let w = sweep(points[first + g]);
             let (mut rho_w, mut grad_w) = (R::ZERO, [R::ZERO; 3]);
             for a in 0..m {
                 rho_w += phi[(a, g)] * w_phi[(a, g)];
@@ -460,14 +605,15 @@ fn gradient_of_terms<R: GridReal>(
                     grad_w[k] += R::constant(2.) * dphi[k][(a, g)] * w_phi[(a, g)];
                 }
             }
-            let p = first + g;
+            let p = points[first + g];
             let owner = owner_of(p);
             let cell = engine.grid.cell[p];
             f_value[g] += eps[p] - rho_w + rho_total[p] * hartree[p];
             let mut grad_rho = [R::ZERO; 3];
             for a in 0..m {
                 for k in 0..3 {
-                    grad_rho[k] += R::constant(2.) * engine.dphi[k][(a, p)] * c_total[(a, p)];
+                    grad_rho[k] +=
+                        R::constant(2.) * dphi_sweep[k][(a, first + g)] * c_total[(a, first + g)];
                 }
             }
             for k in 0..3 {
@@ -519,6 +665,10 @@ fn gradient_of_terms<R: GridReal>(
             pulay[3 * orbital.atom + k] += R::constant(2.) * (overlap[a][k] - moving[a][k]);
         }
     }
+    if let Some(wedge) = wedge {
+        engine.average_over_group(wedge, &mut pulay);
+        engine.average_over_group(wedge, &mut grid_term);
+    }
     Ok((hellmann_feynman, pulay, grid_term))
 }
 
@@ -569,6 +719,12 @@ impl<R: GridReal> Engine<R> {
         let spins = d.len();
         if spins == 0 || spins > 2 {
             return Err(invalid("one or two spin densities"));
+        }
+        if imaginary.is_empty() {
+            if let Some((wedge, flips)) = self.symmetric_wedge_spins(d) {
+                let (energy, v) = self.exchange_correlation_in(wedge, &flips, functional, d)?;
+                return Ok((energy, v, vec![]));
+            }
         }
         let c: Vec<DMatrix<R>> = d.iter().map(|d| real_product(d, &self.phi)).collect();
         let rho: Vec<Vec<R>> = c
@@ -714,7 +870,7 @@ impl<R: GridReal> Engine<R> {
 
     /// The nonlocal terms at the points, with the total density, its gradient and `sigma`.
     #[allow(clippy::type_complexity)]
-    fn nonlocal_terms(
+    pub(crate) fn nonlocal_terms(
         &self,
         b: f64,
         d: &[DMatrix<R>],
@@ -787,10 +943,19 @@ pub fn nonlocal_gradient<R: GridReal>(
         weight_derivative: terms.weight_derivative.clone(),
         scalar: terms.density.clone(),
         vector,
+        kinetic: vec![],
     };
     let zero: Vec<DMatrix<R>> = vec![];
-    let (_, pulay, mut grid_term) =
-        gradient_of_terms(engine, basis, None, spins, &zero, Some(&only), Part::All)?;
+    let (_, pulay, mut grid_term) = gradient_of_terms(
+        engine,
+        basis,
+        None,
+        spins,
+        &zero,
+        Some(&only),
+        Part::All,
+        None,
+    )?;
     let pair = super::nonlocal::pair_forces(
         &engine.grid.points,
         &engine.grid.weight,

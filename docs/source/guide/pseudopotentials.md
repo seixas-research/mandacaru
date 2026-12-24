@@ -14,15 +14,13 @@ Mandacaru(method="dft", xc="pbe",
           basis={"name": "PAW-LCAO", "size": "DZP"}, grid_spacing=0.2)
 ```
 
-Two spellings are accepted, `"PAW-LCAO"` and `"UPAW-LCAO"`, written exactly so,
+The name is `"PAW-LCAO"`, written exactly so,
 as a string or as the `name` of a dictionary. A per-element mapping of PAW-LCAO
 bases is not available; mix families per element only among the all-electron
 bases ([Basis sets](basis_sets.md)). PAW-LCAO is the recommended family and the
 one to use for [forces and geometry optimization](forces_relaxation.md), because
 the smooth valence orbitals are resolved on the real-space grid and an
-all-electron core is not. `"UPAW-LCAO"` is the unitary variant, with no overlap
-correction; it is optional and reads its own library, which currently has no
-data of a format the reader takes (3 or 4; [the dataset libraries](#paw-lcao-libraries)).
+all-electron core is not.
 
 The dataset gives the basis, the local potential, the projectors and the
 compensation charges. Oxygen keeps its six valence electrons. The engine builds
@@ -69,11 +67,11 @@ the one-center subtraction.
 ## Options
 
 The basis dictionary accepts these keys; any other key, or an all-electron
-option such as `tier`, is refused before an integral is computed.
+option such as `diffuse`, is refused before an integral is computed.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `size` | `"DZP"` | Multiple-zeta and polarization hierarchy, same names as [the NAO sizes](#basis-sizes) |
+| `size` | `"DZP"` | Multiple-zeta and polarization hierarchy, same names as [the basis sizes](#basis-sizes) |
 | `zeta_split` | `"first_zeta"` | Split-valence scheme ([owner](#basis-zeta-split)) |
 | `energy_shift` | `0.02` (eV) | Confinement of the first zeta; `None`, `False` or `0` keeps the free-atom orbital |
 | `confinement_potential` | `(12.0, 0.6)` | Amplitude (Hartree) and inner radius (fraction of the cutoff) of the smooth confining potential |
@@ -92,9 +90,7 @@ the basis, and `"DZP"` is not converged: at `grid_spacing=0.2` (PBE, shipped `pb
 Use `"TZ2P"` for geometries and lattice constants; `"DZP"` is for screening. A hard bond-length limit is a basis
 question before it is an engine one.
 
-`energy_shift` is in eV, like the NAO option of the same name, but its default
-differs: a plain `basis="PAW-LCAO"` is a confined basis (0.02 eV), while the NAO
-default is 0.03 eV. The confined orbital is the lowest solution of the dataset's
+`energy_shift` is in eV; a plain `basis="PAW-LCAO"` is a confined basis (0.02 eV). The confined orbital is the lowest solution of the dataset's
 own radial problem with a smooth confining potential added; its cutoff radius is
 the one at which the eigenvalue lies `energy_shift` above the free one. The
 projectors, couplings and local potential still come from the dataset. The extra
@@ -191,7 +187,7 @@ builds the basis and on one made after the energy at the same geometry; the forc
 of a cut box is the derivative of the energy of that box, and a relaxation there
 follows a quantity that depends on the cell ([forces with diffuse
 shells](#forces-diffuse)). The check is also in the run log: the `[BASIS]` block of a
-molecule with diffuse shells (`"PAW-LCAO"` or `"UPAW-LCAO"`) lists every shell and, for each atom, the largest
+molecule with diffuse shells (`"PAW-LCAO"`) lists every shell and, for each atom, the largest
 accepted cutoff radius against the distance from the atom to the nearest face of
 the cell ([the diffuse tables of `[BASIS]`](#run-log-basis-diffuse)). A basis
 without diffuse shells is not checked, and the check covers only the shells the
@@ -215,14 +211,7 @@ the length against an energy scan. A periodic geometry with `diffuse` is refused
 
 The datasets live in the `mandacaru-paw` repository, one folder per set, and
 `MANDACARU_PAW_PATH` names the checkout (see [Installation](../installation.md)).
-An optional `mandacaru-upaw` checkout serves `"UPAW-LCAO"` through
-`MANDACARU_UPAW_PATH`, set with `mandacaru-paw --set-upaw DIR`. That library
-currently has no data of a format the reader takes, 3 or 4 ([below](#paw-lcao-format-versions)).
-Where it has no file for an element, whether the variable is unset or its folder lacks
-the file, `"UPAW-LCAO"` generates that element's dataset on demand: a `RuntimeWarning`
-says so, it takes a few seconds per element, and the dataset is cached for the
-process. A `paw_dataset=` folder that lacks the element raises `FileNotFoundError`
-instead.
+A `paw_dataset=` folder that lacks the element raises `FileNotFoundError`.
 
 | Folder | Set |
 | --- | --- |
@@ -376,8 +365,7 @@ The development tool `mandacaru-build` (`mandacaru.pseudopotentials.build_cli`, 
 installed console command; generating a dataset is otherwise outside this manual)
 generates, writes, reads back and checks a dataset inside the native engine
 using the **Variational** radial XC scheme (`models::spherical`).
-Unitary builds fix zero norm deficit (`norm_deficit = 0 (unitary)`, which is
-also the `UPAW-LCAO` convention), and in `mode="refuse"` or `"enforce"` any
+Unitary builds fix zero norm deficit (`norm_deficit = 0 (unitary)`), and in `mode="refuse"` or `"enforce"` any
 search that cannot clear ghost, node, or phase gates raises `GhostStateError`
 rather than emitting a defective record. Records never cross into Python on
 their way to the file.

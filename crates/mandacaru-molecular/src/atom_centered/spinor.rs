@@ -11,13 +11,17 @@
 //! engine's quadrature and joined as `sum_c sigma_c x V_c`. The spin-orbit operator of a
 //! scalar-relativistic basis ([`Engine::spin_orbit_channels`]) is a fixed one-body term.
 //!
-//! LDA and PBE (the functionals the reduction covers) run here; a meta-GGA, the nonlocal
-//! correlation and a hybrid raise by name.
+//! LDA, PBE, r2SCAN (the four-branch reduction of `noncollinear_meta` on the Pauli kinetic densities
+//! `tau_c = 1/2 sum_ab Re(D_c)_ab grad phi_a . grad phi_b`, the paramagnetic current neglected), the
+//! global and screened hybrids and Hartree-Fock (the exact exchange `-f/2 tr[D K]` of the full
+//! `2m x 2m` density from the Cholesky factors of the pair matrix) and DFT+U (the spinor shells of
+//! [`crate::hubbard`]) run here; the nonlocal correlation raises by name.
 use crate::{real::MolecularReal, spinor_dft::SpinorEvaluation, MolecularIntegrals};
 use mandacaru_math::{gemm::real_product, Error, Result};
 use mandacaru_models::{
     noncollinear,
     noncollinear_gga::{Fields, Semilocal},
+    noncollinear_meta::{self, MetaFields, R2scanRelativistic},
     term::{Energies, EnergySlot},
 };
 use nalgebra::DMatrix;
@@ -28,7 +32,7 @@ type Matrix<R> = DMatrix<Complex<R>>;
 
 fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!(
-        "{what} is not implemented for the spinor Kohn-Sham of the NAO-AE basis (LDA and PBE are)"
+        "{what} is not implemented for the spinor Kohn-Sham of the NAO-AE basis (LDA, PBE, r2SCAN, the hybrids, Hartree-Fock and DFT+U are)"
     ))
 }
 
@@ -58,19 +62,38 @@ pub(crate) fn spin_orbit_term<R: MolecularReal>(
 /// What the atom-centered spinor evaluation can run for `name`; raises by name otherwise.
 pub(crate) fn check(name: &str) -> Result<()> {
     let definition = mandacaru_models::functional(name)?;
-    if definition.semilocal.meta() {
-        return Err(unsupported("a meta-GGA"));
-    }
     if definition.nonlocal_b.is_some() {
         return Err(unsupported("the nonlocal correlation"));
     }
-    if definition.screened_exchange.is_some() {
-        return Err(unsupported("exact exchange"));
-    }
-    if !definition.semilocal.noncollinear() {
+    if !definition.semilocal.meta() && !definition.semilocal.noncollinear() {
         return Err(unsupported(&format!("the functional {name}")));
     }
     Ok(())
+}
+
+/// The exchange matrix `K^{st} = sum_L B_L D^{st} B_L` of the four spin blocks of the `2m x 2m`
+/// density `d` with the Cholesky factors `B_L` of the pair matrix (`K_pq = (pr|sq) D_rs`).
+fn spinor_exchange<R: MolecularReal>(
+    eri: &crate::integrals::Eri<R>,
+    m: usize,
+    d: &Matrix<R>,
+) -> Result<Matrix<R>> {
+    let rank = eri
+        .factor_count()
+        .ok_or_else(|| crate::invalid("the exact exchange needs the factored pair matrix"))?;
+    let mut k = Matrix::<R>::zeros(2 * m, 2 * m);
+    let blocks: Vec<Matrix<R>> = (0..4)
+        .map(|b| d.view(((b / 2) * m, (b % 2) * m), (m, m)).into_owned())
+        .collect();
+    for column in 0..rank {
+        let b = eri.factor(column).map(|v| Complex::new(v, R::ZERO));
+        for (index, block) in blocks.iter().enumerate() {
+            let product = &b * block * &b;
+            let mut target = k.view_mut(((index / 2) * m, (index % 2) * m), (m, m));
+            target += product;
+        }
+    }
+    Ok(k)
 }
 
 /// The energy and `2m x 2m` Fock matrix of the spinor density `d` with the fixed one-body operator
@@ -82,16 +105,12 @@ pub(crate) fn evaluate<R: MolecularReal>(
     name: &str,
 ) -> Result<SpinorEvaluation<R>> {
     check(name)?;
-    if integrals.atomic_hubbard.is_some() {
-        return Err(unsupported("DFT+U"));
-    }
     let engine = integrals
         .atomic
         .as_ref()
         .ok_or_else(|| crate::invalid("the integrals carry no atom-centered engine"))?;
     let (m, l) = (integrals.m(), &integrals.lowdin);
-    let n = engine.grid.len();
-    let gradient = mandacaru_models::functional(name)?.semilocal.gradient();
+    let definition = mandacaru_models::functional(name)?;
     // The AO-frame real symmetric matrix of each Pauli channel and its density at the points.
     let ao: Vec<DMatrix<R>> = (0..4)
         .map(|c| {
@@ -99,54 +118,11 @@ pub(crate) fn evaluate<R: MolecularReal>(
             l * ((&real + real.transpose()) * R::constant(0.5)) * l.transpose()
         })
         .collect();
-    let coefficients: Vec<DMatrix<R>> = ao.iter().map(|a| real_product(a, &engine.phi)).collect();
-    let rho: Vec<Vec<R>> = coefficients
-        .iter()
-        .map(|c| {
-            (0..n)
-                .map(|g| c.column(g).dot(&engine.phi.column(g)))
-                .collect()
-        })
-        .collect();
-    let slope: Vec<[Vec<R>; 3]> = if gradient {
-        coefficients
-            .iter()
-            .map(|c| {
-                std::array::from_fn(|a| {
-                    (0..n)
-                        .map(|g| R::constant(2.) * c.column(g).dot(&engine.dphi[a].column(g)))
-                        .collect()
-                })
-            })
-            .collect()
-    } else {
-        vec![]
-    };
-    let XcFields {
-        energy: e_xc,
-        density: _,
-        potential,
-        flux,
-    } = xc_point_fields(engine, name, gradient, &rho, &slope)?;
+    let (e_xc, xc_channels) = engine.spinor_exchange_correlation(name, &ao)?;
     let (e_hartree, coulomb) = engine.coulomb(&ao[0])?;
-    let weighted = |f: &[R]| -> Vec<R> {
-        f.iter()
-            .zip(&engine.grid.weight)
-            .map(|(v, w)| *v * *w)
-            .collect()
-    };
     let mut channels = Vec::with_capacity(4);
-    for c in 0..4 {
-        let mut v = engine.matrix_of(&potential[c]);
-        if gradient {
-            for i in 0..3 {
-                let part = real_product(
-                    &super::engine::column_scaled(&engine.phi, &weighted(&flux[c][i])),
-                    &engine.dphi[i].transpose(),
-                );
-                v += &part + part.transpose();
-            }
-        }
+    for (c, xc) in xc_channels.into_iter().enumerate() {
+        let mut v = xc;
         if c == 0 {
             v += &coulomb;
         }
@@ -168,13 +144,40 @@ pub(crate) fn evaluate<R: MolecularReal>(
     energies.add(EnergySlot::OneBody, one_body);
     energies.add(EnergySlot::Hartree, e_hartree);
     energies.add(EnergySlot::Xc, e_xc);
+    // The exact exchange of the spinor density: `-f/2 tr[D K]` and `-f K` in the Fock matrix.
+    if let Some((omega, fraction)) = definition.screened_exchange {
+        let eri = if omega == 0. {
+            integrals.grid_eri()?
+        } else {
+            super::kohn_sham::short_range_eri(integrals, omega)?
+        };
+        let k = spinor_exchange(&eri, m, d)?;
+        let f = R::constant(fraction);
+        let mut trace = R::ZERO;
+        for a in 0..2 * m {
+            for b in 0..2 * m {
+                trace += (d[(a, b)] * k[(b, a)]).re;
+            }
+        }
+        energies.add(EnergySlot::ExactExchange, -R::constant(0.5) * f * trace);
+        fock -= k.map(|v| v * Complex::new(f, R::ZERO));
+    }
+    let (hubbard_energy, hubbard_report) = match integrals.atomic_hubbard.as_ref() {
+        Some(hubbard) => {
+            let (energy, shift, report) = hubbard.evaluate_spinor(&integrals.context, d)?;
+            fock += shift;
+            energies.add(EnergySlot::Hubbard, energy);
+            (Some(energy), Some(report))
+        }
+        None => (None, None),
+    };
     Ok(SpinorEvaluation {
         fock,
         energy: energies.total(),
         xc: e_xc,
         hartree: e_hartree,
-        hubbard_energy: None,
-        hubbard_report: None,
+        hubbard_energy,
+        hubbard_report,
         terms: energies,
         xc_current: [R::ZERO; 3],
     })
@@ -182,12 +185,15 @@ pub(crate) fn evaluate<R: MolecularReal>(
 
 /// The noncollinear exchange-correlation at the points: its energy, the energy per unit weight at
 /// each point, the potentials of the four channels (`n`, `m_x`, `m_y`, `m_z`) and, for a gradient
-/// functional, their fluxes `dE/d grad`.
+/// functional, their fluxes `dE/d grad`, and for a meta-GGA the potentials of the four kinetic
+/// densities.
 pub(crate) struct XcFields<R> {
     pub energy: R,
     pub density: Vec<R>,
     pub potential: Vec<Vec<R>>,
     pub flux: Vec<[Vec<R>; 3]>,
+    /// `dE / d tau_c` of the four kinetic densities of a meta-GGA (empty otherwise).
+    pub tau: Vec<Vec<R>>,
 }
 
 /// The fields of [`XcFields`] from the channel densities `rho` and, for a gradient functional,
@@ -198,14 +204,70 @@ pub(crate) fn xc_point_fields<R: MolecularReal>(
     gradient: bool,
     rho: &[Vec<R>],
     slope: &[[Vec<R>; 3]],
+    tau: &[Vec<R>],
 ) -> Result<XcFields<R>> {
-    let n = engine.grid.len();
-    let point = Semilocal::new(name, false)?;
+    xc_point_fields_weighted(&engine.grid.weight, name, gradient, rho, slope, tau)
+}
+
+/// [`xc_point_fields`] at points with the energy weights `weight` (the grid's, or the orbit
+/// weights of a wedge).
+pub(crate) fn xc_point_fields_weighted<R: MolecularReal>(
+    weight: &[R],
+    name: &str,
+    gradient: bool,
+    rho: &[Vec<R>],
+    slope: &[[Vec<R>; 3]],
+    tau: &[Vec<R>],
+) -> Result<XcFields<R>> {
+    let n = weight.len();
+    let kind = mandacaru_models::functional(name)?.semilocal;
+    if matches!(kind, mandacaru_models::Semilocal::Hf) {
+        // Hartree-Fock has no semilocal part.
+        return Ok(XcFields {
+            energy: R::ZERO,
+            density: vec![R::ZERO; n],
+            potential: vec![vec![R::ZERO; n]; 4],
+            flux: (0..4).map(|_| std::array::from_fn(|_| vec![])).collect(),
+            tau: vec![],
+        });
+    }
+    let meta = kind.meta();
+    let point = if meta {
+        None
+    } else {
+        Some(Semilocal::new(name, false)?)
+    };
     let partials = (0..n)
         .into_par_iter()
         .map(|g| {
             if rho[0][g] <= R::WEIGHT_CUTOFF {
                 return Ok(None);
+            }
+            if meta {
+                let mut fields = MetaFields {
+                    n: rho[0][g],
+                    m: [rho[1][g], rho[2][g], rho[3][g]],
+                    tau: tau[0][g],
+                    t: [tau[1][g], tau[2][g], tau[3][g]],
+                    ..MetaFields::default()
+                };
+                for i in 0..3 {
+                    fields.grad_n[i] = slope[0][i][g];
+                    for a in 0..3 {
+                        fields.grad_m[i][a] = slope[a + 1][i][g];
+                    }
+                }
+                return noncollinear_meta::evaluate(&R2scanRelativistic(false), &fields).map(|p| {
+                    Some(Point {
+                        energy: p.energy,
+                        n: p.n,
+                        m: p.m,
+                        flux_n: p.flux_n,
+                        flux_m: p.flux_m,
+                        tau: p.tau,
+                        t: p.t,
+                    })
+                });
             }
             let mut fields = Fields {
                 n: rho[0][g],
@@ -221,20 +283,44 @@ pub(crate) fn xc_point_fields<R: MolecularReal>(
                     }
                 }
             }
-            R::noncollinear_point(&point, &fields).map(Some)
+            let point = point
+                .as_ref()
+                .ok_or_else(|| crate::invalid("a gradient point function is needed"))?;
+            R::noncollinear_point(point, &fields).map(|p| {
+                Some(Point {
+                    energy: p.energy,
+                    n: p.n,
+                    m: p.m,
+                    flux_n: p.flux_n,
+                    flux_m: p.flux_m,
+                    tau: R::ZERO,
+                    t: [R::ZERO; 3],
+                })
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let mut e_xc = R::ZERO;
+    let mut tau_potential: Vec<Vec<R>> = if meta {
+        vec![vec![R::ZERO; n]; 4]
+    } else {
+        vec![]
+    };
     let mut potential: Vec<Vec<R>> = vec![vec![R::ZERO; n]; 4];
     let mut flux: Vec<[Vec<R>; 3]> = (0..4)
         .map(|_| std::array::from_fn(|_| vec![R::ZERO; if gradient { n } else { 0 }]))
         .collect();
     for (g, partial) in partials.iter().enumerate() {
         let Some(p) = partial else { continue };
-        e_xc += p.energy * engine.grid.weight[g];
+        e_xc += p.energy * weight[g];
         potential[0][g] = p.n;
         for a in 0..3 {
             potential[a + 1][g] = p.m[a];
+        }
+        if meta {
+            tau_potential[0][g] = p.tau;
+            for a in 0..3 {
+                tau_potential[a + 1][g] = p.t[a];
+            }
         }
         if gradient {
             for i in 0..3 {
@@ -256,7 +342,19 @@ pub(crate) fn xc_point_fields<R: MolecularReal>(
         density,
         potential,
         flux,
+        tau: tau_potential,
     })
+}
+
+/// The partials of one point of either reduction (the kinetic ones zero for a GGA).
+struct Point<R> {
+    energy: R,
+    n: R,
+    m: [R; 3],
+    flux_n: [R; 3],
+    flux_m: [[R; 3]; 3],
+    tau: R,
+    t: [R; 3],
 }
 
 /// The `2m x 2m` one-body operator of the atomic spinor route: the core Hamiltonian on both spin
@@ -271,4 +369,93 @@ pub(crate) fn one_body<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> R
         h += so;
     }
     Ok(h)
+}
+
+impl<R: MolecularReal> super::Engine<R> {
+    /// The exchange-correlation energy and the four channel potential matrices (charge, `m_x`,
+    /// `m_y`, `m_z`; AO frame, gradient and kinetic terms included) of the AO-frame Pauli channel
+    /// matrices `ao`. A state invariant under the point group of the grid (and its antiunitary
+    /// part: time reversal times an operation that reverses the magnetization) sweeps the wedge
+    /// when [`Self::enable_group`] is on; any other sweeps the whole grid.
+    pub fn spinor_exchange_correlation(
+        &self,
+        name: &str,
+        ao: &[DMatrix<R>],
+    ) -> Result<(R, Vec<DMatrix<R>>)> {
+        if let Some((wedge, actions)) = self.symmetric_wedge_spinor(ao) {
+            return self.spinor_exchange_correlation_in(wedge, &actions, name, ao);
+        }
+        let n = self.grid.len();
+        let definition = mandacaru_models::functional(name)?;
+        let gradient = definition.semilocal.gradient();
+        let meta = definition.semilocal.meta();
+        let coefficients: Vec<DMatrix<R>> = ao.iter().map(|a| real_product(a, &self.phi)).collect();
+        let rho: Vec<Vec<R>> = coefficients
+            .iter()
+            .map(|c| {
+                (0..n)
+                    .map(|g| c.column(g).dot(&self.phi.column(g)))
+                    .collect()
+            })
+            .collect();
+        let slope: Vec<[Vec<R>; 3]> = if gradient {
+            coefficients
+                .iter()
+                .map(|c| {
+                    std::array::from_fn(|a| {
+                        (0..n)
+                            .map(|g| R::constant(2.) * c.column(g).dot(&self.dphi[a].column(g)))
+                            .collect()
+                    })
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let tau: Vec<Vec<R>> = if meta {
+            ao.iter().map(|a| self.kinetic_density(a)).collect()
+        } else {
+            vec![]
+        };
+        let XcFields {
+            energy,
+            density: _,
+            potential,
+            flux,
+            tau: tau_potential,
+        } = xc_point_fields(self, name, gradient, &rho, &slope, &tau)?;
+        let weighted = |f: &[R]| -> Vec<R> {
+            f.iter()
+                .zip(&self.grid.weight)
+                .map(|(v, w)| *v * *w)
+                .collect()
+        };
+        let mut channels = Vec::with_capacity(4);
+        for c in 0..4 {
+            let mut v = self.matrix_of(&potential[c]);
+            if gradient {
+                for i in 0..3 {
+                    let part = real_product(
+                        &super::engine::column_scaled(&self.phi, &weighted(&flux[c][i])),
+                        &self.dphi[i].transpose(),
+                    );
+                    v += &part + part.transpose();
+                }
+            }
+            if meta {
+                let factor: Vec<R> = weighted(&tau_potential[c])
+                    .iter()
+                    .map(|t| *t * R::constant(0.5))
+                    .collect();
+                for i in 0..3 {
+                    v += real_product(
+                        &super::engine::column_scaled(&self.dphi[i], &factor),
+                        &self.dphi[i].transpose(),
+                    );
+                }
+            }
+            channels.push(v);
+        }
+        Ok((energy, channels))
+    }
 }

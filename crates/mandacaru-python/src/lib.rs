@@ -37,6 +37,7 @@ mod periodic;
 mod periodic_held;
 mod periodic_group;
 mod nao_ae_crystal;
+mod nao_ae_crystal_response;
 mod periodic_plane_waves;
 mod persistence;
 mod plane_wave_levels;
@@ -239,6 +240,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     paw_record::register(m)?;
     paw_validate::register(m)?;
     nao_ae_crystal::register(m)?;
+    nao_ae_crystal_response::register(m)?;
     periodic_plane_waves::register(m)?;
     plane_wave_levels::register(m)?;
     plane_wave_options::register(m)?;

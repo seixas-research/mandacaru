@@ -13,7 +13,7 @@ from __future__ import annotations
 import pytest
 
 from mandacaru.pseudopotentials.defects import GhostStateError
-from mandacaru.pseudopotentials.generation import generate_paw, generate_upaw
+from mandacaru.pseudopotentials.generation import generate_paw
 
 
 class TestOptions:
@@ -64,12 +64,6 @@ class TestOptions:
         with pytest.raises(ValueError, match="not an occupied"):
             generate_paw("H", ghosts="keep", frozen_subshells=[(7, 3)])
 
-    def test_the_unitary_family_takes_no_norm_deficit(self):
-        with pytest.raises(TypeError, match="UPAW-LCAO is defined by norm_deficit = 0"):
-            generate_upaw("H", norm_deficit=0.0)
-        with pytest.raises(TypeError, match="unexpected keyword"):
-            generate_upaw("H", surprise=1)
-
     def test_an_unknown_native_option_raises(self):
         from mandacaru import _native
         from mandacaru.pseudopotentials.native_context import context
@@ -107,15 +101,6 @@ class TestHydrogen:
         pp = generate_paw("H", ghosts="keep", norm_deficit=0.0, n_bessel=9, q_cut=4.0)
         assert (pp.norm_deficit, pp.q_cut) == (0.0, 4.0)
         assert all(len(c.wavevectors[0]) == 9 for c in pp.channels.values())
-
-    def test_a_unitary_dataset_is_the_zero_deficit_family(self):
-        pp = generate_upaw("H")
-        assert pp.family == "upaw-lcao" and pp.norm_deficit == 0.0
-        # The charge of the scattering reference is not exactly zero (-7.639328441744e-05 with
-        # the all-electron waves on the uniform grid; -7.64030003237437e-05 since they are
-        # solved on the grid and operator of the atom, a change of 1e-8).
-        assert pp.channels[0].overlap_correction[1, 1] == pytest.approx(-7.64030003237437e-05, abs=1e-12)
-        assert abs(pp.channels[0].overlap_correction).max() < 1e-3
 
 
 class TestSearchModes:

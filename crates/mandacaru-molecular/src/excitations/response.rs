@@ -267,6 +267,9 @@ pub struct Response<'a, R: MolecularReal = f64> {
     /// The rVV10 correlation's reference fields (`pbe+rvv10`): its kernel acts on the total
     /// density, so on the singlet only.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
+    /// The Hartree and semilocal exchange-correlation response on the atom-centered grid of an
+    /// all-electron reference (`super::engine_kernel`): it replaces the uniform-grid pipeline.
+    engine: Option<super::engine_kernel::EngineKernel<R>>,
     /// The orbital-pair products applied so far (`super::restricted`).
     products: Products,
     /// The grid lanes of the operator and the whole-grid work they have done (`super::lane`).
@@ -601,8 +604,18 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                 None,
             ),
         };
-        let (energies, orbitals) =
+        let (energies, mut orbitals) =
             partition_stationary_real(&fock, &density.map(|z| z.re), o, "its")?;
+        // A degenerate multiplet of an all-electron molecule is turned into the frame of the
+        // point group's Abelian subgroup, so that its orbitals carry irreps.
+        if integrals.atomic.is_some() {
+            if let Some(mut adapted) = crate::irreps::OrbitalIrreps::adapted_frames(
+                integrals,
+                &[(&orbitals, energies.as_slice())],
+            )? {
+                orbitals = adapted.remove(0);
+            }
+        }
         let energies_ref = &energies;
         let min_gap = (0..o)
             .flat_map(|i| (o..m).map(move |a| (energies_ref[a] - energies_ref[i]).mag()))
@@ -643,6 +656,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
             hubbard: None,
             sphere: None,
             nonlocal: None,
+            engine: None,
             products: Products::default(),
             lanes: Lanes::default(),
         };
@@ -658,7 +672,14 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                     reference,
                     coupling == realtime::Kernel::Adiabatic,
                 );
-                response.poisson = singlet;
+                response.engine = super::engine_kernel::EngineKernel::new(
+                    integrals,
+                    name,
+                    std::slice::from_ref(density),
+                    coupling == realtime::Kernel::Adiabatic,
+                )?;
+                let on_grid = response.engine.is_none();
+                response.poisson = singlet && on_grid;
                 if singlet {
                     if let Some(paw) = paw {
                         let co = response.orbitals.columns(0, o).into_owned();
@@ -671,7 +692,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                     }
                 }
                 let requires_tau = mandacaru_models::functional(name)?.requires_tau;
-                if coupling == realtime::Kernel::Adiabatic && requires_tau {
+                if coupling == realtime::Kernel::Adiabatic && requires_tau && on_grid {
                     let kernel = super::meta::ground_kernel(
                         integrals,
                         std::slice::from_ref(density),
@@ -686,7 +707,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                     )?;
                     response.meta = Some((kernel, gradients, weights));
                 }
-                if coupling == realtime::Kernel::Adiabatic && !requires_tau {
+                if coupling == realtime::Kernel::Adiabatic && !requires_tau && on_grid {
                     response.xc = Some(super::lane::semilocal_kernel(
                         integrals,
                         name,
@@ -696,9 +717,10 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                 // The rVV10 kernel of the singlet (the triplet's total-density change is zero),
                 // beside the semilocal or the meta-GGA kernel alike: the shared grid pipeline
                 // (`super::lane`) adds it to either.
-                if let (Some(b), true, realtime::Kernel::Adiabatic) = (
+                if let (Some(b), true, true, realtime::Kernel::Adiabatic) = (
                     mandacaru_models::functional(name)?.nonlocal_b,
                     singlet,
+                    on_grid,
                     coupling,
                 ) {
                     response.nonlocal = Some(super::lane::nonlocal_reference(
@@ -712,11 +734,7 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                     response.samples = Some(mo_samples(integrals, &response.orbitals)?);
                 }
                 if coupling == realtime::Kernel::Adiabatic {
-                    if let Some(model) = integrals
-                        .corrections
-                        .as_ref()
-                        .and_then(|c| c.hubbard.as_ref())
-                    {
+                    if let Some(model) = integrals.hubbard() {
                         response.hubbard = Some(super::hubbard::HubbardKernel::new(
                             model,
                             &[(&response.orbitals, o)],
@@ -815,6 +833,9 @@ impl<'a, R: MolecularReal> Response<'a, R> {
             }
         }
         for (k, y) in kernels.iter_mut().zip(&ys) {
+            if let Some(engine) = &self.engine {
+                *k += engine.restricted(self.integrals, &self.orbitals, self.o, y, singlet)?;
+            }
             if singlet {
                 for (w, b) in &self.pairs {
                     *k += b * (R::constant(4. * w) * b.dot(y));
@@ -1200,6 +1221,19 @@ impl<R: MolecularReal> View<R> for ResponseView<'_, '_, R> {
                 spread(b, selection, R::constant(4. * w) * moment, &mut k);
             }
             p.products.add(2 * size * p.pairs.len());
+        }
+        if let Some(engine) = &p.engine {
+            // The engine's kernel works on the whole occupied-empty block as well.
+            let mut block = DMatrix::zeros(p.o, p.v);
+            for (&(i, a), &value) in selection.pairs.iter().zip(y) {
+                block[(i, a)] = value;
+            }
+            let kernel = engine
+                .restricted(p.integrals, &p.orbitals, p.o, &block, singlet)
+                .expect("the engine's response kernel of a converged reference");
+            for (x, &(i, a)) in k.iter_mut().zip(&selection.pairs) {
+                *x += kernel[(i, a)];
+            }
         }
         if let Some(sphere) = &p.sphere {
             // The spheres' kernel works on the whole occupied-empty block: the selection's pairs

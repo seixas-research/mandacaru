@@ -2,7 +2,7 @@
 import pytest
 
 from mandacaru.pseudopotentials.build_cli import (
-    FAMILIES, build_parser, main)
+    FAMILY, build_parser, main)
 from mandacaru.pseudopotentials.io import load_pseudopotential
 
 
@@ -16,41 +16,15 @@ def _outside_the_repository(tmp_path, monkeypatch):
 
 def test_the_example_command_parses():
     args = build_parser().parse_args(
-        ["--pp", "PAW", "--relativistic", "--xc", "LDA", "--element", "Fe"])
-    assert FAMILIES[args.pp.lower()] == "paw-lcao"
+        ["--relativistic", "--xc", "LDA", "--element", "Fe"])
+    assert FAMILY == "paw-lcao"
     assert args.relativity == "scalar" and args.xc == "lda"
     assert args.element == ["Fe"]
 
 
-@pytest.mark.parametrize("spelling, family", [
-    ("PAW", "paw-lcao"), ("paw-lcao", "paw-lcao"), ("UPAW", "upaw-lcao"),
-    ("upaw-lcao", "upaw-lcao")])
-def test_family_spellings(spelling, family):
-    assert FAMILIES[spelling.lower()] == family
-
-
-def test_an_unknown_family_is_a_usage_error(capsys):
-    with pytest.raises(SystemExit):
-        main(["--pp", "GTH", "--element", "H"])
-    assert "--pp must be one of PAW, UPAW" in capsys.readouterr().err
-
-
-def test_an_unknown_element_is_a_usage_error(capsys):
-    with pytest.raises(SystemExit):
-        main(["--pp", "PAW", "--element", "Xx"])
-    assert "unknown element" in capsys.readouterr().err
-
-
-def test_install_and_output_are_exclusive(tmp_path, capsys):
-    with pytest.raises(SystemExit):
-        main(["--element", "H", "--install", "--output", str(tmp_path)])
-    assert "exclusive" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("pp, family", [("PAW", "paw-lcao"),
-                                        ("UPAW", "upaw-lcao")])
-def test_it_writes_a_loadable_dataset(tmp_path, capsys, pp, family):
-    code = main(["--pp", pp, "--relativistic", "--xc", "LDA", "--element",
+def test_it_writes_a_loadable_dataset(tmp_path, capsys):
+    family = FAMILY
+    code = main(["--relativistic", "--xc", "LDA", "--element",
                  "H", "--output", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 0, out
@@ -66,7 +40,7 @@ def test_a_failed_element_is_reported_and_sets_the_exit_code(tmp_path, capsys,
     def broken(context, symbol, options, path, **keywords):
         raise RuntimeError("no bound state")
     monkeypatch.setattr(_native, "paw_build", broken)
-    code = main(["--pp", "PAW", "--element", "H", "--output", str(tmp_path)])
+    code = main(["--element", "H", "--output", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 1
     assert "H  FAILED" in out and "RuntimeError: no bound state" in out
@@ -83,7 +57,7 @@ def test_a_generator_note_reaches_the_report(tmp_path, capsys, monkeypatch):
         answer["notes"] = [*answer["notes"], "cutoff beyond the trustworthy range"]
         return answer
     monkeypatch.setattr(_native, "paw_build", noted)
-    code = main(["--pp", "PAW", "--element", "H", "--output", str(tmp_path)])
+    code = main(["--element", "H", "--output", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 0, out
     assert "warning: cutoff beyond the trustworthy range" in out
@@ -91,14 +65,14 @@ def test_a_generator_note_reaches_the_report(tmp_path, capsys, monkeypatch):
 
 def test_install_needs_the_library_variable(monkeypatch, capsys):
     monkeypatch.delenv("MANDACARU_PAW_PATH", raising=False)
-    assert main(["--pp", "PAW", "--element", "H", "--install"]) == 2
+    assert main(["--element", "H", "--install"]) == 2
     assert "mandacaru-paw --set" in capsys.readouterr().err
 
 
 def test_install_writes_into_the_functional_folder(tmp_path, monkeypatch,
                                                    capsys):
     monkeypatch.setenv("MANDACARU_PAW_PATH", str(tmp_path))
-    assert main(["--pp", "PAW", "--element", "H", "--install"]) == 0
+    assert main(["--element", "H", "--install"]) == 0
     assert (tmp_path / "lda-sr" / "H.parquet").is_file()
 
 
@@ -109,7 +83,7 @@ def test_a_pbe_install_writes_into_the_pbe_set(tmp_path, monkeypatch,
     from mandacaru.pseudopotentials.io import load_pseudopotential
 
     monkeypatch.setenv("MANDACARU_PAW_PATH", str(tmp_path))
-    assert main(["--pp", "PAW", "--element", "H", "--xc", "pbe",
+    assert main(["--element", "H", "--xc", "pbe",
                  "--install"]) == 0
     path = tmp_path / "pbe-sr" / "H.parquet"
     assert path.is_file() and not (tmp_path / "lda-sr").exists()
@@ -149,7 +123,7 @@ def test_a_file_that_does_not_reproduce_its_dataset_is_reported_and_not_written(
         return {"kind": "reload", "refusal": "the file read back does not reproduce the "
                 "dataset: l=0 levels moved 1.0e-02 Ha (tolerance 1e-05 Ha); not written"}
     monkeypatch.setattr(_native, "paw_build", moved)
-    code = main(["--pp", "PAW", "--element", "H", "--output", str(tmp_path)])
+    code = main(["--element", "H", "--output", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 1, out
     assert "H  FAILED" in out and "does not reproduce the dataset" in out
@@ -162,7 +136,7 @@ def test_the_build_writes_the_record_rust_generated(tmp_path, capsys):
     from mandacaru import _native
     from mandacaru.pseudopotentials.native_context import context
 
-    code = main(["--pp", "PAW", "--element", "Li", "--output", str(tmp_path)])
+    code = main(["--element", "Li", "--output", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 0, out
     payload, tables = _native.paw_record_read(context(), str(tmp_path / "paw-lcao" / "Li.parquet"))
@@ -175,7 +149,7 @@ def test_the_build_writes_the_record_rust_generated(tmp_path, capsys):
 
 
 def test_the_report_is_of_the_file_read_back(tmp_path, capsys):
-    code = main(["--pp", "PAW", "--element", "H", "--output", str(tmp_path),
+    code = main(["--element", "H", "--output", str(tmp_path),
                  "--check"])
     out = capsys.readouterr().out
     assert code == 0, out
@@ -198,7 +172,7 @@ def test_a_file_that_fails_a_gate_is_refused_with_its_rows_and_not_written(
                            "  G9  FAIL         smooth-core electrons against partial_core_electrons (e): "
                            "2.137e-4 <= 1.000e-4"}
     monkeypatch.setattr(_native, "paw_build", refused)
-    code = main(["--pp", "PAW", "--element", "H", "--output", str(tmp_path)])
+    code = main(["--element", "H", "--output", str(tmp_path)])
     out = capsys.readouterr().out
     assert code == 1, out
     assert "H  FAILED" in out and "G9  FAIL" in out and "not written" in out

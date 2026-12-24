@@ -186,6 +186,119 @@ fn k_invariant(cell: &Cell, op: &Operation, kpoints: &[KPoint]) -> bool {
     true
 }
 
+/// The irreducible k list of a group: one point of every star (the orbit of a point of the list
+/// under the rotations and time reversal) with the summed weight of the star.
+#[derive(Clone, Debug)]
+pub struct Stars {
+    /// The first point of each star, with the weight of the whole star.
+    pub points: Vec<KPoint>,
+    /// For each point of the full list, the index into `points` of its star.
+    pub of: Vec<usize>,
+}
+
+fn find_root(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+impl Stars {
+    /// Every point its own star.
+    pub fn identity(kpoints: &[KPoint]) -> Self {
+        Self {
+            points: kpoints.to_vec(),
+            of: (0..kpoints.len()).collect(),
+        }
+    }
+
+    /// The stars of `kpoints` under `rotations` (Cartesian) and, when `time_reversal` holds, time
+    /// reversal (`k ~ -k`, a symmetry of every state without a magnetization). A list that the
+    /// operations do not map onto itself keeps every point its own star. An operation flagged in
+    /// `reversal` is combined with time reversal (antiunitary) and maps `k` onto `-S k`.
+    pub fn of_group(
+        cell: &Cell,
+        rotations: &[[[f64; 3]; 3]],
+        reversal: &[bool],
+        time_reversal: bool,
+        kpoints: &[KPoint],
+    ) -> Self {
+        let tau = 2. * std::f64::consts::PI;
+        let n = kpoints.len();
+        let cart = |f: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|k| (0..3).map(|i| f[i] * cell.b[i][k]).sum())
+        };
+        let fraction = |c: [f64; 3]| -> [f64; 3] {
+            std::array::from_fn(|i| (0..3).map(|k| c[k] * cell.a[i][k]).sum::<f64>() / tau)
+        };
+        let same = |p: [f64; 3], q: [f64; 3]| {
+            (0..3).all(|i| ((p[i] - q[i]) - (p[i] - q[i]).round()).abs() < 1e-8)
+        };
+        let mut parent: Vec<usize> = (0..n).collect();
+        for j in 0..n {
+            for (s, &anti) in rotations.iter().zip(reversal) {
+                let f = fraction(rotate(s, cart(kpoints[j].fraction)));
+                let minus = f.map(|v| -v);
+                let target = if anti { minus } else { f };
+                let Some(i) = (0..n).find(|&i| {
+                    same(kpoints[i].fraction, target)
+                        || (time_reversal && same(kpoints[i].fraction, minus))
+                }) else {
+                    return Self::identity(kpoints);
+                };
+                let (a, b) = (find_root(&mut parent, i), find_root(&mut parent, j));
+                // The lowest index is the representative.
+                if a < b {
+                    parent[b] = a;
+                } else {
+                    parent[a] = b;
+                }
+            }
+        }
+        let mut points: Vec<KPoint> = vec![];
+        let mut index = vec![usize::MAX; n];
+        let mut of = vec![0; n];
+        for j in 0..n {
+            let r = find_root(&mut parent, j);
+            if index[r] == usize::MAX {
+                index[r] = points.len();
+                points.push(KPoint {
+                    fraction: kpoints[r].fraction,
+                    weight: 0.,
+                });
+            }
+            points[index[r]].weight += kpoints[j].weight;
+            of[j] = index[r];
+        }
+        Self { points, of }
+    }
+}
+
+/// How an operation acts on the start moments of a collinear state: `Some(false)` when it keeps
+/// the moment of every atom (a unitary operation), `Some(true)` when it reverses every one (a
+/// spin-flip operation), `None` when it does neither (it breaks the state). Without a start for
+/// every atom the operation is unitary.
+pub(super) fn spin_class(op: &Operation, starts: &[f64]) -> Option<bool> {
+    if starts.len() != op.partner.len() {
+        return Some(false);
+    }
+    let same = op
+        .partner
+        .iter()
+        .enumerate()
+        .all(|(i, &p)| (starts[p] - starts[i]).abs() < 1e-12);
+    if same {
+        return Some(false);
+    }
+    let opposite = op
+        .partner
+        .iter()
+        .enumerate()
+        .all(|(i, &p)| (starts[p] + starts[i]).abs() < 1e-12);
+    opposite.then_some(true)
+}
+
 /// The lattice operations that map atoms onto atoms with the same label (the identity first).
 /// `tolerance` is in Bohr.
 fn lattice_operations(

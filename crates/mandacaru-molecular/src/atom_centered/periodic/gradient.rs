@@ -210,7 +210,7 @@ pub(super) fn nuclear_repulsion_forces(
 type Cx<R> = Complex<R>;
 
 /// The derivative `dE_nn/d eps` of the Ewald repulsion with respect to a homogeneous strain.
-fn nuclear_repulsion_virial(
+pub(super) fn nuclear_repulsion_virial(
     solid: &Solid<impl MolecularReal>,
     grid: &PeriodicGrid,
 ) -> [[f64; 3]; 3] {
@@ -257,6 +257,30 @@ fn nuclear_repulsion_virial(
         row[i] += PI * total * total / (2. * ALPHA * volume);
     }
     vir
+}
+
+/// Whether the occupations of any block fill a degenerate level only in part: the density matrix
+/// then picks one combination of the multiplet and is not invariant under the space group, so its
+/// sums over the irreducible points are not those of the whole grid.
+fn splits_a_multiplet<R: MolecularReal>(state: &State<R>) -> bool {
+    state
+        .occupations
+        .iter()
+        .zip(&state.eigenvalues)
+        .any(|(f, e)| {
+            f.windows(2).zip(e.windows(2)).any(|(f, e)| {
+                (f[0] - f[1]).report().abs() > 1e-8 && (e[1] - e[0]).report().abs() < 1e-5
+            })
+        })
+}
+
+/// One point sweep of the derivative: the points it visits (the irreducible points of `sym`, or
+/// every point), the blocks whose bands it differentiates, and whether it carries the terms of the
+/// whole density (explicit fields, energy density).
+pub(super) struct SweepSet<'a> {
+    pub(super) sym: Option<&'a super::grid::Symmetric>,
+    pub(super) blocks: Vec<usize>,
+    pub(super) global: bool,
 }
 
 /// The analytic forces (Hartree/Bohr) of the converged `state`.
@@ -337,10 +361,80 @@ pub(super) fn derivatives_core<R: MolecularReal>(
         ));
     }
     let grid = &solid.grid;
-    let n = grid.len();
     let atoms = grid.rules.len();
     let m = basis.orbitals.len();
     let nk = solid.kpoints.len();
+    // The points the sweep visits. On the grid of a space group whose k-points are all their own
+    // stars (Gamma, or points the group maps onto themselves) the density matrices are invariant,
+    // so the irreducible points, each weighted by its orbit, give a tensor that the average over
+    // the group completes; any other state sweeps every point (with the irreducible k-points) and
+    // the average completes the star sum of the k-points.
+    let sweep: Option<&super::grid::Symmetric> = solid.symmetry_table().filter(|_| {
+        solid.kpoints.len() == solid.full_kpoints.len()
+            && passes.iter().all(|(state, _)| !splits_a_multiplet(state))
+    });
+    // A k mesh of the group (the k-points are the irreducible ones, so the whole-grid density
+    // sums are not invariant block by block): the blocks whose little group the state keeps
+    // sweep the points irreducible under it, with their own orbit weights, and the terms of the
+    // whole density (the explicit fields, the energy density) sweep the irreducible points of the
+    // space group on the density of the bands; the group average below completes every sum.
+    let split: Option<Vec<Option<&super::solid::KGroup<R>>>> = (sweep.is_none()
+        && passes.len() == 1
+        && passes[0].1 == Part::All
+        && solid.symmetry_table().is_some()
+        && passes[0].0.exchange_fraction == 0.
+        && !solid.has_hubbard()
+        && solid.flip.is_none())
+    .then(|| {
+        let state = passes[0].0;
+        solid.active_k_groups_collinear(&state.coefficients, &state.occupations, state.channels)
+    })
+    .filter(|active| active.iter().any(|g| g.is_some()));
+    let bands_rho: Option<Vec<R>> = split
+        .as_ref()
+        .map(|active| solid.bands_density(passes[0].0, active));
+    let gsym: Option<&super::grid::Symmetric> = if split.is_some() {
+        solid.symmetry_table()
+    } else {
+        sweep
+    };
+    let n = gsym.map_or(grid.len(), |s| s.irr.len());
+    let blocks_total = passes.iter().map(|(s, _)| s.channels * nk).max().unwrap_or(0);
+    let sets: Vec<SweepSet<'_>> = match &split {
+        None => vec![SweepSet {
+            sym: sweep,
+            blocks: (0..blocks_total).collect(),
+            global: true,
+        }],
+        Some(active) => {
+            let mut sets = vec![SweepSet {
+                sym: gsym,
+                blocks: vec![],
+                global: true,
+            }];
+            let channels = passes[0].0.channels;
+            let plain: Vec<usize> = (0..blocks_total)
+                .filter(|b| active[b % nk].is_none())
+                .collect();
+            if !plain.is_empty() {
+                sets.push(SweepSet {
+                    sym: None,
+                    blocks: plain,
+                    global: false,
+                });
+            }
+            for (k, kg) in active.iter().enumerate() {
+                if let Some(kg) = kg {
+                    sets.push(SweepSet {
+                        sym: Some(&kg.sub),
+                        blocks: (0..channels).map(|c| c * nk + k).collect(),
+                        global: false,
+                    });
+                }
+            }
+            sets
+        }
+    };
     let two = R::constant(2.);
     let half = R::constant(0.5);
     let ctx_radius: Vec<f64> = basis
@@ -379,23 +473,28 @@ pub(super) fn derivatives_core<R: MolecularReal>(
         wf: Vec<Vec<R>>,
         cmat: Vec<nalgebra::DMatrix<Cx<R>>>,
         blocks: usize,
+        /// The overlap response of the `+U` energy per block (`dE_U = sum tr[Z dS]`): it joins
+        /// the energy-weighted density with the opposite sign.
+        hubbard: Option<Vec<nalgebra::DMatrix<Cx<R>>>>,
     }
     let preps: Vec<Prep<R>> = passes
         .iter()
         .map(|&(state, part)| {
             let blocks = state.channels * nk;
             let nuclear_fields = if part.nuclear() {
-                solid.es.nuclear_fields(grid, &solid.charges)
+                solid.es.nuclear_fields_at(grid, &solid.charges, gsym)
             } else {
                 vec![vec![[R::ZERO; 3]; n]; atoms]
             };
             let hartree_fields = if part.hartree() {
-                solid.es.hartree_fields(grid, &state.adjoint_density)
+                solid
+                    .es
+                    .hartree_fields_at(grid, &state.adjoint_density, gsym)
             } else {
                 vec![vec![[R::ZERO; 3]; n]; atoms]
             };
             let exact = if state.exchange_fraction > 0. {
-                Some(solid.exchange_terms(state)?)
+                Some(solid.exchange_terms(state, gsym, stress)?)
             } else {
                 None
             };
@@ -430,24 +529,57 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                 wf,
                 cmat,
                 blocks,
+                hubbard: if part == Part::All {
+                    solid.hubbard_response(state)?
+                } else {
+                    None
+                },
             })
         })
         .collect::<Result<_>>()?;
     let blocks_max = preps.iter().map(|p| p.blocks).max().unwrap_or(0);
+    let t_dbg = std::time::Instant::now();
+    eprintln!("DBG preps done n={n} grid={}", grid.len());
     let chunk = 256;
     type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3]);
-    let parts: Vec<Result<Out<R>>> = (0..n.div_ceil(chunk))
+    // The chunks of every sweep set, in the order of the sets.
+    let tasks: Vec<(usize, usize)> = sets
+        .iter()
+        .enumerate()
+        .flat_map(|(s, set)| {
+            let points = set.sym.map_or(grid.len(), |y| y.irr.len());
+            (0..points.div_ceil(chunk)).map(move |c| (s, c))
+        })
+        .collect();
+    let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
-        .map(|block_index| {
+        .map(|(set_index, block_index)| {
+            let set = &sets[set_index];
+            let sweep = set.sym;
+            let n = sweep.map_or(grid.len(), |s| s.irr.len());
+            let mut in_set = vec![false; blocks_max];
+            set.blocks.iter().for_each(|&b| in_set[b] = true);
             let first = block_index * chunk;
             let count = chunk.min(n - first);
             let mut dedr = vec![[R::ZERO; 3]; atoms];
             let mut dedr_other = vec![[R::ZERO; 3]; atoms];
             let mut vir = [[R::ZERO; 3]; 3];
             // Band values at the chunk, per pass and block.
-            let sub = |c: &super::bloch::Cx<R>| super::bloch::Cx {
-                re: c.re.columns(first, count).into_owned(),
-                im: c.im.as_ref().map(|i| i.columns(first, count).into_owned()),
+            let chosen: Option<Vec<usize>> = sweep.map(|s| {
+                s.irr[first..first + count]
+                    .iter()
+                    .map(|&p| p as usize)
+                    .collect()
+            });
+            let sub = |c: &super::bloch::Cx<R>| match &chosen {
+                Some(columns) => super::bloch::Cx {
+                    re: c.re.select_columns(columns),
+                    im: c.im.as_ref().map(|i| i.select_columns(columns)),
+                },
+                None => super::bloch::Cx {
+                    re: c.re.columns(first, count).into_owned(),
+                    im: c.im.as_ref().map(|i| i.columns(first, count).into_owned()),
+                },
             };
             type Bands<R> = (nalgebra::DMatrix<R>, nalgebra::DMatrix<R>);
             let mut psi: Vec<Vec<Bands<R>>> = vec![];
@@ -456,6 +588,19 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                 let mut p_psi = vec![];
                 let mut p_dpsi = vec![];
                 for b in 0..prep.blocks {
+                    if !in_set[b] {
+                        p_psi.push((
+                            nalgebra::DMatrix::zeros(0, 0),
+                            nalgebra::DMatrix::zeros(0, 0),
+                        ));
+                        p_dpsi.push(std::array::from_fn(|_| {
+                            (
+                                nalgebra::DMatrix::zeros(0, 0),
+                                nalgebra::DMatrix::zeros(0, 0),
+                            )
+                        }));
+                        continue;
+                    }
                     let bl = &solid.bloch[b % nk];
                     p_psi.push(sub(&bl.value).bands(&prep.cmat[b]));
                     p_dpsi.push(std::array::from_fn(|i| {
@@ -465,11 +610,41 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                 psi.push(p_psi);
                 dpsi.push(p_dpsi);
             }
+            // The `+U` overlap response at the chunk: the Bloch sums of every function and
+            // `Z conj(phi)` per block.
+            type Pair<R> = (nalgebra::DMatrix<Cx<R>>, nalgebra::DMatrix<Cx<R>>);
+            let hubbard_sums: Vec<Vec<Option<Pair<R>>>> = preps
+                .iter()
+                .map(|prep| {
+                    (0..prep.blocks)
+                        .map(|b| {
+                            prep.hubbard.as_ref().map(|z| {
+                                let value = sub(&solid.bloch[b % nk].value);
+                                let phi = nalgebra::DMatrix::from_fn(m, count, |i, g| {
+                                    Cx::new(
+                                        value.re[(i, g)],
+                                        value.im.as_ref().map_or(R::ZERO, |im| im[(i, g)]),
+                                    )
+                                });
+                                let conjugate = phi.map(|v| v.conj());
+                                let zphi = &z[b] * conjugate;
+                                (phi, zphi)
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
             for g in 0..count {
-                let point = first + g;
+                // The position in the sweep (the index of the fields) and the grid point.
+                let pos = first + g;
+                let point = sweep.map_or(pos, |s| s.irr[pos] as usize);
                 let owner = grid.owner[point] as usize;
                 let p = grid.points[point];
-                let w = R::constant(grid.weight[point]);
+                // An irreducible point stands for its whole orbit.
+                let w = match sweep {
+                    Some(s) => R::constant(grid.weight[point] * s.mult[pos]),
+                    None => R::constant(grid.weight[point]),
+                };
                 let kernel_g = if !any_kernel {
                     R::ZERO
                 } else if solid.kernel.is_empty() {
@@ -497,6 +672,9 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                     let mut kin = R::ZERO;
                     let mut ovl = R::ZERO;
                     for b in 0..prep.blocks {
+                        if !in_set[b] {
+                            continue;
+                        }
                         let ch = b / nk;
                         let s = state.scalar[ch][point] + state.hartree[point] + nuclear_g;
                         let u: [R; 3] = if state.vector.get(ch).is_none_or(|v| v[0].is_empty()) {
@@ -544,6 +722,18 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                                 }
                             }
                         }
+                        if let Some(x) = prep.exact.as_ref().and_then(|ex| ex.ao.as_ref()) {
+                            // A localized fit's action on the basis functions.
+                            for mu in 0..m {
+                                ax[mu] += Cx::new(x[b][(point, mu)], R::ZERO);
+                            }
+                        }
+                        if let Some((phi, zphi)) = &hubbard_sums[ip][b] {
+                            for mu in 0..m {
+                                b0[mu] -= zphi[(mu, g)];
+                                ovl -= (phi[(mu, g)] * zphi[(mu, g)]).re;
+                            }
+                        }
                         for mu in 0..m {
                             let mut t = a0[mu] * Cx::new(s, R::ZERO) - b0[mu] + ax[mu];
                             for c in 0..3 {
@@ -562,8 +752,9 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                     .filter(|((_, part), _)| part.kernel())
                     .map(|(_, v)| v.1)
                     .sum();
-                // The images: phase, gradient and Hessian of every function in reach.
-                for at in 0..atoms {
+                // The images: phase, gradient and Hessian of every function in reach (a sweep
+                // without blocks carries only the terms of the whole density).
+                for at in 0..(if set.blocks.is_empty() { 0 } else { atoms }) {
                     let c = &grid.rules[at].center;
                     let delta: [f64; 3] =
                         std::array::from_fn(|k| grid.rules[owner].center[k] - c[k]);
@@ -602,7 +793,7 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                                     "the second derivatives of this basis function are not available",
                                 ));
                             };
-                            for b in 0..blocks_max {
+                            for &b in &set.blocks {
                                 let k = &solid.kpoints[b % nk];
                                 let angle = 2.
                                     * PI
@@ -636,14 +827,21 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                     let prep = &preps[ip];
                     let (rho_g, kin, ovl, nuclear_g) = per_pass[ip];
                     let pass_kernel = if part.kernel() { kernel_g } else { R::ZERO };
+                    if !set.global {
+                        // A block sweep of a k mesh: its own bands' terms only.
+                        f_g += pass_kernel * kin - ovl;
+                        continue;
+                    }
+                    // The whole-density sweep of a k mesh takes the density of the bands.
+                    let rho_g = bands_rho.as_ref().map_or(rho_g, |r| r[point]);
                     let wr = w * rho_g;
                     for j in 0..3 {
                         let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
                         for a in 0..atoms {
-                            nuc_total += prep.nuclear_fields[a][point][j];
-                            hart_total += prep.hartree_fields[a][point][j];
-                            dedr[a][j] -= wr * prep.nuclear_fields[a][point][j]
-                                + half * wr * prep.hartree_fields[a][point][j];
+                            nuc_total += prep.nuclear_fields[a][pos][j];
+                            hart_total += prep.hartree_fields[a][pos][j];
+                            dedr[a][j] -= wr * prep.nuclear_fields[a][pos][j]
+                                + half * wr * prep.hartree_fields[a][pos][j];
                         }
                         dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
                     }
@@ -664,7 +862,9 @@ pub(super) fn derivatives_core<R: MolecularReal>(
                         - ovl;
                 }
                 // The partition weights: the integrand against the derivative of the weight.
-                let factor = R::constant(grid.weight[point] / grid.share[point]) * f_g;
+                let factor = R::constant(
+                    sweep.map_or(1., |s| s.mult[pos]) * grid.weight[point] / grid.share[point],
+                ) * f_g;
                 for (j, d) in weight_derivatives(&grid.images, p, owner) {
                     let a = grid.image_of[j] as usize;
                     for k in 0..3 {
@@ -686,6 +886,7 @@ pub(super) fn derivatives_core<R: MolecularReal>(
             Ok((dedr, vir))
         })
         .collect();
+    eprintln!("DBG sweep {:.2}", t_dbg.elapsed().as_secs_f64());
     let mut total = vec![[R::ZERO; 3]; atoms];
     let mut vir = [[R::ZERO; 3]; 3];
     for part in parts {
@@ -701,10 +902,18 @@ pub(super) fn derivatives_core<R: MolecularReal>(
             }
         }
     }
+    // The terms of a density fit that the point sweep does not see.
+    for ex in preps.iter().filter_map(|p| p.exact.as_ref()) {
+        for (t, d) in total.iter_mut().zip(&ex.direct) {
+            for k in 0..3 {
+                t[k] += d[k];
+            }
+        }
+    }
     let mut enn = vec![[0.; 3]; atoms];
     for &(state, part) in passes {
         if let Some(b) = state.nonlocal_b {
-            let sigma: Vec<R> = (0..n)
+            let sigma: Vec<R> = (0..grid.len())
                 .map(|g| {
                     (0..3)
                         .map(|a| state.total_gradient[a][g] * state.total_gradient[a][g])
@@ -740,6 +949,28 @@ pub(super) fn derivatives_core<R: MolecularReal>(
             }
         }
     }
+    // The sums over the irreducible points or k-points are completed by the group average: the
+    // force on atom `g a` is the rotated force on atom `a`, the tensor is rotated both ways.
+    let group = solid.symmetry_table();
+    if let Some(sym) = group {
+        let inverse = R::constant(1. / sym.len() as f64);
+        let mut mean = vec![[R::ZERO; 3]; atoms];
+        for (s, partner) in sym.rotations.iter().zip(&sym.atom) {
+            for a in 0..atoms {
+                let b = partner[a] as usize;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        mean[b][i] += R::constant(s[i][j]) * total[a][j];
+                    }
+                }
+            }
+        }
+        for (t, m) in total.iter_mut().zip(&mean) {
+            for k in 0..3 {
+                t[k] = m[k] * inverse;
+            }
+        }
+    }
     let forces = (0..atoms)
         .map(|a| std::array::from_fn(|k| -total[a][k].report() + enn[a][k]))
         .collect();
@@ -749,19 +980,36 @@ pub(super) fn derivatives_core<R: MolecularReal>(
     let state = passes[0].0;
     let mut explicit = solid
         .es
-        .virial(grid, &state.adjoint_density, &solid.charges);
+        .virial_at(grid, &state.adjoint_density, &solid.charges, gsym);
     if let Some(ex) = &preps[0].exact {
         for i in 0..3 {
             for j in 0..3 {
-                explicit[i][j] += ex.virial[i][j];
+                explicit[i][j] += ex.virial[i][j] + ex.direct_virial[i][j];
             }
         }
     }
+    let mut partial: [[R; 3]; 3] =
+        std::array::from_fn(|i| std::array::from_fn(|j| vir[i][j] + explicit[i][j]));
+    if let Some(sym) = group {
+        let inverse = R::constant(1. / sym.len() as f64);
+        let mut mean = [[R::ZERO; 3]; 3];
+        for s in &sym.rotations {
+            for i in 0..3 {
+                for j in 0..3 {
+                    for k in 0..3 {
+                        for l in 0..3 {
+                            mean[i][j] += R::constant(s[i][k] * s[j][l]) * partial[k][l];
+                        }
+                    }
+                }
+            }
+        }
+        partial = mean.map(|row| row.map(|v| v * inverse));
+    }
     let enn = nuclear_repulsion_virial(solid, grid);
     let volume = grid.cell.volume;
-    let raw: [[f64; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| (vir[i][j] + explicit[i][j]).report() + enn[i][j])
-    });
+    let raw: [[f64; 3]; 3] =
+        std::array::from_fn(|i| std::array::from_fn(|j| (partial[i][j]).report() + enn[i][j]));
     let sigma =
         std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (raw[i][j] + raw[j][i]) / volume));
     Ok((forces, Some(sigma)))

@@ -20,12 +20,13 @@ pub(crate) fn engine_in<S: MolecularReal>(
         .map(|&z| Level::preset(level, z))
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(
-        Engine::<S>::new(
+        Engine::<S>::new_oriented(
             ctx,
             basis,
             geometry.numbers(),
             geometry.positions(),
             &levels,
+            basis.oriented_grid,
         )?
         .with_charges(geometry.charges()),
     ))

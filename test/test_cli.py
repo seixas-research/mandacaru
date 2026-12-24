@@ -101,11 +101,11 @@ class TestForwardedOptions:
 
     def test_every_option_given_is_forwarded(self, recorder, h2_json):
         assert main([h2_json, "--method", "dft", "--xc", "pbe", "--basis",
-                     "NAO", "--grid-spacing", "0.3", "--parallelization",
+                     "HAO", "--grid-spacing", "0.3", "--parallelization",
                      "kpts=2,threads=3",
                      "--memory-mb", "64", "--save-hamiltonian", "h.parquet"]) == 0
         options = recorder.instances[0].options
-        assert (options["xc"], options["basis"]) == ("pbe", "NAO")
+        assert (options["xc"], options["basis"]) == ("pbe", "HAO")
         assert options["grid_spacing"] == 0.3
         assert options["parallelization"] == {"kpts": 2, "threads": 3}
         assert options["resources"] == {"memory_limit_bytes": 64 * 1024**2}

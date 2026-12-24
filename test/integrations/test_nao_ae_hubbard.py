@@ -17,7 +17,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 1, "integration_level": 0, "points": 600}
+BASIS = {"name": "NAO-AE", "size": "DZP", "integration_level": 0, "points": 600}
 U = {"H": {"l": "s", "U": 4.0}}
 
 

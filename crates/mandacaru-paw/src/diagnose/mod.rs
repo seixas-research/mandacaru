@@ -1,4 +1,4 @@
-//! Diagnostics of a PAW-LCAO / UPAW-LCAO dataset: does its smooth Hamiltonian have the atom's
+//! Diagnostics of a PAW-LCAO dataset: does its smooth Hamiltonian have the atom's
 //! spectrum and scatter like the atom?
 //!
 //! - [`spectrum`]: the bound levels of each channel's generalized radial problem.

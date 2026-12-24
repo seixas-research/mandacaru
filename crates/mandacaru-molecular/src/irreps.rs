@@ -40,6 +40,10 @@ use num_complex::Complex;
 /// `c` is an eigenvector of `g`, and has a signature.
 pub const SIGNATURE_TOLERANCE: f64 = 1e-6;
 
+/// The largest difference of two levels (Hartree) of orbitals that are one degenerate multiplet
+/// [`OrbitalIrreps::adapted_frames`] turns into each other.
+pub const DEGENERATE_LEVELS: f64 = 1e-7;
+
 /// The largest [`OrbitalIrreps::violation`] at which the irreps select the elements of the
 /// two-body tensor ([`OrbitalIrreps::blocks`]). The signature tolerance above is looser: an orbital
 /// that is an eigenvector to 1e-6 labels a pair a pruned excitation may use, but a tensor that
@@ -642,6 +646,114 @@ impl OrbitalIrreps {
             .map(|(sym, reps)| Self::in_subgroup(sym, &group, reps, chosen, &sym.characters))
             .collect::<Result<Vec<_>>>()
             .map(Some)
+    }
+
+    /// The orbitals `frames` (orthonormal-frame columns, ascending levels `levels` per frame)
+    /// with every degenerate multiplet turned inside itself into the frame adapted to the
+    /// subgroup [`Self::of_frames`] would choose for them: each orbital an eigenvector of the
+    /// subgroup's generators, so with a signature, which a degenerate pair of a linear molecule
+    /// does not have in the arbitrary frame of an eigensolver. A rotation inside levels equal to
+    /// `DEGENERATE_LEVELS` changes no energy and no occupied or empty space. `None` when the
+    /// molecule has no point group (a periodic supercell, a geometry whose operations are not a
+    /// group) or no multiplet needed turning.
+    pub(crate) fn adapted_frames<R: MolecularReal>(
+        integrals: &MolecularIntegrals<R>,
+        frames: &[(&DMatrix<R>, &[R])],
+    ) -> Result<Option<Vec<DMatrix<R>>>> {
+        if integrals.supercell.is_some() {
+            return Ok(None);
+        }
+        let Ok(group) = detect_group(integrals)? else {
+            return Ok(None);
+        };
+        let m = integrals.m();
+        let _memory = integrals.context.reserve(product(&[
+            frames.len(),
+            group.operations.len(),
+            m,
+            m,
+            16,
+        ])?)?;
+        let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
+        let center = group.center.map(R::constant);
+        let mut multiplets = Vec::with_capacity(frames.len());
+        for (frame, _) in frames {
+            let claim = integrals
+                .context
+                .reserve(product(&[group.operations.len(), m, m, 16])?)?;
+            let sampler = ao_representations_of(
+                integrals,
+                &lowdin * frame.map(|v| Complex::new(v, R::ZERO)),
+            )?;
+            let reps: Vec<DMatrix<Complex<R>>> = group
+                .operations
+                .iter()
+                .map(|operation| sampler.representation(&center, &operation.map(R::constant)))
+                .collect();
+            multiplets.push((finalize_orbital_symmetry(m, &reps, claim), reps));
+        }
+        let candidates = group.abelian_subgroups();
+        let characters: Vec<Vec<f64>> = multiplets
+            .iter()
+            .flat_map(|(sym, _)| sym.characters.iter().cloned())
+            .collect();
+        let Some(chosen) =
+            best_subgroup(&candidates, &characters).map(|position| &candidates[position])
+        else {
+            return Ok(None);
+        };
+        let tolerance = raised_tolerance::<R>(DEGENERATE_LEVELS, 256);
+        let mut turned = false;
+        let mut out = Vec::with_capacity(frames.len());
+        for ((frame, levels), (_, reps)) in frames.iter().zip(&multiplets) {
+            let mut adapted = (*frame).clone();
+            // Every orbital of one level is a candidate: a degenerate pair that an eigensolver
+            // leaves a few degrees off the subgroup's axes is coupled by less than the
+            // multiplet threshold (0.3) of the sampled representation, yet has no signature.
+            let everything: Vec<usize> = (0..frame.ncols()).collect();
+            for set in std::iter::once(&everything) {
+                // Only orbitals of one level are turned into each other.
+                let mut group_of_levels: Vec<Vec<usize>> = Vec::new();
+                for &p in set {
+                    match group_of_levels
+                        .iter_mut()
+                        .find(|g| (levels[g[0]] - levels[p]).mag() < tolerance)
+                    {
+                        Some(g) => g.push(p),
+                        None => group_of_levels.push(vec![p]),
+                    }
+                }
+                for members in group_of_levels.iter().filter(|g| g.len() > 1) {
+                    let k = members.len();
+                    let mut combined = DMatrix::<R>::zeros(k, k);
+                    let mut weight = R::ONE;
+                    for &g in &chosen.generators {
+                        let u = &reps[g];
+                        for (a, &p) in members.iter().enumerate() {
+                            for (b, &q) in members.iter().enumerate() {
+                                let symmetric = R::constant(0.5) * (u[(p, q)].re + u[(q, p)].re);
+                                combined[(a, b)] += weight * symmetric;
+                            }
+                        }
+                        weight *= R::constant(3.);
+                    }
+                    // A real symmetric matrix: real eigenvectors, whatever phase a complex
+                    // eigensolver would give them.
+                    let (_, vectors) = mandacaru_math::linalg::real_eigen(combined)?;
+                    let block = DMatrix::from_fn(frame.nrows(), k, |row, a| {
+                        (0..k)
+                            .map(|b| frame[(row, members[b])] * vectors[(b, a)])
+                            .sum::<R>()
+                    });
+                    for (a, &p) in members.iter().enumerate() {
+                        adapted.set_column(p, &block.column(a));
+                    }
+                    turned = true;
+                }
+            }
+            out.push(adapted);
+        }
+        Ok(turned.then_some(out))
     }
 
     /// The signature bits of the irrep of the product of orbitals `p` and `q` (the irrep of the

@@ -229,16 +229,12 @@ fn free_particle_relations_invert_each_other() {
     let k = derived::free_wavevector(HARTREE_TO_EV).unwrap();
     assert!((k - 2f64.sqrt()).abs() < 1e-15);
     assert!((derived::free_energy_ev(k).unwrap() - HARTREE_TO_EV).abs() < 1e-12);
-    // The confinement radius is half the free wavelength at the shift: pi / k.
-    let r = derived::energy_shift_radius(HARTREE_TO_EV / 2.).unwrap();
-    assert!((r - std::f64::consts::PI).abs() < 1e-14);
     assert_eq!(
         derived::nyquist_wavevector(0.5, std::f64::consts::PI).unwrap(),
         0.5
     );
     for bad in [0., -1., f64::NAN] {
         assert!(derived::free_wavevector(bad).is_err());
-        assert!(derived::energy_shift_radius(bad).is_err());
         assert!(derived::nyquist_wavevector(0.5, bad).is_err());
     }
     assert!(derived::free_energy_ev(f64::INFINITY).is_err());

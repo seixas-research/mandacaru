@@ -138,13 +138,12 @@ a refused manifest or layout exits 2 before anything starts.
 
 The package installs one more command, `mandacaru-paw`, which records and checks
 where the PAW-LCAO datasets live. Give it at least one action; they run in the order
-`--set`, `--set-upaw`, `--status`.
+`--set`, `--status`.
 
 | Flag | Effect |
 | --- | --- |
 | `--set DIR` | Record `DIR`, a checkout of `mandacaru-paw`, as `MANDACARU_PAW_PATH` in `~/.zshrc` or `~/.bashrc`, asking before it replaces a different value. |
-| `--set-upaw DIR` | The same for the optional UPAW-LCAO library (`MANDACARU_UPAW_PATH`). |
-| `--status` | Draw a table of every dataset set each library variable reaches. The exit status is 1 while a required library is unset or not a folder. |
+| `--status` | Draw a table of every dataset set each library variable reaches. The exit status is 1 while the library is unset or not a folder. |
 | `--color {auto,always,never}` | Color the status table (default: only on a terminal with `NO_COLOR` unset). |
 
 A shell that does not read `~/.zshrc` (a script runner, for instance) needs

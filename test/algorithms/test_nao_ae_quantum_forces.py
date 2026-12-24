@@ -17,7 +17,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 0, "integration_level": 0}
+BASIS = {"name": "NAO-AE", "size": "SZ", "integration_level": 0}
 
 
 @pytest.mark.parametrize("method", ["vqe", "adapt-vqe"])

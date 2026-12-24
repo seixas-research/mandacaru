@@ -2,10 +2,9 @@ r"""``mandacaru-build``: generate pseudopotential datasets from the command line
 
 ::
 
-    mandacaru-build --pp PAW --relativistic --xc LDA --element Fe
-    mandacaru-build --pp PAW --dirac --element Fe Cu Ga --workers 3
-    mandacaru-build --pp UPAW --element O
-    mandacaru-build --pp PAW --all --workers 7 --output staging/
+    mandacaru-build --relativistic --xc LDA --element Fe
+    mandacaru-build --dirac --element Fe Cu Ga --workers 3
+    mandacaru-build --all --workers 7 --output staging/
 
 The generator (reference atom, smooth waves, projectors, one-center terms, the Dirac
 spin-orbit chain and the search that repairs a ghost state) runs in the packaged Rust
@@ -18,7 +17,7 @@ subfolder per family) at the coarsest library stride (4, 2, then 1) whose file r
 back with the generated levels (``paw::generate::build::build_at_library_stride``).  ``--install`` writes into
 Mandacaru's own library for the family instead -- the set's folder
 (``lda-sr/``, ``lda-fr/``, ...) of the checkout its environment variable
-names (``MANDACARU_PAW_PATH``, ``MANDACARU_UPAW_PATH``) -- and so replaces the dataset
+names (``MANDACARU_PAW_PATH``) -- and so replaces the dataset
 calculations load; it is never the default.
 
 Each channel is checked after generation: its two lowest levels against the
@@ -49,9 +48,8 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from .. import _native
 
-#: ``--pp`` spellings -> family name.
-FAMILIES = {"paw": "paw-lcao", "paw-lcao": "paw-lcao",
-            "upaw": "upaw-lcao", "upaw-lcao": "upaw-lcao"}
+#: The one family the builder writes.
+FAMILY = "paw-lcao"
 #: Largest change (Hartree) of any channel's bound levels between a dataset as generated and as
 #: read back from the file written for it, at the library stride (:data:`.io.STRIDE`; the stored
 #: digits do not matter): defined in Rust (``paw::record``), with the check itself.
@@ -65,17 +63,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="mandacaru-build",
-        description="Generate PAW-LCAO or UPAW-LCAO datasets "
+        description="Generate PAW-LCAO datasets "
                     "natively, with the packaged Rust radial kernels.",
         epilog="examples:\n"
-               "  mandacaru-build --pp PAW --relativistic --xc LDA --element Fe\n"
-               "  mandacaru-build --pp PAW --dirac --element Fe Cu --workers 2\n"
-               "  mandacaru-build --pp UPAW --element O\n"
-               "  mandacaru-build --pp PAW --all --workers 7 --output staging/\n"
+               "  mandacaru-build --relativistic --xc LDA --element Fe\n"
+               "  mandacaru-build --dirac --element Fe Cu --workers 2\n"
+               "  mandacaru-build --all --workers 7 --output staging/\n"
                "",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--pp", default="PAW", metavar="FAMILY",
-                        help="PAW (PAW-LCAO, default) or UPAW")
     which = parser.add_mutually_exclusive_group()
     which.add_argument("--element", "-e", nargs="+", metavar="SYMBOL",
                        help="element(s) to generate")
@@ -184,9 +179,7 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    family = FAMILIES.get(args.pp.strip().lower())
-    if family is None:
-        parser.error(f"--pp must be one of PAW, UPAW, not {args.pp!r}")
+    family = FAMILY
     if args.install and args.output is not None:
         parser.error("--install and --output are exclusive")
     relativity = args.relativity or "scalar"

@@ -743,3 +743,47 @@ fn the_measured_energy_of_a_bloch_chain_is_its_classical_energy() {
     );
     assert!((from_leaves - df).abs() < 1e-10);
 }
+
+#[test]
+fn the_shift_rule_pool_gradients_equal_the_commutator_gradients_through_the_leaf_bases() {
+    // The gradient of the energy at the end of the circuit with respect to a pool generator's
+    // angle is `<[H, A_k]>`: measured by the shift rule of the leaf-basis energy it needs no Pauli
+    // expansion of the commutators, and it agrees with them on a state-vector device.
+    let ctx = context();
+    let model = model(&ctx, "H2");
+    let qwc = problem_of(&ctx, &model, false);
+    let plan = problem_of(&ctx, &model, true);
+    let (indices, thetas) = ([0usize, 1], [0.21, -0.13]);
+    let commutators_asked = Asked::default();
+    let mut call = device(&ctx, &qwc, &commutators_asked);
+    let mut execution = CircuitExecution::new(&mut call);
+    let expected = execution.pool_gradients(&qwc, &indices, &thetas).unwrap();
+    assert!(expected.iter().any(|g| g.abs() > 1e-4));
+
+    let shifted_asked = Asked::default();
+    let mut call = device(&ctx, &plan, &shifted_asked);
+    let mut execution = CircuitExecution::new(&mut call).with_shifted_pool_gradients(true);
+    let shifted = execution.pool_gradients(&plan, &indices, &thetas).unwrap();
+    assert_eq!(shifted.len(), expected.len());
+    for (k, (a, b)) in shifted.iter().zip(expected.iter()).enumerate() {
+        assert!((a - b).abs() < 1e-8, "generator {k}: {a} against {b}");
+    }
+    // Two energies per Pauli rotation, one call each, a circuit per basis: no commutator string
+    // is asked for.
+    let rotations: usize = plan
+        .pool
+        .iter()
+        .map(|g| {
+            g.operator
+                .labels()
+                .iter()
+                .filter(|(l, _)| l.chars().any(|c| c != 'I'))
+                .count()
+        })
+        .sum();
+    assert_eq!(shifted_asked.calls.get(), 2 * rotations);
+    assert_eq!(
+        shifted_asked.circuits.get(),
+        2 * rotations * plan.factorized.as_ref().unwrap().measurement_bases()
+    );
+}

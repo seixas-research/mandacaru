@@ -6,7 +6,7 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-r"""PAW-LCAO and UPAW-LCAO datasets: the view the basis and the integral engines read, the
+r"""PAW-LCAO datasets: the view the basis and the integral engines read, the
 libraries, and the family registry.
 
 A dataset is Bloechl's projector-augmented-wave transformation (PRB 50, 17953) with a
@@ -16,7 +16,7 @@ Everything numerical about one is native (``mandacaru-core``):
 
 - generation -- the reference atom, the smooth waves, the projectors, the one-center
   terms, the Dirac spin-orbit chain and the search that repairs a ghost state
-  (``paw::generate``), reached through :func:`generate_paw` / :func:`generate_upaw`
+  (``paw::generate``), reached through :func:`generate_paw`
   (:mod:`.generation`);
 - the file record (``paw::record``), reached through :mod:`.record` and
   :func:`~.io.load_pseudopotential`;
@@ -25,20 +25,12 @@ Everything numerical about one is native (``mandacaru-core``):
 
 What stays here is the :class:`PAWDataset` / :class:`PAWChannel` view (arrays by channel, the
 local potential through the engine's spline), the library readers and writers
-(:func:`get_paw`, :func:`get_upaw`; the libraries are written by ``mandacaru-build``),
-and the registration of the two families.
-
-UPAW-LCAO (``basis="UPAW-LCAO"``) is the same construction at ``norm_deficit = 0``
-(Ivanov *et al.*, arXiv:2408.03159): the transformation is unitary and the overlap operator
-is the identity.  Its library holds no format-3 data, so its datasets are generated on
-demand, in the engine, and cached for the process; a format-3 library built with
-``mandacaru-build --pp UPAW`` and named by ``MANDACARU_UPAW_PATH`` is read instead.
+(:func:`get_paw`; the libraries are written by ``mandacaru-build``),
+and the registration of the family.
 """
 
 from __future__ import annotations
 
-import os
-import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -47,7 +39,7 @@ from .. import _native
 from .confinement import CONFINEMENT_DEFAULT_OPTIONS, CONFINEMENT_OPTIONS
 from .dataset import Channel, PseudoPotential
 from .environment import DEFAULT_XC
-from .generation import SearchReport, generate_paw, generate_upaw
+from .generation import SearchReport, generate_paw
 from .native_context import context
 
 #: Registry name of the family (no aliases).  The **-LCAO** is not decoration:
@@ -56,9 +48,6 @@ from .native_context import context
 #: hierarchy -- rather than on plane waves, which is what the name of a basis
 #: set has to say.  The method it implements is still PAW-LCAO.
 FAMILY = "paw-lcao"
-
-#: Registry name of the **unitary** variant (``basis="UPAW-LCAO"``).
-UPAW_FAMILY = "upaw-lcao"
 
 #: Radial points of the compensation charge's atom-centered quadrature.
 COMPENSATION_RADIAL_POINTS = 48
@@ -311,87 +300,11 @@ def get_paw(symbol: str, paw_dataset=None, xc: str = DEFAULT_XC) -> PAWDataset:
         label="PAW-LCAO", noun="dataset")
 
 
-def upaw_library_path(paw_dataset=None, xc: str = DEFAULT_XC,
-                      relativity: str = "scalar") -> str | None:
-    """The UPAW-LCAO library folder: ``paw_dataset`` when given, else
-    ``$MANDACARU_UPAW_PATH/lda-sr`` (``lda-fr`` for ``relativity="dirac"``), or
-    ``None`` when that variable is unset (UPAW-LCAO is then generated on
-    demand)."""
-    from .environment import upaw_dataset_folder
-    return upaw_dataset_folder(xc, paw_dataset, relativity)
-
-
-def get_upaw(symbol: str, paw_dataset=None, xc: str = DEFAULT_XC) -> PAWDataset:
-    """Load ``symbol`` from the UPAW-LCAO library, **or generate it** (cached).
-
-    Unlike PAW-LCAO, the UPAW-LCAO library holds no format-3 data, so its
-    datasets are generated on demand: requiring a 92-element build before the
-    option can be tried at all would make it unusable.  Generation is a few
-    seconds per element (H 0.4 s, O 2.2 s, measured) and the result is cached
-    for the process, so a small molecule pays that once.  Build a library with
-    ``mandacaru-build --pp UPAW`` to skip it, and it is used whenever it exists.
-    """
-    from .io import library_file, load_pseudopotential
-
-    folder = upaw_library_path(paw_dataset, xc)
-    key = f"{symbol}@{folder}@{xc}@{UPAW_FAMILY}"
-    cached = _CACHE.get(key)
-    if cached is not None:
-        return cached
-    path = None if folder is None else library_file(symbol, folder)
-    if path is not None and os.path.exists(path):
-        pp = load_pseudopotential(path)
-        family = str(getattr(pp, "family", "")).lower()
-        if family != UPAW_FAMILY:
-            raise ValueError(f"{path!r} belongs to family {family!r}, not "
-                             f"{UPAW_FAMILY!r}")
-    else:
-        if paw_dataset is not None:
-            raise FileNotFoundError(
-                f"no UPAW-LCAO dataset for {symbol!r} at {path!r}; build one with "
-                f"mandacaru-build --pp UPAW --element {symbol} --output {paw_dataset!r}")
-        where = ("MANDACARU_UPAW_PATH is not set" if folder is None
-                 else f"no library at {folder!r}")
-        warnings.warn(
-            f"generating a UPAW-LCAO dataset for {symbol} ({where}); it is "
-            f"cached for this process.  Build one once with "
-            f"mandacaru-build --pp UPAW --element {symbol} --install to skip "
-            f"this.", RuntimeWarning, stacklevel=2)
-        pp = _with_file(generate_upaw(symbol, xc=xc), symbol, xc)
-    _CACHE[key] = pp
-    return pp
-
-
-_GENERATED: list = []
-
-
-def _with_file(pp, symbol: str, xc: str):
-    """``pp`` written to a folder of this process and carrying its ``source`` and ``content_sha256``.
-
-    A crystal reads its datasets from files (the plane-wave basis and the crystal setup take a path
-    per species), so a dataset generated on demand is written once to a temporary folder, removed
-    when the process ends.
-    """
-    import atexit
-    import shutil
-    import tempfile
-    from .io import save_pseudopotential
-
-    if not _GENERATED:
-        folder = tempfile.mkdtemp(prefix="mandacaru-upaw-")
-        atexit.register(shutil.rmtree, folder, True)
-        _GENERATED.append(folder)
-    path = save_pseudopotential(pp, os.path.join(_GENERATED[0], f"{symbol}-{xc}.parquet"))
-    pp.source = os.path.realpath(path)
-    pp.content_sha256 = _native.paw_content_sha256(context(), path)
-    return pp
-
-
 # --------------------------------------------------------------------------- #
 # Registration.
 # --------------------------------------------------------------------------- #
 
-#: Both PAW-LCAO families filter their basis by default (see
+#: The PAW-LCAO family filters its basis by default (see
 #: :mod:`mandacaru.basis.filtering`).  A PAW-LCAO smooth partial wave is already
 #: *built* to be band-limited -- the generator's constrained minimization (``paw::pseudize``)
 #: minimizes the kinetic energy beyond ``q_cut`` -- so removing what is left above the
@@ -405,37 +318,24 @@ def _with_file(pp, symbol: str, xc: str):
 #: then defaults to the quasi-Gaussian.
 PAW_DEFAULT_OPTIONS = {"filter_cutoff": "default", **CONFINEMENT_DEFAULT_OPTIONS}
 
-#: What a PAW-LCAO / UPAW-LCAO basis dict may say beyond the family-independent
+#: What a PAW-LCAO basis dict may say beyond the family-independent
 #: options: which projector set is sampled, the confinement options every
 #: pseudopotential family shares (:data:`~.confinement.CONFINEMENT_OPTIONS`)
 #: and the diffuse shells (:mod:`.diffuse`; off unless written).
 PAW_EXTRA_OPTIONS = ("projector_basis",) + CONFINEMENT_OPTIONS + ("diffuse", "ghosts")
 
 
-def _register(name, description, generate, get, aliases=()):
-    """Register the PAW-LCAO family ``name``: the two families share their options and defaults."""
+def _register_family():
+    """Register the PAW-LCAO family (once)."""
     from .families import COMMON_OPTIONS, PSEUDO_FAMILIES, FamilySpec, register_family
 
-    if name in PSEUDO_FAMILIES:
-        return PSEUDO_FAMILIES[name]
+    if FAMILY in PSEUDO_FAMILIES:
+        return PSEUDO_FAMILIES[FAMILY]
     return register_family(FamilySpec(
-        name=name, description=description, generate=generate, get=get, norm_conserving=False, aliases=aliases,
+        name=FAMILY, description="projector augmented wave (Bloechl 1994), frozen core, multipole compensation",
+        generate=lambda symbol, **options: generate_paw(symbol, **options), get=get_paw, norm_conserving=False,
         options=COMMON_OPTIONS + PAW_EXTRA_OPTIONS, default_options=dict(PAW_DEFAULT_OPTIONS),
     ))
 
 
-PAW_FAMILY = _register(
-    FAMILY, "projector augmented wave (Bloechl 1994), frozen core, multipole compensation",
-    lambda symbol, **options: generate_paw(symbol, **options), get_paw,
-)
-#: The **unitary** variant (``basis="UPAW-LCAO"``): PAW-LCAO with :math:`q = 0`, so the transformation
-#: is unitary and the overlap operator the identity (Ivanov 2024, arXiv:2408.03159). Kept as an option
-#: rather than the default: Mandacaru orthogonalizes the augmented overlap anyway, the constraint fixes
-#: only the monopole, and the harder waves cost about five times the grid egg-box on oxygen (measured
-#: with the generator's smooth waves, ``paw::generate::waves``); the filter, which earns its place for
-#: PAW-LCAO, earns it for this family a fortiori.
-UPAW_FAMILY_SPEC = _register(
-    UPAW_FAMILY, "unitary projector augmented wave (Ivanov 2024, arXiv:2408.03159): PAW-LCAO with q = 0, "
-    "so T is unitary and the pseudo states are orthonormal",
-    lambda symbol, **options: generate_upaw(symbol, **options), get_upaw, aliases=("unitary-paw-lcao",),
-)
+PAW_FAMILY = _register_family()

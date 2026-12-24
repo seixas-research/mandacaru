@@ -9,14 +9,37 @@ other family it carries no tabulated basis-set data.
 ```python
 from mandacaru import Mandacaru
 
-Mandacaru(method="rhf", basis={"name": "NAO-AE", "tier": 1, "onset": 3.0})
+Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "DZP", "onset": 3.0})
 ```
 
-The dictionary accepts `tier`, `onset`, `width`, `scale`, `extra`,
-`linear_dependence_tol`, `tail_norm`, `valence_tail`, `points`, `r_max`, `integration_level` and
-`relativity`, and nothing else. `onset` and `width` are in ångström; `points` and
+The dictionary accepts `size`, `diffuse`, `onset`, `width`, `scale`, `extra`,
+`linear_dependence_tol`, `tail_norm`, `valence_tail`, `reference_functional`, `points`, `r_max`,
+`integration_level` and `relativity`, and nothing else. `onset` and `width` are in ångström; `points` and
 `r_max` set the radial grid of the reference atom (a heavy element gets more
-points automatically, so that the 1s core, of width $1/Z$, spans several steps).
+points automatically, so that the 1s core, of width $1/Z$, spans several steps: $Z h \le 0.05$,
+which leaves oxygen and lighter atoms at 4000 points; at $Z h \le 0.1$ the energy of zinc in the
+basis moved by 5 mHa when the table doubled). The nonrelativistic reference atom is
+solved on a mapped grid with a point nucleus, so its total energy is converged (the free-atom
+local-density energies of hydrogen to krypton agree with the NIST atomic reference tables, which
+use Vosko-Wilk-Nusair correlation, to 0.13 mHa), and so are its PBE and r2SCAN energies
+(`atom::solve_converged` evaluates every functional on the mapped nodes: neon and zinc agree to
+0.2 mHa between 2000 and 16000 points, where the uniform grid was 59 mHa (PBE) and 78 mHa (r2SCAN)
+off for zinc at 4000). The table of an $s$ function takes its value at the
+nucleus from the cubic through the first four nodes. With these the all-electron total energy of
+the free atoms in the basis (closed shells, local density, DZP) is within 1 mHa of the radial
+solver at integration level 1 and 0.3 mHa at level 2 (level 1, in mHa above the radial value: Ne 0.37,
+Ar 0.08, Ca 0.17, Zn 0.45, Kr 0.66). Neither the angular degree nor the multipole order matters
+for a spherical atom: what limits the energy is the radial rule, which has $45 + 12p + 40(p-2)$
+shells at level 1 ($p$ the period; $p \le 2$ keeps $45 + 12p$), $70 + 18p + 45(p-2)$ at level 2.
+With this grid and the table step above, the PBE equilibrium bond lengths from the analytic force
+(DZP, level 1, `onset` 3 Å, `valence_tail` 0.01) are 2.384 Å for NaCl, 2.332 Å for Br$_2$
+(scalar-relativistic) and 2.134 Å for Cu$_2$ (scalar-relativistic) with the local-density reference atom the
+bond example uses; through `Mandacaru` with ASE
+(`fmax` 0.01 eV/Å, `grid_spacing` 0.3) they are 2.383 Å (NaCl), 2.343 Å (Br$_2$) and 2.141 Å (Cu$_2$), and with
+`TZ2P` 2.370, 2.292 and 2.129 Å. The two scalar-relativistic values moved up by 0.010 and 0.007 Å (`DZP`)
+and 0.016 and 0.011 Å (`TZ2P`) when the reference atom of a PBE calculation became the scalar-relativistic
+PBE atom instead of the local-density one (2.332, 2.134, 2.276 and 2.118 Å before); NaCl, which is not
+relativistic, did not move.
 `relativity="scalar"` is a scalar-relativistic calculation. The shells of the reference atom come
 from its scalar-relativistic radial equation, and the kinetic operator of the molecule or crystal
 is the atomic ZORA operator $T = \tfrac12\,\mathbf p\cdot k(\mathbf r)\,\mathbf p$ with
@@ -32,7 +55,7 @@ against 17 Ha from the radial equation); the excess is a constant of the atom, s
 The **scaled ZORA** correction removes most of that overbinding with no fitted constant. From the
 converged orbitals, $S_i = \int \frac{k^2}{4c^2}\,|\nabla\psi_i|^2$, the scaled levels are
 $\varepsilon_i/(1+S_i)$ and the total energy gains $-\sum_i f_i\,\varepsilon_i S_i/(1+S_i)$.
-`result.scaled_zora()` returns them (Hartree). Zinc, LDA, tier 0: the relativistic lowering of the
+`result.scaled_zora()` returns them (Hartree). Zinc, LDA, `SZ`: the relativistic lowering of the
 total energy is $-25.16$ Ha unscaled, $-16.36$ Ha scaled, $-17.36$ Ha from the radial scalar
 equation, which the scaled value was not fitted to. The forces and stress follow the unscaled ZORA
 energy, not the scaled one, and the SCF is the unscaled one; the scaled energy is a post-SCF
@@ -80,7 +103,7 @@ is frozen at the basis level.
 
 ## Localization by a smooth wall
 
-Where the `NAO` family confines orbitals in a hard sphere, NAO-AE uses an
+NAO-AE localizes orbitals with an
 *exponential wall* that is exactly zero up to an **onset** $r_0$, rises
 smoothly, and diverges at $r_0 + w$:
 
@@ -101,7 +124,25 @@ shell under 5 mHa; at 3.0 Å the 2s of lithium is lifted by 29 mHa and the bond 
 is 0.07 Å too short. An element whose shells already fit inside the onset keeps it, so its
 basis does not change.
 
-## Tiers: hydrogen-like functions sized from the atom
+`reference_functional` (default `None`) names the functional of the reference atom the radial
+functions come from. Unset, a calculation takes the atom of its own functional: `lda` for a
+local-density calculation, `pbe` for a PBE, r2SCAN or hybrid one (a meta-GGA atom has no wall)
+whether the basis is scalar-relativistic or not (the scalar-relativistic gradient atom is solved
+on the mapped grid with its finite nucleus: the potential of the gradient functional is smoothed
+over about three nodes where the finite nucleus makes it ripple; carbon, copper and gold converge
+in 15 to 20 iterations). The orbitals of a
+local-density atom leave a PBE free atom 2.9 mHa (neon) and 6.0 mHa (zinc) above the radial PBE
+atom; the orbitals of the PBE atom bring that to 0.4 and 0.8 mHa (DZP, level 1).
+
+The total energy of the scalar-relativistic PBE free atom (radial solver, 4000, 8000 and 16000
+points, hartree) converges as the square of the step, as the local-density one does: silicon
+-289.7045, -289.6984, -289.6968 (limit -289.6963; the recipe grid it replaces gave -289.7112,
+-289.6999, -289.6971) and copper -1653.318, -1653.268, -1653.256 (recipe grid -1653.376, -1653.284,
+-1653.260), so at the default 4000 points the error is about half of what it was. The relativistic
+shift of the carbon total energy is -9.0 mHa for the local-density atom (NIST table: -8.4 mHa)
+and -8.6 mHa for PBE.
+
+## Basis sizes: hydrogen-like functions sized from the atom
 
 Radial and angular flexibility come from **hydrogen-like functions**, bound
 states of $-z/r + v_\text{cut}(r)$ whose effective charge $z$ sets their size.
@@ -113,32 +154,131 @@ $(n, l)$ state has mean radius
 ```
 
 so $z$ is chosen to give the function a prescribed extent relative to the
-valence shell's own $\langle r \rangle$. The functions are organized in tiers:
+valence shell's own $\langle r \rangle$. The size is named as in the `NAO` family:
+`size` is one of `SZ`, `SZP`, `DZ`, `DZP`, `DZ2P`, `TZ`, `TZP`, `TZ2P`, `QZ`, `QZP`, `QZ2P`
+(case-insensitive; default `"DZP"`) or an `(n_zeta, n_polarization)` pair. The letters give the
+number of radial functions per valence channel (single, double, triple, quadruple zeta) and the
+number of polarization shells (`P`: one, `2P`: two):
 
-| `tier` | Added on top of the previous one |
+| Part | Functions added |
 | :--- | :--- |
-| `0` | nothing: the all-electron minimal basis |
-| `1` (default) | one **polarization** shell at $l_\max + 1$ (nodeless, as compact as the valence shell) and one **diffuse** function per valence channel (one more node than the valence shell, twice its extent) |
-| `2` | a second polarization channel at $l_\max + 2$, a noded polarization function at $l_\max + 1$, and one **contracted** function per valence channel (0.6 of the valence extent) |
+| `SZ` (first zeta) | nothing beyond the all-electron minimal basis, the occupied shells of the confined atom |
+| second zeta | one function per valence channel with one more node than the valence shell, at twice its extent |
+| third zeta | one **contracted** function per valence channel at 0.6 of the valence extent |
+| fourth zeta | one function per valence channel at 1.4 of the valence extent |
+| first `P` | one nodeless polarization shell at $l_\max + 1$, as compact as the valence shell |
+| second `P` | one more polarization shell, at $l_\max + 2$, at the valence extent |
+
+The radii of the third and fourth zeta and of the second polarization shell were chosen by
+measurement, among the alternatives tried (fourth zeta at 0.4, 1.4, 3 and 4 times the extent;
+second polarization shell at $l_\max + 2$ and at $l_\max + 1$ with 0.6, 0.8 and 1.5 times the
+extent), by the total energy of N$_2$ and NaCl (LDA, integration level 1). The sizes are nested:
+every added zeta or polarization shell lowers the energy (N$_2$ at its own LDA bond length, in
+hartree: SZ -108.4616, SZP -108.5476, DZ -108.6209, DZP -108.6760, DZ2P -108.6802,
+TZ -108.6316, TZP -108.6859, TZ2P -108.6889, QZ -108.6331, QZP -108.6870, QZ2P -108.6901) and
+the bond length converges (N$_2$ 1.291, 1.180, 1.136, 1.111, 1.106, 1.119, 1.099, 1.097, 1.119,
+1.099, 1.097 Å in that order).
+
+NaCl (PBE, integration level 1, `onset` 3 Å, `valence_tail` 0.01, equilibrium from the analytic
+force to better than 2e-5 Ha/Bohr; total energy in hartree at the own bond length, bond length
+in Å) follows the same order, the energy falling monotonically with every added shell:
+
+| Size | SZ | SZP | DZ | DZP | DZ2P | TZ | TZP | TZ2P | QZ | QZP | QZ2P |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| $E$ (Ha) | -622.2470 | -622.2697 | -622.2580 | -622.2742 | -622.2809 | -622.2693 | -622.2817 | -622.2856 | -622.2761 | -622.2869 | -622.2900 |
+| $r_e$ (Å) | 2.473 | 2.366 | 2.464 | 2.384 | 2.360 | 2.438 | 2.382 | 2.370 | 2.438 | 2.387 | 2.378 |
+
+The first polarization shell shortens the bond by 0.05 to 0.11 Å, the second by 0.01 to 0.02 Å;
+a further zeta changes it by 0.006 Å (one polarization shell) to 0.01 Å (two), and the bond does
+not converge monotonically (2.360, 2.370, 2.378 Å at `DZ2P`, `TZ2P`, `QZ2P`). With the scalar-relativistic treatment
+the bond is 0.010 Å shorter (`DZP` 2.374 Å, `TZ2P` 2.360 Å; energies -624.8474 and -624.8594 Ha).
 
 When an inner shell of higher angular momentum is valence (the 3d shell of a transition metal or
-of a post-transition element), tier 1 also adds the polarization function of the **outermost**
+of a post-transition element), the first `P` also adds the polarization function of the **outermost**
 shell: a p function (at the radius of the outer s shell) for Sc to Zn, Y to Cd and the elements
 from lanthanum to mercury, a d function for Ga to Kr, In to Xe and Tl to Rn. Without it Br₂ was
 0.09 Å too long at the PBE level (2.426 Å against 2.338 Å) and these metals had no valence p
 function. Elements up to calcium, rubidium, strontium, cesium and barium are unchanged.
 
+(nao-ae-diffuse)=
+## Anions: diffuse shells
+
+The default wall (onset 3 Å, width 1 Å) cuts the tail of an anion, whose extra electron sits far
+from the nucleus. `diffuse` (0, 1 or 2; default 0) adds that many **diffuse shells**: nodeless
+hydrogen-like $s$, $p$ and $l_\max$ functions (for hydrogen, $s$ and $p$) sized at 3 and 5.4 times
+the outermost valence radius, each in a wall of its own that starts at five times its radius, as far
+out as the radial grid `r_max` allows, so that the tail is not cut. The extra functions are
+orthonormalized with the others, so every shell lowers the energy and a neutral atom whose density
+does not reach them is not changed. The reference atom stays the neutral one: the shells are
+variational, so the anion's own tail is found by the SCF, and the energy of F⁻, Cl⁻ and H⁻ is
+converged to within 1 mHa by two shells (a charged reference atom was not needed). A crystal takes
+the same key (the cell functions of a diffuse shell are summed over the lattice images with the
+longer range).
+
+`diffuse=3` is refused: the local and gradient approximations leave an anion unbound (the highest
+level of F⁻ is above zero: +0.043 Ha with LDA and +0.049 Ha with PBE at two shells), and a third
+shell only describes free-electron states, for which the SCF does not converge.
+
+Measured with `DZP`, integration level 1, the default `valence_tail`, atoms in a 24 Bohr box
+(total energy of the anion in hartree; the electron affinity is the energy of the neutral
+atom minus that of the anion):
+
+| Ion | `diffuse=0` | `diffuse=1` | `diffuse=2` | affinity at 0, 1, 2 (eV) | highest level at 2 (Ha) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| F⁻ (LDA) | -99.22982 | -99.26035 | -99.26113 | 3.31, 4.14, 4.16 | +0.043 |
+| Cl⁻ (LDA) | -458.77756 | -458.80565 | -458.80661 | 3.13, 3.89, 3.91 | +0.003 |
+| H⁻ (LDA) | -0.48120 | -0.51423 | -0.51502 | 0.07, 0.97, 0.99 | +0.038 |
+| F⁻ (PBE) | -99.77572 | -99.80785 | -99.80871 | 3.07, 3.94, 3.96 | +0.049 |
+| Cl⁻ (PBE) | -460.07085 | -460.10289 | -460.10412 | 2.87, 3.72, 3.75 | +0.008 |
+| O⁻ (PBE) | -75.03997 | -75.06900 | not converged | 1.14, 1.92, - | |
+
+Neon (`diffuse=2`) lies 7e-6 Ha below its energy without the shells. The affinities of the
+semilocal functionals are above the measured ones, which are (NIST Chemistry WebBook, ion energetics
+pages, downloaded 2026-12-22) 3.401191 eV for fluorine, 3.6127 eV for chlorine, 1.439157 eV for
+oxygen, 1.82767 eV for the hydroxyl radical and 0.75497 eV for hydrogen: the self-interaction error of
+LDA and PBE is the cause, not the basis, since the energy no longer moves with the shells. O⁻ at the
+second shell of `DZP` does not converge (its down-spin 2p shell is degenerate and aufbau oscillates; use
+`diffuse=1` or a smeared occupation); with `TZ2P` it does (affinity 1.47, 2.17, 2.22 eV at 0, 1, 2 shells,
+LDA; F⁻ 3.37, 4.16, 4.17 eV; Cl⁻ 3.49, 3.90, 3.92 eV).
+
+### Electron affinities of O and OH against the measured values
+
+The affinities below are adiabatic: the energy of the neutral minus that of the anion, each at its
+own equilibrium bond length (OH and OH⁻ from the analytic force, integration level 1, `onset` 3 Å,
+`valence_tail` 0.01, the free atoms in a 24 Bohr box), in eV, for 0, 1 and 2 diffuse shells. The
+measured values are the NIST Chemistry WebBook ones (ion energetics pages, downloaded 2026-12-22):
+1.439157 eV for O and 1.82767 eV for OH.
+
+| Species | functional, size | `diffuse=0` | `diffuse=1` | `diffuse=2` | measured |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| OH | LDA, `DZP` | 1.567 | 2.431 | no SCF for OH⁻ | 1.82767 |
+| OH | LDA, `TZ2P` | 1.649 | 2.454 | no SCF for OH⁻ | 1.82767 |
+| OH | PBE, `DZP` | 1.336 | 2.210 | no SCF for OH⁻ | 1.82767 |
+| OH | PBE, `TZ2P` | 1.376 | 2.215 | no SCF for OH⁻ | 1.82767 |
+| O | LDA, `TZ2P` | 1.473 | 2.173 | 2.215 | 1.439157 |
+| O | PBE, `TZ2P` | 1.158 | 1.915 | no SCF for O⁻ | 1.439157 |
+
+The first diffuse shell is what makes the anion: without it the wall cuts the extra electron and
+the affinity is 0.7 to 0.9 eV low (OH⁻ at `DZP`, LDA: the anion falls by 0.0325 Ha, the neutral by
+0.0007 Ha). The second shell changes O⁻ by 0.04 eV where it converges. The affinities that
+the basis converges to (one shell) are above the measured ones by 0.6 eV (OH, LDA) and 0.4 eV (OH,
+PBE), 0.7 eV (O, LDA) and 0.5 eV (O, PBE): the semilocal functionals bind the extra electron too
+strongly, as for F⁻ and Cl⁻ above, which is the functional, not the basis (the energy no longer
+moves with the shells, and `TZ2P` over `DZP` changes OH at one shell by 0.02 eV).
+With two shells the SCF of OH⁻ and of O⁻ (PBE) does not converge: the highest level of the anion
+is above zero and the second shell only adds free-electron states, as for `diffuse=3` above.
+
 `extra=[(n, l, z), ...]` adds explicit hydrogen-like functions for full control.
 Within each $l$ channel the functions are **Gram–Schmidt orthonormalized**
-(minimal first, then the most compact tier functions), and a candidate whose norm
+(minimal first, then the most compact added functions), and a candidate whose norm
 after projection falls below `linear_dependence_tol` (default `1e-4`) is dropped.
-Tier functions are also shortened until at most `tail_norm` (default `1e-4`) of
+Added functions are also shortened until at most `tail_norm` (default `1e-4`) of
 their norm lies beyond the onset, so compact functions stay compact.
 
 ## What to expect
 
-- The tier-0 functions are LDA atomic orbitals, which need not coincide with the
-  analytic `HAO` minimal basis; tier 1 is the sensible default.
+- The `SZ` functions are LDA atomic orbitals, which need not coincide with the
+  analytic `HAO` minimal basis; `DZP` is the sensible default.
 - Hartree-Fock, LDA, GGA, meta-GGA, the global hybrids (`pbe0`, `b3lyp`) and the
   range-separated hybrid `hse06` run on the atom-centered grid, restricted and
   unrestricted, at both precisions. The exact exchange is formed from the pair
@@ -158,13 +298,66 @@ their norm lies beyond the onset, so compact functions stay compact.
   adds the orbital-motion term of the potentials, the partition-weight and
   point-motion terms of the coarse rule and the distance derivative of the pair kernel
   (H₂ and LiH agree with a central difference to $3\times10^{-6}$ Ha/Bohr).
-- Excitations, response and the observables that read grid fields (partial charges,
-  volumetric fields) take the Fock matrices and the energies of the atom-centered
-  SCF, so the reference is stationary, and read the density kernels on the uniform
-  grid (`grid_spacing`) from the converged valence density. A hybrid's exact exchange
+- Excitations and response take the Fock matrices and the energies of the atom-centered
+  SCF, so the reference is stationary. The Hartree and the semilocal exchange-correlation
+  kernels of an LDA, GGA or hybrid reference (restricted or unrestricted) are the exact
+  second derivative of that energy: the multipole Hartree map and the point kernel of the
+  atom-centered grid, so the poles do not depend on `grid_spacing`; so do those of a meta-GGA
+  (the kinetic-density term of its point Hessian), the rVV10 nonlocal correlation of a closed-shell
+  or unrestricted reference (the exact second derivative of its pair-sum energy on the coarse rule
+  the SCF sums it on: the LiH pole of `pbe+rvv10` no longer moves between `grid_spacing` 0.6 and
+  0.4 by more than $10^{-3}$ eV, where the uniform-grid kernel moved it 0.15 eV between 0.45 and
+  0.30) and, for a spinor reference with a gradient functional, the noncollinear kernel. The rVV10
+  pairings and the meta-GGA of a spinor state still
+  read their kernels on the uniform grid (`grid_spacing`) from the converged valence density,
+  as do the observables that read grid fields (partial charges, volumetric fields).
+  `Mandacaru(excited_state=...)` runs on a closed-shell or unrestricted molecule with `xc="lda"`,
+  `"pbe"`, `"pbe0"`, `"hse06"`, `"r2scan"` or Hartree-Fock (CIS/TDHF, `xc="rhf"`), with or
+  without `hubbard_u` (singlet or triplet root, Tamm-Dancoff or Casida): the Lagrangian of the
+  root is built from the engine's own first- and third-order kernels (the kinetic-density fields
+  of a meta-GGA included) and, for the exact exchange, its quadratic form (the exchange gradient of
+  the relaxed and transition densities and of the antisymmetric amplitude part of Casida, with the
+  short-range kernel for `hse06` in every one of those passes) and, for `+U`, the overlap
+  derivative of the Loewdin shell occupations along the same densities, so the force is the
+  analytic derivative of
+  $E_0+\omega$. Richardson-extrapolated central differences of the reconverged energies (steps
+  0.02, 0.01 and 0.005 Bohr, SCF $10^{-13}$) agree to better than $4\times10^{-6}$ Ha/Bohr: H₂ PBE
+  Casida $9\times10^{-7}$, LiH LDA Casida $5\times10^{-7}$, H₂ Hartree-Fock TDA $9\times10^{-7}$,
+  H₂ PBE0 triplet $9\times10^{-7}$, LiH PBE0 Casida $4\times10^{-6}$, LiH Hartree-Fock Casida
+  $1.2\times10^{-6}$, H₂ `hse06` triplet $9\times10^{-7}$ (the antisymmetric amplitude term had
+  taken its pair Coulomb energies from the unscreened Hartree gradient: $-6.4\times10^{-3}$
+  before), H₂ `r2scan` triplet $8.5\times10^{-7}$ and singlet Casida $7.9\times10^{-7}$, H₂ `+U`
+  triplet $9\times10^{-7}$, LiH LDA `+U` singlet Casida $5\times10^{-7}$ (a raw central
+  difference at 0.01 Bohr is off by $2.5\times10^{-5}$ from truncation alone). rVV10, spinor
+  references and a PAW dataset raise by name. A minimal basis (one transition) can ask for its
+  root. The `r2scan` pole of LiH at `integration_level` 0 or 1 does not follow a finite
+  difference of the reconverged energy below $10^{-3}$ Ha/Bohr (the difference falls linearly with
+  the step instead of quadratically: the root is not a smooth function of the bond at the
+  $10^{-5}$ Ha level there), while the ground-state force of the same reference does. A hybrid's
+  pole of LiH carries a scatter of about $5\times10^{-6}$ Ha against the bond length (a smooth
+  wiggle of period 0.04 Bohr; Hartree-Fock CIS, the orbital gap and `pbe` are smooth; the
+  radial interpolation order, the SCF, the response and Cholesky tolerances change nothing; it
+  falls with the integration level, $7$, $5$, $2\times10^{-6}$ at levels 0, 1, 2) that lives in the
+  kernel points of density $10^{-6}$ to $3\times10^{-6}$, the same tail quadrature as below, so a
+  finite-difference check of a hybrid force of LiH at the public route reaches that floor. A gradient functional's pole of a one-electron cation whose virtual orbital is far
+  more diffuse than its density (the 18 eV root of compressed H₂⁺) carries a quadrature scatter
+  of a few meV at `integration_level` 0 (it lives in the points with a density between
+  $10^{-6}$ and $3\times10^{-6}$ of the diffuse tail, where the second derivative of the
+  functional multiplies a density change many times the density itself): the local-density
+  kernel is smooth, and the scatter shrinks with the integration level. In float32 the excited-state
+  force of H₂ follows float64 to $4\times10^{-4}$ eV/Å ($10^{-5}$ Ha/Bohr: `pbe0` triplet 14.68388
+  against 14.68426 eV/Å, LDA singlet 9.19562 against 9.19534 eV/Å), the tolerance the tests use per
+  type. A hybrid's exact exchange
   in the response is the engine's own (the global hybrids and the short-range
   hybrid `hse06`). The first singlet of H₂ (LDA) is within 0.1 eV of the PAW-LCAO
-  DZP value.
+  DZP value. The degenerate multiplets of the reference orbitals are turned into the frame of the
+  point group's Abelian subgroup before the roots are labeled, so a linear molecule has irreps
+  too: the dipole-allowed roots of H₂ are ungerade and the dark ones gerade. The step of a
+  real-time run is held to the width of the occupied spin channels only: the empty channel of a
+  cation has spurious levels of 140 Hartree under a gradient functional (its potential at zero
+  density), which are never occupied. The width of an all-electron basis is set by its deepest core level (Ne 33.7 Hartree, water about
+  22), so the default step of 0.005 fs is above the stability bound; the run is then propagated in
+  equal sub-steps with $dt\,W$ at most 0.9 of the bound and read at the requested steps.
 - Molecular forces are analytic ([Forces](#nao-ae-forces)). A crystal runs on the same basis
   ([Crystals](#nao-ae-crystals)); its forces and stress are analytic.
 
@@ -214,17 +407,402 @@ all-electron geometry as recalled from the literature (for example Paier et
 al., J. Chem. Phys. 122, 234102 (2005)); these numbers were recalled, not
 re-read, and carry about 0.002 Å of uncertainty.
 
-| Molecule | Tier 1 | Tier 2 | PBE reference (recalled) |
+| Molecule | `DZP` | `TZ2P` | PBE reference (recalled) |
 |---|---|---|---|
-| H₂ | 0.7641 Å | 0.7502 Å | 0.7504 Å |
-| H₂O | 0.9744 Å, 103.4° | 0.9696 Å, 103.9° | 0.969 Å, 104.2° |
-| CO | 1.1475 Å | 1.1372 Å | 1.136 Å |
-| NH₃ | 1.0294 Å, 104.8° | 1.021 Å, 106.1° | 1.022 Å, about 106° |
-| CH₄ | 1.1053 Å | 1.0956 Å | 1.094 Å |
+| H₂ | 0.7641 Å | 0.7500 Å | 0.7504 Å |
+| H₂O | 0.9744 Å, 103.4° | 0.9692 Å, 104.0° | 0.969 Å, 104.2° |
+| CO | 1.1475 Å | 1.1373 Å | 1.136 Å |
+| NH₃ | 1.0294 Å, 104.8° | 1.0211 Å, 106.2° | 1.022 Å, about 106° |
+| CH₄ | 1.1053 Å | 1.0961 Å | 1.094 Å |
 
-Tier 1 bonds are 0.005 to 0.015 Å long; tier 2 is within about 0.002 Å.
+`DZP` bonds are 0.005 to 0.015 Å long; the `TZ2P` bonds (re-measured with the sizes, PBE, integration level 1, `valence_tail=0.01`) are within 0.003 Å of the recalled values. The `TZ2P` numbers of H₂O, NH₃ and CH₄ come from the Rust engine (analytic force, quasi-Newton on the Cartesian coordinates to a largest force component of 2e-4 Ha/Bohr, example `nao_ae_molecule`; its `DZP` water, 0.9741 Å and 103.5°, reproduces the ASE relaxation above; through `Mandacaru` with ASE the `TZ2P` rows are 0.9692 Å and 104.0°, 1.0211 Å and 106.2°, 1.0960 Å).
 
-`examples/basis_nao/02_nao_ae_tiers_h2.py` runs H₂ over the tiers.
+`examples/basis_nao/02_nao_ae_sizes_h2.py` runs H₂ over the sizes.
+
+(nao-ae-density-fit)=
+## Exact exchange by a density fit (`two_body="ri-v"` and `"ri-lvl"`)
+
+A hybrid functional (`pbe0`, `hse06`) or Hartree-Fock on an all-electron molecule needs the
+exchange matrix. The default builds it from the pivoted Cholesky factors of the pair matrix
+(`two_body={"method": "cholesky"}`), whose rank grows with the square of the basis size. The
+density fit replaces the pair density by an expansion in an **auxiliary basis** generated from the
+atom's own radial functions, fitted in the Coulomb metric (the resolution of the identity of
+Whitten, J. Chem. Phys. 58, 4496 (1973) and Vahtras, Almlof and Feyereisen, Chem. Phys. Lett. 213,
+514 (1993); with numeric atom-centered orbitals, Ren et al., New J. Phys. 14, 053020 (2012), and in
+its localized form Ihrig et al., New J. Phys. 17, 093020 (2015)). Two fits share the auxiliary basis:
+
+- `"ri-v"` fits every pair density by **every** auxiliary function of the molecule,
+  $(ij|kl) \approx \sum_{PQ} (ij|P)\,V^{-1}_{PQ}\,(Q|kl)$ with $V_{PQ} = (P|Q)$.
+- `"ri-lvl"` fits the pair density of orbitals on the atoms $A$ and $B$ by the auxiliary functions on
+  $A$ and $B$ only, $C_{ij} = (ij|P)_{P \in AB}\,(V_{AB}^{-1})$, and keeps the full metric in the
+  middle, $(ij|kl) \approx \sum_{PQ} C^P_{ij}\,V_{PQ}\,C^Q_{kl}$. The three-center integrals of a pair of
+  atoms are quadratures over the grid points inside the orbital walls of both atoms: a pair of atoms
+  farther apart than their walls has no block, the others only the points where both orbitals live. This
+  drops no point where the pair density is nonzero, so the only approximation is the locality of the
+  fit. Two atoms beyond each other's walls interact through no fit at all.
+
+```python
+calc = Mandacaru(method="dft", xc="pbe0", basis={"name": "NAO-AE", "n_zeta": 2, "n_polarization": 1},
+                 two_body={"method": "ri-lvl"})
+```
+
+The auxiliary functions of an element are the products $R_a(r) R_b(r)$ of its own radial basis
+functions, one set per angular momentum $L$ with $|l_a - l_b| \le L \le l_a + l_b$ and
+$l_a + l_b + L$ even. They are orthonormalized in the Coulomb metric and the directions whose
+eigenvalue falls below `threshold` are dropped. Each kept function carries its one-center radial
+Poisson potential (tabulated with the function), so the metric $V_{PQ}$ and the three-center
+integrals $(ij|P)$ are quadratures on the same atom-centered grid as every other integral. The
+factors $B_{ij} = C_{ij} V^{1/2}$ replace the Cholesky vectors, so the restricted and
+unrestricted exchange, the screened `hse06` kernel (the auxiliary potentials are those of the
+screened Coulomb interaction, and the local solve uses that metric) and the float32 route use the
+existing code. The analytic force is the derivative of the fitted energy: orbital motion,
+auxiliary-function motion (both on the atom that carries the function and on the atom that owns the
+grid point) and the grid-weight term; for `"ri-lvl"` it includes the derivative of the local solve.
+
+Options (`two_body` keys next to `method`; refused with another method): `threshold`
+(Coulomb-metric eigenvalue cut, default 1e-4), `l_max` (highest $L$, default 8; on-site products of
+$s, p, d, f$ functions reach $L = 4$, so this only caps), `extra` (a list of `[L, zeta]` extra
+hydrogen-like auxiliary functions). When `extra` is absent an element whose radial set has no
+polarization shell, that is no function above the valence `l` of the element (`s` for H and He, `p`
+for Li to Ar: an SZ-type set, whose on-site products are too few), takes the fifteen functions
+$L = 0$ to 4 at $\zeta$ = 1, 2, 4; any other element takes none, and `extra=[]` takes none for every
+element. The localized fit asks more of the auxiliary basis, since a pair sees only the functions of
+its two atoms: with `"ri-lvl"` every element whose set stops at `p` takes the fifteen functions,
+hydrogen with a polarization `p` included. The fit needs the `NAO-AE` basis and a functional with
+exact exchange (a hybrid, or Hartree-Fock, or a quantum solver); any other combination (another
+basis, a pure functional such as `pbe` or `r2scan`, a Cholesky `tolerance`) raises. A `NAO-AE` crystal takes
+the fits too ([below](nao-ae-density-fit-crystal)).
+
+The run log reports the fit, its auxiliary count and settings in the two-body line, and every molecular
+Kohn-Sham or Hartree-Fock `NAO-AE` result (fit or Cholesky) reports the
+`exact_exchange_energy` in the SCF summary and its construction in the native stage timers. A
+quantum solver (`method="vqe"`, ...) reads the fitted integrals as its two-body tensor like any other
+route.
+
+Measured against the Cholesky route (PBE0, `integration_level` 1, 3 threads, default options, on a
+shared machine at load average 10 to 15, so every time is an upper bound; SCF seconds, the
+difference is of total energies in meV, `RI - Cholesky`):
+
+| molecule, basis | functions | Cholesky vectors / auxiliary functions (RI-V, RI-LVL) | RI-V minus Cholesky | RI-LVL minus Cholesky | SCF s: Cholesky, RI-V, RI-LVL |
+|---|---|---|---|---|---|
+| H2O, DZP | 24 | 258 / 101, 243 | +1.21 | +1.20 | 31.7, 5.4, 6.9 |
+| N2, DZP | 28 | 298 / 146, 146 | +1.86 | +1.89 | 31.3, 3.2, 3.7 |
+| CH4, DZP | 34 | 475 / 129, 413 | +0.70 | +0.84 | 139, 14.0, 18.8 |
+| H2O, TZ2P | 47 | 629 / 249, 249 | +0.88 | +0.98 | 148, 9.4, 10.0 |
+| N2, TZ2P | 50 | 625 / 318, 318 | +1.40 | +1.51 | 95.7, 6.2, 7.8 |
+| C2H6, SZ | 16 | 134 / 626, 626 | +0.70 | +1.5 | 101, 41.1, 48.2 |
+| C3H8, SZ | 23 | 253 / 864, 864 | +1.2 | +3.2 | 359, 95.0, 100 |
+| C2H6, DZP | 58 | over 590 s / 230, 656 | not measured | not measured | over 590, 43.1, 52.5 |
+| C3H8, DZP | 82 | not run / 331, 899 | not measured | not measured | not run, 109, 123 |
+
+The fit is 2.5 to 16 times faster than the Cholesky route (5.9 times for H2O DZP, 15.8 times for
+H2O TZ2P, 9.9 times for CH4 DZP, 2.5 and 3.8 times for ethane and propane in SZ): the larger the
+basis relative to the molecule, the larger the gain. The error is 0.7 to 3.2 meV per molecule (0.1 to
+0.9 meV per atom).
+
+The energy path of both fits holds no array of the size `naux x points`: one pass over chunks of the
+grid evaluates every auxiliary function once and accumulates the metric (and, for RI-LVL, the
+three-center integrals of each block of a pair of atoms, over that block's own points) at the same
+time; the metric is factored by Cholesky (the eigenvectors above the floor when it has a near-null
+direction); and the RI-LVL factors are rotated to the orthonormal orbitals a chunk at a time from the
+per-block products. This lowered the peak memory (resident set, fresh process, PBE0, SZ, level 1) of
+propane from 4.5 GB (RI-V) and about 6 GB (RI-LVL) to 0.38 GB and 0.45 GB, and put butane, which was
+refused at 6 GB, at 0.73 GB (RI-V) and 0.74 GB (RI-LVL); the energies are unchanged to ten digits.
+The analytic force of both fits streams the grid the same way (the pair sums are accumulated first and the
+fields of the sweep are formed and consumed a chunk of points at a time): propane in SZ takes 98 s (RI-V) and
+75 s (RI-LVL) at 0.47 and 0.52 GB, butane 142 s and 157 s at 0.83 GB for both, and before it held six arrays of
+the size `naux x points`. Along the
+alkane ladder (SZ, level 1, PBE0, 4 threads, load average 9 to 16 so every time is an upper bound; the
+factor stage is the time of the two-body factors alone, measured at load 9):
+
+| molecule | atoms | functions | auxiliary (RI-V, RI-LVL) | factor stage s (RI-V, RI-LVL) | SCF s (RI-V, RI-LVL) | peak GB (RI-V, RI-LVL) | RI-LVL minus RI-V, meV |
+|---|---|---|---|---|---|---|---|
+| CH4, DZP | 5 | 34 | 129, 413 | 1.1, 2.3 | 11.1, 12.3 | 0.30, 0.30 | +0.1 |
+| C2H6 | 8 | 16 | 626, 626 | 8.0, 6.8 | 26.2, 26.2 | 0.21, 0.24 | +0.8 |
+| C3H8 | 11 | 23 | 864, 864 | 22.2, 19.5 | 64.4, 58.3 | 0.38, 0.45 | +2.0 |
+| C4H10 | 14 | 30 | 1102, 1102 | 43.7, 35.9 | 136.7, 143.1 | 0.73, 0.74 | +4.6 |
+| C5H12 | 17 | 37 | 1340, 1340 | not run | 236.0, 197.9 | 1.10, 1.29 | +7.5 |
+| C6H14 | 20 | 44 | 1578, 1578 | 115.3, 94.8 | 320.2, 274.8 | 1.63, 1.78 | +10.5 |
+
+RI-LVL pays where it has atoms to be local over: it is slower than RI-V at five atoms (CH4 DZP: its
+richer default auxiliary basis, 413 functions against 129, costs more than its blocks save), even at
+eight atoms and 13 to 18 percent faster in the factor stage from eleven atoms on (SCF seconds are
+dominated by the semilocal part, identical for the two fits, so they differ less and, at this load,
+by noise of several percent). The faster of the two is not a large factor at these sizes: no
+molecule here is longer than twice the wall of its orbitals, so almost every pair of atoms is a
+block and almost every grid point is in almost every block. The price of the locality is an error that
+grows with the size, 1.5 to 2.3 meV per CH2 group in this minimal-basis ladder (the last column).
+
+The remainder is the quadrature of the fit on the finite grid, not the auxiliary basis: tightening
+`threshold` to 1e-8 or adding extra functions moves the water energy by about 1 meV or less, and
+the difference falls with the integration level (neon atom, DZP: +8.6, +1.8, +0.4 meV at levels 0,
+1, 2; H2O DZP at level 2: +0.52 meV, 0.29 meV with `threshold` 1e-6 and 0.17 meV with ten extra
+functions). The smallest basis is the weak case: an SZ basis has no polarization shell, its
+on-site products give only 30 auxiliary functions for N2, and PBE0 differs from the
+Cholesky route by +34 meV (RI-V, level 0, no extra function). The default extras above close it to
++6.5 meV (RI-V) and +8.1 meV (RI-LVL) at level 0 for N2 SZ; at level 1 the SZ molecules in the table
+are within 0.7 to 3.2 meV.
+The extras are needed more by RI-LVL than by RI-V: with no extra on hydrogen, RI-LVL is 3.4 meV
+above the Cholesky route for H2O DZP, 9.3 meV for CH4 DZP and 23 meV above RI-V for C3H8 DZP, where
+RI-V and RI-LVL with the extras agree to 4.5 meV. Hence the default of RI-LVL takes the extras for every element whose set
+stops at `p`, hydrogen in DZP included.
+
+The locality floor of RI-LVL: its error does not fall to the RI-V one as the auxiliary basis grows,
+because the pair density of two atoms is not in the span of the functions centered on those two atoms
+alone. H2O, DZP, level 0 (Cholesky route -2078.45164 eV; RI minus Cholesky in meV):
+
+| auxiliary basis | functions | RI-V | RI-LVL |
+|---|---|---|---|
+| default (RI-V, RI-LVL) | 101, 243 | +4.17 | +4.16 |
+| `threshold` 1e-4, extras $L = 0$ to 4 at $\zeta$ = 1, 2, 4 | 305, 305 | -1.07 | +4.08 |
+| `threshold` 1e-6, extras $L = 0$ to 4 at $\zeta$ = 1, 2, 4, 8 | 397, 397 | -5.36 | +3.60 |
+
+RI-V passes below the Cholesky value (its fit is exact only in the limit of the grid, and extra functions
+fit quadrature noise of the level-0 grid, which is not variational), while RI-LVL stays 3.6 to 4.2 meV
+above it. So "the error falls as the auxiliary basis grows" holds for RI-V and, along the threshold,
+down to the floor for RI-LVL; the floor falls with the integration level (+1.2 meV at level 1 for this
+molecule, the table above) and rises with the size of the molecule (the last column of the ladder).
+Ethane DZP at level 0 (Cholesky route -2170.01199 eV, 277 s, 1011 vectors): RI-V +3.85 meV, RI-LVL +5.15
+meV; propane DZP at level 0 is out of reach of the Cholesky route inside the time limit, and RI-LVL is
++3.5 meV above RI-V there.
+
+The analytic force of both fits reproduces the force of the fitted energy: the exchange part of a
+central difference of the PBE0 minus the PBE energy of N2 (SZ, level 0) is within 8e-8 Ha/Bohr of
+the analytic exchange force for RI-V and 6e-8 Ha/Bohr for RI-LVL. Against the pair route the force
+differs by 2.6e-5 (RI-V) and 7e-5 Ha/Bohr (RI-LVL) for N2 SZ, and by 1.9e-5 and 6.1e-5 Ha/Bohr for
+the HSE06 hybrid.
+
+Where the localized fit is exact: a pair of atoms whose walls do not overlap has no block, so two
+atoms beyond each other's walls interact through no fit (He2 at 13 bohr: the exact-exchange energy of the
+pair is the sum of the two atoms to 1e-5 Ha).
+
+The quantum solvers (`vqe`, `adapt-vqe`, `vasqa`, `valsqa`) take their Hamiltonian from the same
+factors, and `two_body` combines a fit with the double-factorized representation
+(`two_body={"method": "ri-v", "representation": "double-factorized", "truncation": 1e-2}`; the truncation
+is an energy in eV): the leaves of the representation are the fitted factors $B^P$ rotated to the
+active orbitals, where the Cholesky route has its Cholesky vectors. The model of a fit at truncation 0
+has the energy of the same fit's dense model (the test file checks 1e-5 eV on H2), the fit energies
+of the four solvers agree with the Cholesky route (H2 in a minimal basis: ADAPT-VQE, VASQA and VALSQA
+-30.110952 eV with RI-V and -30.110981 eV with Cholesky), and the operator sequence of ADAPT-VQE does
+not change with the route (H2 DZP: 21 operators out of a pool of 11970 for Cholesky, RI-V and RI-LVL;
+water with 6 active orbitals: 32, 32 and 30 out of 1200), since the pool is built from the orbitals
+and not from the integrals. What the route changes is the size of the two-body operator. DZP, level 0,
+truncation 1e-2 eV (leaves; kept eigenpairs; stored numbers; Pauli terms of the qubit operator of the
+truncated model; energy of the dense model minus the Cholesky one, meV):
+
+| system (qubits) | route | leaves | kept | stored | Pauli terms | energy shift, meV |
+|---|---|---|---|---|---|---|
+| H2 (20) | Cholesky | 51 | 319 | 3509 | 4103 | 0 |
+| | RI-V | 30 | 203 | 2233 | 3723 | -2.6 |
+| | RI-LVL | 139 | 769 | 8459 | 4375 | +1.5 |
+| LiH, 5 active orbitals (10) | Cholesky | 57 | 170 | 1020 | 360 | 0 |
+| | RI-V | 71 | 210 | 1260 | 360 | +2.2 |
+| | RI-LVL | 92 | 232 | 1392 | 492 | -6.1 |
+| H2O, 6 active orbitals (12) | Cholesky | 171 | 656 | 4592 | 1079 | 0 |
+| | RI-V | 102 | 423 | 2961 | 1031 | -11.5 |
+| | RI-LVL | 241 | 826 | 5782 | 1079 | -16.9 |
+| H2CO, 6 active orbitals (12) | Cholesky | 324 | 1319 | 9233 | 1755 | 0 |
+| | RI-V | 170 | 807 | 5649 | 923 | -21.1 |
+| | RI-LVL | 322 | 1326 | 9282 | 923 | -13.7 |
+| N2, 6 active orbitals (12) | Cholesky | 231 | 1158 | 8106 | 1819 | 0 |
+| | RI-V | 146 | 831 | 5817 | 1819 | -17.7 |
+| | RI-LVL | 146 | 829 | 5803 | 1819 | -39.0 |
+
+The double-factorized measurement (`measurement_scheme="double-factorized"`; the default `"qwc"`
+measures qubit-wise commuting groups of the Pauli expansion instead) takes the leaves plus one bases,
+so RI-V cuts the bases of one energy by 37 to 47 % for water and formaldehyde (171 against 325 bases
+for H2CO, 103 against 172 for H2O), for N2 (147 against 232) and for H2 (31 against 52), and raises
+them for LiH (72 against 58), whose Cholesky vectors are already few.
+
+The benchmark of the search methods, measured against an independent exact reference: each active
+space has 12 qubits (six orbitals) so that the dense diagonalization of the route's own qubit
+Hamiltonian in the sector of the reference determinant is exact (Rust, through the phase-estimation
+workflow's `exact_energies`), and only spaces whose correlation exceeds 1.6 mHa are used: H2 (2.17
+mHa), LiH at 2.4 angstrom with the 1s frozen (18.4 mHa), water with two frozen orbitals (3.09 mHa)
+and N2 off the axes with four frozen (62.7 mHa). The cost is the number of energy evaluations (and
+of pool-gradient screens) up to the first energy within 1.6 mHa of that exact value, times the bases
+per energy of the route (DZP, level 0, truncation 1e-2 eV, pool `qeb`, mean of three seeds for the
+chains; `max_length` 12, and 50 with 300 steps for N2). Rounds do not depend on the route when the
+path does not (the pool is built from the orbitals), so the route enters through the bases per energy
+and through the path its Hamiltonian induces. Energy bases to chemical accuracy, Cholesky / RI-V /
+RI-LVL:
+
+| system | ADAPT-VQE | VASQA | VALSQA |
+|---|---|---|---|
+| H2 | 540 / 186 / 1596 | 162 / 93 / 399 | = VASQA (no model ready) |
+| LiH, 2.4 A | 2352 / 3192 / 4788 | 7616 / 10361 / 15276 | = VASQA (no model ready) |
+| H2O | 4980 / 3120 / 7440 | 18205 / 11336 / 27115 | = VASQA; RI-V model ready, not reached (2.59 mHa) |
+| N2 | 35728 / 14406 / 22638 | 231072 / 86828 / 143227 | = VASQA; RI-V model ready, stuck 45 mHa |
+
+The table counts energy bases only: the pool-gradient screens of ADAPT-VQE are not included, so
+the ADAPT-VQE against VASQA comparison omits them. ADAPT-VQE needs 3.2 to 6.5 times fewer energy
+evaluations than VASQA at equal pool for LiH, H2O and N2 (H2O 30 against 110, LiH 42 against 136,
+N2 154 against 996 for Cholesky); for H2 it is the other way (ADAPT-VQE 10, VASQA 3, so VASQA is 3.3
+times cheaper; H2 and H2O have only 0.6 and 1.5 mHa above the 1.6 mHa target to recover, so those
+rows are close to trivial). The N2 row rests on one ADAPT-VQE run and three VASQA seeds, and RI-V
+ends at 0.36 mHa where Cholesky and RI-LVL end at 1.34 mHa, so part of its advantage is a different
+final state. The route changes the path: RI-V reached
+N2 in 98 evaluations against 154 (ADAPT-VQE) and 591 against 996 (VASQA). Against Cholesky RI-V saves
+66 % (H2), 37 % (H2O) and 60 % (N2) of the energy bases of ADAPT-VQE and 43, 38 and 62 % of VASQA, and
+costs 36 % more for LiH; RI-LVL costs more than Cholesky in every row but N2. VALSQA is VASQA on the
+Cholesky and RI-LVL Hamiltonians: with a graph model trained on the recorded chains of the other three
+molecules (25 steps, two seeds each, `warm_start=False`, `screen_insertions=2`) the readiness check
+fails in all eight held-out cases (Spearman 0.56 to 0.80 against the gradient's 0.67 to 0.87), so the
+chain is the same draw as VASQA's, number for number. On RI-V it passed twice (water: 0.769 against
+0.504, 3 of 3 groups; N2: 0.865 against 0.660, 2 of 3), and in both the ready model did worse than the
+gradient it replaces on the held-out molecule: water stopped 2.59 mHa above the exact value in 30
+steps (VASQA reaches it in 110 evaluations) and N2 stayed 45.2 mHa above it for 300 steps, all three
+seeds identical. A model of three molecules does not transfer.
+
+The measured cost of a whole run in shots, not bases (local noiseless shot simulator `AER_simulator`,
+2000 shots per basis, COBYLA of 60 iterations, ADAPT-VQE of 4 growth steps, level 2 so that the fit
+shift is not quadrature-limited; stretched H2 at 1.2 angstrom, whose correlation is 8.7 mHa in 3 orbitals
+(6 qubits, mean of two runs) and 9.0 mHa in 4 orbitals (8 qubits, one run)): total shots of the run, the
+standard error of the final energy, and the shots a run would need for a standard error of 1.6 mHa
+(total shots times the square of the ratio of the reported error to 1.6 mHa):
+
+| run | scheme | total shots, Cholesky / RI-V / RI-LVL (millions) | standard error, mHa | shots for 1.6 mHa (millions) |
+|---|---|---|---|---|
+| VQE, 6 qubits | qwc | 3.6 / 2.1 / 3.6 | 2.6 / 2.3 / 2.4 | 9.4 / 4.6 / 8.5 |
+| VQE, 6 qubits | double-factorized | 5.3 / 4.1 / 11.2 | 6.7 / 5.2 / 6.0 | 94 / 44 / 166 |
+| ADAPT-VQE, 6 qubits | qwc | 11.5 / 6.7 / 11.6 | 2.1 / 1.8 / 2.2 | 19 / 8.7 / 23 |
+| ADAPT-VQE, 6 qubits | double-factorized | 17.2 / 12.3 / 33.7 | 7.5 / 4.7 / 4.7 | 374 / 107 / 295 |
+| VQE, 8 qubits | qwc | 6.4 / 5.0 / 6.4 | 2.8 / 2.1 / 2.4 | 20 / 8.8 / 15 |
+| VQE, 8 qubits | double-factorized | 8.8 / 5.6 / 21.0 | 7.7 / 5.5 / 6.4 | 205 / 66 / 337 |
+| ADAPT-VQE, 8 qubits | qwc | 22.1 / 17.1 / 22.1 | 1.7 / 2.7 / 1.9 | 24 / 48 / 31 |
+| ADAPT-VQE, 8 qubits | double-factorized | 29.2 / 18.5 / 61.1 | 8.1 / 5.8 / 7.1 | 757 / 241 / 1190 |
+
+RI-V spends fewer shots and carries a smaller variance than Cholesky in seven of the eight rows (a factor
+2.0 to 3.5 in the projected shots; the 8-qubit qwc ADAPT-VQE row, a single run, goes the other way);
+RI-LVL has no consistent effect (0.75 to 1.8 times the Cholesky projection). The double-factorized
+scheme costs more shots than the qubit-wise commuting groups at these sizes (5 to 32 times in the
+projected shots): its L + 1 leaf bases are more circuits than the 12 to 35 commuting groups of 6 to 8
+qubits and each leaf basis reads a large squared one-body operator with a larger variance per shot.
+It is the scheme that stays polynomial at large size (next paragraph). No run reached a standard error
+of 1.6 mHa at 2000 shots per basis (1.7 to 8.1 mHa), and the final energies are 0.05 to 23 mHa from
+the exact value. Two of 26 shot runs died with a segmentation fault when several simulators ran at
+once and passed unchanged when rerun alone.
+
+Memory and the 50-qubit shot path: a shot run measures the Pauli expansion by default, and that is where
+the memory goes: methane in DZP with four frozen orbitals and 24 qubits (12 active orbitals, 133 RI-V
+leaves) reaches 5.9 GB of resident memory with the qubit-wise commuting groups, where the leaf bases
+take 0.34 GB at 28 qubits. With `measurement_scheme="double-factorized"` the same methane in 25 active orbitals (50 qubits,
+one electron of each spin, 134 circuits per energy) runs in 21 s with a native peak of 2.1 GB (83 MB at
+18 qubits, 215 MB at 28, 800 MB at 40: a power of the orbital count, not the register) and a growth of
+about 1 GB of resident memory
+(`test_a_fifty_qubit_shot_run_of_fit_leaves_measures_one_basis_per_leaf_in_polynomial_memory`); the pool
+gradients of ADAPT-VQE stay on the commuting groups and are refused by the observable budget by name at
+that size
+(`test_the_pool_gradients_of_a_fifty_qubit_fit_run_are_refused_by_the_budget_before_any_memory_is_spent`);
+the localized fit takes 90 s on the same molecule and is too large for a test. The native allocation of a
+quantum run on the small molecules is 16 to 49 MB at every route (RI-V +2 to +15 MB, the auxiliary tables)
+and a shot run builds no state vector
+(`test_a_shot_run_of_the_ri_double_factorized_hamiltonian_builds_no_state_vector_and_little_memory`).
+An N2 along a coordinate axis is refused by name on every route (its degenerate pi pair has no
+lab-frame sign: the frame rule of the degenerate orbitals), so the N2 rows are an N2 rotated off the axes. The
+leaf count of RI-LVL is 1 to 2.7 times the Cholesky one: its factors are the rotated metric roots of
+a fit that has no rigorous bound, and a double factorization of them has no reason to be shorter.
+The energy shifts (2 to 21 meV for RI-V and up to 39 meV for RI-LVL on N2, all below chemical accuracy, 43 meV) are the level-0 quadrature of the
+fit, not the truncation: the truncation moves the energy of a fit by at most its stated bound (3.7e-4
+Ha at 1e-2 eV) and by 0.06 meV at 1e-1 eV on H2, and the shift falls with the integration level as
+in the hybrid-DFT table (RHF of H2O DZP, RI-V minus Cholesky: -10.9, -9.1 and -0.6 meV at levels 0, 1
+and 2; the level-0 value is quadrature-limited, not auxiliary-limited). Most of the water and N2
+shifts of the table are this reference-energy shift (H2O -11 meV, N2 -20 meV); the correlation
+energies of the two routes agree to about 3 meV. A run that needs the shift below a few meV uses
+`integration_level` 2. The decision for the quantum solvers is therefore: the default stays
+the Cholesky route; `"ri-v"` is the option to try when `two_body_report` of the model shows fewer
+leaves than the Cholesky route (the H2, water, formaldehyde and N2 rows) and an energy shift below the accuracy
+wanted. The evidence is limited and is stated as such: against the exact active-space energy,
+ADAPT-VQE and VASQA spend 37 to 66 % fewer energy bases with RI-V (H2, water, N2; LiH 36 % more),
+counting energy bases only and with the `"double-factorized"` measurement scheme, which at 6 to 8
+qubits costs 5 to 32 times more shots than the default `"qwc"`; the shot evidence is stretched H2
+only (3 orbitals, two runs per cell; 4 orbitals, one run), where RI-V projects 2.0 to 3.5 times
+fewer shots to a 1.6 mHa standard error in seven of eight rows (the 8-qubit `qwc` ADAPT-VQE row
+goes the other way). No shot run reached a 1.6 mHa standard error (final energies were 1 to 23 mHa
+from exact with a standard error of 1.8 to 8 mHa; the projections extrapolate the standard error of
+final states that differ between routes), and there is no shot row for LiH, water or N2. The
+opt-in is therefore a recommendation to try, not a whole-run result for molecules. VASQA follows its
+bases; VALSQA gains only when a model is ready, which three training molecules did not make
+useful; `"ri-lvl"` is not recommended for a Hamiltonian, because it has no bound, no shorter
+factorization and no consistent saving in shots. The force of a truncated double-factorized model still raises by name on this basis
+(the analytic variational force needs a PAW-LCAO setup), as it does on the Cholesky route.
+
+Float32: the fit runs in the scalar of the run (the metric, the three-center integrals, the local
+solves, the Cholesky factor of the metric, the factors, the screened-kernel tables and the force).
+Three pieces of float64 remain by name, all of them tabulated geometry or basis data and not
+accumulators of the route: the generation of the auxiliary radial tables in `mandacaru-basis`
+(`auxiliary.rs`: the radial Poisson solves, the Coulomb overlap of the products and its eigensolver,
+run once at setup in float64 at every precision, like the generation of the NAO-AE radial functions
+themselves; the tables are float64 basis tables that the run reads rounded once), the knots and
+values of the finished screened potential tables (`ri.rs`, `short_range_table`: stored in float64
+like every basis table, each value widened once by the storage widening of its scalar; the sums that
+build them run in the scalar of the run), and the partition slopes of the weight derivatives
+(positions and distances of the grid, which the Hartree and exchange sweeps of the force keep in
+float64 too).
+
+### Choosing a `two_body` method
+
+| `two_body["method"]` | what it builds | error against the pair route (PBE0, 24 to 82 functions) | cost | use it when |
+|---|---|---|---|---|
+| `"cholesky"` (default) | exact exchange from pivoted Cholesky vectors of the pair matrix, one multipole Poisson solve per pair | none beyond the Cholesky tolerance (6e-9 eV at the default 1e-8 eV) | the wall time grows as the 3.3 to 3.7 power of the number of functions (minimal-basis alkanes, 9 to 30 functions); it is the slowest of the three from 16 functions up | a reference number, a force or a Hamiltonian that must not change with a fit, or a molecule of two or three light atoms in a small basis |
+| `"ri-v"` | every pair density fitted by every auxiliary function in the Coulomb metric | +0.7 to +1.9 meV per molecule at level 1; +3.9 meV (ethane DZP) at level 0 | 2.3 to 25 times faster than Cholesky at 4 threads (from 16 functions up), the wall time grows as the 2.2 to 2.5 power (9 to 44 functions); peak memory 0.2 to 0.8 GB up to twenty atoms | a hybrid functional on a molecule with more than about 20 basis functions; the first choice of the fits |
+| `"ri-lvl"` | the same fit, local: the pair of atoms $A$, $B$ uses the auxiliary functions of $A$ and $B$ | the RI-V error plus a locality floor, -0.01 to +0.14 meV above RI-V at level 1 for 24 to 50 functions, and growing with the molecule | the same as RI-V up to 20 atoms; faster only above about ten atoms (by 13 to 18 percent in the factor stage) | molecules of ten atoms or more at level 1 or 2; not for a Hamiltonian of a quantum solver |
+
+Measured at 4 threads, PBE0, one fresh process per run, runs of one molecule back to back (machine load
+8 to 18 during the runs, so every time is an upper bound; wall seconds, error in meV against the Cholesky
+route, `RI-V` / `RI-LVL`):
+
+| molecule, basis, level | functions | Cholesky s | RI-V s | RI-LVL s | RI-V, RI-LVL error, meV |
+|---|---|---|---|---|---|
+| H2O, DZP, 1 | 24 | 25.9, 29.8 | 5.0, 5.5 | 5.3, 6.1 | +1.21, +1.20 |
+| N2, DZP, 1 | 28 | 21.0, 20.7 | 3.7, 3.5 | 3.8, 3.5 | +1.86, +1.89 |
+| CH4, DZP, 1 | 34 | 128.8 | 11.4 | 12.9 | +0.70, +0.84 |
+| H2O, TZ2P, 1 | 47 | 120.0 | 8.4 | 8.0 | +0.88, +0.98 |
+| N2, TZ2P, 1 | 50 | 82.8 | 5.3 | 6.2 | +1.40, +1.51 |
+| C2H6, DZP, 0 | 58 | 281.6 | 11.5 | 11.8 | +3.85, +5.15 |
+| C2H6, SZ, 0 | 16 | 19.9 | 8.6 | 8.3 | +1.96, +4.71 |
+| C3H8, SZ, 0 | 23 | 79.2 | 23.0 | 20.8 | -3.68, +7.51 |
+| C4H10, SZ, 0 | 30 | 207.4 | 42.0 | 39.6 | -13.49, +9.72 |
+
+At level 0 the minimal-basis alkanes show the limit of both fits: the quadrature of the fit on the coarse
+grid is not variational, so RI-V passes below the Cholesky value (-13.5 meV for butane), and RI-LVL goes
+above RI-V by 23, 53 and 126 meV for butane, pentane and hexane (level 0, SZ), against 4.6, 7.5 and 10.5
+meV at level 1 in the ladder above. For a molecule of more than about eight atoms use `integration_level`
+1 or 2 with a fit, and check the energy against the pair route on a small member of the series.
+
+(nao-ae-density-fit-crystal)=
+### The fits on a crystal
+
+A `NAO-AE` crystal at the Gamma point (the k mesh folded into its supercell) takes `two_body={"method": "ri-v"}` and
+`"ri-lvl"` for `method="dft"` with a hybrid (`pbe0`, `hse06`) and for `rhf` and `uhf`. The auxiliary functions are
+those of the molecule, summed over the lattice images like the orbitals; their potentials come from the same
+lattice Hartree map (screened for `hse06`), the metric $V_{PQ}$ is built from them, and the exchange operator is
+$-f \sum_j n_j \sum_P \bar B^P_{ja} B^P_{jb}$ with $B = V^{-1/2}\,(P|ja)$; the isolated-hole (Madelung) term of the
+exchange is unchanged. `"ri-lvl"` fits the pair $\mu\nu$ on atoms $A$, $B$ by the functions of $A$ and $B$ (with their
+images) only, with exact three-center integrals in the second pair. Energy, analytic forces and analytic stress
+follow the fitted energy (the fit is variational in `"ri-v"`; for `"ri-lvl"` the derivative carries the local
+solve of the dual coefficients), collinear and spinor (`"ri-v"` only; a localized fit of a spinor crystal raises
+by name), in `float64` and `float32`. A cell small enough that $A \cup B$ holds every atom makes `"ri-lvl"` equal
+`"ri-v"` for the unlike pairs.
+
+Measured on a compressed H2 crystal (5 Bohr cube, bond 1.8 Bohr, `NAO-AE` SZ, level 0, PBE0, a few extra auxiliary
+functions; Ha, the pair-density route is the reference): 26 auxiliary functions `"ri-v"`: energy +1.1e-7,
+force 1.7e-7 Ha/Bohr, stress 3.4e-9 (xx) and 5.0e-9 (zz) Ha/Bohr^3 away; two functions (`[[0, 1.5], [1, 1.5]]`): energy
++4.5e-6, force 3.5e-6; `"ri-lvl"` at the same two functions: energy +7.9e-6, force 1.6e-6, stress 2.4e-6 (xx),
+4.7e-6 (zz) from `"ri-v"` (the locality floor, matched by the finite difference of the energy with the cell
+scale: 3.5e-5 against 3.5e-5 Ha per unit scale). A central finite difference of the energy over the position
+reproduces the analytic force to 3e-7 Ha/Bohr (`"ri-v"` and `"ri-lvl"`), and the analytic stress differs from the
+finite difference of the strain by the same constant (2e-4 Ha per unit scale, the grid) as the pair route. `hse06`:
+with three functions the energy is 6.3e-6 Ha from the pair route, with one function 2.8e-3 (the screened kernel
+wants more `s` functions; add them through `extra`). `float32` follows `float64` to 2.9e-6 Ha. Spinor and
+collinear fitted energies and forces are the same to 1e-7.
+
+The cost is not that of a molecule: every auxiliary function costs lattice Poisson solves (one for the energy
+potential, one per atom for the force field, three for the stress), so the fit beats the pair route only when
+$n_{occ}\,m\,n_{iter} \gg n_{aux}$. With the default auxiliary basis (150 functions for the two H atoms) the H2
+cell's energy takes 46 to 60 s against 4 s for the pair route; 26 functions: force and stress take 155 s against
+9 to 16 s; two functions: 43 s for the force and 109 s with the stress; the resident set stays below 75 MB. Give
+`extra` a short list for a crystal. The fit is tested at the Gamma point only.
 
 (nao-ae-ghosts)=
 ## Ghost atoms and the counterpoise correction
@@ -255,17 +833,20 @@ components), so the occupation matrix is the block of $S^{1/2} D S^{1/2}$ of tho
 projector `"raw"` and `"orthonormal"` coincide there. The correction enters the Fock matrix and
 the energy of the atom-centered SCF at float64 and float32. The nuclear gradient of a `+U` run is
 analytic (the overlap response of the Loewdin projector is the Frechet derivative of $S^{1/2}$),
-closed shell or unrestricted, float64 and float32; a crystal raises at construction.
-`calc.hubbard_response()` gives the linear-response $U$ of the shells of a molecule (shifts of the
-shell potential, the finite difference of shifted SCFs, `float64` and `float32`; the analytic
-coupled-perturbed route is not built for the all-electron shells and is not selected). Tests:
+closed shell or unrestricted, float64 and float32; a crystal takes it too ([DFT+U on a crystal](#nao-ae-crystal-hubbard)).
+`calc.hubbard_response()` gives the linear-response $U$ of the shells of a molecule (the analytic
+coupled-perturbed response of the Loewdin shells, closed shell or unrestricted, `float64` and
+`float32`: the shell shifts solve the singlet Casida operator including the `+U` kernel, no
+finite difference of shifted SCFs; a reference the route does not cover, as a spinor or fractional
+occupations, keeps the finite difference). Tests:
 `atom_centered_hubbard.rs` (the on-site energy is positive and the `+U` minimum is not below the
 plain one; the gradient of H2 and of the unrestricted H2+ follows its energy, the float32 gradient is
-the float64 one; the response $U$ of water is positive and equal for its two hydrogens).
+the float64 one; the response $U$ of water is positive and equal for its two hydrogens, and the unrestricted
+response of closed-shell water is the restricted one).
 
 ## Spinor (noncollinear) Kohn-Sham and spin-orbit on a molecule
 
-`Mandacaru(method="dft", basis="NAO-AE", xc="lda"|"pbe")` on a molecule with one moment vector per
+`Mandacaru(method="dft", basis="NAO-AE", xc="lda"|"pbe"|"r2scan"|"pbe0"|"b3lyp"|"hse06")` or `method="ghf"` on a molecule with one moment vector per
 atom (`atoms.set_initial_magnetic_moments` with 3-vectors) solves the noncollinear Kohn-Sham problem
 on the atom-centered grid. The state is one $2m \times 2m$ density; its charge $n$ and
 magnetization $\mathbf m$ at the grid points come from the Pauli components of the Loewdin-frame
@@ -274,20 +855,64 @@ the exchange-correlation is the noncollinear gradient reduction at each point (e
 collinear state, smooth where $\mathbf m$ vanishes, no spin frame). It gives a scalar and three
 vector potentials, whose matrices the engine's quadrature forms. A collinear moment reproduces the
 unrestricted energy, and rotating the global spin axis leaves the energy unchanged
-(`atom_centered_spinor.rs`). A meta-GGA, the nonlocal correlation and a hybrid raise by name; so do
-the response and the grid fields of a spinor state.
+(`atom_centered_spinor.rs`).
+
+The spinor state also runs:
+
+- **r2SCAN**: the four-branch reduction of the noncollinear meta-GGA on the Pauli kinetic densities
+  $\tau_c = \tfrac12\sum_{ab} \mathrm{Re}(D_c)_{ab}\nabla\phi_a\cdot\nabla\phi_b$; the paramagnetic
+  current of the spinors is not folded into $\tau$ (the usual noncollinear meta-GGA);
+- **exact exchange**: `pbe0`, `b3lyp`, `hse06` and Hartree-Fock (`method="ghf"`):
+  $E_x = -\tfrac f2\,\mathrm{tr}[DK]$ with the full $2m \times 2m$ density, the four spin blocks of
+  $K$ built from the Cholesky factors of the pair matrix (the screened kernel of `hse06` the
+  short-range one of the collinear route);
+- **DFT+U** (`hubbard_u`): the Loewdin shells with the spinor occupation matrix
+  ([DFT+U](dft_u.md)), `dudarev` and `liechtenstein`.
+
+The nonlocal correlation (`pbe+rvv10`, `r2scan+rvv10`) and the grid fields of a spinor state raise
+by name (the `+U` linear response of a spinor crystal runs: see the DFT+U crystal section).
+
+The linear response of a spinor molecule (`get_excitations()`) runs with the kernels read on the
+uniform grid (a spinor state with a gradient functional reads the engine kernel and does not move with
+`grid_spacing`; the meta-GGA of a spinor state still reads the uniform grid). A request that cuts a spin-orbit
+multiplet returns one state per level: argon (`spin_orbit=True`, LDA) has the dark $J=0$ state of the
+$3p\to4s$ group at 19.9287 eV and the degenerate $J=1$ level three roots 29.6 meV above it, with the
+oscillator strength of the triplet borrowed through the spin-orbit term. Real-time propagation of a
+spinor state (`get_real_time()`) runs for the density functionals and the hybrids, with the kick in
+the length gauge, `kernel="adiabatic"` or `"independent"`, and the spin-orbit term in the one-body
+operator; a tilted moment propagates like its collinear state (the dipole agrees to $10^{-4}$) and the
+H$_2^+$ strength function peaks at its spinor linear-response pole (12.25 and 12.24 eV). The
+velocity gauge with the spin-orbit term, the Hartree-only kernel and the meta-GGA (its current of
+the complex spinor density) raise by name.
 
 The analytic forces of a spinor state (`get_forces()`) are the Hellmann-Feynman and orbital-motion
 terms of the collinear gradient generalized from the two spins to the four Pauli channels: the
 charge channel carries the kinetic, nuclear and Hartree terms, all four the exchange-correlation
 potentials and fluxes, and the overlap term uses the spin-traced $W = \tfrac12(DF + FD)$ of the full
-Fock matrix. The spin-orbit energy is differentiated through the orbitals (first and second
+Fock matrix (the exact exchange of a hybrid or of `ghf` is differentiated through the real pair
+densities of the occupied spinors, $R_{ij}=\sum_c\chi^c_i\chi^c_j$ and the antisymmetric
+$I_{ij}$ of the imaginary parts, each a Hartree energy of the multipole map; the meta-GGA adds the
+kinetic-density potential to the kernel of the orbital-motion term; the overlap response of the
+`+U` shells is the Frechet derivative of $S^{1/2}$ of the collinear route on the spin blocks). The spin-orbit energy is differentiated through the orbitals (first and second
 derivatives), the moving points and weights, and $\nabla K$ itself, which follows each atom's
 free-atom potential through its Hessian. A collinear moment gives the unrestricted force, and the
 spin-orbit part of the HBr force agrees with the difference of the energies to $10^{-8}$ Ha/Bohr
 (`atom_centered_spinor.rs`); the remaining difference from the energy differences, $3\times10^{-5}$
-Ha/Bohr on that Br molecule at the coarsest integration level, is the collinear route's own grid
-error.
+Ha/Bohr on that Br molecule at the coarsest integration level 0, is the collinear route's own grid
+error: for HBr at R = 2.75 Bohr (LDA, step 0.005 Bohr) the spinor and the collinear force differ from the central
+difference of the energies by the same $1.5\times10^{-5}$ Ha/Bohr at level 1 (the Python default; the spin-orbit increment is
+$-2.12542\times10^{-4}$ analytic against $-2.12551\times10^{-4}$ from the energies) and $8.8\times10^{-6}$ at level 2. The
+difference is the truncation of the central difference: it falls to $3.1\times10^{-6}$ at level 1 when the step is
+halved to 0.0025 Bohr, so the force meets $10^{-5}$ against a converged finite difference. The start moments of a
+hybrid or Hartree-Fock noncollinear run decide the SCF branch: moments of length 1/3 per atom can land on different states at
+displaced geometries, moments of length 1 give consistent branches.
+
+An open-shell heavy atom (the 4p$^5$ bromine atom: the hole sits among the near-degenerate
+spin-orbit sublevels of the p shell, a flat orientation mode) leaves the integer-occupation
+iteration creeping for hundreds of steps. When that iteration has not converged, the spinor
+Kohn-Sham solve runs a Fermi-Dirac ensemble of width 2 mHa from the same start, which converges in
+a few steps, and refines the integer-occupation state from its density (37 iterations for Br at
+the lowest level; a state that converges at once is unchanged).
 
 `basis={"name": "NAO-AE", "relativity": "scalar", "spin_orbit": True}` adds the spin-orbit term of
 the same ZORA Hamiltonian that gives the scalar kinetic operator: with $K = 1/(2 - V/c^2)$,
@@ -300,6 +925,103 @@ without `relativity="scalar"` raises `ValueError`. The sign and size are checked
 shells of Ar and Kr: the $j=3/2$ levels lie above the $j=1/2$ pair by the order of the measured
 $^2P_{1/2}-{}^2P_{3/2}$ splitting of the ion (NIST Atomic Spectra Database: Ar II 1431.6 cm$^{-1}$,
 Kr II 5370.1 cm$^{-1}$); the numbers are in the test log of `atom_centered_spinor.rs`.
+
+(nao-ae-crystal-hubbard)=
+## DFT+U on a crystal
+
+`hubbard_u={"Ni": {"l": "d", "U": 6.0}}` with `method="dft"` and `kpts=...` on `NAO-AE` adds the
+same on-site correction to the Bloch Kohn-Sham problem. The shell of an atom is the
+Loewdin-orthonormalized first radial function of the channel on that atom; its occupation matrix
+is the sum over the k-points of the shell block of $S_k^{1/2} D_k S_k^{1/2}$ ($S_k$ the overlap of
+the Bloch sums; the orthonormalization of the whole lattice is the block diagonal of those),
+`dudarev`, `liechtenstein` and `amf`, restricted, collinear spin-polarized (antiferromagnetic
+starts included) and spinor (`spin_orbit=True`, moment vectors; the spin blocks of the occupation
+matrix). With the space group (`symmetry=True`) only the irreducible k-points are solved: the
+occupation matrices are completed over the operations by rotating the real harmonics of each
+shell with the Wigner matrix of the operation and permuting the atoms (a spinor shell also takes
+the SU(2) matrix of the rotation, and the time-reversed image for an antiunitary operation or the
+star of a state without moments); the energy equals the whole mesh's to $10^{-9}$ Ha. The forces
+and the stress are analytic: at fixed band coefficients the energy depends on the overlap through
+the Loewdin occupations only, its response $Z_k$ (the eigenbasis derivative of $S_k^{1/2}$ against
+the density and the shell potential) joins the energy-weighted density of the Pulay term with the
+opposite sign, so the same sweep of the grid carries the displacement of the atoms and the strain
+(the stress of a compressed chain is negative, a stretched one positive). `float32` runs with no
+`float64` arithmetic.
+
+`calc.hubbard_response()` on a crystal is the linear-response $U$ of Cococcioni: every shell of an
+element is shifted by $\alpha$ at once (the cell is the periodic image of the perturbation, so
+the space group is kept; use a supercell to isolate it), the bare response $\chi_0$ is the sum
+over the Kohn-Sham states at the converged potentials
+($\sum_k w_k\sum_{i\ne a}(f_i-f_a)/(\epsilon_i-\epsilon_a)\,|\langle i|P|a\rangle|^2$), the screened
+$\chi$ the central difference of two self-consistent runs at $\pm\alpha$, and
+$U=\chi_0^{-1}-\chi^{-1}$ per element. The screened response is the coupled-perturbed one for a
+restricted or collinear (antiferromagnets included) state, with the space
+group: the first-order density matrix of every k-block in the band basis,
+$\delta D_{pq}=(f_p-f_q)/(\epsilon_p-\epsilon_q)\,F^{(1)}_{pq}$, closed by the exact second
+derivative of the energy (the Hartree map and the exchange-correlation point kernel applied to the
+change of the density, of its gradient and, for a meta-GGA, of the kinetic energy density on the
+points of the SCF; the exchange operator of the density change for a hybrid at Gamma, applied
+through the eigenvectors of the change, since the exchange is linear in the density matrix; and
+the Loewdin shell kernel of the `+U` model), solved by conjugate gradient in the k-weighted inner
+product. A spinor state without magnetization (spin-orbit, no start moment) takes the same solve
+on its spinor bands: the scalar shift keeps the magnetization at zero, so the kernel is the
+scalar one and the shell kernel the spinor `+U` model. A magnetized spinor state (a start moment
+vector) takes the noncollinear kernel: the four Pauli density changes (charge, and the
+magnetization vector) and their gradients go through the second derivative of the noncollinear
+point functional (the directional derivative of its potentials and fluxes), the Hartree map acts
+on the charge change only, and the spin-orbit-free collinear limit is the collinear coupled value
+along any axis. A magnetized meta-GGA (r2SCAN) adds the kinetic density of each Pauli component
+($\tau_0$ and the spin kinetic density $\mathbf T$): the point kernel is the twenty-by-twenty Hessian of
+the noncollinear meta-GGA on the change of the twenty fields, and the first-order Fock matrix gains
+$\frac12 \sum_a \nabla_a\phi^\dagger\,\partial^2 f/\partial \tau_c\,\nabla_a\phi$ in each Pauli block. A spinor hybrid applies the exchange operator to the spinor density change
+(through its eigenvectors, one electron per band), and the rVV10 pair term is linearized exactly
+(the second derivative of the pair-sum energy: the sums of the kernel and of its first and second
+derivatives in the two saturated variables, once for the ground state and once per solve
+iteration, with the second derivatives of the local quantities). It divides no
+rounding by a shift, so `float32` follows `float64` (the crystal $U$ of a hydrogen molecule in a
+cell is 1.2954 Ha at both precisions, and 1.29536 against 1.29536 for the spinor crystal; the
+difference of two `float32` runs was 1.03) and the result
+is returned with `analytic=True`; `float32` runs the unperturbed state at a tolerance of 1e-5
+(1e-8 is below what the type reaches). Every semilocal, meta-GGA, hybrid and rVV10 state has the solve (`analytic=True`); the
+difference of two runs at $\pm\alpha$ is the independent check of the tests. A hybrid on a k mesh is solved in its Gamma supercell (uniform shift of every
+shell of the supercell, the response per shell is the crystal's; `shells` counts those of the supercell). A smeared state (a metal) carries
+the Fermi-surface term, $-\partial f/\partial\epsilon$ on the diagonal and on nearly degenerate
+pairs, and the shift of the chemical potential that keeps the particle number (one per spin
+channel, or one for both when the moment is free), in the bare and in the coupled response. The
+spinor crystal has the sum over spinor states as its bare response (without spin-orbit it is
+the restricted one). Shells that span the
+whole basis (`size="SZ"`: one function per atom) have no response to a uniform shift and raise; use
+`DZP` or larger. The response accumulates in the run's precision (`float32` has no `float64`
+accumulator). The shell of a crystal is always the Loewdin one, so the `projector` key changes nothing
+(as for a molecule). A hybrid with `hubbard_u` on a crystal runs at Gamma (checked by finite differences
+on forces and stress); on a k mesh it folds into the Gamma supercell (the `+U` energy is reported per
+cell, with the shells of the first copy; the charge of the problem is per cell, the supercell
+holds one per copy). Tests: `atom_centered_periodic_hubbard.rs` (the `+U` energy opens the gap
+of an antiferromagnetic hydrogen chain; the group-completed occupations give the energy of the
+whole mesh; a compressed H2 bond is pushed apart; the stress sign of a chain; the float32 run, its
+forces and its stress; the spinor crystal with and without its group is the restricted one in
+energy, forces and stress; a spin-orbit HCl crystal with a `+U` 3p shell lowers its energy and
+pushes its compressed bond apart; the crystal response of H2 in a cell is the molecular one, the
+coupled-perturbed one equals the difference of two shifted runs (also for a metallic chain and an
+antiferromagnetic chain), its float32 run follows float64, the spinor response is the restricted
+one (coupled against the difference of two spinor runs, and in `float32`), and it raises for SZ
+shells; the coupled-perturbed response of a meta-GGA and of a hybrid (HeH+ in a cell) equals the
+difference of two shifted runs, and a hybrid on a 2x1x1 mesh answers in its supercell; the
+spin-orbit `+U` force increment at a strong $U$ is the scalar one to the size of the spin-orbit
+term; the coupled response of a magnetized spinor hydrogen crystal equals the collinear one with
+the moment along z and along x and the difference of two shifted runs (also in `float32`), and so
+does a magnetized spinor hybrid (the exchange operator of the Pauli density change); a spinor
+hybrid and a spinor meta-GGA follow the restricted response in `float32`; the rVV10 pair term of
+the response equals the difference of two shifted runs and follows `float64` in `float32`;
+the coupled response of a magnetized spinor r2SCAN crystal equals the collinear one, the
+difference of two shifted runs and follows `float64` in `float32`; a nitrogen atom in a 7 Bohr
+cell with r2SCAN (seven electrons, three unpaired, a kinetic-density kernel that moves the
+response by 18 % between the bare and the screened value: chi0 -0.04279582, chi -0.03524837,
+U 5.0033 eV) has the same coupled response with the spinor moment along z and tilted (to 1e-6, the
+moment stays 3.000), equals the difference of two shifted runs to 1e-5 and follows `float64` in
+`float32` to 1e-4;
+a hybrid `+U` crystal on a 2x1x1 mesh; a Cu2 cell with
+Liechtenstein `d` shells has the energy of the whole mesh with the space group).
 
 ## Crystals
 
@@ -322,7 +1044,17 @@ points of the cell and the sources of every lattice image within a reach (8 Bohr
 `nonlocal_reach` of the crystal options), the kernel switched off smoothly over the last 2 Bohr, so
 the energy is that of the switched kernel and its potentials, forces and stress are exact
 derivatives of it (H2/He cells, central differences: force 8e-7 Ha/Bohr, stress 1e-4 relative).
-The cost grows with the square of the points times the images in reach; with exact exchange it
+The cost grows with the square of the points times the images in reach (a hydrogen atom in a 6 Bohr cell
+has ten images in reach, in a 10 Bohr cell two: the cell of a test is chosen with that in mind); every pair sum
+runs over the sources in the order of a cell list, as contiguous arrays (the SCF sums keep the order of
+the earlier list, so their numbers are unchanged), and the kernel of the response uses bins of half the
+reach and one division a pair. Float32 of the pair sum: the cell list (bin origin, bin side,
+lattice translations, the bins of a target) and the pair distances run in the scalar of the run
+(`Real::floor_index` takes a bin in that scalar, with no step through `float64`). Two inputs enter
+as `float64` by name, because the objects that carry them store them so, and are rounded once at
+the entry of `periodic/nonlocal.rs` (`evaluate`, `pair_derivatives`, `Kernel::new`): the positions
+of the integration points (`SpatialGrid`) and the lattice vectors with their reciprocal vectors
+(`Cell`), plus the atom positions the virial reads. No `float64` value is summed. With exact exchange it
 raises by name. The range-separated hybrid `hse06` runs with the
 short-range kernel `erfc(omega r) / r` in the same lattice map (the Gaussian model carries
 `1 - exp(-G^2 / 4 omega^2)`, the remainders the radial erf kernel of the molecular route, and the
@@ -337,7 +1069,7 @@ Checks: the cell functions integrate the cell volume with an error that falls wi
 `integration_level` (9.5e-3, 2.8e-3, 2.2e-6 at levels 0, 1, 2); H2 alone in a 14 Bohr cell has the
 energy of the molecule to 3e-5 Ha (LDA) and a hydrogen atom the atomic energy to 4e-5 Ha (spin
 polarized); the energy scan of silicon (level 0, 2x2x2 k-points) has its minimum at 10.64 Bohr with
-tier 1 and 10.55 Bohr with tier 2 (experiment 10.26 Bohr); at tier 2 (the largest), integration level 1 and 3x3x3 k-points it is 10.33 Bohr. The forces of a crystal are analytic: the basis images moving (value, gradient and Hessian of each
+`DZP` (experiment 10.26 Bohr; larger sizes are not measured for the crystal yet). The forces of a crystal are analytic: the basis images moving (value, gradient and Hessian of each
 Bloch image with its phase), the grid points carried by their atoms, the nuclear and Hartree fields
 of every atom over the lattice images and the reciprocal model, the partition weights among the
 images, and the Ewald repulsion; they agree with central differences of the energy to 3e-7
@@ -366,15 +1098,27 @@ the Hartree-Fock energy of the whole crystal (an exact identity, tested). Spin-p
 SPADE, Wannier localization, `frozen`, `active_orbitals` and `buffer` raise by name.
 
 What a crystal does not build raises `NotImplementedError` naming the option, and no option is
-ignored: `vdw`, `exxdiv_treatment` (the isolated-hole term of a hybrid is the Madelung constant, fixed),
-`hubbard_u` (a molecule takes it), `solvent`, `electric_field`, `n_electrons`, `save_state`/`load_state`,
+ignored: `vdw` other than `"ts"`, `solvent`, `electric_field`, `n_electrons`, `save_state`/`load_state`,
 `save_crystal`/`load_crystal`, `save_hamiltonian`/`load_hamiltonian`, `checkpoint`/`resume`, an
 `eigensolver` or `kinetic` other than the defaults, a `periodic_scf_options` key besides
-`tolerance`, `max_iterations`, `smearing` and `width_ha`, a smearing other than Fermi-Dirac,
-`active_space` with `method="dft"`, `ghf`, initial moments on a quantum method, and a boundary
+`tolerance`, `max_iterations`, `smearing` and `width_ha`, `smearing="tetrahedron"`,
+`active_space` with `method="dft"`, initial moments on a quantum method, and a boundary
 periodic along some axes only (a slab or chain needs the 1D/2D Coulomb truncation). The default
 smearing is Fermi-Dirac at 0.1 eV, as for the other crystals (a hybrid fills whole bands unless a
-width is given). `kpts` follows the Monkhorst-Pack rule (`gamma=False`, the default, shifts an even
+width is given). `smearing={"method": "gaussian", "width": ...}` and `"methfessel-paxton"` fill with
+those occupation functions: the energy is the matching free energy `E - sigma S`, and the analytic
+forces and stress follow it (the Hellmann-Feynman terms use the occupations, the Pulay terms the
+energy-weighted density matrix of the same occupations); the `hubbard_response` of a smeared crystal
+needs Fermi-Dirac. `exxdiv_treatment="gygi-baldereschi"` (or `gygi_baldereschi=True`) of an `hse06`
+crystal replaces the point limit `pi / omega^2` of the screened kernel at `G = 0` by its average over
+the Voronoi sphere of the cell's one k-point (radius `(6 pi^2 / V)^(1/3)`, the supercell of a folded
+mesh), with its volume derivative in the stress; the two treatments approach the isolated-molecule
+limit from either side as the cell grows (`pbe0`, `b3lyp` and Hartree-Fock keep their isolated-hole
+Madelung term and raise for it). `method="ghf"` is the Hartree-Fock spinor crystal (the Hartree-Fock
+functional on the spinor route; `magmoms` or vector moments start the noncollinear solution; its energy
+along any axis of a start equals the unrestricted one for a hydrogen atom, tested). `vdw="ts"` adds the
+Tkatchenko-Scheffler correction of the geometry and the functional (energy, forces and stress; `vdw="mbd"`
+needs the Hirshfeld volumes of the state and raises). `kpts` follows the Monkhorst-Pack rule (`gamma=False`, the default, shifts an even
 axis by half a spacing; a hybrid or a quantum method needs `gamma=True`, which folds into the
 supercell). A quantum method on a mesh reports the energy per cell. `method="rhf"` and `"uhf"` run on
 a crystal as the exact-exchange functional `hf`. An antiferromagnetic start (initial moments of both
@@ -390,6 +1134,63 @@ orbitals is refused by name. The stress of a quantum method on a crystal needs t
 
 `calc.symmetry_constraint()` works on a `NAO-AE` structure, whose forces are analytic: a relaxation keeps
 the point group of its start.
+
+A molecule on the Kohn-Sham route takes the point group into the sweeps of the grid with the one
+switch of the crystal route, `Mandacaru(symmetry=True)` (the default; `symmetry=False` runs the whole
+grid, and every number of that run is unchanged; an explicit `scf_options={"symmetrize": ...}` is
+honored). On this basis the switch projects nothing: a state that breaks the group, a hybrid
+functional with a range-separated shift and a shifted restart sweep the whole grid. The group is the point group of the geometry, cut down to the operations the grid keeps:
+an operation stays only if it permutes the atoms of one element, charge and integration level, maps
+each atom's Lebedev set and radial nodes onto those of its image, keeps the partition weights, and
+turns the orbitals at a point into the orbitals at its image through the real-harmonic rotation of
+each shell and the permutation of the atoms (all checked on the grid; a molecule off the Cartesian
+axes keeps a subgroup, never a wrong group). The grid points fall into orbits and a wedge holds one
+point of each: the density, its gradient and kinetic density, the exchange-correlation point
+functional and the matrices of the Hartree and exchange-correlation potentials are evaluated on the
+wedge (water, `C2v`: 15111 of 55266 points) and completed by the group sum
+`V = sum_g D(g) V_wedge D(g)^T` with the wedge weights divided by each point's stabilizer order. A
+density matrix that is not invariant under the group is swept over the whole grid, so a run is never
+less exact than without the group. For an antiferromagnetic pair (`D d_up D^T = d_down`, a stretched
+homonuclear dimer with opposite start moments) the operations that exchange the atoms are spin
+flips: the channels are exchanged through them and the wedge of the whole group serves both (H2
+stretched, `D2h`: 2166 of 14744 points, matrices equal to the whole-grid ones to 1e-14). The Hartree
+multipole solve (its adjoint too: the moments of the wedge are completed by the Wigner rotation of the
+real harmonics) runs on the wedge, and so does the exact exchange of a hybrid: its pair matrix is the group sum of the pair matrix of the wedge (pair classes: `P_g M_w P_g^T` with the orbital representation `V_g` on the pair index; water `PBE0`, `DZP`: 9.3 s to 3.4 s for the pair matrix, equal to 3e-15). The group
+matrices act block-wise (one `(2l+1)^2` block per shell mapped to the image atom's shell), and the
+forces of a collinear state sweep the wedge too (the Hellmann-Feynman term stays a full sum). A
+molecule off the Cartesian axes keeps its whole group when the grid's angular rules are turned into
+the frame of that group (`atom_centered::frame::symmetric_frame`, the `oriented_grid` key that
+`symmetry=True` sets): water turned about an arbitrary axis then has the wedge of order 4 and the
+energy of the aligned molecule. The classification of
+the operations of a magnetic molecule is
+`atom_centered::groups::magnetic_operations`: unitary when `det(S) S m_a` is the moment of the image
+atom, antiunitary (time reversal times the operation) when it is minus that moment, spin flip for a
+collinear state without spin-orbit that reverses every moment; a ferromagnetic dimer along `z` with
+spin-orbit is the magnetic group `D_inf h` with four unitary and four antiunitary operations, and
+the spinor lift `su2` squares a half turn to `-1` (the double group).
+
+The spinor (spin-orbit and noncollinear) molecule uses them too, with `scf_options={"symmetrize":
+True}`: the four Pauli channels `n, m_x, m_y, m_z` of the state are checked against every operation
+of the grid's group (the magnetization is an axial vector, `m -> s det(S) S m`, with `s = +1` for a
+unitary operation and `s = -1` for an antiunitary one, time reversal times the operation), and the
+exchange-correlation sweep runs on the wedge with `V_c = sum_g sum_c' A_g[c][c'] D(g) W_c' D(g)^T`.
+A nonmagnetic spin-orbit molecule has every operation unitary (time reversal is the extra element of
+the Kramers pairing); a noncollinear moment keeps the operations that fit it, the others being
+antiunitary or broken, and a state that fits no sign sweeps the whole grid. The analytic forces sweep
+the wedge too (orbit weights) and are averaged over the group; the gradient gate also checks the
+imaginary parts the spin-orbit term reads. HBr and Br2 with the spin-orbit term (`DZP`, PBE,
+level 1, 2 threads, a loaded machine): the SCF takes 13.7 s to 4.1 s (HBr) and 25.5 s to 4.6 s
+(Br2), the energies agree to 1e-10 Hartree and the forces to 1e-8. The eigensolve of the `2m x 2m`
+Fock matrix is 1 % of an iteration at these sizes (the grid sweeps were the lever), and it is block
+diagonalized all the same: the unitary operations of the group act on the orthonormal spinor orbitals
+as `su2 (x) D`, up to three commuting ones are diagonalized together and split the matrix into the
+blocks of the double-group irreps (Br2: four blocks of 39), and where time reversal holds one block of
+each Kramers pair is solved and its partner is its time-reversed image (equal levels). The blocks are
+checked against the Fock matrix (residual 1e-9) and the whole solve is the fallback. Br2 `DZP`
+energies agree to 1e-10 Hartree; a krypton crystal (`2x2x2`, scalar spin-orbit) splits into blocks of
+8 to 11 with four Kramers partners and the same energy. A magnetized molecule keeps the
+operations of its magnetic group, so the energy depends on the moment direction through the spin-orbit
+term only (HBr+, moment along the bond against across it) and the grouped run equals the plain one.
 
 A crystal run uses the space group of the structure (`Mandacaru(symmetry=True)`, the default; the
 Rust engine's `Options::symmetry`). The group is the set of lattice operations (rotation and
@@ -407,11 +1208,171 @@ potential and its adjoint are evaluated at one point of each orbit and copied al
 sums over the irreducible points and unfolds exactly over the group with the real-harmonic rotation
 and the translation phase), which cuts the electrostatics of an iteration by about the number of
 operations. A spin-polarized state is the symmetric one (the group of the operations that keep the
-start moments; start moments that differ inside an orbit run on the full set of points and
-`symmetry=False` gives the broken-symmetry state). Hybrid functionals, embedding and the quantum
-models run on the plain grid with every point, as before. The energy differs from the plain grid's
-by the grid's own symmetry error, which the same molecule turned by a quarter turn measures
+start moments, so the group of an antiferromagnetic start is the subgroup that keeps them, and
+`symmetry=False` gives the broken-symmetry state). The operations that reverse every start moment
+(the magnetic space group of a collinear antiferromagnet: the half-cell translation of a chain, the
+exchange of the two atoms of a stretched dimer) make the grid invariant and relate the two spin
+channels of a fixed zero moment: only the up blocks are diagonalized and their Fock matrices
+built, and the down coefficients, Fock matrices and densities follow from the up ones by the
+unitary of the operation (the Wigner matrix of its rotation and the Bloch phase of the lattice
+vector that carries each atom to its partner; time reversal where the image of $k$ is $-k$). The
+energy, forces and levels equal the plain run's (an antiferromagnetic hydrogen chain, 1x1x4 mesh:
+energy equal to $10^{-14}$ Ha, forces to $10^{-13}$, 1.2 s against 5.9 s for the plain run; the
+`spin_flip_operations` field of the output counts them).
+
+The spinor (spin-orbit and noncollinear) crystal is built in Rust (`Solid::solve_spinor`,
+`periodic/solid/spinor.rs`; reached by `periodic::Options::spinor`) and through `Mandacaru`:
+`method="dft"` with `basis={"name": "NAO-AE", "relativity": "scalar", "spin_orbit": True}` or with
+one moment vector per atom (`atoms.set_initial_magnetic_moments` with an `(n, 3)` array) on a periodic
+cell. Its analytic forces and stress (`periodic/spinor_gradient.rs`) differentiate the spinor
+functional at fixed coefficients: the $2\times2$ potential $v_0+\sum_c v_c\sigma_c$ and flux of the
+four-component functional per band, the kinetic term with the scalar-relativistic kernel, the
+spin-orbit density $\sum_c\mathrm{Im}[\psi^\dagger\sigma_c(\mathbf G\times\nabla\psi)_c]$ with
+$\mathbf G=\nabla K=k^2\nabla V/4c^2$ differentiated through the orbitals (value, gradient and
+Hessian of every lattice image), the motion of the points and weights, and $\mathbf G$ and $k$ themselves
+(gradient and Hessian of each free-atom potential image), then the group average. Without spin-orbit
+the forces and stress equal the restricted crystal's (to $10^{-7}$; LDA at Gamma, PBE on a 2x1x1 mesh,
+r2SCAN at Gamma); a finite-difference diagnostic of the HBr cell (LDA, Gamma, step 0.01 Bohr) is in
+the lane log. It solves the $2m\times2m$ Bloch Fock matrix at every k-point, one electron per spinor band,
+with the four-component density $(n, m_x, m_y, m_z)$ and its gradients at the points, the
+noncollinear LDA/GGA point functional, the charge-only lattice Hartree potential, and the ZORA
+spin-orbit operator $\sum_c\sigma_c\otimes(-iA_c(\mathbf k))$ with $A_c(\mathbf k)_{ab}=\int
+\chi^*_a(\nabla K\times\nabla\chi_b)_c$ over the Bloch sums and the free-atom potential of every
+lattice image. Checked: without spin-orbit and moment it is the restricted crystal to $10^{-10}$ Ha
+(LDA at Gamma, PBE on a 2x1x1 mesh); a hydrogen atom in a cell with the moment started along $z$,
+along $x$ and tilted converges to one energy equal to the collinear free-moment one; the
+spin-orbit lowering of an HBr cell is $-3.091$ mHa against $-3.103$ mHa for the molecule.
+The double group: a crystal built with the space group and no start moment (`symmetry=True`) solves
+only the irreducible k-points, averages the scalar density over the operations (time reversal
+makes the magnetization zero) and evaluates the Hartree potential on the irreducible points; the
+spin rotation of each operation (the lift to $SU(2)$, squaring a half turn to $-1$) acts through
+the invariant Fock matrix, so the spinor levels at $\Gamma$ of a cubic krypton crystal come out as
+the doubly degenerate $j=\tfrac12$ and the fourfold $j=\tfrac32$ levels of the double group of the
+cube (splitting 22.9 mHa), the energy equals the plain one to $10^{-10}$ Ha, and the 48 operations
+cut the SCF from 25.1 s to 5.45 s (2 threads, `DZP`, PBE, 2x2x2 mesh, load about 8). A magnetic
+state (`Solid::with_magnetic_symmetry`, start moment vectors) keeps the lattice operations that
+carry the moments onto themselves as axial vectors ($\mathbf m'=\det(S)\,S\,\mathbf m$, unitary) or
+onto their reverse (antiunitary, the operation times time reversal); the grid is invariant under
+both, the k-stars use all of them (an antiunitary one maps k to -S k), the scalar density and the electrostatics average over them, and the magnetization
+and its gradient tensor are averaged with the axial rotation (a ferromagnetic hydrogen chain along
+$[110]$ and an antiferromagnetic one along $y$: eight unitary operations, energy equal to the plain
+run to $6\times10^{-8}$ Ha, 4.3 s against 1.8 s). An antiunitary operation (an operation times time reversal that carries the moments onto their
+reverse) maps $k$ to $-S k$, so the k-stars of a magnetic crystal merge more points with it: the
+antiferromagnetic hydrogen chain on a 1x1x3 mesh keeps 8 unitary and 8 antiunitary operations, the
+energy equals the plain run to $4\times10^{-8}$ Ha, 8.7 s against 4.9 s. A magnetized spinor state keeps the whole
+mesh (time reversal pairs $k$ and $-k$ only without a noncollinear magnetization, and with spin-orbit coupling
+$E(k)\neq E(-k)$ there): the plain run has three k-points on that chain, the group two, and the float32 run keeps the
+same two. LDA, GGA and meta-GGA (r2SCAN, on the four Pauli
+kinetic densities), the hybrids (`pbe0`, `hse06`, one k-point: the exact exchange of spinor bands
+with the spin-summed pair densities) and the nonlocal rVV10 term run on the spinor crystal with
+analytic forces and stress equal to the restricted ones. Embedding and the quantum models run on the
+plain grid with every point, as before. The energy
+differs from the plain grid's by the grid's own symmetry error, which the same molecule turned by a
+quarter turn measures
 (`a_symmetric_h2_crystal_has_the_energy_of_the_full_mesh_to_the_grid_floor`).
-The sum over the k mesh and the forces and stress still run over every k point
-and every grid point (the irreducible k zone and the irreducible-point derivative sweep are not
-built).
+
+The k mesh is reduced the same way: the points of the list that the operations (and time reversal)
+map onto each other form a star, only one point of each star is solved (its Bloch sums are built
+at the grid points for those alone, which is also what holds the memory of a dense mesh), and its
+weight is that of the whole star. The density of the other points is not summed: the average of
+the density over the group by the point permutation completes it. The levels the run reports
+(`get_eigenvalues`, `get_k_point_weights`, `kpoints_fractional`, `weights`) are those of the whole
+list, each point of a star carrying its representative's levels (degenerate levels of the copies
+are in the gauge of the representative; sums over a degenerate set agree with a full-mesh run);
+`ibz_kpoints_fractional` and `ibz_weights` hold the irreducible points and the weights of their
+stars. The Mulliken charges and spin populations of the representatives are completed by the
+permutation of the atoms. The forces and the stress are summed over the irreducible points and
+completed by the group: the force on the image of an atom is the rotated force on the atom and
+the stress tensor is averaged as `sum_g S_g sigma S_g^T / |G|`. When every k-point is its own star
+(Gamma, or points the group fixes) and no degenerate level is filled in part, the derivative sweep
+visits only one point of each orbit of grid points, weighted by the size of the orbit (the
+electrostatic fields, the virial and the sweep over the basis images alike); otherwise it visits
+every grid point with the irreducible k-points. The rVV10 pair sum keeps every point. The run is
+covered by `the_irreducible_k_zone_unfolds_to_the_full_mesh_levels`,
+`the_forces_and_stress_of_a_symmetric_k_mesh_crystal_are_those_of_the_full_mesh` and
+`the_stress_of_diamond_silicon_is_isotropic_and_its_forces_vanish`.
+
+A hybrid crystal (`pbe0`, `hse06`; one k-point, a k mesh folds into the Gamma supercell of the mesh) uses the
+space group in the solve too, collinear or spinor. The exact exchange is built on the pair classes of the
+group: the pair densities of the occupied bands with the atomic functions, and their Hartree potentials, are
+formed at the irreducible points of the grid only, and the operator is completed over the group,
+$K=\sum_g U_g K_w U_g^\dagger$ with $U_g$ the lift of the operation on the Bloch sums (an operation of a
+magnetic group that carries time reversal enters as $U_g(i\sigma_y)\mathcal K$ with the conjugated wedge sum).
+The density, its fields and the Hartree map then run on the group as in a semilocal run. A block whose
+occupied space does not keep the group (a partly filled degenerate shell that breaks it) takes the whole grid,
+so a run is never less exact than without the group. Measured with two threads on an H$_2$ crystal in a cubic
+cell (16 operations, `DZP`, `pbe0`): the solve 25.3 s to 1.9 s, equal to $4\times10^{-14}$ Ha; the
+forces and stress, where the pair-density virial of the exchange stress is summed over the irreducible points
+as well, 7.9 s to 0.8 s; a magnetized H$_2^+$ crystal (8 unitary and 8 antiunitary operations) with forces and
+stress 17.6 s to 1.6 s with $3\times10^{-16}$ Ha and $3.5\times10^{-15}$ Ha/Bohr between the runs. The spinor
+forces and stress of a magnetic group sweep the irreducible points with the antiunitary operations too (HBr$^+$
+with spin-orbit, LDA: 19.1 s to 6.7 s). A finite difference of the energy in the strain of a tilted dimer
+(two operations) gives the stress of the group run to $2\times10^{-7}$ Ha/Bohr$^3$ (`pbe0`) and
+$6\times10^{-6}$ Ha/Bohr$^3$ (`hse06`). The semilocal sweeps of a Gamma-point solve (band values,
+density, gradient and kinetic densities, the exchange-correlation fields and the matrix products of the Fock build)
+run on the irreducible points too, for a state that keeps the group (the same invariance check as the exchange): the
+matrices are completed as $\sum_g U_g F_w U_g^\dagger$ and the fields are carried to the orbits of the points by the
+operations. On the 16-operation H$_2$ crystal the `pbe` solve takes 2.3 s plain and 0.5 s on the group (equal to
+$10^{-13}$ Ha; `r2scan` and a spin-polarized state to $10^{-14}$ Ha). A state that breaks the group, a spin flip, a `+U`
+shell or a nonlocal functional sweeps the whole grid. A k mesh and a spinor crystal sweep on the little group of each
+k-point: the operations that keep the point (modulo a reciprocal vector; at Gamma the antiunitary operations of a magnetic
+group too) leave that block's density matrix invariant when the state keeps the group, so the bands, density, gradient and
+kinetic densities of the block run on the points irreducible under its little group, are carried to the orbits (a scalar
+copied, the gradient rotated, the magnetization and its gradient rotated as axial vectors, reversed by time reversal), and its
+matrix is completed as $\sum_g U_g F_w U_g^\dagger$ with the lift of the operation on the Bloch sums at that k-point
+(spinors: the spin rotation times the orbital lift, the conjugate for an antiunitary operation). A k-point in general
+position has the identity as little group and sweeps the whole grid; a block whose density matrix does not keep the
+little group sweeps the whole grid too. The averaged density, its Hartree potential and the fields stay on the group as
+before. Measured with two threads: `pbe` `DZP` on the H$_2$ crystal on a $2\times2\times2$ mesh (16 operations) 3.1 s to
+0.8 s, equal to $4\times10^{-16}$ Ha (`r2scan` and a spin-polarized state $2\times10^{-15}$, $4\times10^{-15}$ Ha; forces
+and stress of the mesh run $2\times10^{-15}$ Ha/Bohr and $10^{-16}$ Ha/Bohr$^3$ from the plain ones); an HBr crystal
+by the spinor solution with spin-orbit on a $2\times2\times1$ mesh (8 operations) 27.9 s to 13.2 s, equal to
+$2\times10^{-10}$ Ha at the default tolerance; an HBr$^+$ crystal magnetized along $z$ (4 unitary and 4 antiunitary
+operations at Gamma) 11.5 s to 5.4 s, equal to $2\times10^{-10}$ Ha. The float32 routes of both follow the float32 plain
+run (a float32 value is set per type: the operation tables, the Wigner and spin-rotation matrices and the k-point phases of
+the lifts are built from the 64-bit geometry input and rounded to float32 once; no float64 enters a float32 product or sum).
+For a spin-orbit molecule that holds its occupations by maximum
+overlap (the blocked open-shell run), a start from the density of an excited hole reaches the plain run's state
+(`the_maximum_overlap_hold_of_the_blocked_run_does_not_lock_an_excited_hole`, HBr$^+$, HCl$^+$ and the 3d metal hydride cation CuH$^+$).
+
+### Optical response of a crystal (`get_excitations`, `get_dielectric_function`, `get_real_time`)
+
+An insulating `NAO-AE` crystal answers the three response requests at `q = 0`, on the same
+state the energy came from (the request re-solves it with the options of the run).
+
+- `get_excitations(num_states, approximation="tda" | "casida", spin="singlet" | "triplet",
+  kernel="adiabatic" | "hartree" | "independent")` solves the vertical transitions `(k, i -> a)` of
+  the whole k mesh. The matrices are built on the engine's own grid: the Hartree kernel is the
+  Ewald-mapped pair density with its macroscopic `G = 0` term dropped (the transverse response),
+  the exchange-correlation kernel is the point Hessian of the functional (LDA, GGA and
+  meta-GGA, with the pair gradient and kinetic-density fields), and `pbe0`, `b3lyp`,
+  Hartree-Fock and `hse06` add the exact-exchange pair terms (a k mesh with a hybrid runs on the
+  Gamma supercell it folds into, as the ground state does). A k point merged with its
+  time-reversed partner counts twice. Roots carry the transition moment, the oscillator
+  strength, the participation and the dominant `(k, i, a)`.
+- `get_dielectric_function(energies, damping)` is the Lorentzian-broadened sum over the roots of the
+  full (`casida`) response, `eps(w) = 1 + (8 pi / V) sum |T|^2 / (w0 (w0^2 - w^2))`, with the static
+  tensor and the oscillator-strength sum `sum 2 |T|^2 / w0`.
+- `get_real_time(duration, time_step, direction, strength)` propagates the Bloch orbitals of the
+  whole (unreduced) k mesh after a step of the vector potential in the velocity gauge
+  (`H(k) + A e.p + A^2 S / 2`), with the enforced time-reversal-symmetric propagator on the
+  engine's own Fock build (the exact exchange of a hybrid is the Gamma pair operator, free of cost
+  in the step). The current is `j = -(1/V) sum w f <p + A>`; `corrected_au` removes the static
+  deficit `A (N - N_dia) / V` of the finite basis. `kernel`, `kick`, `gauge` and `propagator`
+  other than the defaults raise by name.
+
+What was measured (H2 along z in a 6 Bohr cell, LDA, `NAO-AE` DZP): the Casida singlet roots are
+18.11 eV (dark) and 20.23 eV (bright, f = 0.325); the Tamm-Dancoff pair is 18.38 and 20.46 eV; the
+adiabatic triplet is 13.81 eV with zero strength; the Hartree kernel moves the singlet from
+15.33 to 20.77 eV and leaves the triplet at the orbital gap; the oscillator-strength sum of the
+full response equals that of the independent particles to 1e-15 for every kernel (the
+transverse/longitudinal bookkeeping of the sum rule; a DZP basis holds 59 % of the electron count,
+the bound-state fraction, and TZ2P the same). In a 14 Bohr cell the sum along the axis is
+2.0058 of 2 electrons. The roots of the same cell without periodic images (the molecule route)
+agree to 2.5 mHa. The real-time spectrum peaks at 20.14 eV against the Casida 20.23 eV (300 steps
+of 0.1, 30 atomic units; the norm error stays below 1e-13). A chain on a 3 point mesh has its
+roots among those of the 3-cell supercell at Gamma. `precision="float32"` follows `float64` to
+6e-6 Ha in the roots (a float32 propagation holds the norm to 2e-5).
+
+Not built, raising by name: spinor and `+U` crystals, `rVV10` in the kernel, and the excited-state
+forces and stress of a crystal.

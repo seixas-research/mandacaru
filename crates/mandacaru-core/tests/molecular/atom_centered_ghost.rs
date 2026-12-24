@@ -27,7 +27,7 @@ fn integrals(
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
     let relativity = if scalar { "scalar" } else { "none" };
     let spec = format!(
-        r#"{{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }

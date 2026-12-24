@@ -74,8 +74,8 @@ mandacaru-paw --status                       # one row per dataset set that is r
 Open a new terminal (or `source` the profile) for the variable to take effect;
 in a non-interactive shell, export `MANDACARU_PAW_PATH` yourself. A calculation
 that needs an unset library raises `LibraryPathError` naming the command that
-fixes it. The `HAO`, `NAO`, `NAO-AE` and named Gaussian bases read no data and
-need none of this. The library layout and the optional UPAW-LCAO library are in
+fixes it. The `HAO`, `NAO-AE` and named Gaussian bases read no data and
+need none of this. The library layout is in
 [PAW-LCAO bases](#paw-lcao-libraries).
 
 ## Verification

@@ -419,12 +419,6 @@ pub fn free_energy_ev(k: f64) -> Result<f64> {
     Ok(0.5 * k * k / crate::units::EV_TO_HARTREE)
 }
 
-/// The confinement radius (Bohr) of an energy shift (eV): half a free wavelength at that energy,
-/// `pi / free_wavevector(shift)`.
-pub fn energy_shift_radius(shift_ev: f64) -> Result<f64> {
-    Ok(std::f64::consts::PI / free_wavevector(shift_ev)?)
-}
-
 /// A fraction of the grid's Nyquist wavevector, `fraction * pi / spacing` (1/Bohr).
 pub fn nyquist_wavevector(fraction: f64, spacing_bohr: f64) -> Result<f64> {
     if !(spacing_bohr.is_finite() && spacing_bohr > 0.) {

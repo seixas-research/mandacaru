@@ -26,9 +26,10 @@
 //! [`math::davidson::lowest`]: mandacaru_math::davidson::lowest
 //! [`math::davidson::lowest_paired`]: mandacaru_math::davidson::lowest_paired
 mod blocks;
+mod engine_kernel;
 mod ensemble;
 pub mod gradient;
-mod hubbard;
+pub(crate) mod hubbard;
 mod lane;
 mod meta;
 mod packed;

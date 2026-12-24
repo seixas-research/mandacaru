@@ -1,5 +1,5 @@
 //! The shift the confinement (onset, width in Angstrom) gives to the valence levels of the
-//! free atom: `nao_ae_confine Z ONSET_ANGSTROM`.
+//! free atom: `nao_ae_confine Z ONSET_ANGSTROM [VALENCE_TAIL]`.
 use mandacaru_math::Context;
 use mandacaru_models::atom::{self, AtomOptions};
 
@@ -10,7 +10,7 @@ fn main() {
     let ctx = Context::new(Some(2), 3 << 30).unwrap();
     let (on, wid, end) = mandacaru_basis::nao_ae::wall_radii(onset, 1.0);
     let spec = serde_json::json!({
-        "name": "NAO-AE", "tier": 0, "onset": on, "width": wid, "wall_radius": end,
+        "name": "NAO-AE", "n_zeta": 1, "n_polarization": 0, "onset": on, "width": wid, "wall_radius": end,
         "scale": 1.0, "points": 4000, "r_max": 25.0, "linear_dependence_tol": 1e-4,
         "tail_norm": 1e-4, "integration_level": 1, "relativity": "none", "extra": null,
         "valence_tail": a.get(3).map(|v| v.parse::<f64>().unwrap())

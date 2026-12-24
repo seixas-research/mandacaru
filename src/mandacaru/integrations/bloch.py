@@ -55,8 +55,7 @@ def paw_supercell_integrals(calculation, geometry, size):
     the binding sets the crystal up at Gamma and the supercell forms its mesh itself
     (``molecular::periodic::paw``). The datasets follow the molecular rule, ``lda-sr`` unless
     ``paw_dataset`` names another set; a spin-orbit set is built as a spinor setup, whose supercell
-    folds the crystal's spin-orbit term and is solved by generalized Hartree-Fock. UPAW-LCAO is
-    refused until it is gated.
+    folds the crystal's spin-orbit term and is solved by generalized Hartree-Fock.
     """
     from ..models.setup import pseudopotential_family, resolve_basis
     from ..pseudopotentials.environment import with_functional_set

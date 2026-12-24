@@ -38,7 +38,15 @@ pub fn pick<R: MolecularReal>(
     solve.num_states = solve
         .num_states
         .max(root + if previous.is_some() { 3 } else { 2 });
-    let found = crate::excitations::excitations(integrals, reference, &solve)?;
+    // The neighbor roots of the degeneracy and overlap checks exist only when the basis has the
+    // transitions for them: a minimal basis keeps the roots asked for.
+    let asked = request.num_states.max(root + 1);
+    let found = loop {
+        match crate::excitations::excitations(integrals, reference, &solve) {
+            Err(_) if solve.num_states > asked => solve.num_states -= 1,
+            other => break other?,
+        }
+    };
     let spin = found.spin;
     let count = found.energies.len();
     // A spinor state is followed by its complex half transition density (real and imaginary
@@ -221,6 +229,29 @@ impl<R: MolecularReal> Picked<R> {
         let (omega, separation) = (self.excitation, self.separation);
         if model == Model::Spinor {
             return self.spinor_gradient(integrals, reference);
+        }
+        if integrals.atomic.is_some() {
+            return integrals.context.run(|| {
+                let state =
+                    super::atomic::state_gradient(integrals, reference, found, root, spin)?;
+                Ok(ExcitedState {
+                    root,
+                    spin,
+                    excitation: omega,
+                    energy: self.energy,
+                    gradient: state.gradient,
+                    parts: state.parts,
+                    relaxed: state.relaxed,
+                    transition: state.transition,
+                    energy_weighted: state.energy_weighted,
+                    separation,
+                    z_residual: state.z_residual,
+                    z_iterations: state.z_iterations,
+                    root_residual: self.root_residual,
+                    followed: self.followed.clone(),
+                    overlap: self.overlap,
+                })
+            });
         }
         integrals.context.run(|| {
             // A closed shell's Z-vector solves with the singlet Hessian whatever the root's

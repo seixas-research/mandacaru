@@ -17,7 +17,8 @@ from ase.calculators.calculator import PropertyNotImplementedError
 from mandacaru import Mandacaru
 from mandacaru.units import from_hartree, to_hartree
 
-NAO_DZ = {"name": "NAO", "size": "DZ"}
+#: An all-electron grid basis with two functions per H atom (the 1s and one added level).
+HAO_2 = {"name": "HAO", "virtual_orbitals": 1}
 #: The unconfined single-zeta PAW-LCAO basis: the first function is the
 #: dataset's own bound smooth partial wave, the reference atom's solution.
 PAW_SZ_FREE = {"name": "PAW-LCAO", "size": "SZ", "energy_shift": None}
@@ -45,7 +46,7 @@ def _gap(scf):
 def converged(request):
     """An H2 Kohn-Sham run in a basis with more than one function per atom."""
     atoms = h2()
-    energy = _run(atoms, xc=request.param, grid_spacing=0.3, basis=NAO_DZ)
+    energy = _run(atoms, xc=request.param, grid_spacing=0.3, basis=HAO_2)
     return request.param, atoms, energy
 
 
@@ -82,7 +83,7 @@ class TestTheRun:
         expectation = from_hartree(
             np.vdot(state, operator.matrix() @ state).real, "eV")
         rhf = h2()
-        rhf.calc = Mandacaru(method="rhf", grid_spacing=0.3, trace=False, basis=NAO_DZ)
+        rhf.calc = Mandacaru(method="rhf", grid_spacing=0.3, trace=False, basis=HAO_2)
         assert expectation >= rhf.get_potential_energy() - 1e-6
         post = Mandacaru(method="adapt-vqe", trace=False,
                          **result.as_quantum_problem())
@@ -352,7 +353,7 @@ def lih_forces():
 @pytest.mark.parametrize("semilocal", ["pbe", "r2scan"])
 def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semilocal):
     """Molecular PAW forces refuse nonlocal correlation, so the rVV10 force
-    runs on the all-electron NAO basis: H2 squeezed to 0.54 Angstrom is pushed
+    runs on the all-electron HAO basis: H2 squeezed to 0.54 Angstrom is pushed
     apart along the bond, with equal and opposite forces, and the nonlocal
     term moves the semilocal force only slightly (it is a small correlation
     correction). The ``r2scan`` case is also the meta-GGA force of a compressed bond: finite,
@@ -362,7 +363,7 @@ def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semil
         atoms = h2()
         atoms.positions[1, 2] = 0.54
         atoms.calc = Mandacaru(method="dft", xc=xc, grid_spacing=0.3,
-                               basis=NAO_DZ, trace=False,
+                               basis=HAO_2, trace=False,
                                project_translation=False)
         forces = atoms.get_forces()
         assert atoms.calc.xc == xc
@@ -440,7 +441,7 @@ class TestForces:
         """Forces differentiate the spectral kinetic operator only."""
         atoms = h2()
         atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.3,
-                               basis=NAO_DZ, kinetic="fd", trace=False)
+                               basis=HAO_2, kinetic="fd", trace=False)
         with pytest.raises(PropertyNotImplementedError, match="forces"):
             atoms.get_forces()
 
@@ -489,7 +490,7 @@ class TestForcesAfterTheEnergy:
     def _calculator(calls, **options):
         """A calculator that records every SCF it runs (``run``)."""
         calc = Mandacaru(method="dft", xc=options.pop("xc", "lda"),
-                         grid_spacing=0.35, basis=NAO_DZ, trace=False,
+                         grid_spacing=0.35, basis=HAO_2, trace=False,
                          **options)
         original = calc.run
 
@@ -851,7 +852,7 @@ class TestUnrestricted:
 def h2_hybrid():
     """H2 with HSE06 in a basis with more than one function per atom."""
     atoms = h2()
-    _run(atoms, xc="hse06", grid_spacing=0.3, basis=NAO_DZ)
+    _run(atoms, xc="hse06", grid_spacing=0.3, basis=HAO_2)
     return atoms
 
 
@@ -888,7 +889,7 @@ class TestHybrid:
         eV (an independent all-electron aug-cc-pVQZ calculation: -1.219 eV)."""
         assert h2_hybrid.calc.result.scf.snapshot()["functional"] == "hse06"
         pbe = h2()
-        _run(pbe, xc="pbe", grid_spacing=0.3, basis=NAO_DZ)
+        _run(pbe, xc="pbe", grid_spacing=0.3, basis=HAO_2)
         shift = (h2_hybrid.calc.get_eigenvalues()[0]
                  - pbe.calc.get_eigenvalues()[0])
         assert -1.5 < shift < -0.9
@@ -901,7 +902,7 @@ class TestHybrid:
         opposite forces, and the reported energy is the one the force belongs to."""
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.05, 0, 0.54]],
                       cell=[6] * 3)
-        _run(atoms, xc="hse06", grid_spacing=0.3, basis=NAO_DZ,
+        _run(atoms, xc="hse06", grid_spacing=0.3, basis=HAO_2,
              project_translation=False)
         forces = atoms.get_forces()
         result = atoms.calc.result
@@ -1094,7 +1095,7 @@ class TestHybrid:
     def test_a_divergence_treatment_on_a_molecule_raises(self):
         atoms = h2()
         atoms.calc = Mandacaru(method="dft", xc="hse06", grid_spacing=0.3,
-                               basis=NAO_DZ, exxdiv_treatment="gygi-baldereschi",
+                               basis=HAO_2, exxdiv_treatment="gygi-baldereschi",
                                trace=False)
         with pytest.raises(ValueError, match="molecule"):
             atoms.get_potential_energy()
@@ -1121,13 +1122,10 @@ def _tilted_h2():
 PAW_SZP = {"name": "PAW-LCAO", "size": "SZP"}
 
 #: Every Kohn-Sham route through the spectral Pulay term: the semilocal
-#: functionals, the screened hybrid, an unrestricted run, the unitary family
+#: functionals, the screened hybrid, an unrestricted run
 #: and an all-electron basis.
 SPECTRAL_FORCE_CASES = {
     "lda/paw-lcao": (lih, dict(xc="lda", grid_spacing=0.3, basis=PAW_SZP)),
-    "lda/upaw-lcao": (_tilted_h2, dict(xc="lda", grid_spacing=0.25,
-                                       basis={"name": "UPAW-LCAO",
-                                              "size": "SZ"})),
     "r2scan/paw-lcao": (lih, dict(xc="r2scan", grid_spacing=0.3,
                                   basis=PAW_SZP)),
     "uks-lda/paw-lcao": (_oh_radical, dict(xc="lda", grid_spacing=0.3,
@@ -1499,7 +1497,7 @@ class TestDoubleHybrids:
     def test_double_hybrid_guardrails(self):
         # 1. Forces / geometry optimization refused cleanly
         h2 = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]], cell=[6.0, 6.0, 6.0], pbc=False)
-        h2.calc = Mandacaru(method="dft", xc="b2plyp", basis=NAO_DZ, grid_spacing=0.35, trace=False)
+        h2.calc = Mandacaru(method="dft", xc="b2plyp", basis=HAO_2, grid_spacing=0.35, trace=False)
         with pytest.raises(NotImplementedError, match="double-hybrid"):
             h2.get_forces()
 
@@ -1513,4 +1511,4 @@ class TestDoubleHybrids:
         # 3. vdW combinations refused cleanly
         for vdw in ("ts", "mbd", "mbd-nl"):
             with pytest.raises(NotImplementedError, match="double-hybrid"):
-                Mandacaru(method="dft", xc="b2plyp", vdw=vdw, basis=NAO_DZ)
+                Mandacaru(method="dft", xc="b2plyp", vdw=vdw, basis=HAO_2)

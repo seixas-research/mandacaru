@@ -231,6 +231,8 @@ class CircuitExecutor:
         #: the provider reads through it, and Rust divides each basis's error by the shots it kept.
         self.verifier = self.provider.verifier = self.problem.symmetry_verifier(driver._session.symmetry_verification)
         self.stopped = None
+        #: Read by the native search: the pool gradients ride on the shift rule of the energy.
+        self.shifted_pool_gradients = False
         # The measurements of the previous call, by circuit: a call at a point already measured
         # asks the device only for the strings it lacks. Replaced at every call.
         self._values = {}
@@ -257,6 +259,18 @@ class CircuitExecutor:
             # refused after one batch of commutators, before the gradient plan is built.
             limit = driver._measurement_budget.get("observables")
             paulis = self.problem.pool_paulis(limit)
+            if paulis["over"] is not None and plan is not None:
+                # The leaf bases measure the energy, so the pool gradients are its shift rule:
+                # two energies (one circuit per leaf basis each) per Pauli rotation of a
+                # generator, on the run budget, with no commutator expansion in memory.
+                self.shifted_pool_gradients = True
+                driver._gradient_measurement = {
+                    "scheme": "parameter shift of the leaf-basis energy (two energies per Pauli rotation)",
+                    "first_step": "classical (exact at the reference determinant)",
+                    "pool_size": paulis["pool_size"],
+                    "bases_per_energy": plan["bases"],
+                }
+                return
             if paulis["over"] is not None:
                 raise pool_refusal(driver._pool, paulis["pool_size"], paulis["over"], limit)
             labels = paulis["labels"]

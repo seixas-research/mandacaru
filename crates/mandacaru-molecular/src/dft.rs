@@ -1017,9 +1017,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         projector: Option<&std::sync::Arc<scf::DensityProjector<R>>>,
         mut step: impl FnMut(&[Matrix<R>]) -> Result<(Vec<Matrix<R>>, R)>,
     ) -> Result<StartRun<R>> {
+        // The density a blocked double-group run holds its occupations to (maximum overlap):
+        // two irreps' frontier levels within the density's change hand the hole of an open shell
+        // back and forth each iteration under the aufbau; the orbitals that overlap the last
+        // density most are filled instead, so the hole stays in its irrep. None: the aufbau.
+        let held: std::cell::RefCell<Option<Vec<Matrix<R>>>> = std::cell::RefCell::new(None);
         let fill = |levels: Option<&[Vec<R>]>, c: &[Matrix<R>]| -> Result<(Vec<Vec<R>>, R)> {
             let mut occs = Vec::with_capacity(c.len());
             let mut entropy_sum = R::ZERO;
+            let held = held.borrow();
             for (k, (c, &n)) in c.iter().zip(electrons).enumerate() {
                 match (&filling, levels) {
                     (Some(filling), Some(levels)) => {
@@ -1032,7 +1038,10 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                         occs.push(f);
                         entropy_sum += s;
                     }
-                    _ => occs.push(occupation::aufbau(c.ncols(), n)),
+                    _ => match held.as_ref() {
+                        Some(previous) => occs.push(held_occupations(c, &previous[k], n)),
+                        None => occs.push(occupation::aufbau(c.ncols(), n)),
+                    },
                 }
             }
             let entropy = filling.as_ref().map_or(R::ZERO, |filling| {
@@ -1060,6 +1069,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let mut converged = false;
         for retry in [false, true] {
             if retry {
+                *held.borrow_mut() = None;
                 c = start.to_vec();
                 (filled, entropy) = fill(start_levels, &c)?;
                 d = project(density(&c, &filled));
@@ -1076,6 +1086,16 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             };
             let mut live = !deferred;
             let mut just_switched = false;
+            // The spinor Fock matrix solved in the blocks of a point group keeps every orbital in
+            // its irrep, so the hole of an open shell cannot mix between them: where two irreps'
+            // frontier levels are close the aufbau flips the hole between them each iteration and
+            // the residual hovers. Such a run holds its occupations by maximum overlap (`held`).
+            let blocked = projector.is_none()
+                && start.first().is_some_and(|c| c.nrows() == 2 * self.m())
+                && self
+                    .atomic
+                    .as_ref()
+                    .is_some_and(|engine| engine.group_blocks_active());
             // The thresholds the run asks, met at what the stored samples resolve when they are
             // below it (nothing for float64 samples).
             let (resolved_residual, resolved_energy) = self.scf_resolution();
@@ -1106,7 +1126,18 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 }
                 let solved = effective
                     .into_iter()
-                    .map(|f| scf::DensityProjector::diagonalize(projector, self.fock_hermitian(f)))
+                    .map(|f| {
+                        let f = self.fock_hermitian(f);
+                        match self.atomic.as_ref() {
+                            // A spinor Fock matrix of the atom-centered engine: the double group
+                            // blocks and Kramers pairs of the grid's group (the plain solver when
+                            // the group is off).
+                            Some(engine) if projector.is_none() && f.nrows() == 2 * self.m() => {
+                                engine.spinor_eigen(f, &self.lowdin)
+                            }
+                            _ => scf::DensityProjector::diagonalize(projector, f),
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 let levels: Vec<Vec<R>> = solved.iter().map(|(e, _)| e.clone()).collect();
                 c = solved.into_iter().map(|(_, c)| c).collect();
@@ -1151,6 +1182,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 d = next;
                 previous = Some(energy);
                 previous_free = Some(free);
+                if blocked
+                    && !retry
+                    && filling.is_none()
+                    && (held.borrow().is_some() || residual.report() < 1e-2)
+                {
+                    *held.borrow_mut() = Some(d.clone());
+                }
                 // The terms enter at the density the SCF has reached, with a new history: the
                 // mixer's earlier steps and the energies describe a Hamiltonian without them.
                 if !live && residual.report() < crate::sphere_terms::SPHERE_START_RESIDUAL {
@@ -1350,6 +1388,24 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         (warm_start, shifts): (Option<(Vec<Matrix<R>>, Vec<Vec<R>>)>, Option<&[Matrix<R>]>),
     ) -> Result<MeanField<R>> {
         let definition = mandacaru_models::functional(functional)?;
+        // On the atom-centered engine `symmetrize` asks for the wedge of the grid's point group,
+        // with no projection of the density: a restart with one-body shifts runs on the whole
+        // grid instead of raising (the state need not be invariant).
+        let wedge_only = self.atomic.is_some();
+        // A hybrid functional's exact exchange comes from the pair matrix (itself built on the
+        // wedge of the group, [`crate::atom_centered::Engine::pair_matrix`]); only its
+        // semilocal part sweeps the wedge here.
+        let wedge_on = options.symmetrize && wedge_only && shifts.is_none();
+        let unprojected;
+        let options = if wedge_only && options.symmetrize {
+            unprojected = ScfOptions {
+                symmetrize: false,
+                ..options.clone()
+            };
+            &unprojected
+        } else {
+            options
+        };
         if options.symmetrize && definition.screened_exchange.is_some() {
             return Err(mandacaru_math::Error::Unsupported(format!(
                 "SCF symmetrization (scf_options symmetrize=True) is refused: {functional} takes \
@@ -1400,6 +1456,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 options,
             )?;
             let projector = projector.as_ref();
+            // The projected state is invariant under the point group, so an atom-centered
+            // engine sweeps the wedge of its grid (a density that is not invariant is swept whole).
+            if let Some(engine) = self.atomic.as_ref() {
+                if wedge_on {
+                    engine.enable_group(crate::atom_centered::groups::GROUP_TOLERANCE);
+                } else {
+                    engine.disable_group();
+                }
+            }
             let screened = self.screening(functional)?;
             let orbital_gradients = if definition.requires_tau {
                 Some(orbital_gradients(self)?)
@@ -1702,6 +1767,31 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             Ok(state)
         })
     }
+}
+
+/// The occupations of a blocked run held by maximum overlap: 1 for the `n` orbitals (columns of
+/// `c`) that overlap the density `previous` most, 0 for the rest.
+fn held_occupations<R: MolecularReal>(c: &Matrix<R>, previous: &Matrix<R>, n: usize) -> Vec<R> {
+    let projected = previous * c;
+    let weights: Vec<R> = (0..c.ncols())
+        .map(|j| {
+            (0..c.nrows())
+                .map(|a| (c[(a, j)].conj() * projected[(a, j)]).re)
+                .sum::<R>()
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..c.ncols()).collect();
+    order.sort_by(|&a, &b| {
+        weights[b]
+            .partial_cmp(&weights[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then(a.cmp(&b))
+    });
+    let mut occupations = vec![R::ZERO; c.ncols()];
+    for &j in order.iter().take(n) {
+        occupations[j] = R::ONE;
+    }
+    occupations
 }
 
 #[cfg(test)]

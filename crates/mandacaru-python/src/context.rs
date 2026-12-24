@@ -892,18 +892,6 @@ impl PyContext {
     ) -> PyResult<Array<'py, f64>> {
         atom::lda_terms(self, py, density)
     }
-    #[pyo3(signature=(n,l,charge,radius_bohr,*,intervals=2000))]
-    fn confined_radial<'py>(
-        &self,
-        py: Python<'py>,
-        n: usize,
-        l: usize,
-        charge: f64,
-        radius_bohr: f64,
-        intervals: usize,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        self.confined_radial_impl(py, n, l, charge, radius_bohr, intervals)
-    }
     #[pyo3(signature=(grid,densities,*,functional="lda",kinetic_densities=None,gradient_densities=None,relativistic=false))]
     fn exchange_correlation<'py>(
         &self,

@@ -6,7 +6,7 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-"""The ``diffuse`` option of a PAW-LCAO / UPAW-LCAO basis.
+"""The ``diffuse`` option of a PAW-LCAO basis.
 
 ``basis={"name": "PAW-LCAO", "diffuse": True}`` appends quasi-Gaussian shells,
 sized from the free atom and cut at a tail norm, to each atom's ordinary
@@ -411,13 +411,6 @@ class TestMolecule:
         with pytest.raises(ValueError, match="diffuse function.*ranked by 'energy'"):
             run({"orbitals": {"occupied": 1, "virtual": 2}})
         assert np.isfinite(run({"method": "mp2", "orbitals": {"occupied": 1, "virtual": 2}}))
-
-    def test_upaw_has_it(self):
-        atoms = h2(15.4)
-        atoms.calc = self._calculator({"name": "UPAW-LCAO", "size": "SZ", "diffuse": True})
-        plain = h2(15.4)
-        plain.calc = self._calculator({"name": "UPAW-LCAO", "size": "SZ"})
-        assert atoms.get_potential_energy() < plain.get_potential_energy()
 
     def test_a_bad_value_is_refused_by_the_constructor(self):
         with pytest.raises(ValueError, match="diffuse"):

@@ -30,6 +30,63 @@ impl<R: MolecularReal> Solid<R> {
         self.model_in(ctx, &c, &one_body, count as usize, R::ZERO)
     }
 
+    /// The opposite-spin and same-spin second-order correlation `(os, ss)` of a converged
+    /// closed-shell Gamma state over its whole virtual space, from the Kohn-Sham orbitals and
+    /// levels of a double hybrid (`fraction` the exact-exchange fraction of its functional):
+    /// `os = sum g_ijab^2 / D`, `ss = sum g_ijab (g_ijab - g_ijba) / D` with `g_ijab = (ia|jb)` and
+    /// `D = e_i + e_j - e_a - e_b`. The occupied levels carry the isolated-hole constant
+    /// `fraction v_M` of the exchange operator, which the isolated system does not: it is removed.
+    pub fn second_order(&self, ctx: &Context, state: &State<R>, fraction: f64) -> Result<(R, R)> {
+        if self.kpoints.len() != 1 || state.channels != 1 {
+            return Err(invalid(
+                "the second-order correlation of a NAO-AE crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
+            ));
+        }
+        let electrons: R = state.occupations[0].iter().copied().sum();
+        let count = electrons.report().round();
+        if (electrons.report() - count).abs() > 1e-6 || count as usize % 2 != 0 {
+            return Err(invalid(
+                "the second-order correlation of a NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
+            ));
+        }
+        let (m, o) = (self.m(), count as usize / 2);
+        if o == 0 || o >= m {
+            return Ok((R::ZERO, R::ZERO));
+        }
+        let mut c = state.coefficients[0].clone();
+        real_phase(&mut c);
+        let two = self.pair_tensor(ctx, &c)?;
+        let (vm, _) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
+        let shift = R::constant(fraction * vm);
+        let eps: Vec<R> = state.eigenvalues[0]
+            .iter()
+            .enumerate()
+            .map(|(p, e)| if p < o { *e - shift } else { *e })
+            .collect();
+        let g = two.as_slice();
+        let index = |i: usize, j: usize, a: usize, b: usize| ((i * m + j) * m + a) * m + b;
+        let (mut os, mut ss) = (R::ZERO, R::ZERO);
+        for i in 0..o {
+            for j in 0..o {
+                for a in o..m {
+                    for b in o..m {
+                        let denominator = eps[i] + eps[j] - eps[a] - eps[b];
+                        if denominator.mag() < R::constant(1e-6) {
+                            return Err(invalid(
+                                "a second-order denominator is below 1e-6 Ha: the occupied and virtual levels touch",
+                            ));
+                        }
+                        let direct = g[index(i, j, a, b)].re;
+                        let exchange = g[index(i, j, b, a)].re;
+                        os += direct * direct / denominator;
+                        ss += direct * (direct - exchange) / denominator;
+                    }
+                }
+            }
+        }
+        Ok((os, ss))
+    }
+
     /// The model of the orbitals `c` (columns, any orthonormal set of the whole space) with the
     /// one-body operator `one_body` (atomic orbital basis), `count` electrons and `extra` added to
     /// the constant: the Hartree-Fock constant `E_nn + v_M count / 2` plus `extra`.

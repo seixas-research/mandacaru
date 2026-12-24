@@ -303,7 +303,7 @@ fn an_explicit_core_radius_changes_only_what_reads_the_core() {
     .expect("a dataset with a correction radius of its own loads");
 }
 
-/// Oxygen's PBE dataset against the one of each named functional (and the UPAW hydrogen of it).
+/// Oxygen's PBE dataset against the one of each named functional.
 /// The functionals come in two tests: each scalar-relativistic reference atom is a mapped-grid
 /// solve (the r2SCAN one the longest), and the five together took 33 s.
 fn generation_supports(functionals: &[&str]) {
@@ -328,10 +328,6 @@ fn generation_supports(functionals: &[&str]) {
                 "{functional} produced identical one-center energy to pbe"
             );
         }
-        let upaw_recipe = Recipe::upaw("H", functional, Treatment::Scalar).unwrap();
-        let upaw_ds = generate(&ctx, &upaw_recipe).unwrap().dataset;
-        assert_eq!(upaw_ds.xc, functional);
-        assert!(upaw_ds.one_center_energy.is_finite());
     }
 }
 

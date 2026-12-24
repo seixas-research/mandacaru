@@ -10,23 +10,23 @@
 
 from __future__ import annotations
 
-import json
-
 import numpy as np
 import pytest
 
 from mandacaru import _native
 from mandacaru.basis.multizeta import RadialTable, zeta_tables
-from mandacaru.models.radial import DEFAULT_NAO_SIZE, ZETA_NAMES, resolve_zeta
+from mandacaru.models.radial import ZETA_NAMES, resolve_zeta
 from mandacaru.pseudopotentials.native_context import context
 from mandacaru.integrals import Grid
 
 
 @pytest.fixture(scope="module")
 def hydrogen_1s():
-    """A confined hydrogen 1s: the reference first zeta."""
-    solved = _native.Context(threads=1).confined_radial(1, 0, 1.0, 4.0, intervals=800)
-    return solved["r"], solved["radial"]
+    """A hydrogen 1s shifted to vanish at the 4 bohr wall: the reference first zeta."""
+    r = np.linspace(0.0, 4.0, 801)
+    radial = np.exp(-r) - np.exp(-4.0)
+    radial /= np.sqrt(np.trapezoid(radial ** 2 * r ** 2, r))
+    return r, radial
 
 
 class TestZetaNames:
@@ -177,32 +177,21 @@ class TestAnalyticGradient:
         assert np.abs(analytic - numeric).max() < 1e-7
 
 
-class TestBasisConstruction:
-    """What ``{"name": "NAO", "size": ...}`` builds, counted by the native engine."""
+def test_a_nao_ae_basis_takes_the_reference_atom_of_the_calculation_functional():
+    import json
 
-    @staticmethod
-    def count(symbol, **options):
-        from ase import Atoms
+    from mandacaru import _native
 
-        from mandacaru.integrations.ase import geometry_from_atoms
-        from mandacaru.specifications import basis_specification
+    def nao_ae_reference_functional(spec, xc):
+        return json.loads(_native.nao_ae_reference_functional(json.dumps(spec), xc))
 
-        atoms = Atoms(symbol, positions=[[0.0, 0.0, 0.0]])
-        spec = json.dumps(basis_specification(dict(name="NAO", **options)))
-        return _native.Context(threads=1).basis_size(geometry_from_atoms(atoms), basis_spec=spec)
-
-    @pytest.mark.parametrize("symbol, size, n_functions", [
-        # H: 1 s shell; polarization adds a p shell (3 functions).
-        ("H", "SZ", 1), ("H", "DZ", 2), ("H", "TZ", 3), ("H", "QZ", 4),
-        ("H", "DZP", 2 + 3), ("H", "TZP", 3 + 3),
-        # O: s + p = 4 functions per zeta; polarization adds d (5 functions).
-        ("O", "SZ", 4), ("O", "DZ", 8),
-        ("O", "DZP", 8 + 5), ("O", "TZP", 12 + 5),
-    ])
-    def test_function_counts(self, symbol, size, n_functions):
-        assert self.count(symbol, size=size) == n_functions
-
-    def test_default_size_is_dzp(self):
-        """DZP is the default: 8 (double-zeta s+p) + 5 (d polarization)."""
-        assert DEFAULT_NAO_SIZE == "DZP"
-        assert self.count("O") == 13 == self.count("O", size="DZP")
+    spec = {"name": "NAO-AE", "relativity": "none", "reference_functional": None}
+    assert nao_ae_reference_functional(spec, "lda")["reference_functional"] == "lda"
+    for xc in ("pbe", "r2scan", "hse06"):
+        assert nao_ae_reference_functional(spec, xc)["reference_functional"] == "pbe"
+    # The gradient atom is also the scalar-relativistic one; a choice of the user stays.
+    assert nao_ae_reference_functional(dict(spec, relativity="scalar"), "pbe")["reference_functional"] == "pbe"
+    assert nao_ae_reference_functional(dict(spec, reference_functional="lda"), "pbe")["reference_functional"] == "lda"
+    assert nao_ae_reference_functional({"name": "HAO"}, "pbe") == {"name": "HAO"}
+    nested = {"name": "per_element", "elements": {"8": spec}}
+    assert nao_ae_reference_functional(nested, "pbe")["elements"]["8"]["reference_functional"] == "pbe"

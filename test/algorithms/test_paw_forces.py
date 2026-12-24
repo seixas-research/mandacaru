@@ -261,7 +261,7 @@ def test_the_last_zeta_split_is_still_available():
     assert -0.8 < bond_force(atoms.get_forces()) < -0.3
 
 
-@pytest.mark.parametrize("family", ["PAW-LCAO", "UPAW-LCAO"])
+@pytest.mark.parametrize("family", ["PAW-LCAO"])
 def test_spectral_kinetic_forces_repel_a_compressed_bond(family):
     """``kinetic="spectral"`` through the displaced-Hamiltonian gradient.
 

@@ -7,7 +7,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 1, "integration_level": 0}
+BASIS = {"name": "NAO-AE", "size": "DZP", "integration_level": 0}
 
 
 def cell_of_h2(distance=0.74, xc="lda", precision="float64", pbc=True, size=6.0):
@@ -39,10 +39,10 @@ def test_a_compressed_bond_in_a_cell_is_pushed_apart():
 
 def test_a_hybrid_crystal_binds_the_molecule_like_the_isolated_hybrid():
     atoms = cell_of_h2(size=5.0)
-    atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.3, kpts=(1, 1, 1), basis={**BASIS, "tier": 0})
+    atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.3, kpts=(1, 1, 1), basis={**BASIS, "size": "SZ"})
     forces, crystal = atoms.get_forces(), atoms.get_potential_energy()
     atoms.set_pbc(False)
-    atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.3, basis={**BASIS, "tier": 0})
+    atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.3, basis={**BASIS, "size": "SZ"})
     assert abs(crystal - atoms.get_potential_energy()) < 0.3  # eV: the exchange hole of a 5 A cell (0.22 eV; 0.10 eV at 5.8 A)
     assert abs(forces.sum()) < 1e-3 and np.abs(forces[:, :2]).max() < 1e-2
 
@@ -50,7 +50,7 @@ def test_a_hybrid_crystal_binds_the_molecule_like_the_isolated_hybrid():
 def test_a_scalar_relativistic_crystal_gives_the_scaled_zora_correction():
     atoms = Atoms("Zn", positions=[[0, 0, 0]], cell=[6.4] * 3, pbc=True)
     atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.3, kpts=(1, 1, 1),
-                           basis={**BASIS, "tier": 0, "relativity": "scalar"})
+                           basis={**BASIS, "size": "SZ", "relativity": "scalar"})
     atoms.get_potential_energy()
     scaled = atoms.calc.result.scaled_zora()
     assert 7.0 < scaled["energy_correction_hartree"] < 10.5
@@ -65,7 +65,7 @@ def test_vqe_and_adapt_vqe_run_on_the_hartree_fock_orbitals_of_a_crystal():
     for name, method, orbitals in (("hf", "vqe", 1), ("vqe", "vqe", 2), ("adapt", "adapt-vqe", 2)):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.9]], cell=[3.5] * 3, pbc=True)
         atoms.center()
-        atoms.calc = Mandacaru(method=method, grid_spacing=0.3, basis={**BASIS, "tier": 0}, kpts=(1, 1, 1),
+        atoms.calc = Mandacaru(method=method, grid_spacing=0.3, basis={**BASIS, "size": "SZ"}, kpts=(1, 1, 1),
                                active_space={"orbitals": orbitals}, trace=False)
         energies[name] = atoms.get_potential_energy() / hartree
     assert energies["vqe"] < energies["hf"] - 1e-3

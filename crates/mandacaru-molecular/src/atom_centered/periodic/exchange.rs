@@ -5,7 +5,10 @@
 //! the sum of their Hartree energies. The Hartree map drops the average of the potential, so a
 //! unit pair density `i = j` sees a neutralizing background; the one-charge Madelung term of the
 //! lattice restores the potential of an isolated hole: `E += f/2 v_M sum_i f_i n_i`.
-use super::{ewald::Electrostatics, grid::PeriodicGrid};
+use super::{
+    ewald::Electrostatics,
+    grid::{PeriodicGrid, Symmetric},
+};
 use super::{
     ewald::{ALPHA, NUCLEAR_REACH},
     lattice::Cell,
@@ -71,12 +74,21 @@ pub(super) struct Terms<R> {
     /// The strain derivative of the explicit image sums of the pair Hartree energies and of the
     /// isolated-hole constant.
     pub virial: [[R; 3]; 3],
+    /// The force-like terms the point sweep does not see (the motion of the auxiliary functions
+    /// of a density fit, the points riding with their owners included), `dE/dR` per atom, and
+    /// their strain derivative. Zero for the exact route.
+    pub direct: Vec<[R; 3]>,
+    pub direct_virial: [[R; 3]; 3],
+    /// The action of a localized fit on the basis functions at the points (`points x functions`
+    /// per block, real): `sum_nu M_{mu nu}(g) chi_nu(g)`, read by the gradient sweep where the
+    /// pair route reads `action` of the bands. `None` for every other route.
+    pub ao: Option<Vec<DMatrix<R>>>,
 }
 
 impl<R: MolecularReal> Solid<R> {
     /// The electrostatics of the exchange kernel: the Coulomb one, or the short-range one of
     /// range `omega`.
-    fn exchange_es(&self, omega: f64) -> &Electrostatics<R> {
+    pub(super) fn exchange_es(&self, omega: f64) -> &Electrostatics<R> {
         if omega > 0. {
             self.screened
                 .get()
@@ -86,7 +98,7 @@ impl<R: MolecularReal> Solid<R> {
         }
     }
 
-    fn mean_potential(es: &Electrostatics<R>, grid: &PeriodicGrid, x: &[R]) -> Result<Vec<R>> {
+    pub(super) fn mean_potential(es: &Electrostatics<R>, grid: &PeriodicGrid, x: &[R]) -> Result<Vec<R>> {
         let v = es.hartree(grid, x)?;
         let u = es.hartree_adjoint(grid, x)?;
         let half = R::constant(0.5);
@@ -95,7 +107,7 @@ impl<R: MolecularReal> Solid<R> {
 
     /// The potential of a complex pair density `(re, im)`; the imaginary part is skipped when the
     /// density is real.
-    fn pair_potential(
+    pub(super) fn pair_potential(
         es: &Electrostatics<R>,
         grid: &PeriodicGrid,
         re: &[R],
@@ -111,7 +123,41 @@ impl<R: MolecularReal> Solid<R> {
         Ok((vr, vi))
     }
 
-    fn used_bands(occupation: &[R]) -> Vec<usize> {
+    /// [`Self::pair_potential`] at the irreducible points of `sym` only (`out[q]` at
+    /// `sym.irr[q]`) when given, at every point otherwise: the mean of the Hartree map evaluated
+    /// there and of its adjoint (whole grid, picked at those points).
+    pub(super) fn pair_potential_at(
+        es: &Electrostatics<R>,
+        grid: &PeriodicGrid,
+        sym: Option<&Symmetric>,
+        re: &[R],
+        im: &[R],
+    ) -> Result<(Vec<R>, Vec<R>)> {
+        let Some(sym) = sym else {
+            return Self::pair_potential(es, grid, re, im);
+        };
+        let half = R::constant(0.5);
+        let mean = |x: &[R]| -> Result<Vec<R>> {
+            let v = es.hartree_irreducible(grid, sym, x)?;
+            let u = es.hartree_adjoint(grid, x)?;
+            Ok(sym
+                .irr
+                .iter()
+                .zip(v.iter())
+                .map(|(&p, v)| (*v + u[p as usize]) * half)
+                .collect())
+        };
+        let small = R::constant(1e-9);
+        let vr = mean(re)?;
+        let vi = if im.iter().any(|v| v.mag() > small) {
+            mean(im)?
+        } else {
+            vec![R::ZERO; sym.irr.len()]
+        };
+        Ok((vr, vi))
+    }
+
+    pub(super) fn used_bands(occupation: &[R]) -> Vec<usize> {
         (0..occupation.len())
             .filter(|&i| occupation[i] > R::constant(1e-14))
             .collect()
@@ -127,6 +173,9 @@ impl<R: MolecularReal> Solid<R> {
         (fraction, omega): (f64, f64),
         degeneracy: f64,
     ) -> Result<(Vec<Matrix<R>>, R)> {
+        if self.fit_is_local() {
+            return self.fit_local_matrices(coefficients, occupations, (fraction, omega), degeneracy);
+        }
         let n = self.grid.len();
         let m = self.m();
         let es = self.exchange_es(omega);
@@ -143,7 +192,17 @@ impl<R: MolecularReal> Solid<R> {
             let (pr, pi) = self.bloch[0].value.bands(c);
             let used = Self::used_bands(&occupations[b]);
             let mut op = Matrix::<R>::zeros(m, m);
-            for &j in &used {
+            if self.fit_active() {
+                let tables = self.fit_tables(omega)?;
+                self.fit_exchange_block(
+                    &tables,
+                    &super::ri::Bands(vec![(pr.clone(), pi.clone())]),
+                    (&occupations[b], &used),
+                    (frac, R::constant(degeneracy)),
+                    &mut op,
+                );
+            }
+            for &j in used.iter().filter(|_| !self.fit_active()) {
                 let nj = occupations[b][j] / R::constant(degeneracy);
                 // rho_ja = conj(psi_j) psi_a for every band a, and its potential.
                 let mut rho: Vec<(Vec<R>, Vec<R>)> = Vec::with_capacity(m);
@@ -189,9 +248,162 @@ impl<R: MolecularReal> Solid<R> {
         Ok((matrices, energy))
     }
 
+    /// [`Self::exchange_matrices`] on the pair classes of the space group, for blocks whose
+    /// occupied space is invariant under every operation (a closed-shell state, or an open-shell
+    /// one whose channels each keep the group, of one k-point at Gamma): the pair densities of the
+    /// occupied bands with the atomic functions and their potentials are formed at the
+    /// irreducible points of the grid only, `K = sum_g U_g K_w U_g^dagger` completes the operator
+    /// over the group (`U_g` the lift of the operation on the Bloch sums), and the potential's
+    /// adjoint is not needed (the Hermitian part of the operator is the mean of the map and its
+    /// adjoint). `None` when the solid has no such group, the kernel cannot run on the
+    /// irreducible points, the k-point is not Gamma, an operation is antiunitary, or a block is
+    /// not invariant.
+    pub(super) fn exchange_matrices_group(
+        &self,
+        coefficients: &[Matrix<R>],
+        occupations: &[Vec<R>],
+        (fraction, omega): (f64, f64),
+        degeneracy: f64,
+    ) -> Result<Option<(Vec<Matrix<R>>, R)>> {
+        let (Some(sym), Some(shells)) = (self.sym.as_ref(), self.lift_shells.as_ref()) else {
+            return Ok(None);
+        };
+        if self.fit_active() {
+            return Ok(None);
+        }
+        let es = self.exchange_es(omega);
+        if !es.is_symmetric()
+            || sym.len() < 2
+            || self.kpoints.len() != 1
+            || sym.reversal.iter().any(|&r| r)
+            || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12)
+        {
+            return Ok(None);
+        }
+        let (m, n) = (self.m(), self.grid.len());
+        let lifts: Vec<Matrix<R>> = (0..sym.len())
+            .map(|g| self.orbital_lift(shells, 0, g))
+            .collect();
+        // The density matrices of the blocks and their invariance under every operation.
+        let mut densities = Vec::with_capacity(coefficients.len());
+        for (c, occ) in coefficients.iter().zip(occupations) {
+            let mut p = Matrix::<R>::zeros(m, m);
+            for i in Self::used_bands(occ) {
+                p += c.column(i) * c.column(i).adjoint() * Complex::new(occ[i], R::ZERO);
+            }
+            let scale = p
+                .iter()
+                .map(|z| z.re.hyp(z.im))
+                .fold(R::ZERO, |a, b| if b > a { b } else { a });
+            // Set per type: 1e-9 of the density matrix, or a thousand roundoffs of the scalar.
+            let limit = R::constant(1e-9).larger(R::constant(1e3) * R::EPS) * scale;
+            for u in &lifts {
+                let moved = u * &p * u.adjoint();
+                let defect = (&moved - &p)
+                    .iter()
+                    .map(|z| z.re.hyp(z.im))
+                    .fold(R::ZERO, |a, b| if b > a { b } else { a });
+                if defect > limit {
+                    return Ok(None);
+                }
+            }
+            densities.push(p);
+        }
+        let vm = if omega > 0. {
+            0.
+        } else {
+            madelung(&self.grid.cell, &self.es.gvectors).0
+        };
+        let frac = R::constant(fraction);
+        let (pr, pi) = self.bloch[0].value.bands(&Matrix::<R>::identity(m, m));
+        let nirr = sym.irr.len();
+        let order = R::constant(sym.len() as f64);
+        let share: Vec<R> = (0..nirr)
+            .map(|i| self.weight[sym.irr[i] as usize] * R::constant(sym.mult[i]) / order)
+            .collect();
+        let s = self.one_body(0).0;
+        let mut matrices = vec![];
+        let mut energy = R::ZERO;
+        for (b, c) in coefficients.iter().enumerate() {
+            let occ = &occupations[b];
+            let used = Self::used_bands(occ);
+            let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
+            let (ur, ui) = self.bloch[0].value.bands(&cu);
+            let mut partial = Matrix::<R>::zeros(m, m);
+            for (ji, &j) in used.iter().enumerate() {
+                let nj = occ[j] / R::constant(degeneracy);
+                let mut rho_re = DMatrix::<R>::zeros(nirr, m);
+                let mut rho_im = DMatrix::<R>::zeros(nirr, m);
+                let mut pot_re = DMatrix::<R>::zeros(nirr, m);
+                let mut pot_im = DMatrix::<R>::zeros(nirr, m);
+                for a in 0..m {
+                    let re: Vec<R> = (0..n)
+                        .map(|g| ur[(g, ji)] * pr[(g, a)] + ui[(g, ji)] * pi[(g, a)])
+                        .collect();
+                    let im: Vec<R> = (0..n)
+                        .map(|g| ur[(g, ji)] * pi[(g, a)] - ui[(g, ji)] * pr[(g, a)])
+                        .collect();
+                    let vr = es.hartree_irreducible(&self.grid, sym, &re)?;
+                    let vi = if im.iter().any(|v| v.mag() > R::constant(1e-9)) {
+                        es.hartree_irreducible(&self.grid, sym, &im)?
+                    } else {
+                        vec![R::ZERO; nirr]
+                    };
+                    for i in 0..nirr {
+                        let g = sym.irr[i] as usize;
+                        rho_re[(i, a)] = re[g] * share[i];
+                        rho_im[(i, a)] = im[g] * share[i];
+                        pot_re[(i, a)] = vr[i];
+                        pot_im[(i, a)] = vi[i];
+                    }
+                }
+                let mre = rho_re.transpose() * &pot_re + rho_im.transpose() * &pot_im;
+                let mim = rho_re.transpose() * &pot_im - rho_im.transpose() * &pot_re;
+                for a in 0..m {
+                    for bb in 0..m {
+                        partial[(a, bb)] +=
+                            Complex::new(-frac * nj * mre[(a, bb)], -frac * nj * mim[(a, bb)]);
+                    }
+                }
+            }
+            let mut op = Matrix::<R>::zeros(m, m);
+            for u in &lifts {
+                op += u * &partial * u.adjoint();
+            }
+            // The potential of an isolated hole: a constant per unit overlap, `vm S P S / g`.
+            op += (s * &densities[b] * s)
+                * Complex::new(frac * R::constant(vm) / R::constant(degeneracy), R::ZERO);
+            let hermitian =
+                (&op + op.adjoint()).map(|z| z * Complex::new(R::constant(0.5), R::ZERO));
+            for &i in &used {
+                let ci = c.column(i);
+                energy += R::constant(0.5) * occ[i] * (ci.adjoint() * &hermitian * ci)[(0, 0)].re;
+            }
+            matrices.push(hermitian);
+        }
+        Ok(Some((matrices, energy)))
+    }
+
     /// The terms of the gradient of the exchange of a converged state.
-    pub(super) fn exchange_terms(&self, state: &State<R>) -> Result<Terms<R>> {
+    ///
+    /// With `sweep` (the irreducible points of the space group, for a state invariant under it)
+    /// the action, the energy density and the per-atom fields are formed at those points only (the
+    /// other rows stay zero); the strain derivative of the pair Hartree energies is formed only for
+    /// `stress`, on the whole grid.
+    pub(super) fn exchange_terms(
+        &self,
+        state: &State<R>,
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
+        if self.fit_active() {
+            return self.fit_terms(state, sweep, stress);
+        }
         let n = self.grid.len();
+        let points: Vec<usize> = match sweep {
+            Some(s) => s.irr.iter().map(|&p| p as usize).collect(),
+            None => (0..n).collect(),
+        };
         let atoms = self.grid.rules.len();
         let frac = R::constant(state.exchange_fraction);
         let degeneracy = R::constant(state.degeneracy);
@@ -223,57 +435,74 @@ impl<R: MolecularReal> Solid<R> {
                     let im: Vec<R> = (0..n)
                         .map(|g| pr[(g, ji)] * pi[(g, ii)] - pi[(g, ji)] * pr[(g, ii)])
                         .collect();
-                    let (vr, vi) = Self::pair_potential(es, &self.grid, &re, &im)?;
+                    let (vr, vi) = Self::pair_potential_at(es, &self.grid, sweep, &re, &im)?;
                     let gamma = -frac * fi * nj;
                     let imaginary = im.iter().any(|v| v.mag() > R::constant(1e-9));
-                    for g in 0..n {
+                    for (q, &g) in points.iter().enumerate() {
                         // A_i += -f n_j psi_j V_ji with psi_j = pr + i pi, V = vr + i vi.
                         let (xr, xi) = (
-                            pr[(g, ji)] * vr[g] - pi[(g, ji)] * vi[g],
-                            pr[(g, ji)] * vi[g] + pi[(g, ji)] * vr[g],
+                            pr[(g, ji)] * vr[q] - pi[(g, ji)] * vi[q],
+                            pr[(g, ji)] * vi[q] + pi[(g, ji)] * vr[q],
                         );
                         ar[(g, ii)] -= frac * nj * xr;
                         ai[(g, ii)] -= frac * nj * xi;
-                        density[g] += gamma * (re[g] * vr[g] + im[g] * vi[g]);
+                        density[g] += gamma * (re[g] * vr[q] + im[g] * vi[q]);
                     }
-                    for (a, f) in es.hartree_fields(&self.grid, &re).iter().enumerate() {
-                        for g in 0..n {
+                    for (a, f) in es
+                        .hartree_fields_at(&self.grid, &re, sweep)
+                        .iter()
+                        .enumerate()
+                    {
+                        for (q, &g) in points.iter().enumerate() {
                             for k in 0..3 {
-                                field[a][g][k] += gamma * re[g] * f[g][k];
+                                field[a][g][k] += gamma * re[g] * f[q][k];
                             }
                         }
                     }
-                    let v_re = es.virial(&self.grid, &re, &none);
-                    let mut v_im = [[R::ZERO; 3]; 3];
                     if imaginary {
-                        for (a, f) in es.hartree_fields(&self.grid, &im).iter().enumerate() {
-                            for g in 0..n {
+                        for (a, f) in es
+                            .hartree_fields_at(&self.grid, &im, sweep)
+                            .iter()
+                            .enumerate()
+                        {
+                            for (q, &g) in points.iter().enumerate() {
                                 for k in 0..3 {
-                                    field[a][g][k] += gamma * im[g] * f[g][k];
+                                    field[a][g][k] += gamma * im[g] * f[q][k];
                                 }
                             }
                         }
-                        v_im = es.virial(&self.grid, &im, &none);
                     }
-                    for p in 0..3 {
-                        for q in 0..3 {
-                            virial[p][q] += gamma * (v_re[p][q] + v_im[p][q]);
+                    if stress {
+                        // On the irreducible points when swept: the caller's average over the
+                        // group completes the (invariant) sum over the pairs.
+                        let v_re = es.virial_at(&self.grid, &re, &none, sweep);
+                        let v_im = if imaginary {
+                            es.virial_at(&self.grid, &im, &none, sweep)
+                        } else {
+                            [[R::ZERO; 3]; 3]
+                        };
+                        for p in 0..3 {
+                            for q in 0..3 {
+                                virial[p][q] += gamma * (v_re[p][q] + v_im[p][q]);
+                            }
                         }
                     }
                 }
                 // The isolated-hole constant: a potential v_M per unit overlap of band j.
                 let weight = frac * R::constant(vm) * nj;
-                for g in 0..n {
+                for &g in &points {
                     ar[(g, ji)] += weight * pr[(g, ji)];
                     ai[(g, ji)] += weight * pi[(g, ji)];
                     density[g] += state.occupations[b][j]
                         * weight
                         * (pr[(g, ji)] * pr[(g, ji)] + pi[(g, ji)] * pi[(g, ji)]);
                 }
-                for p in 0..3 {
-                    for q in 0..3 {
-                        virial[p][q] +=
-                            frac * state.occupations[b][j] * nj * R::constant(vir1[p][q]);
+                if stress {
+                    for p in 0..3 {
+                        for q in 0..3 {
+                            virial[p][q] +=
+                                frac * state.occupations[b][j] * nj * R::constant(vir1[p][q]);
+                        }
                     }
                 }
             }
@@ -284,6 +513,9 @@ impl<R: MolecularReal> Solid<R> {
             density,
             field,
             virial,
+            direct: vec![[R::ZERO; 3]; atoms],
+            direct_virial: [[R::ZERO; 3]; 3],
+            ao: None,
         })
     }
 }

@@ -128,7 +128,7 @@ resolved by ``grid_spacing`` = 0.12, the gap is 2 meV and has the *opposite* sig
 filtered function is slightly better).
 
 So the default is per family (:attr:`~mandacaru.pseudopotentials.families.FamilySpec.default_options`):
-**on for PAW-LCAO and UPAW-LCAO**, whose smooth partial waves are built band-limited
+**on for PAW-LCAO**, whose smooth partial waves are built band-limited
 (the generator's constrained minimization, ``paw::pseudize`` in the engine, minimizes the
 kinetic energy beyond ``q_cut``) so the filter has little to take.
 ``basis={"name": "PAW-LCAO", "filter_cutoff": False}`` restores the unfiltered

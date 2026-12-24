@@ -364,8 +364,6 @@ class TestTheSelector:
 
     def test_a_pseudopotential_family_cites_its_generator(self):
         assert "Bloechl1994" in citation_keys(family="paw-lcao")
-        assert "Ivanov2025" in citation_keys(family="upaw-lcao")
-        assert "Ivanov2025" not in citation_keys(family="paw-lcao")
         assert "Hamann2013" in citation_keys(family="paw-lcao")
 
     def test_basis_options_are_cited_only_when_they_did_something(self):
@@ -380,12 +378,12 @@ class TestTheSelector:
         assert "Kendall1992" not in rich
 
     def test_a_basis_that_names_no_size_is_the_default_multiple_zeta_size(self):
-        """The default size is DZP (owner order 2026-12-21), so a bare PAW-LCAO, UPAW-LCAO or NAO
+        """The default size is DZP (owner order 2026-12-21), so a bare PAW-LCAO or NAO-AE
         cites the multiple-zeta reference and a named "SZ" does not."""
-        for family in ("paw-lcao", "upaw-lcao"):
+        for family in ("paw-lcao",):
             assert "Artacho1999" in citation_keys(family=family, basis_options={})
             assert "Artacho1999" not in citation_keys(family=family, basis_options={"size": "SZ"})
-        for name in ("NAO", "NAO-AE"):
+        for name in ("NAO-AE",):
             assert "Artacho1999" in citation_keys(basis=name, basis_options={})
             assert "Artacho1999" not in citation_keys(basis=name, basis_options={"size": "SZ"})
 
@@ -580,8 +578,6 @@ class TestWhatTheCodeImplementsIsCited:
         assert bib.REFERENCES["Mitarai2020"].verified
         # The first DOI of this record was another paper's.
         assert "10.1137/17M1129696" in bib.REFERENCES["Damle2018"].entry
-        assert "Ivanov2025" in bib.REFERENCES and "Ivanov2024" not in bib.REFERENCES
-        assert "10.1021/acs.jctc.5c00551" in bib.REFERENCES["Ivanov2025"].entry
 
 
 class TestEmbeddingCitations:

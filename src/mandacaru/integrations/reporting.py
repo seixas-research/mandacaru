@@ -289,7 +289,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False):
                 "mp2_scale": dh["mp2_scale"],
                 f"mp2_scaled_energy_{u}": dh["mp2_scaled_energy"],
             })
-            log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_hubbard(result._raw, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
+            log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_exact_exchange(driver.native_reference, u), **_native.run_log_hubbard(result._raw, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
             ef_opts = getattr(driver, "_electric_field_options", None) or {}
             ef_info = getattr(result.periodic, "electric_field_info", None) if crystal is not None else None
             if ef_opts or ef_info is not None:

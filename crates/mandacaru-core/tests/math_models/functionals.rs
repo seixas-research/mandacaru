@@ -1,4 +1,4 @@
-use mandacaru_basis::{radial, Basis};
+use mandacaru_basis::Basis;
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_models::{atom, xc};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
@@ -110,10 +110,7 @@ fn analytic_basis_gradients_are_regular_at_poles_and_match_displacements() {
         LengthUnit::Bohr,
     )
     .unwrap();
-    for spec in [
-        r#"{"name":"HAO","virtual_orbitals":2}"#,
-        r#"{"name":"NAO","n_grid":400,"r_c":7.0,"n_zeta":2,"n_polarization":1,"split_norm":0.15,"tail_norms":[0.2]}"#,
-    ] {
+    for spec in [r#"{"name":"HAO","virtual_orbitals":2}"#] {
         let basis = Basis::build(&ctx, &atom, spec).unwrap();
         for orbital in &basis.orbitals {
             for point in [[0.5, 0.7, -0.3], [0., 0., 1.], [0., 0., -1.]] {
@@ -135,20 +132,6 @@ fn analytic_basis_gradients_are_regular_at_poles_and_match_displacements() {
             }
         }
     }
-}
-#[test]
-fn radial_bound_state_hydrogen_limit_and_wall_are_correct() {
-    let ctx = Context::new(Some(1), 32 * 1024 * 1024).unwrap();
-    let table = radial::confined(&ctx, 1, 0, 1., 20., 1000).unwrap();
-    assert!((table.energy + 0.5).abs() < 6e-5);
-    assert_eq!(table.value_slope(20.), (0., 0.));
-    assert_eq!(table.value_slope(21.), (0., 0.));
-    let (value, derivative) = table.value_slope(0.7);
-    assert!((value - 2. * (-0.7f64).exp()).abs() < 2e-4);
-    assert!((derivative + value).abs() < 2e-4);
-    drop(table);
-    assert_eq!(ctx.memory_used(), 0);
-    assert!(radial::confined(&ctx, usize::MAX, 0, 1., 20., 10).is_err());
 }
 #[test]
 fn spherical_helium_has_normalized_density_and_finite_lda_fixed_point() {
@@ -190,7 +173,7 @@ fn all_electron_species_is_constructed_without_python_and_respects_budget_lifeti
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","tier":2,"onset":2.5,"width":1.5,"wall_radius":4.0,"scale":1.0,"points":400,"r_max":12.0,"linear_dependence_tol":0.0001,"tail_norm":0.0001}"#;
+    let spec = r#"{"name":"NAO-AE","n_zeta":3,"n_polarization":2,"onset":2.5,"width":1.5,"wall_radius":4.0,"scale":1.0,"points":400,"r_max":12.0,"linear_dependence_tol":0.0001,"tail_norm":0.0001}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     assert!(basis.orbitals.len() > 5);
     for orbital in &basis.orbitals {

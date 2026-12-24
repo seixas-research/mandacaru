@@ -1,0 +1,520 @@
+//! The Coulomb-metric density fit (RI-V) of the exact exchange of a crystal at one k-point. A pair
+//! density `conj(psi_j) psi_a` of Bloch functions is periodic, and so is each auxiliary function
+//! `chi_P` (the auxiliary density of [`mandacaru_basis::auxiliary`] summed over the lattice
+//! images). The lattice Hartree map `K` (the multipole/Ewald map of the solid, or its short-range
+//! form) is applied once to every auxiliary function: `Phi_P = K chi_P`, the mean of the map and
+//! its adjoint like the pair potentials of the exact route. The metric is `V_PQ = (chi_P|K chi_Q)`
+//! and the three-center integrals `T^P_ja = (rho_ja|K chi_P)` are quadratures on the grid, so that
+//! `(ja|jb) ~ sum_PQ conj(T^P_ja) (V^-1)_PQ T^Q_jb`: the exchange operator is built from `naux`
+//! potentials fixed for the geometry instead of one Poisson solve per band pair and iteration.
+//! The Hartree map drops the average of its density, so the metric and the three-center integrals
+//! are the integrals of the neutralized crystal on both routes alike, and the isolated-hole
+//! (Madelung) term of the exact route is unchanged.
+use super::{
+    bloch,
+    ewald::Electrostatics,
+    exchange::{madelung, Terms},
+    grid::Symmetric,
+    lattice::KPoint,
+    solid::{Solid, State},
+};
+use crate::atom_centered::{
+    engine::column_scaled,
+    ri::{inverse_root_above, symmetrized},
+};
+use crate::{invalid, real::MolecularReal};
+use mandacaru_basis::{
+    auxiliary::{valence_l, AuxiliaryBasis, FitMethod},
+    Basis, Orbital,
+};
+use mandacaru_math::{gemm::real_product, Context, Result};
+use nalgebra::DMatrix;
+use num_complex::Complex;
+use std::sync::{Arc, Mutex};
+
+type Matrix<R> = DMatrix<Complex<R>>;
+
+/// The auxiliary basis of a crystal's basis: the densities as orbitals at the cell atoms, the
+/// atom of each, and the tables built per kernel.
+pub(super) struct Fit<R> {
+    pub orbitals: Vec<Orbital>,
+    /// The fit of a pair uses the auxiliary functions of its two atoms only (RI-LVL).
+    pub local: bool,
+    atom: Vec<usize>,
+    tables: Mutex<Vec<(u64, Arc<Tables<R>>)>>,
+}
+
+/// The auxiliary functions at the grid points and what the exchange needs of them.
+pub(super) struct Tables<R> {
+    /// `chi_P(g)` (`naux x points`).
+    pub chi: DMatrix<R>,
+    /// `Phi_P(g) = K chi_P` (`naux x points`).
+    pub phi: DMatrix<R>,
+    /// `w_g Phi_P(g)`.
+    pub phi_w: DMatrix<R>,
+    /// `R` with `R R^T = V^-1` (`naux x rank`), and that product.
+    pub root: DMatrix<R>,
+    pub inverse: DMatrix<R>,
+    /// The atom of each auxiliary function.
+    pub atom: Vec<usize>,
+    /// The local blocks of a localized fit (see [`super::ri_local`]; empty otherwise).
+    pub local: Vec<Option<super::ri_local::LocalBlock<R>>>,
+}
+
+impl<R: MolecularReal> Fit<R> {
+    /// The auxiliary basis a basis with a `"fit"` entry asks for (`None` without one).
+    pub(super) fn new(ctx: &Context, basis: &Basis, numbers: &[u8]) -> Result<Option<Self>> {
+        let Some(spec) = basis.fit.as_ref() else {
+            return Ok(None);
+        };
+        let atoms = basis.orbitals.iter().map(|o| o.atom + 1).max().unwrap_or(0);
+        let mut centers = vec![[0.; 3]; atoms];
+        for o in basis.orbitals.iter().rev() {
+            centers[o.atom] = o.center;
+        }
+        // The localized fit, whose pair sees only the functions of its two atoms, wants the
+        // richer default for any set that stops at `p` as well (as for a molecule).
+        let local = spec.method == FitMethod::Local;
+        let valence: Vec<usize> = numbers
+            .iter()
+            .map(|&z| {
+                let l = valence_l(z);
+                if local {
+                    l.max(1)
+                } else {
+                    l
+                }
+            })
+            .collect();
+        let aux = AuxiliaryBasis::new(ctx, basis, &valence, &spec.options)?;
+        let (orbitals, _) = aux.orbitals(&centers)?;
+        let atom = orbitals.iter().map(|o| o.atom).collect();
+        Ok(Some(Self {
+            orbitals,
+            local,
+            atom,
+            tables: Mutex::new(vec![]),
+        }))
+    }
+}
+
+/// The values of a block's bands at the points: one `(re, im)` pair of `points x bands` planes per
+/// spin component (one for a collinear state, two for a spinor).
+pub(super) struct Bands<R>(pub Vec<(DMatrix<R>, DMatrix<R>)>);
+
+/// `sum_s conj(psi_js) psi_as` of the bands at the points `first..first + width` (real and
+/// imaginary parts, `width x bands`).
+fn pair_block<R: MolecularReal>(
+    bands: &Bands<R>,
+    j: usize,
+    (first, width): (usize, usize),
+) -> (DMatrix<R>, DMatrix<R>) {
+    let m = bands.0[0].0.ncols();
+    let mut re = DMatrix::<R>::zeros(width, m);
+    let mut im = DMatrix::<R>::zeros(width, m);
+    for (pr, pi) in &bands.0 {
+        for a in 0..m {
+            for g in 0..width {
+                let (xr, xi) = (pr[(first + g, j)], pi[(first + g, j)]);
+                re[(g, a)] += xr * pr[(first + g, a)] + xi * pi[(first + g, a)];
+                im[(g, a)] += xr * pi[(first + g, a)] - xi * pr[(first + g, a)];
+            }
+        }
+    }
+    (re, im)
+}
+
+/// The smallest eigenvalue of the metric of a crystal's fit that is kept, relative to the largest.
+const FIT_FLOOR: f64 = 1e-4;
+
+/// The grid points handled at once by the streamed sums.
+const CHUNK: usize = 1024;
+
+impl<R: MolecularReal> Solid<R> {
+    /// Whether the exact exchange of this solid is the density fit.
+    pub(super) fn fit_active(&self) -> bool {
+        self.fit.is_some()
+    }
+
+    /// The auxiliary functions at the points, their potentials under the kernel of `omega` and
+    /// the inverse of their metric, built once per kernel.
+    pub(super) fn fit_tables(&self, omega: f64) -> Result<Arc<Tables<R>>> {
+        let fit = self
+            .fit
+            .as_ref()
+            .ok_or_else(|| invalid("the basis asks for no density fit"))?;
+        let key = omega.to_bits();
+        {
+            let held = fit.tables.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, t)) = held.iter().find(|(k, _)| *k == key) {
+                return Ok(t.clone());
+            }
+        }
+        let _stage = self
+            .ctx
+            .stage("exact-exchange factors (periodic density fit)");
+        let es = self.exchange_es(omega);
+        let (n, naux) = (self.grid.len(), fit.orbitals.len());
+        let _memory = self.ctx.reserve(6 * naux * n * std::mem::size_of::<R>())?;
+        let gamma = [KPoint {
+            fraction: [0.; 3],
+            weight: 1.,
+        }];
+        let sums = bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &gamma)?;
+        let chi = sums[0].value.re.clone();
+        drop(sums);
+        let mut phi_t = DMatrix::<R>::zeros(n, naux);
+        for p in 0..naux {
+            let x: Vec<R> = chi.row(p).iter().copied().collect();
+            let v = Self::mean_potential(es, &self.grid, &x)?;
+            phi_t.column_mut(p).copy_from_slice(&v);
+        }
+        let phi = phi_t.transpose();
+        drop(phi_t);
+        let phi_w = column_scaled(&phi, &self.weight);
+        let metric = symmetrized(real_product(&chi, &phi_w.transpose()));
+        let local = if fit.local {
+            super::ri_local::local_blocks(&metric, &fit.atom, self.grid.rules.len())?
+        } else {
+            vec![]
+        };
+        let (root, inverse) = if fit.local {
+            (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0))
+        } else {
+            // The map of a crystal is the mean of the Hartree map and its adjoint, which are
+            // not each other's transpose in their multipole truncation: the metric has modes of
+            // the size of that asymmetry (1e-6 of its top) that change sign with the geometry,
+            // and a mode kept at its small eigenvalue carries `t^2 / lambda` of the energy. The
+            // fit keeps the modes above a floor well over that noise, so its rank and energy do
+            // not jump with the positions.
+            let root = inverse_root_above(metric, R::constant(FIT_FLOOR))?;
+            let inverse = real_product(&root, &root.transpose());
+            (root, inverse)
+        };
+        let tables = Arc::new(Tables {
+            chi,
+            phi,
+            phi_w,
+            root,
+            inverse,
+            atom: fit.atom.clone(),
+            local,
+        });
+        let mut held = fit.tables.lock().unwrap_or_else(|e| e.into_inner());
+        held.push((key, tables.clone()));
+        Ok(tables)
+    }
+
+    /// The exchange operator of one block by the density fit (not yet on the basis), added to
+    /// `op`: `-f sum_j n_j sum_P conj(B^P_ja) B^P_jb` with `B = R^T T`.
+    pub(super) fn fit_exchange_block(
+        &self,
+        tables: &Tables<R>,
+        bands: &Bands<R>,
+        (occupation, used): (&[R], &[usize]),
+        (fraction, degeneracy): (R, R),
+        op: &mut Matrix<R>,
+    ) {
+        let m = bands.0[0].0.ncols();
+        let n = bands.0[0].0.nrows();
+        let root_t = tables.root.transpose();
+        for &j in used {
+            let nj = occupation[j] / degeneracy;
+            let (re, im) = pair_block(bands, j, (0, n));
+            let bre = real_product(&root_t, &real_product(&tables.phi_w, &re));
+            let bim = real_product(&root_t, &real_product(&tables.phi_w, &im));
+            let bre_t = bre.transpose();
+            let bim_t = bim.transpose();
+            let gre = real_product(&bre_t, &bre) + real_product(&bim_t, &bim);
+            let gim = real_product(&bre_t, &bim) - real_product(&bim_t, &bre);
+            for a in 0..m {
+                for b in 0..m {
+                    op[(a, b)] +=
+                        Complex::new(-fraction * nj * gre[(a, b)], -fraction * nj * gim[(a, b)]);
+                }
+            }
+        }
+    }
+
+    /// [`Self::exchange_terms`] by the density fit. With `E = 1/2 sum gamma_ji [2 (rho|K rho~) -
+    /// (rho~|K rho~)]` (`rho~ = sum_P c^P chi_P` the fit at its optimum, `gamma_ji = -f f_i n_j`)
+    /// every term is a sum over the auxiliary functions of grid functions that no pair potential
+    /// enters: `R_P = sum gamma Re[conj(rho) c^P]`, `S_P = sum gamma Re[conj(rho~) c^P] = sum_Q
+    /// Gamma_PQ chi_Q`. The action on a band uses the fitted potential; the weights of the
+    /// partition see `sum_P (Phi_P R_P + chi_P K R_P - Phi_P S_P)`; the motion of the kernel is
+    /// `sum_P (2 R_P - S_P) d K chi_P`; the motion of the auxiliary function is
+    /// `-sum_P d chi_P . K (R_P - S_P)` (`direct`, the point's own motion included).
+    pub(super) fn fit_terms(
+        &self,
+        state: &State<R>,
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
+        if self.fit_is_local() {
+            return self.fit_local_terms(state, sweep, stress);
+        }
+        let blocks: Vec<(Bands<R>, Vec<R>)> = state
+            .coefficients
+            .iter()
+            .enumerate()
+            .map(|(b, c)| {
+                let used = Self::used_bands(&state.occupations[b]);
+                let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
+                let occ = used.iter().map(|&i| state.occupations[b][i]).collect();
+                (Bands(vec![self.bloch[0].value.bands(&cu)]), occ)
+            })
+            .collect();
+        self.fit_terms_of(
+            &blocks,
+            (
+                state.exchange_fraction,
+                state.exchange_omega,
+                state.degeneracy,
+            ),
+            sweep,
+            stress,
+        )
+    }
+
+    /// [`Self::fit_terms`] of the bands in use of every block (`Bands` of the used columns and
+    /// their occupations; the action has one entry per spin component of every block).
+    pub(super) fn fit_terms_of(
+        &self,
+        blocks: &[(Bands<R>, Vec<R>)],
+        (fraction, omega, degeneracy): (f64, f64, f64),
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
+        let n = self.grid.len();
+        let frac = R::constant(fraction);
+        let degeneracy = R::constant(degeneracy);
+        let es = self.exchange_es(omega);
+        let tables = self.fit_tables(omega)?;
+        let naux = tables.chi.nrows();
+        let (vm, vir1) = if omega > 0. {
+            (0., [[0.; 3]; 3])
+        } else {
+            madelung(&self.grid.cell, &self.es.gvectors)
+        };
+        let mut density = vec![R::ZERO; n];
+        let mut virial = [[R::ZERO; 3]; 3];
+        let mut action = vec![];
+        // `R_P` summed over the blocks, and the weights of the fit coefficients `Gamma`.
+        let mut r_sum = DMatrix::<R>::zeros(naux, n);
+        let mut gamma_pq = DMatrix::<R>::zeros(naux, naux);
+        for (bands, occ) in blocks {
+            let nu = occ.len();
+            // The fit coefficients of every pair of used bands.
+            let mut cre = Vec::with_capacity(nu);
+            let mut cim = Vec::with_capacity(nu);
+            for ji in 0..nu {
+                let (re, im) = pair_block(bands, ji, (0, n));
+                cre.push(real_product(
+                    &tables.inverse,
+                    &real_product(&tables.phi_w, &re),
+                ));
+                cim.push(real_product(
+                    &tables.inverse,
+                    &real_product(&tables.phi_w, &im),
+                ));
+            }
+            let parts = bands.0.len();
+            let mut ar = vec![DMatrix::<R>::zeros(n, nu); parts];
+            let mut ai = vec![DMatrix::<R>::zeros(n, nu); parts];
+            for ji in 0..nu {
+                let nj = occ[ji] / degeneracy;
+                // gamma_ji over the bands i.
+                let weights: Vec<R> = occ.iter().map(|&fi| -frac * fi * nj).collect();
+                let scaled_re = column_scaled(&cre[ji], &weights);
+                let scaled_im = column_scaled(&cim[ji], &weights);
+                gamma_pq += real_product(&scaled_re, &cre[ji].transpose())
+                    + real_product(&scaled_im, &cim[ji].transpose());
+                for first in (0..n).step_by(CHUNK) {
+                    let width = CHUNK.min(n - first);
+                    let (re, im) = pair_block(bands, ji, (first, width));
+                    // `rho_ji` over the bands i of this chunk: `width x nu`.
+                    let phi_chunk = tables.phi.columns(first, width).transpose();
+                    let vre = real_product(&phi_chunk, &cre[ji]);
+                    let vim = real_product(&phi_chunk, &cim[ji]);
+                    for (s, (pr, pi)) in bands.0.iter().enumerate() {
+                        for g in 0..width {
+                            let (xr, xi) = (pr[(first + g, ji)], pi[(first + g, ji)]);
+                            for i in 0..nu {
+                                // A_i += -f n_j psi_j V~_ji.
+                                let (yr, yi) = (vre[(g, i)], vim[(g, i)]);
+                                ar[s][(first + g, i)] -= frac * nj * (xr * yr - xi * yi);
+                                ai[s][(first + g, i)] -= frac * nj * (xr * yi + xi * yr);
+                            }
+                        }
+                    }
+                    let block = real_product(&scaled_re, &re.transpose())
+                        + real_product(&scaled_im, &im.transpose());
+                    let mut view = r_sum.columns_mut(first, width);
+                    view += block;
+                }
+                // The isolated-hole constant: a potential v_M per unit overlap of band j.
+                let weight = frac * R::constant(vm) * nj;
+                for g in 0..n {
+                    let mut norm = R::ZERO;
+                    for (s, (pr, pi)) in bands.0.iter().enumerate() {
+                        ar[s][(g, ji)] += weight * pr[(g, ji)];
+                        ai[s][(g, ji)] += weight * pi[(g, ji)];
+                        norm += pr[(g, ji)] * pr[(g, ji)] + pi[(g, ji)] * pi[(g, ji)];
+                    }
+                    density[g] += occ[ji] * weight * norm;
+                }
+                if stress {
+                    for p in 0..3 {
+                        for q in 0..3 {
+                            virial[p][q] += frac * occ[ji] * nj * R::constant(vir1[p][q]);
+                        }
+                    }
+                }
+            }
+            action.extend(ar.into_iter().zip(ai));
+        }
+        self.fit_finish(
+            &tables,
+            es,
+            (r_sum, gamma_pq),
+            (action, None),
+            (density, virial),
+            sweep,
+            stress,
+        )
+    }
+
+    /// The terms that follow from the grid functions `R_P` (`r_sum`, `naux x points`) and the
+    /// weights `Gamma` of the metric (`gamma_pq`: `S_P = sum_Q Gamma_PQ chi_Q`) of a fit, whatever
+    /// the coefficients they were summed from, on top of the action and the weight terms the caller
+    /// has.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn fit_finish(
+        &self,
+        tables: &Tables<R>,
+        es: &Electrostatics<R>,
+        (r_sum, gamma_pq): (DMatrix<R>, DMatrix<R>),
+        (mut action, ao): (Vec<(DMatrix<R>, DMatrix<R>)>, Option<Vec<DMatrix<R>>>),
+        (mut density, mut virial): (Vec<R>, [[R; 3]; 3]),
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
+        let n = self.grid.len();
+        let atoms = self.grid.rules.len();
+        let naux = tables.chi.nrows();
+        let mut field = vec![vec![[R::ZERO; 3]; n]; atoms];
+        // `S_P`, `R_P - S_P` and `2 R_P - S_P`.
+        let s_sum = real_product(&gamma_pq, &tables.chi);
+        let y_sum = &r_sum - &s_sum;
+        let z_sum = &r_sum * R::constant(2.) - &s_sum;
+        let grads = self.fit_gradients()?;
+        let mut psis: Vec<Vec<R>> = vec![];
+        let mut direct = vec![[R::ZERO; 3]; atoms];
+        let mut direct_virial = [[R::ZERO; 3]; 3];
+        let half = R::constant(0.5);
+        for p in 0..naux {
+            let row = |m: &DMatrix<R>| -> Vec<R> { m.row(p).iter().copied().collect() };
+            let rp = row(&r_sum);
+            let sp = row(&s_sum);
+            let chi_p = row(&tables.chi);
+            let omega_p = Self::mean_potential(es, &self.grid, &rp)?;
+            let psi_p = Self::mean_potential(es, &self.grid, &row(&y_sum))?;
+            for g in 0..n {
+                density[g] += tables.phi[(p, g)] * (rp[g] - sp[g]) + chi_p[g] * omega_p[g];
+            }
+            // The kernel is the mean of the Hartree map and its adjoint, and the two differ in
+            // their motion: `(a|dK b)` is not `(b|dK a)` for two different grid functions, so the
+            // field term is the mean of the two orders (`zp` the weight of the fit, `chi_p` the
+            // auxiliary function).
+            let zp = row(&z_sum);
+            let fields_chi = es.hartree_fields_at(&self.grid, &chi_p, None);
+            let fields_z = es.hartree_fields_at(&self.grid, &zp, None);
+            for (a, (f, h)) in fields_chi.iter().zip(&fields_z).enumerate() {
+                for g in 0..n {
+                    for k in 0..3 {
+                        field[a][g][k] += half * (zp[g] * f[g][k] + chi_p[g] * h[g][k]);
+                    }
+                }
+            }
+            for g in 0..n {
+                let owner = self.grid.owner[g] as usize;
+                let wp = self.weight[g] * psi_p[g];
+                for k in 0..3 {
+                    let t = wp * grads[k][(p, g)];
+                    direct[tables.atom[p]][k] -= t;
+                    direct[owner][k] += t;
+                }
+            }
+            if stress {
+                psis.push(psi_p);
+                // The strain derivative of the explicit image sums of the kernel:
+                // `sum_P B(R_P - S_P / 2, chi_P)` with `B(a, b) = v(a + b) - v(a) - v(b)`.
+                let a: Vec<R> = rp.iter().zip(&sp).map(|(r, s)| *r - half * *s).collect();
+                let ab: Vec<R> = a.iter().zip(&chi_p).map(|(a, c)| *a + *c).collect();
+                let none = vec![0.; atoms];
+                let (v_ab, v_a, v_b) = (
+                    es.virial_at(&self.grid, &ab, &none, None),
+                    es.virial_at(&self.grid, &a, &none, None),
+                    es.virial_at(&self.grid, &chi_p, &none, None),
+                );
+                for i in 0..3 {
+                    for j in 0..3 {
+                        virial[i][j] += v_ab[i][j] - v_a[i][j] - v_b[i][j];
+                    }
+                }
+            }
+        }
+        if stress {
+            let fit = self.fit.as_ref().expect("the fit is active");
+            let strain =
+                super::ri_virial::image_virial(&self.grid, &fit.orbitals, &self.weight, &psis)?;
+            for i in 0..3 {
+                for j in 0..3 {
+                    direct_virial[i][j] += strain[i][j];
+                }
+            }
+        }
+        // Only the rows of the sweep are read; the others stay zero like the exact route's.
+        if let Some(s) = sweep {
+            let mut keep = vec![false; n];
+            for &p in &s.irr {
+                keep[p as usize] = true;
+            }
+            for g in 0..n {
+                if !keep[g] {
+                    density[g] = R::ZERO;
+                    for f in field.iter_mut() {
+                        f[g] = [R::ZERO; 3];
+                    }
+                    for (ar, ai) in action.iter_mut() {
+                        ar.row_mut(g).fill(R::ZERO);
+                        ai.row_mut(g).fill(R::ZERO);
+                    }
+                }
+            }
+        }
+        Ok(Terms {
+            action,
+            density,
+            field,
+            virial,
+            direct,
+            direct_virial,
+            ao,
+        })
+    }
+
+    /// The gradients of the auxiliary functions at the points: `[k]` is `naux x points`.
+    fn fit_gradients(&self) -> Result<[DMatrix<R>; 3]> {
+        let fit = self
+            .fit
+            .as_ref()
+            .ok_or_else(|| invalid("the basis asks for no density fit"))?;
+        let gamma = [KPoint {
+            fraction: [0.; 3],
+            weight: 1.,
+        }];
+        let sums = bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &gamma)?;
+        Ok(std::array::from_fn(|k| sums[0].gradient[k].re.clone()))
+    }
+}

@@ -147,7 +147,6 @@ def test_ghf_ase_levels_are_singly_occupied_spinors():
     "example",
     [
         "basis_gaussian/01_h2_gaussian_bases.py",
-        "basis_nao/01_nao_multizeta_h2.py",
     ],
 )
 def test_existing_ase_basis_examples_run_without_modifying_their_model(

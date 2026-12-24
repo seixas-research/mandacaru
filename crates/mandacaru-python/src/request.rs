@@ -114,6 +114,64 @@ pub struct PySession {
     symmetry_verification: bool,
 }
 
+/// `two_body=` (`None`, a method name or a mapping) parsed and validated.
+fn two_body_request(spec: &Bound<'_, PyAny>) -> PyResult<request::TwoBody> {
+    let spec = if spec.is_none() {
+        None
+    } else if spec.is_instance_of::<PyString>() {
+        Some(vec![("method".to_string(), value(spec)?)])
+    } else {
+        let dict = PyDict::new(spec.py());
+        for item in spec.call_method0("items")?.try_iter()? {
+            let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
+            dict.set_item(k, v)?;
+        }
+        Some(entries(dict.as_any())?)
+    };
+    request::two_body(spec.as_ref()).map_err(raise)
+}
+
+/// A density fit (`two_body={"method": "ri-v" | "ri-lvl"}`) fits the exact exchange of an
+/// all-electron molecule: it needs `basis="NAO-AE"`, and a `dft` run needs a functional with
+/// exact exchange (a pure functional has none to fit).
+fn validate_fit(options: &Bound<'_, PyDict>, method: &str) -> PyResult<()> {
+    let Some(spec) = options.get_item("two_body")?.filter(|s| !s.is_none()) else {
+        return Ok(());
+    };
+    // A malformed request is the error of `two_body` itself, raised there.
+    if two_body_request(&spec).map_or(true, |t| t.fit.is_none()) {
+        return Ok(());
+    }
+    let basis = options.get_item("basis")?;
+    let name = match &basis {
+        Some(b) if b.is_instance_of::<PyString>() => b.extract::<String>().ok(),
+        Some(b) if b.is_instance_of::<PyDict>() => b
+            .get_item("name")
+            .ok()
+            .and_then(|n| n.extract::<String>().ok()),
+        _ => None,
+    };
+    if name.as_deref() != Some("NAO-AE") {
+        return Err(PyValueError::new_err(
+            "two_body methods \"ri-v\" and \"ri-lvl\" fit the exact exchange of an all-electron \
+             molecule: they need basis=\"NAO-AE\"",
+        ));
+    }
+    if method == "dft" {
+        let xc = options
+            .get_item("xc")?
+            .and_then(|x| x.extract::<String>().ok())
+            .unwrap_or_else(|| "lda".to_string());
+        if mandacaru_models::functional(&xc).is_ok_and(|f| f.screened_exchange.is_none()) {
+            return Err(PyValueError::new_err(format!(
+                "two_body methods \"ri-v\" and \"ri-lvl\" fit the exact exchange, and the \
+                 functional '{xc}' has none: use a hybrid (pbe0, hse06, b3lyp) or Hartree-Fock"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[pymethods]
 impl PySession {
     /// `options`: every constructor option by name; `defaults`: their defaults. An option the
@@ -174,6 +232,7 @@ impl PySession {
             }
         }
         request::refuse_inapplicable(&name, &changed).map_err(raise)?;
+        validate_fit(options, capability.name)?;
         // The `symmetrize` key of `scf_options=` is a flag whatever the method. Any mapping is
         // read through its protocol, as the interface's `dict(scf_options or {})` reads it.
         if let Some(scf) = options.get_item("scf_options")? {
@@ -223,19 +282,7 @@ impl PySession {
         &self,
         spec: &Bound<'_, PyAny>,
     ) -> PyResult<(&'static str, Option<f64>, Option<f64>, f64, f64)> {
-        let spec = if spec.is_none() {
-            None
-        } else if spec.is_instance_of::<PyString>() {
-            Some(vec![("method".to_string(), value(spec)?)])
-        } else {
-            let dict = PyDict::new(spec.py());
-            for item in spec.call_method0("items")?.try_iter()? {
-                let (k, v): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item?.extract()?;
-                dict.set_item(k, v)?;
-            }
-            Some(entries(dict.as_any())?)
-        };
-        let t = request::two_body(spec.as_ref()).map_err(raise)?;
+        let t = two_body_request(spec)?;
         Ok((
             t.representation,
             t.truncation_ev,
@@ -243,6 +290,12 @@ impl PySession {
             t.tolerance_ev,
             t.cholesky_tolerance_ha,
         ))
+    }
+
+    /// The density fit `two_body=` asks for (`{"method": "ri-v", ...}`) as the json of the `"fit"`
+    /// entry of the basis specification, `None` for the Cholesky route.
+    fn two_body_fit(&self, spec: &Bound<'_, PyAny>) -> PyResult<Option<String>> {
+        Ok(two_body_request(spec)?.fit)
     }
 
     /// The validated optimizer configuration (`optimizer=` as a name, a dict or an `Optimizer`).
@@ -747,6 +800,43 @@ impl PySession {
         Ok(route.as_str())
     }
 
+    /// The `scf_options` of a molecular Kohn-Sham run with the point-group switch of the `NAO-AE`
+    /// basis (`mandacaru_basis::nao_ae::wedge_requested`): `symmetrize` is set when the wedge is
+    /// swept and the options do not say; an explicit `symmetrize` is kept.
+    fn wedge_scf_options<'py>(
+        &self,
+        py: Python<'py>,
+        spec_json: &str,
+        scf_options: &Bound<'py, PyDict>,
+        symmetry: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let options = scf_options.copy()?;
+        if !options.contains("symmetrize")? && self.wedge(spec_json, scf_options, symmetry)? {
+            options.set_item("symmetrize", PyBool::new(py, true))?;
+        }
+        Ok(options)
+    }
+
+    /// The basis recipe (JSON text) of a molecular `NAO-AE` run: `hubbard_u` attached and
+    /// `oriented_grid` set when the wedge is swept (`mandacaru_basis::nao_ae::molecular_spec`).
+    #[pyo3(signature = (spec_json, hubbard_u, scf_options, symmetry, fit=None))]
+    fn molecular_basis_spec(
+        &self,
+        spec_json: &str,
+        hubbard_u: Option<&str>,
+        scf_options: &Bound<'_, PyDict>,
+        symmetry: bool,
+        fit: Option<&str>,
+    ) -> PyResult<String> {
+        let spec = parse_spec(spec_json)?;
+        let wedge = self.wedge(spec_json, scf_options, symmetry)?;
+        let mut out = mandacaru_basis::nao_ae::molecular_spec(&spec, hubbard_u, wedge);
+        if let Some(text) = fit {
+            out["fit"] = parse_spec(text)?;
+        }
+        Ok(out.to_string())
+    }
+
     /// Resolves the molecular mean-field SCF route; returns `(route, flag_or_kind)`.
     fn resolve_mean_field_route(
         &self,
@@ -788,7 +878,7 @@ impl PySession {
     }
 
     /// Validates `calculate()` derivative preconditions and returns a plan dict.
-    #[pyo3(signature = (properties, *, is_periodic, precision, kinetic, project_translation_false, n_atoms, is_paw_basis))]
+    #[pyo3(signature = (properties, *, is_periodic, precision, kinetic, project_translation_false, n_atoms, is_paw_basis, xc))]
     fn validate_calculate<'py>(
         &self,
         py: Python<'py>,
@@ -799,6 +889,7 @@ impl PySession {
         project_translation_false: bool,
         n_atoms: usize,
         is_paw_basis: bool,
+        xc: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
         let plan = lifecycle::validate_calculate(lifecycle::CalculateSpec {
             capability: self.capability,
@@ -809,6 +900,7 @@ impl PySession {
             project_translation_false,
             n_atoms,
             is_paw_basis,
+            xc,
             ranks: crate::group::size(),
         })
         .map_err(raise)?;
@@ -1520,5 +1612,31 @@ impl PySession {
             core_hole,
             output_path,
         )
+    }
+}
+
+fn parse_spec(spec_json: &str) -> PyResult<serde_json::Value> {
+    serde_json::from_str(spec_json).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+impl PySession {
+    /// Whether the molecular run sweeps the wedge of the grid's point group
+    /// (`mandacaru_basis::nao_ae::wedge_requested`).
+    fn wedge(
+        &self,
+        spec_json: &str,
+        scf_options: &Bound<'_, PyDict>,
+        symmetry: bool,
+    ) -> PyResult<bool> {
+        let symmetrize = match scf_options.get_item("symmetrize")? {
+            Some(value) => Some(value.is_truthy()?),
+            None => None,
+        };
+        Ok(mandacaru_basis::nao_ae::wedge_requested(
+            self.capability.name,
+            &parse_spec(spec_json)?,
+            symmetrize,
+            symmetry,
+        ))
     }
 }

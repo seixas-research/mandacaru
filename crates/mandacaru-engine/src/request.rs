@@ -303,10 +303,15 @@ pub struct TwoBody {
     pub truncation_ha: Option<f64>,
     pub tolerance_ev: f64,
     pub cholesky_tolerance_ha: f64,
+    /// The density fit of an all-electron molecule's exchange (`method` `"ri-v"` or `"ri-lvl"`): the `"fit"`
+    /// entry of the basis specification as json text; `None` for the Cholesky route.
+    pub fit: Option<String>,
 }
 
-/// The two-body factorization methods (the integrals are always Cholesky factors).
-pub const TWO_BODY_METHODS: [&str; 1] = ["cholesky"];
+/// The two-body factorization methods: Cholesky factors of the pair-density integrals, or the
+/// Coulomb-metric density fit (`"ri-v"`) or its localized form (`"ri-lvl"`), both of an
+/// all-electron NAO molecule.
+pub const TWO_BODY_METHODS: [&str; 3] = ["cholesky", "ri-v", "ri-lvl"];
 
 /// Parses `two_body=`: `None`, a method name, or `{method, tolerance, representation,
 /// truncation}` (`entries`).
@@ -319,9 +324,18 @@ pub fn two_body(spec: Option<&Entries>) -> Result<TwoBody, RequestError> {
             truncation_ha: None,
             tolerance_ev: default_tolerance,
             cholesky_tolerance_ha: to_hartree(default_tolerance),
+            fit: None,
         });
     };
-    let known = ["method", "tolerance", "representation", "truncation"];
+    let known = [
+        "method",
+        "tolerance",
+        "representation",
+        "truncation",
+        "threshold",
+        "l_max",
+        "extra",
+    ];
     let method_ok = match get(spec, "method") {
         None => true,
         Some(Value::Str(m)) => TWO_BODY_METHODS.contains(&m.as_str()),
@@ -330,7 +344,30 @@ pub fn two_body(spec: Option<&Entries>) -> Result<TwoBody, RequestError> {
     if spec.iter().any(|(k, _)| !known.contains(&k.as_str())) || !method_ok {
         return Err(RequestError::Value(
             "two_body accepts Cholesky factors with their tolerance, and a representation \
-             ('dense' or 'double-factorized') with its truncation"
+             ('dense' or 'double-factorized') with its truncation, or the Coulomb-metric \
+             density fits 'ri-v' and 'ri-lvl' of an all-electron molecule with their auxiliary \
+             basis options (threshold, l_max, extra)"
+                .into(),
+        ));
+    }
+    let fit_method = match get(spec, "method") {
+        Some(Value::Str(m)) if m == "ri-v" || m == "ri-lvl" => Some(m.clone()),
+        _ => None,
+    };
+    let fit_requested = fit_method.is_some();
+    let fit_keys = ["threshold", "l_max", "extra"];
+    if fit_requested {
+        if get(spec, "tolerance").is_some() {
+            return Err(RequestError::Value(
+                "two_body tolerance is the Cholesky tolerance; a density fit takes its \
+                 auxiliary basis options (threshold, l_max, extra)"
+                    .into(),
+            ));
+        }
+    } else if spec.iter().any(|(k, _)| fit_keys.contains(&k.as_str())) {
+        return Err(RequestError::Value(
+            "two_body threshold, l_max and extra are the auxiliary basis options of the density \
+             fit methods 'ri-v' and 'ri-lvl'"
                 .into(),
         ));
     }
@@ -367,12 +404,43 @@ pub fn two_body(spec: Option<&Entries>) -> Result<TwoBody, RequestError> {
             }
         },
     };
+    let fit = if fit_requested {
+        let mut entry = serde_json::Map::new();
+        entry.insert("method".into(), fit_method.unwrap_or_default().into());
+        for key in fit_keys {
+            let Some(v) = get(spec, key).filter(|v| !matches!(v, Value::None)) else {
+                continue;
+            };
+            let json = match (key, v) {
+                ("threshold", v) => v.number().map(serde_json::Value::from),
+                ("l_max", Value::Int(i)) => Some(serde_json::Value::from(*i)),
+                ("extra", Value::Other(text)) => serde_json::from_str(text).ok(),
+                _ => None,
+            };
+            entry.insert(
+                key.into(),
+                json.ok_or_else(|| {
+                    RequestError::Value(format!(
+                        "two_body {key} must be a number, an integer, or a list of [L, zeta]"
+                    ))
+                })?,
+            );
+        }
+        // The auxiliary basis options are checked where they are used; refuse a bad one here
+        // too, so the constructor raises.
+        mandacaru_basis::auxiliary::Fit::from_spec(&serde_json::json!({ "fit": entry }))
+            .map_err(|e| RequestError::Value(e.to_string()))?;
+        Some(serde_json::Value::Object(entry).to_string())
+    } else {
+        None
+    };
     Ok(TwoBody {
         representation,
         truncation_ev,
         truncation_ha,
         tolerance_ev,
         cholesky_tolerance_ha: to_hartree(tolerance_ev),
+        fit,
     })
 }
 

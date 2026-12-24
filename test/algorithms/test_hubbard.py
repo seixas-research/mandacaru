@@ -98,7 +98,7 @@ def test_combinations_the_engine_does_not_implement_are_refused_at_construction(
 @pytest.mark.parametrize("basis", ["HAO", "STO-3G"])
 def test_a_basis_without_a_pseudopotential_is_refused_naming_the_option(basis):
     """The shell is a projection on a PAW partial wave: the message says which basis is needed."""
-    with pytest.raises(ValueError, match=r"hubbard_u needs a PAW-LCAO or UPAW-LCAO basis"):
+    with pytest.raises(ValueError, match=r"hubbard_u needs a PAW-LCAO basis"):
         Mandacaru(method="dft", basis=basis, hubbard_u=NI_D, trace=False)
     Mandacaru(method="dft", basis=SZ, hubbard_u=NI_D, trace=False)
 

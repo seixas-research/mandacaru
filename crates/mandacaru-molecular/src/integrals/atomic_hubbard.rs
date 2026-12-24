@@ -97,6 +97,37 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             .or_else(|| self.corrections.as_ref().and_then(|c| c.hubbard.as_ref()))
     }
 
+    /// The overlap response of the `+U` energy of a spinor state: as
+    /// [`Self::atomic_hubbard_overlap_response`] with `M = L sum_st D^st V^ts + (.)^T` over the
+    /// spin blocks of the density and of the shell potential; one spin-traced matrix.
+    pub(crate) fn atomic_hubbard_spinor_overlap_response(
+        &self,
+        d: &DMatrix<Complex<R>>,
+    ) -> Result<Option<DMatrix<R>>> {
+        let Some(hubbard) = self.atomic_hubbard.as_ref() else {
+            return Ok(None);
+        };
+        let (_, shift, _) = hubbard.evaluate_spinor(&self.context, d)?;
+        let (lambda, u) = mandacaru_math::linalg::real_eigen(self.lowdin.clone())?;
+        let m = self.m();
+        // X = L sum_st D^st V^ts, the spin blocks of the density and of the shell potential.
+        let mut x = DMatrix::<Complex<R>>::zeros(m, m);
+        for s in 0..2 {
+            for t in 0..2 {
+                let density = d.view((s * m, t * m), (m, m)).into_owned();
+                let potential = shift.view((t * m, s * m), (m, m)).into_owned();
+                x += density * potential;
+            }
+        }
+        let product = (&self.lowdin * x.map(|c| c.re)).into_owned();
+        let sym = &product + product.transpose();
+        let rotated = u.transpose() * sym * &u;
+        let divided = DMatrix::from_fn(m, m, |a, b| {
+            rotated[(a, b)] / (R::ONE / lambda[a] + R::ONE / lambda[b])
+        });
+        Ok(Some(&u * divided * u.transpose()))
+    }
+
     /// The overlap response of the `+U` energy at fixed AO density: `E_U` depends on the overlap
     /// through the Loewdin occupations `n = [S^(1/2) D S^(1/2)]_shell`, so the gradient carries
     /// `tr[Z_s dS]` per spin with `Z = U [(U^T M U)_ab / (sqrt s_a + sqrt s_b)] U^T`,

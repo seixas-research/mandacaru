@@ -1,7 +1,7 @@
 """Real-time propagation on the all-electron NAO basis (``basis="NAO-AE"``, atom-centered grid):
 the propagation conserves the orbital norm, the dipole answers the kick along the bond, the
 spectrum's tallest line sits in the sigma_u window of H2, a hybrid runs, and float32 follows
-float64 to single precision. H2, tier 1, ``integration_level`` 0."""
+float64 to single precision. H2, DZP, ``integration_level`` 0."""
 
 import numpy as np
 import pytest
@@ -14,7 +14,7 @@ def hydrogen(xc="lda", precision="float64"):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
     atoms.center()
     atoms.calc = Mandacaru(method="dft", xc=xc, precision=precision, grid_spacing=0.3,
-                           basis={"name": "NAO-AE", "tier": 1, "integration_level": 0})
+                           basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0})
     return atoms
 
 
@@ -77,3 +77,46 @@ def test_the_hartree_kernel_propagates_with_the_frozen_exchange_correlation():
                                        strength=0.02, kernel="hartree")
     assert rt.worst_norm_error < 1e-10 and np.isfinite(rt.dipole).all()
     assert np.abs(rt.dipole[:, 2]).max() > 1e-4
+
+
+def cation(moments, xc="lda", precision="float64"):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=[6, 6, 6])
+    atoms.center()
+    atoms.set_initial_magnetic_moments(moments)
+    atoms.calc = Mandacaru(method="dft", xc=xc, precision=precision, grid_spacing=0.4, charge=1,
+                           basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0, "points": 600})
+    return atoms
+
+
+def test_a_gradient_functional_propagates_a_cation_at_the_default_step():
+    """The empty spin channel of H2+ has levels of 140 Hartree under a gradient functional (its
+    potential at zero density); they are never occupied and are not in the width the step is held
+    to, so the default step runs."""
+    rt = cation([0.5, 0.5], xc="pbe0").calc.get_real_time(duration=0.05, direction="z",
+                                                          strength=0.02)
+    assert rt.worst_norm_error < 1e-10 and np.isfinite(rt.dipole).all()
+    assert np.abs(rt.dipole[:, 2]).max() > 1e-5
+
+
+def test_a_spinor_state_propagates_like_the_unrestricted_one_it_rotates_to():
+    """A moment turned in space rotates nothing: the noncollinear cation's dipole follows the
+    collinear one, and the spinor orbitals stay orthonormal."""
+    kwargs = dict(duration=0.3, time_step=0.02, direction="z", strength=0.02)
+    collinear = cation([0.5, 0.5]).calc.get_real_time(**kwargs)
+    tilted = cation(np.array([[0.3, 0.0, 0.4], [0.3, 0.0, 0.4]])).calc.get_real_time(**kwargs)
+    assert tilted.worst_norm_error < 1e-10
+    scale = np.abs(collinear.dipole).max()
+    assert np.abs(tilted.dipole - collinear.dipole).max() < 1e-4 * scale
+
+
+def test_a_core_level_width_splits_the_requested_step_into_stable_sub_steps():
+    """Water's deepest level makes dt W of the default step 4.6, above the ETRS bound: the run is
+    propagated in equal sub-steps and still reports the requested sampling, with the norm kept."""
+    atoms = Atoms("OH2", positions=[[0, 0, 0.12], [0, 0.76, -0.47], [0, -0.76, -0.47]],
+                  cell=[6.0] * 3)
+    atoms.center()
+    atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4,
+                           basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0})
+    rt = atoms.calc.get_real_time(duration=0.03, time_step=0.005, direction="z", strength=0.01)
+    assert len(rt.times) == 7
+    assert rt.step_width < 4 and rt.worst_norm_error < 1e-10 and np.isfinite(rt.dipole).all()

@@ -583,6 +583,7 @@ impl MolecularIntegrals {
             }
             let mut basis = Basis::from_orbitals(&self.context, orbitals)?;
             basis.atomic_grid = self.basis.atomic_grid;
+            basis.oriented_grid = self.basis.oriented_grid;
             basis.zora = self.basis.zora.clone();
             if let Some(supercell) = &self.supercell {
                 return super::periodic::build(
@@ -615,6 +616,20 @@ impl MolecularIntegrals {
             return Ok(value.clone());
         }
         if let Some(engine) = &self.atomic {
+            if self.basis.fit.is_some() {
+                let factors = Arc::new(crate::atom_centered::ri::fitted_eri(
+                    &self.context,
+                    engine,
+                    &self.basis,
+                    &self.lowdin,
+                    0.,
+                )?);
+                *cache = Some(factors.clone());
+                return Ok(factors);
+            }
+            let _stage = self
+                .context
+                .stage("exact-exchange factors (pair-density Cholesky)");
             let values = engine.pair_matrix(&self.context, &self.lowdin)?;
             let packed = Eri::Packed {
                 m: self.m(),
@@ -1180,6 +1195,7 @@ impl MolecularIntegrals<f32> {
             }
             let mut basis = Basis::from_orbitals(&self.context, orbitals)?;
             basis.atomic_grid = self.basis.atomic_grid;
+            basis.oriented_grid = self.basis.oriented_grid;
             basis.zora = self.basis.zora.clone();
             if let Some(supercell) = &self.supercell {
                 return super::periodic::build_in::<f32>(
@@ -1364,6 +1380,20 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return Ok(value.clone());
         }
         if let Some(engine) = &self.atomic {
+            if self.basis.fit.is_some() {
+                let factors = Arc::new(crate::atom_centered::ri::fitted_eri(
+                    &self.context,
+                    engine,
+                    &self.basis,
+                    &self.lowdin,
+                    0.,
+                )?);
+                *cache = Some(factors.clone());
+                return Ok(factors);
+            }
+            let _stage = self
+                .context
+                .stage("exact-exchange factors (pair-density Cholesky)");
             let values = engine.pair_matrix(&self.context, &self.lowdin)?;
             let packed = Eri::Packed {
                 m: self.m(),

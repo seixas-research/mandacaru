@@ -277,7 +277,7 @@ native engine integrates the local potential and the one-center terms.
 (run-log-basis-diffuse)=
 ### The diffuse tables
 
-A molecule whose PAW-LCAO or UPAW-LCAO basis carries the `diffuse` option writes two more tables,
+A molecule whose PAW-LCAO basis carries the `diffuse` option writes two more tables,
 `diffuse_shells` and then `diffuse_box`, after `orbitals` (and `polarization_shells`)
 and before `functions`; the `diffuse` line above them states the recipe. Rows are
 elided here, as in the sample above.

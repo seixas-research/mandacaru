@@ -8,7 +8,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 1, "integration_level": 0}
+BASIS = {"name": "NAO-AE", "size": "DZP", "integration_level": 0}
 
 
 def hydrogen_with_ghost(distance, precision="float64"):

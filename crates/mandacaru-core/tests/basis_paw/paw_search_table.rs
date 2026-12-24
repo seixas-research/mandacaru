@@ -24,10 +24,7 @@ fn what_a_recipe_pins() {
             local_shift: false
         }
     );
-    // The UPAW-LCAO table's raise is the caller's choice for the generator this replaces.
-    let upaw = Recipe::upaw("Al", "lda", Treatment::Scalar).unwrap();
-    assert!(Pinned::of(&upaw).local_shift && !Pinned::of(&upaw).r_cut);
-    let plain = Recipe::upaw("O", "lda", Treatment::Scalar).unwrap();
+    let plain = Recipe::for_dataset("O", "lda", Treatment::Scalar).unwrap();
     assert_eq!(Pinned::of(&plain), Pinned::default());
 }
 

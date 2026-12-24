@@ -112,7 +112,7 @@ fn potentials(
     grid: &RadialGrid,
     density: &[f64],
     functional: &str,
-    relativistic: bool,
+    (relativistic, origin): (bool, bool),
 ) -> Result<(Vec<f64>, Vec<f64>, f64)> {
     let r = grid.r();
     let n = r.len();
@@ -123,6 +123,21 @@ fn potentials(
     // on its geometric mesh puts a potential of -3.6e6 Ha on the first node of carbon. The
     // density is interpolated onto the recipe grid and the potential back (the nodes below the
     // first recipe node take its value).
+    if origin {
+        // The converged atom evaluates the functional on the nodes of the mapped grid itself: the
+        // cubic interpolation to the recipe grid (a `(Z h)^4` error, 7 mHa for krypton at 4500
+        // points, 59 mHa for a zinc PBE energy at 4000) and the missing shell below the first
+        // node are both gone. The finite nucleus of a relativistic atom makes a gradient
+        // potential ripple at the innermost nodes: see `smooth_gradient_potential`.
+        let field = spherical::exchange_correlation(ctx, r, &physical, functional, relativistic)?;
+        let shell = grid.shell();
+        let exc = integrate(
+            (0..n).map(|i| field.per_particle.as_slice()[i] * physical[i] * shell[i]),
+            n,
+            grid.step(),
+        );
+        return Ok((hartree, field.potential.as_slice().to_vec(), exc));
+    }
     let recipe = grid.recipe();
     let on_recipe = grid
         .to_recipe(&physical)
@@ -131,13 +146,10 @@ fn potentials(
         .collect::<Vec<_>>();
     let field = spherical::exchange_correlation(ctx, recipe, &on_recipe, functional, relativistic)?;
     let h = recipe[0];
-    let exc = integrate(
-        (0..n).map(|i| {
-            field.per_particle.as_slice()[i] * on_recipe[i] * 4. * PI * recipe[i] * recipe[i]
-        }),
-        n,
-        h,
-    );
+    let energy_density = |i: usize| {
+        field.per_particle.as_slice()[i] * on_recipe[i] * 4. * PI * recipe[i] * recipe[i]
+    };
+    let exc = integrate((0..n).map(energy_density), n, h);
     let vxc = grid.from_recipe(field.potential.as_slice());
     Ok((hartree, vxc, exc))
 }
@@ -234,11 +246,115 @@ pub fn solve_model(
     configuration_spec: Option<&[(usize, usize, f64)]>,
     confinement: Option<&[f64]>,
 ) -> Result<Atom> {
+    solve_on(
+        ctx,
+        z,
+        options,
+        model,
+        configuration_spec,
+        confinement,
+        false,
+    )
+}
+
+/// A nonrelativistic atom solved on the mapped grid with a point nucleus
+/// ([`RadialGrid::mapped_point_nucleus`]): its total energy converges (below 1 mHa at the
+/// default grid) where the uniform grid of [`solve_model`] is 0.1 Ha high for neon. The atom is
+/// reported on the uniform grid of the recipe.
+pub fn solve_converged(
+    ctx: &Context,
+    z: u8,
+    options: &AtomOptions,
+    functional: &str,
+    configuration_spec: Option<&[(usize, usize, f64)]>,
+    confinement: Option<&[f64]>,
+) -> Result<Atom> {
+    solve_model_converged(
+        ctx,
+        z,
+        options,
+        &AtomModel::nonrelativistic(functional),
+        configuration_spec,
+        confinement,
+    )
+}
+
+/// [`solve_converged`] for the atom of any `model`: a scalar-relativistic or Dirac atom keeps its
+/// finite nucleus and mapped grid, and its local-density functional is evaluated on the mapped
+/// nodes, and so is a gradient functional (its potential smoothed over a few nodes, see
+/// `smooth_gradient_potential`; a meta functional has its own atom). The
+/// 1s level of carbon was 1.4 mHa above the converged nonrelativistic one with the relativistic
+/// shift of the wrong sign when this was `solve_model`.
+pub fn solve_model_converged(
+    ctx: &Context,
+    z: u8,
+    options: &AtomOptions,
+    model: &AtomModel,
+    configuration_spec: Option<&[(usize, usize, f64)]>,
+    confinement: Option<&[f64]>,
+) -> Result<Atom> {
+    solve_on(
+        ctx,
+        z,
+        options,
+        model,
+        configuration_spec,
+        confinement,
+        true,
+    )
+}
+
+/// Binomial passes of [`smooth_gradient_potential`].
+const GRADIENT_RIPPLE_PASSES: usize = 16;
+
+/// The gradient-corrected potential of a relativistic atom on the mapped grid, smoothed over a
+/// few nodes. With the finite nucleus the density of the innermost nodes (`r` of 1e-6 to 1e-4
+/// Bohr, where the eigenvector entries carry an absolute round-off of 1e-16 on a density of 1e5)
+/// is noisy; the transposed gradient turns that into a ripple of the potential, which the
+/// scalar-relativistic terms (first and second differences of the potential on a stretched
+/// mesh) amplify: the self-consistent loop of carbon did not converge (the density change stalled
+/// near 1e-3, the lowest level drifted 0.25 Ha). The local-density potential has no gradient to
+/// transpose and is not touched, nor is a nonrelativistic atom (point nucleus) or an atom on the
+/// uniform grid. Sixteen passes of the `[1, 2, 1] / 4` kernel (a width of about three nodes)
+/// make carbon, copper and gold converge in 15 to 20 iterations; the total energy moves by
+/// 0.06 mHa (carbon) and 2.5 mHa (copper, 1650 Ha) between 8 and 60 passes, and the kernel
+/// shrinks with the mesh spacing.
+fn smooth_gradient_potential(
+    mut potential: Vec<f64>,
+    functional: &str,
+    treatment: Treatment,
+    point_mapped: bool,
+) -> Result<Vec<f64>> {
+    if !point_mapped
+        || treatment == Treatment::None
+        || !xc::semilocal_atomic(functional)?.gradient()
+    {
+        return Ok(potential);
+    }
+    let n = potential.len();
+    for _ in 0..GRADIENT_RIPPLE_PASSES {
+        let previous = potential.clone();
+        for i in 1..n - 1 {
+            potential[i] = 0.25 * (previous[i - 1] + 2. * previous[i] + previous[i + 1]);
+        }
+    }
+    Ok(potential)
+}
+
+fn solve_on(
+    ctx: &Context,
+    z: u8,
+    options: &AtomOptions,
+    model: &AtomModel,
+    configuration_spec: Option<&[(usize, usize, f64)]>,
+    confinement: Option<&[f64]>,
+    point_mapped: bool,
+) -> Result<Atom> {
     if xc::semilocal_atomic(&model.functional)?.meta() {
         if confinement.is_some() {
             return Err(invalid("a meta-GGA atom has no confinement"));
         }
-        return super::meta_atom::solve(ctx, z, options, model, configuration_spec);
+        return super::meta_atom::solve(ctx, z, options, model, configuration_spec, point_mapped);
     }
     let functional = model.functional.as_str();
     let treatment = model.relativity;
@@ -296,7 +412,11 @@ pub fn solve_model(
     let _workspace = ctx.reserve(product(&[n, 8, 64])?)?;
     let electrons = occupations.iter().map(|s| s.2).sum::<f64>();
     let z_f = z as f64;
-    let grid = RadialGrid::for_treatment(treatment, n, options.r_max, z)?;
+    let grid = if point_mapped && treatment == Treatment::None {
+        RadialGrid::mapped_point_nucleus(n, options.r_max, z)?
+    } else {
+        RadialGrid::for_treatment(treatment, n, options.r_max, z)?
+    };
     let r = grid.r().to_vec();
     let h = grid.step();
     let shell = grid.shell();
@@ -339,12 +459,19 @@ pub fn solve_model(
     let mut converged = false;
     let mut iterations = 0;
     for iteration in 1..=options.max_iterations {
-        let (hartree, vxc, _) = potentials(ctx, &grid, &density, functional, relativistic)?;
+        let (hartree, vxc, _) = potentials(
+            ctx,
+            &grid,
+            &density,
+            functional,
+            (relativistic, point_mapped),
+        )?;
+        let vxc = smooth_gradient_potential(vxc, functional, treatment, point_mapped)?;
         let effective = (0..n)
             .map(|i| nuclear[i] + hartree[i] + vxc[i])
             .collect::<Vec<_>>();
         let walled = (0..n).map(|i| effective[i] + wall[i]).collect::<Vec<_>>();
-        let terms = if treatment == Treatment::None {
+        let terms = if treatment == Treatment::None && !grid.is_mapped() {
             None
         } else {
             let smooth = (0..n)
@@ -430,7 +557,14 @@ pub fn solve_model(
     }
 
     // Final potentials consistent with the converged density.
-    let (hartree, vxc, exc) = potentials(ctx, &grid, &density, functional, relativistic)?;
+    let (hartree, vxc, exc) = potentials(
+        ctx,
+        &grid,
+        &density,
+        functional,
+        (relativistic, point_mapped),
+    )?;
+    let vxc = smooth_gradient_potential(vxc, functional, treatment, point_mapped)?;
     let band = if dirac {
         occupations_j
             .iter()

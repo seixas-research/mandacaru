@@ -81,6 +81,7 @@ impl<R: MolecularReal> Solid<R> {
             &[padded],
             &[occupation],
             (1, 2.),
+            None,
         )?;
         let energy = pass.e_kin + pass.e_en + pass.e_h + pass.e_xc + pass.e_exact;
         Ok((super::hermitian(&pass.next[0]), energy))

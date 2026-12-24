@@ -456,6 +456,12 @@ impl PyQuantumProblem {
             screen_hamiltonian_terms,
         )?;
         if let Some(executor) = executor.as_ref() {
+            // The executor says whether the pool gradients are measured by the shift rule of the
+            // energy (a fit-leaf Hamiltonian whose commutators pass the observable budget).
+            let shifted_pool = match executor.bind(py).getattr("shifted_pool_gradients") {
+                Ok(flag) => flag.extract::<bool>()?,
+                Err(_) => false,
+            };
             // A circuit executor is an outside interface of 64 bits: the run keeps its own
             // precision and the circuit is widened, the readings rounded, at that interface
             // (`quantum::execution`).
@@ -474,7 +480,9 @@ impl PyQuantumProblem {
                         mandacaru_math::Error::Kernel("circuit execution failed".into())
                     })
                 };
-                let mut exec = CircuitExecution::new(&mut invoke).with_shots(shots);
+                let mut exec = CircuitExecution::new(&mut invoke)
+                    .with_shots(shots)
+                    .with_shifted_pool_gradients(shifted_pool);
                 if let Some(ckpt) = resume_ckpt.as_ref() {
                     problem.resume_search(&options, ckpt, model.as_ref(), Some(&mut exec))
                 } else {

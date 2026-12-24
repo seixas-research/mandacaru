@@ -37,9 +37,9 @@ def configure(driver, atoms):
         raise ValueError("a periodic Kohn-Sham problem has no qubit mapping")
     name, options = resolve_basis(driver._periodic_basis)
     family = pseudopotential_family(name)
-    if family is None or family.name not in ("paw-lcao", "upaw-lcao"):
+    if family is None or family.name != "paw-lcao":
         raise NotImplementedError(
-            "native periodic DFT currently uses the explicit PAW-LCAO/UPAW-LCAO setup adapter"
+            "native periodic DFT currently uses the explicit PAW-LCAO setup adapter"
         )
     from ..pseudopotentials.environment import with_functional_set
 

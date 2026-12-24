@@ -6,7 +6,7 @@ use super::{
     lattice::{KPoint, Translation},
 };
 use crate::atom_centered::engine::column_scaled;
-use mandacaru_basis::{Basis, RadialMemo};
+use mandacaru_basis::{Basis, Orbital, RadialMemo};
 use mandacaru_math::{gemm::real_product, Context, Result};
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
@@ -88,20 +88,32 @@ pub fn build<R: GridReal>(
     grid: &PeriodicGrid,
     kpoints: &[KPoint],
 ) -> Result<Vec<Bloch<R>>> {
-    let m = basis.orbitals.len();
+    build_orbitals(ctx, &basis.orbitals, grid, kpoints)
+}
+
+/// [`build`] of a list of orbitals (the auxiliary densities of a density fit have no basis).
+pub fn build_orbitals<R: GridReal>(
+    ctx: &Context,
+    orbitals: &[Orbital],
+    grid: &PeriodicGrid,
+    kpoints: &[KPoint],
+) -> Result<Vec<Bloch<R>>> {
+    let m = orbitals.len();
     let n = grid.len();
     let nk = kpoints.len();
     let _memory = ctx.reserve(nk * 8 * m * n * std::mem::size_of::<R>())?;
     let atoms = grid.rules.len();
     let mut by_atom: Vec<Vec<usize>> = vec![vec![]; atoms];
-    for (o, orbital) in basis.orbitals.iter().enumerate() {
+    for (o, orbital) in orbitals.iter().enumerate() {
         by_atom[orbital.atom].push(o);
     }
-    let radius: Vec<f64> = basis
-        .orbitals
+    let radius: Vec<f64> = orbitals
         .iter()
         .map(|o| match &o.radial {
             mandacaru_basis::Radial::Numerical(t) => t.radius(),
+            mandacaru_basis::Radial::Tabulated(t) => {
+                t.knots.as_slice().last().copied().unwrap_or(0.)
+            }
             _ => f64::INFINITY,
         })
         .collect();
@@ -158,7 +170,7 @@ pub fn build<R: GridReal>(
                 for (t, phases) in &lists[owner][at] {
                     let q: [f64; 3] = std::array::from_fn(|k| p[k] - t.vector[k]);
                     for &o in orbs {
-                        let orbital = &basis.orbitals[o];
+                        let orbital = &orbitals[o];
                         let d: f64 = (0..3).map(|k| (q[k] - orbital.center[k]).powi(2)).sum();
                         if d > radius[o] * radius[o] {
                             continue;
@@ -246,6 +258,53 @@ pub fn zora_kernel(basis: &Basis, grid: &PeriodicGrid) -> Vec<f64> {
                 }
             }
             mandacaru_basis::zora_kernel(v)
+        })
+        .collect()
+}
+
+/// The gradient of the superposed free-atom potential (atoms and lattice images) at every point
+/// (empty for a nonrelativistic basis): the field the spin-orbit operator `sigma . (grad K x p)`
+/// reads through `grad K = k^2 grad V / (4 c^2)`.
+pub fn zora_gradient(basis: &Basis, grid: &PeriodicGrid) -> Vec<[f64; 3]> {
+    if basis.zora.is_empty() {
+        return vec![];
+    }
+    let atoms = grid.rules.len();
+    let lists: Vec<Vec<Vec<Translation>>> = grid
+        .rules
+        .iter()
+        .map(|owner| {
+            (0..atoms)
+                .map(|at| match &basis.zora[at] {
+                    None => vec![],
+                    Some(potential) => {
+                        let c = &grid.rules[at].center;
+                        let delta: [f64; 3] = std::array::from_fn(|k| owner.center[k] - c[k]);
+                        grid.cell
+                            .translations_around(delta, owner.reach + potential.radius())
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    (0..grid.len())
+        .into_par_iter()
+        .map(|g| {
+            let owner = grid.owner[g] as usize;
+            let p = grid.points[g];
+            let mut v = [0.; 3];
+            for (at, potential) in basis.zora.iter().enumerate() {
+                let Some(potential) = potential else { continue };
+                for t in &lists[owner][at] {
+                    let c: [f64; 3] =
+                        std::array::from_fn(|k| grid.rules[at].center[k] + t.vector[k]);
+                    let d = mandacaru_basis::zora_source(potential, p, c).1;
+                    for k in 0..3 {
+                        v[k] += d[k];
+                    }
+                }
+            }
+            v
         })
         .collect()
 }

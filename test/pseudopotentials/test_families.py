@@ -29,7 +29,7 @@ class TestBasisArgumentIsHonored:
         assert calc._basis["size"] == "DZP"
         assert calc._basis_spec is None
 
-    @pytest.mark.parametrize("name", ["PAW-LCAO", "UPAW-LCAO"])
+    @pytest.mark.parametrize("name", ["PAW-LCAO"])
     def test_the_default_size_is_double_zeta_polarized(self, name):
         from mandacaru.integrations.basis_recipe import element_recipe
         family = resolve_family(name)
@@ -38,10 +38,9 @@ class TestBasisArgumentIsHonored:
         named = element_recipe(family, {"size": "SZ"}, "H", None)
         assert (named["zetas"], named["polarizations"]) == (1, 0)
 
-    @pytest.mark.parametrize("name", ["UPAW-LCAO", "upaw-lcao",
-                                      "unitary-paw-lcao", "Unitary-PAW-LCAO"])
-    def test_the_family_is_accepted_by_every_alias(self, name):
-        assert lookup_family(name).name == "upaw-lcao"
+    @pytest.mark.parametrize("name", ["PAW-LCAO", "paw-lcao", "Paw-LCAO"])
+    def test_the_family_is_accepted_in_any_case(self, name):
+        assert lookup_family(name).name == "paw-lcao"
         _construct({"name": name, "size": "DZ"})
 
     def test_all_electron_names_stay_all_electron(self):
@@ -60,11 +59,11 @@ class TestOptionsAreValidatedAtConstruction:
     """One validation path: ``FamilySpec.validate_options``, called by the
     ``Mandacaru`` constructor, so a typo never reaches a run."""
 
-    @pytest.mark.parametrize("family", ["paw-lcao", "upaw-lcao"])
+    @pytest.mark.parametrize("family", ["paw-lcao"])
     def test_every_declared_option_has_a_validator(self, family):
         assert set(resolve_family(family).options) <= set(OPTION_VALIDATORS)
 
-    @pytest.mark.parametrize("name", ["PAW-LCAO", "UPAW-LCAO"])
+    @pytest.mark.parametrize("name", ["PAW-LCAO"])
     def test_an_unknown_key_names_itself_and_lists_the_valid_ones(self, name):
         with pytest.raises(ValueError) as caught:
             _construct({"name": name, "sise": "DZ"})
@@ -115,10 +114,10 @@ class TestOptionsAreValidatedAtConstruction:
 
 
 class TestTheDiffuseOption:
-    """``diffuse`` is a PAW-LCAO option, so UPAW-LCAO has it too."""
+    """``diffuse`` is a PAW-LCAO option."""
 
-    @pytest.mark.parametrize("name", ["paw-lcao", "upaw-lcao"])
-    def test_both_families_accept_it(self, name):
+    @pytest.mark.parametrize("name", ["paw-lcao"])
+    def test_the_family_accepts_it(self, name):
         family = PSEUDO_FAMILIES[name] if name in PSEUDO_FAMILIES \
             else resolve_family(name)
         assert "diffuse" in family.options

@@ -3,10 +3,13 @@
 //! with a smooth switch (quintic, over the last `SWITCH` Bohr): the energy is that of the switched
 //! kernel, and its potentials, forces and stress are exact derivatives of it.
 use super::lattice::Cell;
-use crate::atom_centered::nonlocal::{locals, Local, Nonlocal, SOURCE_FLOOR};
+use crate::atom_centered::nonlocal::{locals, seconds, Local, Nonlocal, Second, SOURCE_FLOOR};
 use mandacaru_math::Real;
 use mandacaru_models::nonlocal::beta;
 use rayon::prelude::*;
+
+/// The bins of a [`Kernel`]'s cell list have the side `reach / SPLIT`.
+const SPLIT: usize = 2;
 
 /// The width of the switch that closes the kernel at the cutoff (Bohr).
 pub const SWITCH: f64 = 2.;
@@ -38,75 +41,118 @@ fn switch<R: Real>(x: R, reach: f64) -> (R, R) {
 /// A cell list of the sources over the lattice translations that can matter: a bin grid of side
 /// `reach` over the sources, and every translation `t` for which a target and a source can be
 /// closer than `reach` once shifted by `t`. A target visits the bins around its position less `t`,
-/// so the work is proportional to the pairs within the reach, not to all pairs.
-struct Index {
-    origin: [f64; 3],
+/// so the work is proportional to the pairs within the reach, not to all pairs. The list is in the
+/// scalar of the run: the lattice vectors and the positions enter as `f64` (the cell and the grid
+/// store them so) and are converted once, at the entry of [`evaluate`], [`pair_derivatives`] and
+/// [`Kernel::new`].
+struct Index<R> {
+    origin: [R; 3],
     bins: [usize; 3],
     cells: Vec<Vec<u32>>,
-    shifts: Vec<[f64; 3]>,
-    reach: f64,
+    shifts: Vec<[R; 3]>,
+    reach: R,
+    /// The bin side is `reach / split`.
+    split: usize,
 }
 
-impl Index {
-    fn new<R>(kept: &[&Source<R>], targets: &[[f64; 3]], cell: &Cell, reach: f64) -> Self {
-        let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
+/// The larger of two values (a plain comparison, so it is the same at either precision).
+fn larger<R: Real>(a: R, b: R) -> R {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+impl<R: Real> Index<R> {
+    fn new(kept: &[&Source<R>], targets: &[[R; 3]], cell: &Cell, reach: f64) -> Self {
+        Self::with_split(kept, targets, cell, reach, 1)
+    }
+
+    /// The cell list with bins of side `reach / split` (`split = 1` is the bin of side `reach`).
+    fn with_split(
+        kept: &[&Source<R>],
+        targets: &[[R; 3]],
+        cell: &Cell,
+        reach: f64,
+        split: usize,
+    ) -> Self {
+        let reach_r = R::constant(reach);
+        let side = reach_r / R::constant(split as f64);
+        let big = R::constant(f64::MAX);
+        let (mut lo, mut hi) = ([big; 3], [-big; 3]);
         for s in kept {
             for k in 0..3 {
-                lo[k] = lo[k].min(s.exact[k]);
-                hi[k] = hi[k].max(s.exact[k]);
+                if s.at[k] < lo[k] {
+                    lo[k] = s.at[k];
+                }
+                if s.at[k] > hi[k] {
+                    hi[k] = s.at[k];
+                }
             }
         }
         if kept.is_empty() {
             return Self {
-                origin: [0.; 3],
+                origin: [R::ZERO; 3],
                 bins: [0; 3],
                 cells: vec![],
                 shifts: vec![],
-                reach,
+                reach: reach_r,
+                split,
             };
         }
-        let (mut tlo, mut thi) = ([f64::MAX; 3], [f64::MIN; 3]);
+        let (mut tlo, mut thi) = ([big; 3], [-big; 3]);
         for p in targets {
             for k in 0..3 {
-                tlo[k] = tlo[k].min(p[k]);
-                thi[k] = thi[k].max(p[k]);
+                if p[k] < tlo[k] {
+                    tlo[k] = p[k];
+                }
+                if p[k] > thi[k] {
+                    thi[k] = p[k];
+                }
             }
         }
-        let bins: [usize; 3] =
-            std::array::from_fn(|k| (((hi[k] - lo[k]) / reach).floor() as usize + 1).max(1));
+        let bins: [usize; 3] = std::array::from_fn(|k| {
+            (((hi[k] - lo[k]) / side).floor_index().max(0) as usize + 1).max(1)
+        });
         let mut cells = vec![vec![]; bins[0] * bins[1] * bins[2]];
         for (n, s) in kept.iter().enumerate() {
             let c: [usize; 3] = std::array::from_fn(|k| {
-                (((s.exact[k] - lo[k]) / reach).floor() as usize).min(bins[k] - 1)
+                (((s.at[k] - lo[k]) / side).floor_index().max(0) as usize).min(bins[k] - 1)
             });
             cells[(c[0] * bins[1] + c[1]) * bins[2] + c[2]].push(n as u32);
         }
         // The translations: those within `reach` of the box of target-minus-source separations.
-        let tau = 2. * std::f64::consts::PI;
-        let span: [(f64, f64); 3] = std::array::from_fn(|k| (tlo[k] - hi[k], thi[k] - lo[k]));
+        let a: [[R; 3]; 3] = cell.a.map(|v| v.map(R::constant));
+        let b: [[R; 3]; 3] = cell.b.map(|v| v.map(R::constant));
+        let tau = R::constant(2. * std::f64::consts::PI);
+        let span: [(R, R); 3] = std::array::from_fn(|k| (tlo[k] - hi[k], thi[k] - lo[k]));
         let mut shifts = vec![];
         let range: [i32; 3] = std::array::from_fn(|i| {
-            let norm = cell.b[i].iter().map(|v| v * v).sum::<f64>().sqrt() / tau;
-            let width = (0..3)
-                .map(|k| span[k].1.abs().max(span[k].0.abs()))
-                .fold(0., f64::max);
-            ((width + reach) * norm * 1.75).ceil() as i32 + 1
+            let norm = (b[i][0] * b[i][0] + b[i][1] * b[i][1] + b[i][2] * b[i][2]).sqrt() / tau;
+            let width = (0..3).fold(R::ZERO, |m, k| {
+                larger(m, larger(span[k].1.mag(), span[k].0.mag()))
+            });
+            ((width + reach_r) * norm * R::constant(1.75))
+                .ceil()
+                .floor_index() as i32
+                + 1
         });
+        let reach_squared = reach_r * reach_r;
         for n0 in -range[0]..=range[0] {
             for n1 in -range[1]..=range[1] {
                 for n2 in -range[2]..=range[2] {
-                    let t: [f64; 3] = std::array::from_fn(|k| {
-                        n0 as f64 * cell.a[0][k]
-                            + n1 as f64 * cell.a[1][k]
-                            + n2 as f64 * cell.a[2][k]
+                    let t: [R; 3] = std::array::from_fn(|k| {
+                        R::constant(n0 as f64) * a[0][k]
+                            + R::constant(n1 as f64) * a[1][k]
+                            + R::constant(n2 as f64) * a[2][k]
                     });
-                    let gap: f64 = (0..3)
-                        .map(|k| {
-                            let d = (span[k].0 - t[k]).max(t[k] - span[k].1).max(0.);
-                            d * d
-                        })
-                        .sum();
-                    if gap < reach * reach {
+                    let mut gap = R::ZERO;
+                    for k in 0..3 {
+                        let d = larger(larger(span[k].0 - t[k], t[k] - span[k].1), R::ZERO);
+                        gap += d * d;
+                    }
+                    if gap < reach_squared {
                         shifts.push(t);
                     }
                 }
@@ -117,20 +163,37 @@ impl Index {
             bins,
             cells,
             shifts,
-            reach,
+            reach: reach_r,
+            split,
         }
     }
 
-    /// Calls `f(source index, translation)` for every source that may lie within the reach of a
-    /// target at `p` shifted by a translation (the exact distance is checked by the caller).
-    fn visit(&self, p: [f64; 3], mut f: impl FnMut(usize, &[f64; 3])) {
+    /// The sources in the order of the bins (bin index `(c0 * bins1 + c1) * bins2 + c2`): the
+    /// source at each position and the first position of every bin (one more entry at the end).
+    /// The sources of a run of bins that differ only in `c2` are contiguous.
+    fn layout(&self) -> (Vec<u32>, Vec<usize>) {
+        let mut order = Vec::new();
+        let mut starts = Vec::with_capacity(self.cells.len() + 1);
+        for c in &self.cells {
+            starts.push(order.len());
+            order.extend_from_slice(c);
+        }
+        starts.push(order.len());
+        (order, starts)
+    }
+
+    /// Calls `f(first, last, translation)` for every contiguous run of positions (of
+    /// [`Self::layout`]) whose sources may lie within the reach of a target at `p` shifted by a
+    /// translation (the exact distance is checked by the caller).
+    fn runs(&self, starts: &[usize], p: [R; 3], mut f: impl FnMut(usize, usize, &[R; 3])) {
+        let side = self.reach / R::constant(self.split as f64);
+        let w = self.split as i64;
         for t in &self.shifts {
             let mut range = [(0usize, 0usize); 3];
             let mut empty = false;
             for k in 0..3 {
-                let q = (p[k] - t[k] - self.origin[k]) / self.reach;
-                let (lo, hi) = (q.floor() as i64 - 1, q.floor() as i64 + 1);
-                let (lo, hi) = (lo.max(0), hi.min(self.bins[k] as i64 - 1));
+                let q = ((p[k] - t[k] - self.origin[k]) / side).floor_index();
+                let (lo, hi) = ((q - w).max(0), (q + w).min(self.bins[k] as i64 - 1));
                 if lo > hi {
                     empty = true;
                     break;
@@ -142,10 +205,10 @@ impl Index {
             }
             for c0 in range[0].0..=range[0].1 {
                 for c1 in range[1].0..=range[1].1 {
-                    for c2 in range[2].0..=range[2].1 {
-                        for &j in &self.cells[(c0 * self.bins[1] + c1) * self.bins[2] + c2] {
-                            f(j as usize, t);
-                        }
+                    let base = (c0 * self.bins[1] + c1) * self.bins[2];
+                    let (first, last) = (starts[base + range[2].0], starts[base + range[2].1 + 1]);
+                    if last > first {
+                        f(first, last, t);
                     }
                 }
             }
@@ -153,12 +216,11 @@ impl Index {
     }
 }
 
-/// A source of the pair sum: `w T`, `h`, its position, the position in `f64` and its atom.
+/// A source of the pair sum: `w T`, `h`, its position and its atom.
 struct Source<R> {
     wt: R,
     h: R,
     at: [R; 3],
-    exact: [f64; 3],
     owner: usize,
 }
 
@@ -177,7 +239,6 @@ fn sources<R: Real>(
                 wt: weight[g] * l.t,
                 h: l.h,
                 at: points[g].map(R::constant),
-                exact: points[g],
                 owner: owner[g],
             }
         })
@@ -224,29 +285,32 @@ pub fn evaluate<R: Real>(
     let local = locals(n, sigma, b, cutoff);
     let owner = vec![0usize; count];
     let (active, source) = sources(points, weight, &owner, &local);
-    let kept: Vec<&Source<R>> = source
-        .iter()
-        .filter(|s| s.wt > R::constant(SOURCE_FLOOR))
+    let kept: Vec<usize> = (0..source.len())
+        .filter(|&k| source[k].wt > R::constant(SOURCE_FLOOR))
         .collect();
+    let refs: Vec<&Source<R>> = kept.iter().map(|&k| &source[k]).collect();
     let index = Index::new(
-        &kept,
-        &source.iter().map(|s| s.exact).collect::<Vec<_>>(),
+        &refs,
+        &source.iter().map(|s| s.at).collect::<Vec<_>>(),
         cell,
         reach,
     );
+    let packed = Packed::new(&source, &kept, &index);
     // Every active point is a target and sums over the kept sources within the reach, in the
-    // fixed order of the cell list: the result does not depend on the thread count.
+    // fixed order of the cell list (the runs of the packed arrays visit them in that order): the
+    // result does not depend on the thread count.
     let sums: Vec<(R, R)> = source
         .par_iter()
         .map(|i| {
             let (mut f, mut gsum) = (R::ZERO, R::ZERO);
-            index.visit(i.exact, |j, t| {
-                let j = kept[j];
-                let d: [R; 3] = std::array::from_fn(|k| i.at[k] - j.at[k] - R::constant(t[k]));
-                let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                if let Some(p) = pair(i.h, j.h, x, reach) {
-                    f += j.wt * p.k;
-                    gsum += j.wt * p.dh;
+            index.runs(&packed.starts, i.at, |first, last, t| {
+                for s in first..last {
+                    let d: [R; 3] = std::array::from_fn(|k| i.at[k] - packed.at[k][s] - t[k]);
+                    let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                    if let Some(p) = pair(i.h, packed.h[s], x, reach) {
+                        f += packed.wt[s] * p.k;
+                        gsum += packed.wt[s] * p.dh;
+                    }
                 }
             });
             (f, gsum)
@@ -291,34 +355,39 @@ pub fn pair_derivatives<R: Real>(
 ) -> (Vec<R>, [[R; 3]; 3]) {
     let local = locals(n, sigma, b, cutoff);
     let (active, source) = sources(points, weight, owner, &local);
-    let kept: Vec<&Source<R>> = source
-        .iter()
-        .filter(|s| s.wt > R::constant(SOURCE_FLOOR))
+    let kept: Vec<usize> = (0..source.len())
+        .filter(|&k| source[k].wt > R::constant(SOURCE_FLOOR))
         .collect();
+    let refs: Vec<&Source<R>> = kept.iter().map(|&k| &source[k]).collect();
     let index = Index::new(
-        &kept,
-        &source.iter().map(|s| s.exact).collect::<Vec<_>>(),
+        &refs,
+        &source.iter().map(|s| s.at).collect::<Vec<_>>(),
         cell,
         reach,
     );
+    let packed = Packed::new(&source, &kept, &index);
+    // The atom positions enter as `f64` and are converted once.
+    let center: Vec<[R; 3]> = centers.iter().map(|c| c.map(R::constant)).collect();
     let rows: Vec<([R; 3], [[R; 3]; 3])> = source
         .par_iter()
         .map(|i| {
-            let oi = centers[i.owner];
+            let oi = center[i.owner];
             let mut force = [R::ZERO; 3];
             let mut virial = [[R::ZERO; 3]; 3];
-            index.visit(i.exact, |j, t| {
-                let j = kept[j];
-                let oj = centers[j.owner];
-                let d: [R; 3] = std::array::from_fn(|k| i.at[k] - j.at[k] - R::constant(t[k]));
-                let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                if let Some(p) = pair(i.h, j.h, x, reach) {
-                    let w = j.wt * p.slope;
-                    let delta: [R; 3] = std::array::from_fn(|k| R::constant(oi[k] - oj[k] - t[k]));
-                    for a in 0..3 {
-                        force[a] += w * d[a];
-                        for c in 0..3 {
-                            virial[a][c] += w * d[a] * delta[c];
+            index.runs(&packed.starts, i.at, |first, last, t| {
+                let shift = *t;
+                for s in first..last {
+                    let oj = center[source[packed.owner[s]].owner];
+                    let d: [R; 3] = std::array::from_fn(|k| i.at[k] - packed.at[k][s] - shift[k]);
+                    let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                    if let Some(p) = pair(i.h, packed.h[s], x, reach) {
+                        let w = packed.wt[s] * p.slope;
+                        let delta: [R; 3] = std::array::from_fn(|k| oi[k] - oj[k] - t[k]);
+                        for a in 0..3 {
+                            force[a] += w * d[a];
+                            for c in 0..3 {
+                                virial[a][c] += w * d[a] * delta[c];
+                            }
                         }
                     }
                 }
@@ -341,4 +410,225 @@ pub fn pair_derivatives<R: Real>(
         }
     }
     (forces, virial)
+}
+
+/// The pair kernel with the second derivatives the linear response needs, all times the switch:
+/// `K`, `dK/dh_i`, `dK/dh_j`, `d2K/dh_i2` and `d2K/dh_i dh_j`.
+struct PairSecond<R> {
+    k: R,
+    d_i: R,
+    d_j: R,
+    d_ii: R,
+    d_ij: R,
+}
+
+#[inline(always)]
+fn pair_second<R: Real>(hi: R, hj: R, x: R, reach: f64) -> Option<PairSecond<R>> {
+    if x >= R::constant(reach * reach) {
+        return None;
+    }
+    let d1 = hi * x + R::ONE;
+    let d2 = hj * x + R::ONE;
+    let d3 = (hi + hj) * x + R::constant(2.);
+    let (s, _) = switch(x, reach);
+    // One division: `1/d1 = d2 d3 / (d1 d2 d3)` and so on.
+    let inverse = R::ONE / (d1 * d2 * d3);
+    let k = s * inverse;
+    let (a, b, c) = (d2 * d3 * inverse, d1 * d3 * inverse, d1 * d2 * inverse);
+    Some(PairSecond {
+        k,
+        d_i: -x * k * (a + c),
+        d_j: -x * k * (b + c),
+        d_ii: x * x * k * ((a + c) * (a + c) + a * a + c * c),
+        d_ij: x * x * k * ((b + c) * (a + c) + c * c),
+    })
+}
+
+/// The kept sources of a [`Kernel`] in the order of the bins of its cell list.
+struct Packed<R> {
+    /// The source (index into `Kernel::source`) at each position.
+    owner: Vec<usize>,
+    /// The first position of every bin, plus the end.
+    starts: Vec<usize>,
+    wt: Vec<R>,
+    h: Vec<R>,
+    at: [Vec<R>; 3],
+}
+
+impl<R: Real> Packed<R> {
+    /// The kept sources (`kept`: indices into `source`) in the bin order of `index`.
+    fn new(source: &[Source<R>], kept: &[usize], index: &Index<R>) -> Self {
+        let (position, starts) = index.layout();
+        let owner: Vec<usize> = position.iter().map(|&q| kept[q as usize]).collect();
+        Self {
+            wt: owner.iter().map(|&k| source[k].wt).collect(),
+            h: owner.iter().map(|&k| source[k].h).collect(),
+            at: std::array::from_fn(|a| owner.iter().map(|&k| source[k].at[a]).collect()),
+            owner,
+            starts,
+        }
+    }
+}
+
+/// The linearization of [`evaluate`] about a ground density: the change of its potentials, the
+/// derivative with respect to the density `dV` and the one with respect to `sigma = |grad n|^2`
+/// `dS`, under a change `(dn, dsigma)` of the fields at the points. It is the exact second
+/// derivative of the pair-sum energy: the pair sums of `F`, `G = dF/dh_i` and `H = d2F/dh_i2` of
+/// the ground state are formed once, and every application is one pair sum of the first-order
+/// source terms `w T' dn` and `w T dh`.
+pub struct Kernel<R> {
+    reach: f64,
+    weight: Vec<R>,
+    local: Vec<Option<Local<R>>>,
+    second: Vec<Option<Second<R>>>,
+    active: Vec<usize>,
+    source: Vec<Source<R>>,
+    index: Index<R>,
+    /// The kept sources in the order of the bins of `index`, as contiguous arrays.
+    packed: Packed<R>,
+    /// `F`, `G` and `H` at the active points.
+    sums: Vec<[R; 3]>,
+    /// The ground potential `dE/d sigma` per unit weight at every point.
+    pub sigma_potential: Vec<R>,
+}
+
+impl<R: Real> Kernel<R> {
+    pub fn new(
+        points: &[[f64; 3]],
+        weight: &[R],
+        (n, sigma): (&[R], &[R]),
+        (b, cutoff): (f64, R),
+        (cell, reach): (&Cell, f64),
+    ) -> Self {
+        let count = points.len();
+        let local = locals(n, sigma, b, cutoff);
+        let second = seconds(n, sigma, b, cutoff);
+        let owner = vec![0usize; count];
+        let (active, source) = sources(points, weight, &owner, &local);
+        let kept: Vec<usize> = (0..source.len())
+            .filter(|&k| source[k].wt > R::constant(SOURCE_FLOOR))
+            .collect();
+        let refs: Vec<&Source<R>> = kept.iter().map(|&k| &source[k]).collect();
+        // Bins of half the reach: a third of the sources in the bins around a target are within
+        // its reach (a seventh with bins of the reach itself).
+        let index = Index::with_split(
+            &refs,
+            &source.iter().map(|s| s.at).collect::<Vec<_>>(),
+            cell,
+            reach,
+            SPLIT,
+        );
+        let packed = Packed::new(&source, &kept, &index);
+        let sums: Vec<[R; 3]> = source
+            .par_iter()
+            .map(|i| {
+                let (mut f, mut g, mut h) = (R::ZERO, R::ZERO, R::ZERO);
+                index.runs(&packed.starts, i.at, |first, last, t| {
+                    let shifted: [R; 3] = std::array::from_fn(|k| i.at[k] - t[k]);
+                    for s in first..last {
+                        let d: [R; 3] = std::array::from_fn(|k| shifted[k] - packed.at[k][s]);
+                        let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                        if let Some(p) = pair_second(i.h, packed.h[s], x, reach) {
+                            f += packed.wt[s] * p.k;
+                            g += packed.wt[s] * p.d_i;
+                            h += packed.wt[s] * p.d_ii;
+                        }
+                    }
+                });
+                [f, g, h]
+            })
+            .collect();
+        let mut sigma_potential = vec![R::ZERO; count];
+        for (k, &g) in active.iter().enumerate() {
+            let l = local[g].as_ref().unwrap();
+            sigma_potential[g] = R::constant(-1.5) * l.t * sums[k][1] * l.dh_ds;
+        }
+        Self {
+            reach,
+            weight: weight.to_vec(),
+            local,
+            second,
+            active,
+            source,
+            index,
+            packed,
+            sums,
+            sigma_potential,
+        }
+    }
+
+    /// `(dV, dS)` at every point for the change `(dn, dsigma)` (zero where the ground density is
+    /// below the cutoff).
+    pub fn apply(&self, dn: &[R], dsigma: &[R]) -> (Vec<R>, Vec<R>) {
+        let count = self.local.len();
+        let reach = self.reach;
+        // The first-order sources of the active points and their change of `h`.
+        let dh: Vec<R> = self
+            .active
+            .iter()
+            .map(|&g| {
+                let l = self.local[g].as_ref().unwrap();
+                l.dh_dn * dn[g] + l.dh_ds * dsigma[g]
+            })
+            .collect();
+        let p: Vec<R> = self
+            .active
+            .iter()
+            .map(|&g| {
+                let l = self.local[g].as_ref().unwrap();
+                self.weight[g] * l.dt_dn * dn[g]
+            })
+            .collect();
+        let r: Vec<R> = self
+            .source
+            .iter()
+            .zip(&dh)
+            .map(|(s, d)| s.wt * *d)
+            .collect();
+        // The first-order sources in the order of the packed arrays.
+        let ps: Vec<R> = self.packed.owner.iter().map(|&k| p[k]).collect();
+        let rs: Vec<R> = self.packed.owner.iter().map(|&k| r[k]).collect();
+        let pairs: Vec<[R; 2]> = self
+            .source
+            .par_iter()
+            .map(|i| {
+                let (mut df, mut dg) = (R::ZERO, R::ZERO);
+                self.index
+                    .runs(&self.packed.starts, i.at, |first, last, t| {
+                        let shifted: [R; 3] = std::array::from_fn(|k| i.at[k] - t[k]);
+                        for s in first..last {
+                            let d: [R; 3] =
+                                std::array::from_fn(|k| shifted[k] - self.packed.at[k][s]);
+                            let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                            if let Some(q) = pair_second(i.h, self.packed.h[s], x, reach) {
+                                df += ps[s] * q.k + rs[s] * q.d_j;
+                                dg += ps[s] * q.d_i + rs[s] * q.d_ij;
+                            }
+                        }
+                    });
+                [df, dg]
+            })
+            .collect();
+        let (mut d_v, mut d_s) = (vec![R::ZERO; count], vec![R::ZERO; count]);
+        let c = R::constant(-1.5);
+        for (k, &g) in self.active.iter().enumerate() {
+            let l = self.local[g].as_ref().unwrap();
+            let sec = self.second[g].as_ref().unwrap();
+            let [f, gs, hs] = self.sums[k];
+            let (dnk, dsk) = (dn[g], dsigma[g]);
+            let d_t = l.dt_dn * dnk;
+            let d_f = pairs[k][0] + gs * dh[k];
+            let d_g = pairs[k][1] + hs * dh[k];
+            let d_hn = sec.h_nn * dnk + sec.h_ns * dsk;
+            let d_hs = sec.h_ns * dnk + sec.h_ss * dsk;
+            d_v[g] = c
+                * (d_f * l.dt_dn
+                    + f * sec.t2 * dnk
+                    + d_t * gs * l.dh_dn
+                    + l.t * d_g * l.dh_dn
+                    + l.t * gs * d_hn);
+            d_s[g] = c * (d_t * gs * l.dh_ds + l.t * d_g * l.dh_ds + l.t * gs * d_hs);
+        }
+        (d_v, d_s)
+    }
 }

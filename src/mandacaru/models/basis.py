@@ -279,7 +279,7 @@ def parse_basis_name(name: str) -> GaussianRecipe:
     raise ValueError(
         f"unknown Gaussian basis set {key!r}; expected STO-nG, a Pople name "
         "such as '6-31+G*' or '6-311G(2df,2p)', a Dunning name such as "
-        "'aug-cc-pVTZ' / 'cc-pCVDZ', or a Karlsruhe name such as 'def2-TZVP'"
+        "'aug-cc-pVTZ' / 'cc-pCVDZ', or a Karlsruhe name such as 'def2-TZVP'" + (" (the plain 'NAO' basis was removed: use 'NAO-AE')" if key.upper() == "NAO" else "")
     )
 
 

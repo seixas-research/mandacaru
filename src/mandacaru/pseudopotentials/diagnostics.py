@@ -6,7 +6,7 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-r"""Checks of a PAW-LCAO / UPAW-LCAO dataset: does its smooth Hamiltonian have the atom's
+r"""Checks of a PAW-LCAO dataset: does its smooth Hamiltonian have the atom's
 spectrum and scatter like the atom?
 
 Every check is native (``mandacaru-core`` ``paw::diagnose``).  A dataset is handed over in

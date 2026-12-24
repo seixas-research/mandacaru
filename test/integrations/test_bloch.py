@@ -202,7 +202,6 @@ class TestTheOptionChecks:
         assert gap < 1e3 * np.finfo(np.float32).eps
 
     @pytest.mark.parametrize("options, error, match", [
-        ({"basis": {"name": "UPAW-LCAO", "size": "SZ"}}, NotImplementedError, "UPAW-LCAO"),
         ({"kinetic": "fd"}, ValueError, "spectral"),
     ])
     def test_unsupported_supercell_options_raise(self, options, error, match):

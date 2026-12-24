@@ -1,4 +1,4 @@
-//! All-electron numerical species: confined LDA reference, radial tiers and
+//! All-electron numerical species: confined LDA reference, zeta and polarization shells and
 //! three-pass channel Gram–Schmidt. No precomputed atomic orbital tables.
 use super::{invalid, radial::Table, AtomPotential};
 use mandacaru_math::{kernels, Buffer, Context, Result};
@@ -11,8 +11,10 @@ use mandacaru_models::{
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
 /// The largest `Z h` (`h` the radial step) at which the uniform radial grid is taken to resolve
-/// the 1s core.
-const RESOLUTION: f64 = 0.2;
+/// the 1s core. At 0.1 the energy of the free atom in the basis moved by 5 mHa (zinc) when the
+/// table doubled, because the table and the radial integration rule errors cancelled by chance;
+/// at 0.05 the table is converged and the rule alone limits it (see `Level::preset`).
+const RESOLUTION: f64 = 0.05;
 /// The highest wall (Hartree) of the scalar-relativistic reference atom.
 const WALL_CAP: f64 = 1e3;
 struct Function {
@@ -20,6 +22,8 @@ struct Function {
     u: Buffer<f64>,
     energy: f64,
     minimal: bool,
+    /// The wall of the function (Bohr): `(end, width)`. Diffuse functions have their own.
+    wall: Option<(f64, f64)>,
 }
 fn trap(values: impl Iterator<Item = f64>, n: usize, h: f64) -> f64 {
     values
@@ -125,6 +129,7 @@ fn hydrogenic(
         u,
         energy,
         minimal: false,
+        wall: None,
     })
 }
 /// `(onset, width, wall radius)` in Bohr of a confining wall given by `onset` and `width` in
@@ -163,6 +168,69 @@ fn real(spec: &Value, name: &str) -> Result<f64> {
         .filter(|v| v.is_finite())
         .ok_or_else(|| invalid(format!("NAO-AE {name} must be finite")))
 }
+/// `spec` with `reference_functional` filled in from the functional `xc` of the calculation wherever
+/// it is unset (a per-element spec is filled element by element; a spec of another basis is
+/// returned as is).
+///
+/// A gradient-corrected calculation in a basis of local-density orbitals sits 3-6 mHa per atom
+/// above the radial atom of its own functional (neon 2.9, zinc 6.0 mHa); with the orbitals of the
+/// matching atom it is 0.4 and 0.8 mHa. A meta functional or a hybrid takes the gradient-corrected
+/// atom (a meta-GGA atom has no confinement), scalar-relativistic or not.
+pub fn with_reference_functional(spec: &Value, xc: &str) -> Value {
+    if spec.get("name").and_then(Value::as_str) == Some("per_element") {
+        let mut out = spec.clone();
+        if let Some(elements) = out.get_mut("elements").and_then(Value::as_object_mut) {
+            for each in elements.values_mut() {
+                *each = with_reference_functional(each, xc);
+            }
+        }
+        return out;
+    }
+    if spec.get("name").and_then(Value::as_str) != Some("NAO-AE")
+        || spec
+            .get("reference_functional")
+            .is_some_and(|v| !v.is_null())
+    {
+        return spec.clone();
+    }
+    let gradient = [
+        "pbe", "rpbe", "pbesol", "reg-pbe", "r2scan", "pbe0", "hse06", "pbe0-dh",
+    ]
+    .contains(&xc.to_lowercase().as_str());
+    let mut out = spec.clone();
+    out["reference_functional"] = Value::from(if gradient { "pbe" } else { "lda" });
+    out
+}
+
+/// Whether a molecular `NAO-AE` Kohn-Sham run (`method == "dft"`) sweeps the wedge of the grid's
+/// point group: the explicit `symmetrize` of the SCF options, else the `symmetry` switch of the
+/// calculation (default on). Any other method or basis never does.
+pub fn wedge_requested(
+    method: &str,
+    spec: &Value,
+    symmetrize: Option<bool>,
+    symmetry: bool,
+) -> bool {
+    method == "dft"
+        && spec.get("name").and_then(Value::as_str) == Some("NAO-AE")
+        && symmetrize.unwrap_or(symmetry)
+}
+
+/// The recipe of a molecular `NAO-AE` run: `spec` with the `hubbard` text (the validated option)
+/// attached and, when the wedge of the point group is swept, `oriented_grid` set (the angular
+/// rules of the grid are turned into the frame of the molecule's point group; nothing moves when
+/// the group is already on the axes).
+pub fn molecular_spec(spec: &Value, hubbard: Option<&str>, wedge: bool) -> Value {
+    let mut out = spec.clone();
+    if let (Some(text), Some(map)) = (hubbard, out.as_object_mut()) {
+        map.insert("hubbard".into(), Value::from(text));
+    }
+    if wedge {
+        out["oriented_grid"] = Value::Bool(true);
+    }
+    out
+}
+
 /// The level of the atom-centered integration grid a specification asks for (0, 1 or 2; default 1).
 pub fn integration_level(spec: &Value) -> Result<u8> {
     match spec.get("integration_level") {
@@ -195,10 +263,25 @@ pub fn build_species(
     let scale = real(spec, "scale")?;
     let end = real(spec, "wall_radius")?;
     let tolerance = real(spec, "linear_dependence_tol")?;
-    let tier = spec["tier"]
+    // The basis size: `n_zeta` radial functions per valence channel (1 to 4) and `n_polarization`
+    // polarization shells (0 to 2); `diffuse` shells of diffuse s, p and `l_max` functions, each
+    // with its own wall far enough out not to cut the tail of an anion (absent: none).
+    let n_zeta = spec["n_zeta"]
+        .as_u64()
+        .filter(|v| (1..=4).contains(v))
+        .ok_or_else(|| invalid("NAO-AE n_zeta must be 1, 2, 3 or 4"))?;
+    let n_polarization = spec["n_polarization"]
         .as_u64()
         .filter(|v| *v <= 2)
-        .ok_or_else(|| invalid("NAO-AE tier must be 0, 1 or 2"))?;
+        .ok_or_else(|| invalid("NAO-AE n_polarization must be 0, 1 or 2"))?;
+    let diffuse = match spec.get("diffuse").filter(|v| !v.is_null()) {
+        None => 0,
+        Some(v) => {
+            v.as_u64()
+                .filter(|v| *v <= 2)
+                .ok_or_else(|| invalid("NAO-AE diffuse must be 0, 1 or 2"))? as usize
+        }
+    };
     let tail = if spec["tail_norm"].is_null() {
         None
     } else {
@@ -219,12 +302,22 @@ pub fn build_species(
         return Err(invalid("invalid NAO-AE radial grid, wall or norm options"));
     }
     // The radial grid is uniform: it resolves the 1s core (width 1/Z) only while `Z h` is small,
-    // so a heavy element gets as many points as that takes (nothing changes up to Z = 32).
+    // so a heavy element gets as many points as that takes (nothing changes up to Z = 16:
+    // at 0.2 the total energy of the free zinc atom was 0.16 Ha high, at 0.1 it is 1 mHa).
     let points = points.max((z as f64 * r_max / RESOLUTION).ceil() as usize);
     let relativity = match spec.get("relativity").and_then(Value::as_str) {
         None | Some("none") => Treatment::None,
         Some("scalar") => Treatment::Scalar,
         Some(_) => return Err(invalid("NAO-AE relativity must be \"none\" or \"scalar\"")),
+    };
+    // The functional of the reference atom (absent: `"lda"`). A gradient-corrected calculation
+    // gets its basis from the atom of its own functional, whose orbitals differ in shape from
+    // the local-density ones.
+    let reference = match spec.get("reference_functional").filter(|v| !v.is_null()) {
+        None => "lda",
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| invalid("NAO-AE reference_functional must be a functional name"))?,
     };
     let h = r_max / (points as f64 + 1.);
     let options = AtomOptions {
@@ -249,7 +342,11 @@ pub fn build_species(
             if fraction == 0. {
                 (onset, end)
             } else {
-                let free = atom::solve(ctx, z, &options, None, None)?;
+                let free = if relativity == Treatment::None {
+                    atom::solve_converged(ctx, z, &options, reference, None, None)?
+                } else {
+                    atom::solve(ctx, z, &options, None, None)?
+                };
                 let floor = valence_radius(&free, fraction);
                 if floor > onset {
                     if floor + width > r_max {
@@ -272,10 +369,20 @@ pub fn build_species(
         .map(|v| v.min(WALL_CAP))
         .collect();
     let atom = if relativity == Treatment::None {
-        atom::solve(ctx, z, &options, None, Some(confinement.as_slice()))?
+        // The mapped grid resolves the 1s cusp the uniform grid does not: the reference atom's
+        // total energy is converged (below 1 mHa) and its potential is that of the converged
+        // density.
+        atom::solve_converged(
+            ctx,
+            z,
+            &options,
+            reference,
+            None,
+            Some(confinement.as_slice()),
+        )?
     } else {
         let model = AtomModel {
-            functional: "lda".to_string(),
+            functional: reference.to_string(),
             relativity,
             j_shares: JShares::LowerFirst,
         };
@@ -284,7 +391,7 @@ pub fn build_species(
         // the equation then has spurious nucleus-localized states of energy -1e8 Ha. The wall
         // of the relativistic atom is capped where the factor stays positive (1e3 Ha still
         // confines: the decay constant is 45 per Bohr).
-        atom::solve_model(ctx, z, &options, &model, None, Some(&capped))?
+        atom::solve_model_converged(ctx, z, &options, &model, None, Some(&capped))?
     };
     if !atom.converged {
         return Err(invalid(
@@ -313,6 +420,7 @@ pub fn build_species(
             u,
             energy,
             minimal: true,
+            wall: None,
         });
     }
     // The guards against a spurious reference shell: a shell must be normalizable, carry the node
@@ -366,7 +474,7 @@ pub fn build_species(
         .ok_or_else(|| invalid("empty valence shells"))?;
     let outer_radius = valence.values().map(|s| s.1).fold(0f64, f64::max);
     let mut extras = vec![];
-    if tier >= 1 {
+    if n_polarization >= 1 {
         extras.push((l_max + 2, l_max + 1, outer_radius));
         // The outermost shell needs its own polarization function. When an inner shell of a
         // higher angular momentum is valence (the d shell of a transition metal or of a post-
@@ -379,19 +487,37 @@ pub fn build_species(
             .map(|s| s.1)
             .max()
             .unwrap_or(l_max);
-        if l_outer < l_max {
+        let outer_polarization = spec
+            .get("outer_polarization")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if l_outer < l_max && outer_polarization {
             extras.push((l_outer + 2, l_outer + 1, outer_radius));
         }
+    }
+    // The extra zetas of every valence channel, as hydrogenic functions sized from the shell's
+    // own radius: the second at twice that radius, the third a tight one at 0.6 of it, the
+    // fourth at 1.4 times it (the gap between the valence function and the second zeta).
+    // The second polarization shell is one angular momentum higher, at the valence radius.
+    // Both were chosen by the energy of N2 and NaCl among the alternatives measured (a fourth
+    // zeta at 0.4, 3 or 4 times the radius; a second l_max+1 shell at 0.6, 0.8 or 1.5 times it).
+    if n_zeta >= 2 {
         for (&l, &(n, radius)) in &valence {
             extras.push((n + 1, l, 2. * radius));
         }
     }
-    if tier >= 2 {
-        extras.push((l_max + 3, l_max + 2, outer_radius));
-        extras.push((l_max + 3, l_max + 1, 1.5 * outer_radius));
+    if n_zeta >= 3 {
         for (&l, &(n, radius)) in &valence {
             extras.push((n, l, 0.6 * radius));
         }
+    }
+    if n_zeta >= 4 {
+        for (&l, &(n, radius)) in &valence {
+            extras.push((n, l, 1.4 * radius));
+        }
+    }
+    if n_polarization >= 2 {
+        extras.push((l_max + 3, l_max + 2, outer_radius));
     }
     for (n, l, radius) in extras {
         let charge = (3. * (n * n) as f64 - (l * (l + 1)) as f64) / (2. * radius);
@@ -402,6 +528,27 @@ pub fn build_species(
             (onset, width, scale),
             tail,
         )?);
+    }
+    // Diffuse shells for anions: nodeless hydrogenic s, p and `l_max` functions at growing
+    // multiples of the outermost valence radius, each in a wall of its own that starts at five
+    // times its radius (as far out as the radial grid allows) so that the tail is not cut.
+    // At most two shells: the energy of F-, Cl- and H- is converged with the second (below 1 mHa
+    // from the first to the second), and a third only describes free-electron states of an anion
+    // the local and gradient approximations leave unbound, whose SCF does not converge.
+    for k in 1..=diffuse {
+        let radius = outer_radius * 3. * 1.8f64.powi(k as i32 - 1);
+        let wall_onset = (5. * radius).min(r_max - width - 0.5).max(onset);
+        let mut ls = vec![0, 1];
+        if l_max > 1 {
+            ls.push(l_max);
+        }
+        for l in ls {
+            let n = l + 1;
+            let charge = (3. * (n * n) as f64 - (l * (l + 1)) as f64) / (2. * radius);
+            let mut f = hydrogenic(ctx, r, (n, l, charge), (wall_onset, width, scale), tail)?;
+            f.wall = Some((wall_onset + width, width));
+            functions.push(f);
+        }
     }
     if let Some(extra) = spec.get("extra").filter(|v| !v.is_null()) {
         for item in extra
@@ -438,8 +585,10 @@ pub fn build_species(
     // matrix element is a smooth function of the atoms' positions as a grid point crosses the wall.
     let window_start = end - 0.5 * width.min(end);
     for f in functions.iter_mut() {
+        let (f_end, f_width) = f.wall.unwrap_or((end, width));
+        let f_start = f_end - 0.5 * f_width.min(f_end);
         for (u, r) in f.u.as_mut_slice().iter_mut().zip(r) {
-            *u *= fade(*r, window_start, end);
+            *u *= fade(*r, f_start, f_end);
         }
     }
     functions.sort_by_key(|f| {
@@ -509,16 +658,23 @@ pub fn build_species(
     }
     let mut tables = vec![];
     for f in accepted {
+        let f_end = f.wall.map_or(end, |w| w.0);
+        let keep = r.partition_point(|&r| r < f_end);
         let mut values = ctx.allocate::<f64>(keep + 2)?;
         for (i, r) in r.iter().enumerate().take(keep) {
             values.as_mut_slice()[i + 1] = f.u.as_slice()[i] / r;
         }
         if f.l == 0 {
-            values.as_mut_slice()[0] = 2. * values.as_slice()[1] - values.as_slice()[2];
+            // The value at the nucleus: the cubic through the first four nodes. A core `s`
+            // function is `exp(-Z r)`-shaped, so the straight line through two nodes is off by
+            // `(Z h)^2 / 2` there and the spline of the whole function inherits it.
+            let v = values.as_slice();
+            let at_nucleus = 4. * v[1] - 6. * v[2] + 4. * v[3] - v[4];
+            values.as_mut_slice()[0] = at_nucleus;
         }
         tables.push((
             f.l,
-            Arc::new(Table::with_radius(ctx, h, values, f.energy, f.l, end)?),
+            Arc::new(Table::with_radius(ctx, h, values, f.energy, f.l, f_end)?),
         ));
     }
     let potential = (relativity != Treatment::None).then(|| {
@@ -531,4 +687,45 @@ pub fn build_species(
         AtomPotential::new(h, z as f64, &values, end)
     });
     Ok((tables, potential))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn reference_functional_follows_the_functional_of_the_calculation() {
+        let spec = json!({"name": "NAO-AE", "relativity": "none"});
+        let of =
+            |s: &Value, xc: &str| with_reference_functional(s, xc)["reference_functional"].clone();
+        assert_eq!(of(&spec, "PBE"), "pbe");
+        assert_eq!(of(&spec, "lda"), "lda");
+        assert_eq!(
+            of(&json!({"name": "NAO-AE", "relativity": "scalar"}), "pbe"),
+            "pbe"
+        );
+        let set = json!({"name": "NAO-AE", "reference_functional": "lda"});
+        assert_eq!(of(&set, "pbe"), "lda");
+        let each = json!({"name": "per_element", "elements": {"H": spec}});
+        assert_eq!(
+            with_reference_functional(&each, "pbe")["elements"]["H"]["reference_functional"],
+            "pbe"
+        );
+        let other = json!({"name": "HAO"});
+        assert_eq!(with_reference_functional(&other, "pbe"), other);
+    }
+
+    #[test]
+    fn wedge_is_a_kohn_sham_nao_ae_switch() {
+        let spec = json!({"name": "NAO-AE"});
+        assert!(wedge_requested("dft", &spec, None, true));
+        assert!(!wedge_requested("dft", &spec, None, false));
+        assert!(wedge_requested("dft", &spec, Some(true), false));
+        assert!(!wedge_requested("rhf", &spec, None, true));
+        assert!(!wedge_requested("dft", &json!({"name": "HAO"}), None, true));
+        let out = molecular_spec(&spec, Some("{}"), true);
+        assert_eq!(out["oriented_grid"], true);
+        assert_eq!(out["hubbard"], "{}");
+    }
 }

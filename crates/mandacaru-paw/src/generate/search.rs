@@ -87,27 +87,16 @@ impl Pinned {
     /// The choices a recipe carries explicitly: the radii that are not the rule's, a local
     /// radius, a raise of the local potential that is not the one the policy tables give the
     /// dataset (a caller assigned it: the generator this replaces pins `local_shift` whenever
-    /// the caller passed one), and the radii and raise a UPAW-LCAO table lays under the
-    /// caller's options (the generator treats those as the caller's). A caller who passes the
+    /// the caller passed one). A caller who passes the
     /// table's own value cannot be told from the table: the binding sets [`Options::pinned`].
     pub fn of(recipe: &Recipe) -> Self {
-        let upaw = (recipe.family == crate::record::Family::UpawLcao)
-            .then(|| super::tables_upaw::recipe(&recipe.symbol, &recipe.functional));
-        let tabulated = match recipe.family {
-            crate::record::Family::PawLcao => {
-                Recipe::for_dataset(&recipe.symbol, &recipe.functional, recipe.relativity)
-            }
-            crate::record::Family::UpawLcao => {
-                Recipe::upaw(&recipe.symbol, &recipe.functional, recipe.relativity)
-            }
-        }
-        .map(|table| table.local_shift)
-        .ok();
+        let tabulated = Recipe::for_dataset(&recipe.symbol, &recipe.functional, recipe.relativity)
+            .map(|table| table.local_shift)
+            .ok();
         Self {
             r_cut: !matches!(recipe.cutoffs, Cutoffs::Rule),
             r_cut_local: recipe.local_radius.is_some(),
-            local_shift: upaw.is_some_and(|u| u.local_shift.is_some())
-                || tabulated.is_some_and(|shift| shift != recipe.local_shift),
+            local_shift: tabulated.is_some_and(|shift| shift != recipe.local_shift),
         }
     }
 

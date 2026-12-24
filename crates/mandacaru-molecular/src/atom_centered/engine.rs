@@ -31,6 +31,14 @@ pub struct Engine<R: GridReal> {
     kernels: std::sync::Mutex<Vec<(u64, std::sync::Arc<Screened<R>>)>>,
     /// The short-range two-electron factors built from them (held by the caller's scalar type).
     pub factors: std::sync::Mutex<Vec<(u64, std::sync::Arc<dyn std::any::Any + Send + Sync>)>>,
+    /// The `(atom, l, m)` of each orbital: what the point-group representation on the basis reads.
+    pub(super) layout: Vec<(usize, usize, i32)>,
+    /// The point group of the molecule on this grid, built once on request
+    /// ([`Self::enable_group`]); `None` inside when the grid keeps no operation but the identity.
+    pub(super) group: std::sync::OnceLock<Option<super::groups::Wedge<R>>>,
+    /// Whether the density, the Hartree and the exchange-correlation matrices are swept over the
+    /// wedge of the group (off by default: every number of an ungrouped run is unchanged).
+    pub(super) group_on: std::sync::atomic::AtomicBool,
     _memory: Reservation,
 }
 
@@ -64,7 +72,29 @@ impl<R: GridReal> Engine<R> {
         centers: &[[f64; 3]],
         levels: &[Level],
     ) -> Result<Self> {
-        let grid = Grid::<R>::new(ctx, numbers, centers, levels)?;
+        Self::new_oriented(ctx, basis, numbers, centers, levels, false)
+    }
+
+    /// [`Self::new`] with the angular rules turned into the frame of the molecule's point group
+    /// when `oriented` holds (`frame::symmetric_frame`): a molecule off the Cartesian axes then
+    /// keeps its whole group on the grid, and every quantity stays in the lab axes. A molecule
+    /// whose group is already aligned, or that has none, gets the grid of [`Self::new`].
+    pub fn new_oriented(
+        ctx: &Context,
+        basis: &Basis,
+        numbers: &[u8],
+        centers: &[[f64; 3]],
+        levels: &[Level],
+        oriented: bool,
+    ) -> Result<Self> {
+        let frame = if oriented {
+            crate::point_group::PointGroup::of(centers, numbers, super::groups::GROUP_TOLERANCE, 0)
+                .ok()
+                .and_then(|group| super::frame::symmetric_frame(&group.operations))
+        } else {
+            None
+        };
+        let grid = Grid::<R>::new_in_frame(ctx, numbers, centers, levels, frame.as_ref())?;
         let lmax = levels.iter().map(|l| l.lmax).max().unwrap_or(0);
         let (m, n) = (basis.orbitals.len(), grid.len());
         let _stage = ctx.stage("atom-centered basis values");
@@ -119,6 +149,9 @@ impl<R: GridReal> Engine<R> {
             kernel,
             kernels: Default::default(),
             factors: Default::default(),
+            layout: basis.orbitals.iter().map(|o| (o.atom, o.l, o.m)).collect(),
+            group: std::sync::OnceLock::new(),
+            group_on: std::sync::atomic::AtomicBool::new(false),
             _memory,
         })
     }
@@ -230,6 +263,9 @@ impl<R: GridReal> Engine<R> {
     }
     /// The density `sum_ab D_ab phi_a phi_b` at the points.
     pub fn density(&self, d: &DMatrix<R>) -> Vec<R> {
+        if let Some(wedge) = self.symmetric_wedge(std::slice::from_ref(d)) {
+            return self.density_in(wedge, d);
+        }
         let c = real_product(d, &self.phi);
         (0..self.grid.len())
             .map(|g| c.column(g).dot(&self.phi.column(g)))
@@ -262,7 +298,27 @@ impl<R: GridReal> Engine<R> {
     }
     /// `(E_H, J)` of the total density matrix `d`: `E_H = 1/2 int rho v_H`.
     pub fn coulomb(&self, d: &DMatrix<R>) -> Result<(R, DMatrix<R>)> {
-        let rho = self.density(d);
+        let wedge = self.symmetric_wedge(std::slice::from_ref(d));
+        if let Some(wedge) = wedge {
+            // The potential is needed at one point of each orbit only (its matrix and its energy
+            // are sums over the wedge with the orbit weights); the adjoint field is the whole
+            // grid's, taken at those points.
+            let rho = self.density_in(wedge, d);
+            let v = hartree::potentials_at(&self.grid, self.lmax, &rho, &wedge.rep)?;
+            let u = self.adjoint_in(wedge, &rho)?;
+            let half = R::constant(0.5);
+            let mut mean = vec![R::ZERO; rho.len()];
+            let mut energy = R::ZERO;
+            for (q, &p) in wedge.rep.iter().enumerate() {
+                mean[p] = half * (v[q] + u[p]);
+                energy += rho[p] * v[q] * wedge.orbit_weight[q];
+            }
+            return Ok((energy * half, self.matrix_in(wedge, &mean)));
+        }
+        let rho = match wedge {
+            Some(wedge) => self.density_in(wedge, d),
+            None => self.density(d),
+        };
         let (v, mean) = self.hartree_symmetric(&rho)?;
         let energy = rho
             .iter()
@@ -271,7 +327,11 @@ impl<R: GridReal> Engine<R> {
             .map(|((r, v), w)| *r * *v * *w)
             .sum::<R>()
             * R::constant(0.5);
-        Ok((energy, self.matrix_of(&mean)))
+        let matrix = match wedge {
+            Some(wedge) => self.matrix_in(wedge, &mean),
+            None => self.matrix_of(&mean),
+        };
+        Ok((energy, matrix))
     }
     /// The pair matrix `(ab|cd)` of the orbitals `C^T phi` (the columns of `c` are the
     /// orbitals in this basis, normally the orthonormal frame), packed as `Eri::Packed` reads it:
@@ -299,6 +359,9 @@ impl<R: GridReal> Engine<R> {
         c: &DMatrix<R>,
         screened: Option<&Screened<R>>,
     ) -> Result<Buffer<R>> {
+        if let Some(values) = self.pair_matrix_wedge(ctx, c, screened)? {
+            return Ok(values);
+        }
         let m = c.ncols();
         let n = self.grid.len();
         let orbitals = real_product(&c.transpose(), &self.phi);

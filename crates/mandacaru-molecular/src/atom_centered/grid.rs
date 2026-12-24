@@ -20,7 +20,7 @@ impl Level {
     /// Preset `k` (0 coarse, 1 default, 2 fine) for an atom of atomic number `z`: the radial count
     /// grows with the period.
     pub fn preset(k: u8, z: u8) -> Result<Self> {
-        let period = match z {
+        let period: usize = match z {
             1..=2 => 1,
             3..=10 => 2,
             11..=18 => 3,
@@ -36,8 +36,18 @@ impl Level {
             2 => (70, 18, 47, 12),
             _ => return Err(invalid("the integration level is 0, 1 or 2")),
         };
+        // The 1s core of a heavier atom needs more shells: the free-atom energy in the basis at
+        // 93 shells (zinc, krypton, level 1) was 2.5 and 2.7 mHa above the radial reference, and
+        // is within 0.5 mHa from 160 up (the energy is not variational in the rule: it scatters
+        // by 0.5 mHa from one count to the next). The extra shells start at the third period,
+        // the coarsest level keeps its count.
+        let extra = match k {
+            0 => 0,
+            1 => 40 * period.saturating_sub(2),
+            _ => 45 * period.saturating_sub(2),
+        };
         Ok(Self {
-            radial: base + per * period,
+            radial: base + per * period + extra,
             degree,
             lmax,
             scale: 1.0,
@@ -66,6 +76,13 @@ pub struct Grid<R: Real> {
     /// The cell function of the owning atom at each point.
     pub cell: Vec<R>,
     pub centers: Vec<[f64; 3]>,
+    /// The unit responses of every atom's radial Poisson solves (the transposed solves of the
+    /// adjoint Hartree map), built on the first adjoint potential and kept for the next ones:
+    /// the highest multipole they were built for, and `[atom][(l * nodes + k) * nodes + j]`.
+    pub(super) responses: std::sync::OnceLock<(usize, Vec<Vec<R>>)>,
+    /// The density-independent placements and harmonics of the multipole maps
+    /// ([`super::hartree`]), built on the first Hartree map and kept for the next ones.
+    pub(super) point_map: std::sync::OnceLock<(usize, super::hartree::PointMap<R>)>,
     _memory: Reservation,
 }
 
@@ -78,11 +95,31 @@ impl<R: Real> Grid<R> {
         centers: &[[f64; 3]],
         levels: &[Level],
     ) -> Result<Self> {
+        Self::new_in_frame(ctx, numbers, centers, levels, None)
+    }
+
+    /// [`Self::new`] with every angular rule turned by `frame` (the columns of the rotation are
+    /// the axes of the rule in the lab frame): the rules are invariant under the cubic group of
+    /// those axes, which keeps the point group of a molecule whose operations are signed
+    /// permutations in that frame (see `frame::symmetric_frame`). `None` is the lab axes.
+    pub fn new_in_frame(
+        ctx: &Context,
+        numbers: &[u8],
+        centers: &[[f64; 3]],
+        levels: &[Level],
+        frame: Option<&nalgebra::Matrix3<f64>>,
+    ) -> Result<Self> {
         if numbers.len() != centers.len() || numbers.len() != levels.len() || numbers.is_empty() {
             return Err(invalid("a grid needs one level per atom"));
         }
         let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let sphere = Sphere::new(degree)?;
+        let mut sphere = Sphere::new(degree)?;
+        if let Some(q) = frame {
+            for d in sphere.direction.iter_mut() {
+                let v = q * nalgebra::Vector3::from(*d);
+                *d = [v[0], v[1], v[2]];
+            }
+        }
         let angular = sphere.weight.len();
         let distances = partition::pair_distances(centers);
         let mut atoms = vec![];
@@ -128,6 +165,8 @@ impl<R: Real> Grid<R> {
             weight,
             cell,
             centers: centers.to_vec(),
+            responses: std::sync::OnceLock::new(),
+            point_map: std::sync::OnceLock::new(),
             _memory,
         })
     }

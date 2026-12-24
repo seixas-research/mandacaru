@@ -2,9 +2,10 @@
 //! generated data; scaling, shell selection and sampling are native operations.
 // The largest angular momentum a basis function may have is `MAX_L`, owned by
 // `mandacaru_models::atom` (the lowest crate that needs it) and imported from there by every
-// user: `Basis::from_orbitals`, the Gaussian recipes, the polarization shells of the NAO recipe
+// user: `Basis::from_orbitals`, the Gaussian recipes
 // and `Basis::build` as a whole refuse more.
 use mandacaru_models::atom::MAX_L;
+pub mod auxiliary;
 pub mod confinement;
 pub mod diffuse;
 pub mod filter;
@@ -99,9 +100,15 @@ pub struct Basis {
     /// numerical-orbital basis (`NAO-AE`), which no uniform grid integrates: `None` for every
     /// other basis.
     pub atomic_grid: Option<u8>,
+    /// The angular rules of the atom-centered grid are turned into the frame of the molecule's
+    /// point group (`"oriented_grid": true` in the `NAO-AE` specification).
+    pub oriented_grid: bool,
     /// The free-atom potential of each atom of a scalar-relativistic `NAO-AE` basis (its atomic
     /// ZORA kinetic operator); empty when no atom is relativistic.
     pub zora: Vec<Option<Arc<AtomPotential>>>,
+    /// The density fit of the two-electron integrals (`"fit"` in the `NAO-AE` specification):
+    /// `None` keeps the pair-density route.
+    pub fit: Option<auxiliary::Fit>,
     _memory: Vec<Reservation>,
 }
 fn integers(value: &Value) -> Result<Vec<usize>> {
@@ -127,23 +134,6 @@ fn pairs(value: &Value) -> Result<Vec<(usize, usize)>> {
                 return Err(invalid("invalid angular/count pair"));
             }
             Ok((a[0], a[1]))
-        })
-        .collect()
-}
-/// The polarization shells `(n, l, true)` of the NAO recipe: `count` shells from `l = max_l + 1`
-/// (the highest `l` of the valence configuration) upward, refused by name when one would pass
-/// [`MAX_L`].
-fn polarization_shells(max_l: usize, count: usize) -> Result<Vec<(usize, usize, bool)>> {
-    (0..count)
-        .map(|offset| {
-            let l = max_l + 1 + offset;
-            if l > MAX_L {
-                return Err(invalid(format!(
-                    "polarization shell l = {l} is above MAX_L = {MAX_L}, the largest angular \
-                     momentum a basis function may have"
-                )));
-            }
-            Ok((l + 1, l, true))
         })
         .collect()
 }
@@ -368,7 +358,9 @@ impl Basis {
         Ok(Self {
             orbitals,
             atomic_grid: None,
+            oriented_grid: false,
             zora: vec![],
+            fit: None,
             _memory: vec![guard],
         })
     }
@@ -385,18 +377,20 @@ impl Basis {
             .ok_or_else(|| invalid("basis needs a name"))?;
         let mut orbitals = Vec::new();
         let data = include_str!("../data/slater_fits.json");
-        let _fit_memory = ctx.reserve(if matches!(name, "HAO" | "NAO" | "NAO-AE") {
+        let _fit_memory = ctx.reserve(if matches!(name, "HAO" | "NAO-AE") {
             0
         } else {
             product(&[data.len(), 24])?
         })?;
-        let fits: Value = if matches!(name, "HAO" | "NAO" | "NAO-AE") {
+        let fits: Value = if matches!(name, "HAO" | "NAO-AE") {
             Value::Null
         } else {
             serde_json::from_str(data).map_err(|e| invalid(e.to_string()))?
         };
         let mut guards = Vec::new();
         let mut atomic_grid: Option<u8> = None;
+        let mut oriented_grid = false;
+        let mut fit = None;
         let mut nao_ae_orbitals = 0;
         let mut zora: Vec<Option<Arc<AtomPotential>>> = vec![None; geometry.numbers().len()];
         for (atom, (&z, &center)) in geometry
@@ -461,6 +455,10 @@ impl Basis {
                 }
             } else if name == "NAO-AE" {
                 let level = nao_ae::integration_level(spec)?;
+                oriented_grid |= spec.get("oriented_grid") == Some(&Value::Bool(true));
+                if fit.is_none() {
+                    fit = auxiliary::Fit::from_spec(spec)?;
+                }
                 if *atomic_grid.get_or_insert(level) != level {
                     return Err(invalid("every NAO-AE atom needs the same integration_level"));
                 }
@@ -483,89 +481,6 @@ impl Basis {
                             center,
                             radial: Radial::Numerical(table.clone()),
                         });
-                    }
-                }
-            } else if name == "NAO" {
-                let points = spec["n_grid"]
-                    .as_u64()
-                    .and_then(|v| usize::try_from(v).ok())
-                    .ok_or_else(|| invalid("NAO needs n_grid"))?;
-                let radius = spec["r_c"]
-                    .as_f64()
-                    .ok_or_else(|| invalid("NAO needs a radius in Bohr"))?;
-                let count = spec["n_zeta"]
-                    .as_u64()
-                    .filter(|v| *v >= 1 && *v <= 4)
-                    .ok_or_else(|| invalid("NAO zetas must be in 1..4"))?
-                    as usize;
-                let polarization = spec["n_polarization"]
-                    .as_u64()
-                    .filter(|v| *v <= 4)
-                    .ok_or_else(|| invalid("NAO polarization count must be in 0..4"))?
-                    as usize;
-                let tails = if spec["tail_norms"].is_null() {
-                    None
-                } else {
-                    Some(
-                        spec["tail_norms"]
-                            .as_array()
-                            .ok_or_else(|| invalid("NAO tail norms must be a list"))?
-                            .iter()
-                            .map(|v| {
-                                v.as_f64()
-                                    .ok_or_else(|| invalid("NAO tail norms must be real"))
-                            })
-                            .collect::<Result<Vec<_>>>()?,
-                    )
-                };
-                let split_norm = spec["split_norm"].as_f64().unwrap_or(0.15);
-                let config = configuration(z);
-                let outer = config
-                    .iter()
-                    .map(|s| s.0)
-                    .max()
-                    .ok_or_else(|| invalid("empty electronic configuration"))?;
-                let mut shells: Vec<_> = config
-                    .iter()
-                    .filter(|s| {
-                        s.0 == outer
-                            || (s.1 == 2 && s.0 + 1 == outer)
-                            || (s.1 == 3 && s.0 + 2 == outer)
-                    })
-                    .map(|s| (s.0, s.1, false))
-                    .collect();
-                let fallback = shells
-                    .last()
-                    .ok_or_else(|| invalid("empty valence shell list"))?;
-                let charge = effective_charge(z, fallback.0, fallback.1)?;
-                let max_l = shells.iter().map(|s| s.1).max().unwrap_or(0);
-                shells.extend(polarization_shells(max_l, polarization)?);
-                for (n, l, polar) in shells {
-                    let z_eff = if polar {
-                        effective_charge(z, n, l).unwrap_or(charge)
-                    } else {
-                        effective_charge(z, n, l)?
-                    };
-                    let first = self::radial::confined(ctx, n, l, z_eff, radius, points)?;
-                    let tables = self::radial::zetas(
-                        ctx,
-                        first,
-                        l,
-                        if polar { 1 } else { count },
-                        split_norm,
-                        tails.as_deref(),
-                    )?;
-                    for table in tables {
-                        for m in -(l as i32)..=l as i32 {
-                            guards.push(ctx.reserve(2048)?);
-                            orbitals.push(Orbital {
-                                atom,
-                                l,
-                                m,
-                                center,
-                                radial: Radial::Numerical(table.clone()),
-                            });
-                        }
                     }
                 }
             } else if name == "gaussian" {
@@ -605,7 +520,9 @@ impl Basis {
         Ok(Self {
             orbitals,
             atomic_grid,
+            oriented_grid,
             zora,
+            fit,
             _memory: guards,
         })
     }
@@ -1047,32 +964,4 @@ fn tabulated(table: &Cubic, l: usize, r: f64) -> (f64, f64) {
         return (0., 0.);
     }
     table.value_slope_regular(r, l)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_polarization_shells_stop_at_the_largest_angular_momentum_a_basis_holds() {
-        // Every element's valence configuration tops out at f (l = 3), so four polarization shells
-        // reach l = 7.
-        let shells = polarization_shells(3, 4).unwrap();
-        assert_eq!(
-            shells,
-            vec![(5, 4, true), (6, 5, true), (7, 6, true), (8, 7, true)]
-        );
-        assert_eq!(
-            polarization_shells(4, 4).unwrap().last(),
-            Some(&(9, 8, true))
-        );
-        // l = 9 is refused, by the name of the bound, whichever shell reaches it.
-        for (max_l, count) in [(8, 1), (5, 4), (3, 7)] {
-            let message = polarization_shells(max_l, count).unwrap_err().to_string();
-            assert!(
-                message.contains("polarization shell l = 9 is above MAX_L = 8"),
-                "{max_l} {count}: {message}"
-            );
-        }
-    }
 }

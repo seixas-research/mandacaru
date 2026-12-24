@@ -51,6 +51,9 @@ pub struct PeriodicGrid {
 pub struct Symmetric {
     pub rotations: Vec<[[f64; 3]; 3]>,
     pub translations: Vec<[f64; 3]>,
+    /// Whether each operation is combined with time reversal (antiunitary: it maps a state of
+    /// moments `m` onto one of `-m` and a k-point `k` onto `-S k`). Scalar fields do not see it.
+    pub reversal: Vec<bool>,
     /// The partner of each atom under each operation.
     pub atom: Vec<Vec<u32>>,
     /// `perm[g][p]`: the point `g p` is the image of point `p` under operation `g`.
@@ -102,6 +105,7 @@ impl Symmetric {
         let mut sub = Self {
             rotations: keep.iter().map(|&g| self.rotations[g]).collect(),
             translations: keep.iter().map(|&g| self.translations[g]).collect(),
+            reversal: keep.iter().map(|&g| self.reversal[g]).collect(),
             atom: keep.iter().map(|&g| self.atom[g].clone()).collect(),
             perm: keep.iter().map(|&g| self.perm[g].clone()).collect(),
             irr: vec![],
@@ -212,6 +216,7 @@ impl PeriodicGrid {
         centers: &[[f64; 3]],
         levels: &[Level],
         same: &dyn Fn(usize, usize) -> bool,
+        admit: &dyn Fn(&Operation) -> bool,
         kpoints: &[super::lattice::KPoint],
         tolerance: f64,
     ) -> Result<(Self, Option<(Symmetric, SpaceGroup)>)> {
@@ -224,6 +229,7 @@ impl PeriodicGrid {
             };
             let keep = |o: &Operation| {
                 !banned.iter().any(|b| near(b, &o.rotation))
+                    && admit(o)
                     && direction_map(&sphere, &o.rotation).is_some()
             };
             let group = SpaceGroup::detect(cell, centers, same, kpoints, tolerance, &keep);
@@ -296,6 +302,7 @@ impl PeriodicGrid {
         let mut sym = Symmetric {
             rotations: group.ops.iter().map(|o| o.rotation).collect(),
             translations: group.ops.iter().map(|o| o.translation).collect(),
+            reversal: vec![false; group.ops.len()],
             atom: group
                 .ops
                 .iter()

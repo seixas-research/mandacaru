@@ -20,8 +20,8 @@ optimization or dynamics.
 atom-centered grids that follow the atoms, and its forces are the analytic
 derivative of that discretized energy ([NAO-AE forces](#nao-ae-forces)): they
 relax a molecule to the geometry of the all-electron functional, within the
-tier's basis error (about 0.005 to 0.015 Å in a bond at `tier=1`, shrinking
-with the tier).
+basis size's error (about 0.005 to 0.015 Å in a bond at `size="DZP"`, shrinking
+with the size).
 
 **PAW-LCAO is the model for forces.** Its smooth valence orbitals and
 compensation charges are resolved on the grid, so the forces are the exact
@@ -41,9 +41,9 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model has the dense force at `truncation` 0 and raises above it; `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
-| `dft` (`lda`, `pbe`) with noncollinear moments on `basis="NAO-AE"` (`spin_orbit=True` included) on a molecule | analytic spinor gradient in Rust: the collinear terms on the four Pauli channels and the derivative of the spin-orbit operator through the orbitals, the points and the free-atom potential's Hessian; `float64` and `float32`; stress raises |
+| `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`, with or without `hubbard_u`) and `ghf` with noncollinear moments on `basis="NAO-AE"` (`spin_orbit=True` included) on a molecule | analytic spinor gradient in Rust: the collinear terms on the four Pauli channels (the kinetic-density potential of a meta-GGA, the exact exchange of the occupied spinors, the overlap response of the `+U` shells) and the derivative of the spin-orbit operator through the orbitals, the points and the free-atom potential's Hessian; `float64` and `float32`; stress raises |
 | `rhf`, `uhf`, `ghf`, `dft` (`lda`, `pbe`, `r2scan`, the rVV10 pairings, `hse06`, with or without `hubbard_u`; a spinor reference with `lda`, `pbe`, `r2scan`, the rVV10 pairings or, Kramers-unpolarized, `hse06`; `hubbard_u` included but with `hse06`) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
-| `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron basis raises `NotImplementedError`; stress raises `PropertyNotImplementedError` |
+| `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron `NAO-AE` basis has it too (above); stress raises `PropertyNotImplementedError` |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
 | `vasqa`, `valsqa` on a circuit device | not available |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust, the supercell of a spin-orbit dataset included (its generalized Hartree-Fock reference and the quantum state, through the crystal's spinor force engine with the derivative of the folded spin-orbit term; [the spin-orbit crystal](#bloch-spin-orbit)); a circuit run (shots, a device) raises |
@@ -786,7 +786,7 @@ step or a call on positions that no longer hold the group, naming the operation 
 the miss; a change of a crystal's cell (a cell filter cannot move the cell); a repeat
 into a supercell; a molecule with initial magnetic moments (the group of its nuclei is
 not what a moment pattern keeps); and a moment off the z axis without a spin-orbit
-calculation. These raise `ValueError`: a basis that is not PAW-LCAO or UPAW-LCAO
+calculation. These raise `ValueError`: a basis that is not PAW-LCAO
 (geometry optimization trusts only those forces), and a selection or reordering of the
 atoms. A magnetic crystal keeps the magnetic group that the calculation's own setup
 keeps for its initial moments, collinear or axial according to whether the

@@ -5,14 +5,14 @@ use mandacaru_basis::Basis;
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
 
-const TIER: u8 = 1;
+const DZP: u8 = 1;
 
 fn integrals(
     ctx: &Context,
     numbers: &[u8],
     positions: Vec<[f64; 3]>,
     level: u8,
-    tier: u8,
+    size: u8,
 ) -> MolecularIntegrals {
     let geometry = Geometry::new(
         numbers.to_vec(),
@@ -23,14 +23,16 @@ fn integrals(
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    // A tier of 10 and above is the scalar-relativistic basis (atomic ZORA kinetic operator).
-    let (tier, relativity) = if tier >= 10 {
-        (tier - 10, "scalar")
+    // A size of 10 and above is the scalar-relativistic basis (atomic ZORA kinetic operator);
+    // the size index 0 is SZ, 1 is DZP, 2 is TZ2P.
+    let (size, relativity) = if size >= 10 {
+        (size - 10, "scalar")
     } else {
-        (tier, "none")
+        (size, "none")
     };
+    let (zeta, pol) = (size + 1, size);
     let spec = format!(
-        r#"{{"name":"NAO-AE","tier":{tier},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -64,9 +66,9 @@ fn solve(
     electrons: [usize; 2],
     functional: &str,
     level: u8,
-    tier: u8,
+    size: u8,
 ) -> f64 {
-    let integrals = integrals(ctx, numbers, positions.to_vec(), level, tier);
+    let integrals = integrals(ctx, numbers, positions.to_vec(), level, size);
     let options = ScfOptions {
         tolerance: 1e-10,
         ..Default::default()
@@ -82,9 +84,9 @@ fn gradient_of(
     electrons: [usize; 2],
     functional: &str,
     level: u8,
-    tier: u8,
+    size: u8,
 ) -> Vec<f64> {
-    let integrals = integrals(ctx, numbers, positions.to_vec(), level, tier);
+    let integrals = integrals(ctx, numbers, positions.to_vec(), level, size);
     let options = ScfOptions {
         tolerance: 1e-10,
         ..Default::default()
@@ -103,33 +105,33 @@ fn check(
     probes: &[(usize, usize)],
     step: f64,
 ) -> f64 {
-    check_tier(
-        numbers, positions, electrons, functional, level, TIER, probes, step,
+    check_size(
+        numbers, positions, electrons, functional, level, DZP, probes, step,
     )
 }
 
 /// The largest difference between the analytic component `(atom, axis)` and its central difference.
 #[allow(clippy::too_many_arguments)]
-fn check_tier(
+fn check_size(
     numbers: &[u8],
     positions: Vec<[f64; 3]>,
     electrons: [usize; 2],
     functional: &str,
     level: u8,
-    tier: u8,
+    size: u8,
     probes: &[(usize, usize)],
     step: f64,
 ) -> f64 {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let analytic = gradient_of(
-        &ctx, numbers, &positions, electrons, functional, level, tier,
+        &ctx, numbers, &positions, electrons, functional, level, size,
     );
     let mut worst: f64 = 0.;
     for &(atom, axis) in probes {
         let shifted = |sign: f64| {
             let mut p = positions.clone();
             p[atom][axis] += sign * step;
-            solve(&ctx, numbers, &p, electrons, functional, level, tier)
+            solve(&ctx, numbers, &p, electrons, functional, level, size)
         };
         let fd = (shifted(1.) - shifted(-1.)) / (2. * step);
         let a = analytic[3 * atom + axis];
@@ -158,13 +160,13 @@ fn hydrogen_molecule_gradient_matches_a_central_difference_of_its_energy() {
 
 #[test]
 fn water_oxygen_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(&[8, 1, 1], water(), [5, 5], "lda", 1, 0, &[(0, 2)], 0.004);
+    let worst = check_size(&[8, 1, 1], water(), [5, 5], "lda", 1, 0, &[(0, 2)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
 }
 
 #[test]
 fn water_hydrogen_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(&[8, 1, 1], water(), [5, 5], "lda", 1, 0, &[(1, 0)], 0.004);
+    let worst = check_size(&[8, 1, 1], water(), [5, 5], "lda", 1, 0, &[(1, 0)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
 }
 
@@ -188,13 +190,13 @@ fn hydrogen_molecule_meta_gga_gradient_matches_a_central_difference_of_its_energ
 
 #[test]
 fn water_gga_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(&[8, 1, 1], water(), [5, 5], "pbe", 1, 0, &[(1, 0)], 0.004);
+    let worst = check_size(&[8, 1, 1], water(), [5, 5], "pbe", 1, 0, &[(1, 0)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
 }
 
 #[test]
 fn water_meta_gga_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(
+    let worst = check_size(
         &[8, 1, 1],
         water(),
         [5, 5],
@@ -288,7 +290,7 @@ fn hydrogen_molecule_b3lyp_gradient_matches_a_central_difference_of_its_energy()
 #[test]
 fn hydrogen_molecule_range_separated_hybrid_gradient_matches_a_central_difference_of_its_energy() {
     // The minimal basis keeps the short-range pair matrices small enough for the time limit.
-    let worst = check_tier(
+    let worst = check_size(
         &[1, 1],
         hydrogen_molecule(),
         [1, 1],
@@ -303,7 +305,7 @@ fn hydrogen_molecule_range_separated_hybrid_gradient_matches_a_central_differenc
 
 #[test]
 fn lithium_hydride_hartree_fock_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(
+    let worst = check_size(
         &[3, 1],
         lithium_hydride(),
         [2, 2],
@@ -318,7 +320,7 @@ fn lithium_hydride_hartree_fock_gradient_matches_a_central_difference_of_its_ene
 
 #[test]
 fn lithium_hydride_global_hybrid_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(
+    let worst = check_size(
         &[3, 1],
         lithium_hydride(),
         [2, 2],
@@ -350,14 +352,14 @@ fn hydrogen_molecule_unrestricted_gradients_match_a_central_difference_of_the_en
 #[test]
 fn the_lithium_hydride_cation_unrestricted_kohn_sham_gradient_matches_a_central_difference() {
     let positions = vec![[7., 7., 6.], [7., 7., 8.9]];
-    let worst = check_tier(&[3, 1], positions, [2, 1], "u:pbe", 1, 0, &[(1, 2)], 0.004);
+    let worst = check_size(&[3, 1], positions, [2, 1], "u:pbe", 1, 0, &[(1, 2)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
 }
 
 #[test]
 fn the_lithium_hydride_cation_unrestricted_hartree_fock_gradient_matches_a_central_difference() {
     let positions = vec![[7., 7., 6.], [7., 7., 8.9]];
-    let worst = check_tier(&[3, 1], positions, [2, 1], "uhf", 1, 0, &[(1, 2)], 0.004);
+    let worst = check_size(&[3, 1], positions, [2, 1], "uhf", 1, 0, &[(1, 2)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
 }
 
@@ -371,7 +373,7 @@ fn the_force_on_a_compressed_hydrogen_molecule_pushes_the_atoms_apart() {
         [1, 1],
         "pbe",
         0,
-        TIER,
+        DZP,
     );
     // dE/dz of the upper atom is negative: the energy falls as it moves away.
     assert!(g[5] < -0.05, "{g:?}");
@@ -389,7 +391,7 @@ fn the_second_derivatives_of_an_orbital_are_the_derivatives_of_its_gradient() {
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
+    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     let point = [0.9, 0.35, -0.6];
     let step = 1e-5;
@@ -489,7 +491,7 @@ fn hydrogen_molecule_nonlocal_correlation_gradient_matches_a_central_difference_
 
 #[test]
 fn lithium_hydride_nonlocal_correlation_gradient_matches_a_central_difference_of_its_energy() {
-    let worst = check_tier(
+    let worst = check_size(
         &[3, 1],
         lithium_hydride(),
         [2, 2],
@@ -506,7 +508,7 @@ fn lithium_hydride_nonlocal_correlation_gradient_matches_a_central_difference_of
 fn scalar_relativistic_copper_hydride_gradient_matches_a_central_difference_of_its_energy() {
     // The atomic ZORA kernel moves with both atoms: the force on Cu and on H.
     let positions = vec![[7., 7., 6.], [7., 7., 8.7]];
-    let worst = check_tier(
+    let worst = check_size(
         &[29, 1],
         positions,
         [15, 14],
@@ -560,8 +562,8 @@ fn the_zora_zinc_atom_follows_the_scalar_relativistic_radial_atom() {
     };
     // (total, 4s eigenvalue) of the plain and the ZORA atom (the HOMO of the 15 filled orbitals).
     let mut engine = [(0., 0.); 2];
-    for (i, tier) in [0u8, 10].into_iter().enumerate() {
-        let integrals = integrals(&ctx, &[30], vec![[7., 7., 7.]], 1, tier);
+    for (i, size) in [0u8, 10].into_iter().enumerate() {
+        let integrals = integrals(&ctx, &[30], vec![[7., 7., 7.]], 1, size);
         let state = run_scf(&integrals, "lda", [15, 15], &options);
         let mut levels: Vec<f64> = state.energies[0].to_vec();
         levels.sort_by(|a, b| a.total_cmp(b));
@@ -627,10 +629,10 @@ fn the_scaled_zora_zinc_atom_predicts_the_radial_scalar_atom() {
 
 #[test]
 fn the_gradient_of_two_helium_atoms_in_a_filled_basis_space_matches_a_central_difference() {
-    // Tier 0 holds one function per atom and both are filled: every orbital is occupied, so the
+    // SZ holds one function per atom and both are filled: every orbital is occupied, so the
     // density matrix is the inverse overlap and the energy-weighted term must use the
     // eigenvalues of the converged Fock matrix.
     let positions = vec![[7., 7., 6.1], [7., 7., 8.0]];
-    let worst = check_tier(&[2, 2], positions, [2, 2], "lda", 0, 0, &[(1, 2)], 0.004);
+    let worst = check_size(&[2, 2], positions, [2, 2], "lda", 0, 0, &[(1, 2)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
 }

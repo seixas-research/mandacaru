@@ -307,10 +307,6 @@ class TestPlumbing:
             Mandacaru(method="adapt-vqe",
                       basis={"name": "PAW-LCAO", "energy_shift": -1})
 
-    def test_upaw_has_it(self):
-        Mandacaru(method="adapt-vqe",
-                  basis={"name": "UPAW-LCAO", "size": "SZ", "energy_shift": 0.1})
-
 
 # What an independent LCAO basis generator prints for the same recipe (LDA,
 # double zeta plus polarization, a 0.1 eV energy shift), measured 2026-09-20:

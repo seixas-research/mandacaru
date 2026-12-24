@@ -380,7 +380,6 @@ pub fn highest_channel(symbol: &str) -> Option<usize> {
 /// channel has 10.8, 31 and 1.7 Ha of kinetic energy above `q_cut` and a negative
 /// kinetic-energy difference in the sphere, and Si a0 goes from 5.5355 to 5.6072 A; at 0.0 Ha it
 /// has 0.005 Ha and Si goes to 5.5091 A (Al, Cl, Mg and Na reach 0.0 Ha through the node check).
-/// The family UPAW-LCAO keeps its own table.
 /// O and F: ghost-free at their table radii with the anchor at 0.0 Ha (the search finds no ghost to
 /// repair), and PBE O2 goes 1.2701 -> 1.2477 A, F2 1.4411 -> 1.4255 A, H2O O-H 0.9883 -> 0.9849 A.
 /// The table is read by `Recipe::for_dataset`, the one recipe of the library's files and of the datasets

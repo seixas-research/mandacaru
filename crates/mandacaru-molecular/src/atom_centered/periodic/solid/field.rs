@@ -20,6 +20,42 @@ impl<R: MolecularReal> Solid<R> {
         state: &State<R>,
         points: &[[f64; 3]],
     ) -> Result<Vec<Vec<f64>>> {
+        // The orbitals are those of the irreducible k-points: the density of the whole mesh is
+        // the average over the operations of the density at the images of the point.
+        let Some(sym) = self
+            .sym
+            .as_ref()
+            .filter(|_| self.kpoints.len() < self.full_kpoints.len())
+        else {
+            return self.density_of_orbitals_at(basis, state, points);
+        };
+        let images: Vec<[f64; 3]> = points
+            .iter()
+            .flat_map(|p| {
+                sym.rotations.iter().zip(&sym.translations).map(|(s, t)| {
+                    std::array::from_fn(|i| (0..3).map(|j| s[i][j] * p[j]).sum::<f64>() + t[i])
+                })
+            })
+            .collect();
+        let rows = self.density_of_orbitals_at(basis, state, &images)?;
+        let inverse = 1. / sym.len() as f64;
+        Ok(rows
+            .iter()
+            .map(|channel| {
+                channel
+                    .chunks(sym.len())
+                    .map(|c| c.iter().sum::<f64>() * inverse)
+                    .collect()
+            })
+            .collect())
+    }
+
+    fn density_of_orbitals_at(
+        &self,
+        basis: &Basis,
+        state: &State<R>,
+        points: &[[f64; 3]],
+    ) -> Result<Vec<Vec<f64>>> {
         let m = self.m();
         let nk = self.kpoints.len();
         // The density matrix of each block: `sum_n f_n w_k c_n c_n^dagger`.

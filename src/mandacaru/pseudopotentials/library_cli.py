@@ -10,8 +10,7 @@
 
 ``mandacaru-paw --set DIR`` records ``DIR``, a checkout of ``mandacaru-paw``,
 as ``MANDACARU_PAW_PATH`` in the shell configuration
-(:func:`~mandacaru.utils.shell_config.set_shell_variable`); ``--set-upaw DIR``
-does the same for ``mandacaru-upaw`` and ``MANDACARU_UPAW_PATH``.
+(:func:`~mandacaru.utils.shell_config.set_shell_variable`).
 ``mandacaru-paw --status`` draws one table row per dataset set (``lda-sr/``,
 ``pbe-fr/``, ...) of each library, colored by state.  None of them runs a
 calculation.
@@ -25,9 +24,6 @@ import sys
 
 from .environment import (FAMILY_VARIABLES, LibraryStatus, SET_COMMANDS,
                           _folders, dataset_count, library_status)
-
-#: ``--set`` / ``--set-upaw``: the family each one writes the variable of.
-SET_FAMILIES = {"set": "paw-lcao", "set_upaw": "upaw-lcao"}
 
 #: ANSI styles; plain text when color is off.
 STYLES = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33",
@@ -45,22 +41,17 @@ COMPLETE = 92
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mandacaru-paw",
-        description="Set or check where Mandacaru reads the PAW-LCAO and "
-                    "UPAW-LCAO datasets from.  Give at least one action; "
-                    "they run in the order set, set-upaw, status.")
+        description="Set or check where Mandacaru reads the PAW-LCAO "
+                    "datasets from.  Give at least one action; "
+                    "they run in the order set, status.")
     parser.add_argument("--set", metavar="DIR", default=None,
                         help="record DIR, a checkout of mandacaru-paw, as "
                              "MANDACARU_PAW_PATH in ~/.zshrc or ~/.bashrc "
                              "(asking before replacing a different value).")
-    parser.add_argument("--set-upaw", metavar="DIR", default=None,
-                        help="the same for the UPAW-LCAO datasets "
-                             "(mandacaru-upaw, MANDACARU_UPAW_PATH); "
-                             "optional, since UPAW-LCAO is otherwise "
-                             "generated on demand.")
     parser.add_argument("--status", action="store_true",
                         help="draw a table of every dataset set each library "
-                             "variable reaches; the exit status is 1 while a "
-                             "required library is unset or not a folder.")
+                             "variable reaches; the exit status is 1 while the "
+                             "library is unset or not a folder.")
     parser.add_argument("--color", choices=("auto", "always", "never"),
                         default="auto",
                         help="color the status table (default: when stdout is "
@@ -130,9 +121,7 @@ def _rows(status: LibraryStatus, frame: dict) -> list[list]:
     blank = [("-", ("dim",))] * 5
     if status.state != "ok" or not status.sets:
         if status.state == "unset":
-            text, style = ((f"{frame['off']} optional", ("yellow",))
-                           if status.optional
-                           else (f"{frame['bad']} not set", ("red",)))
+            text, style = f"{frame['bad']} not set", ("red",)
         elif status.state == "invalid":
             text, style = f"{frame['bad']} not a folder", ("red",)
         else:
@@ -164,10 +153,7 @@ def _where(status: LibraryStatus, frame: dict, color: bool) -> str:
     elif status.state == "invalid":
         mark, style, value = frame["bad"], "red", f"{status.value} (not a folder)"
     else:
-        mark, style = (frame["off"], "yellow") if status.optional \
-            else (frame["bad"], "red")
-        value = "not set" + ("; optional, generated on demand"
-                             if status.optional else "")
+        mark, style, value = frame["bad"], "red", "not set"
     return (f"{paint(mark, style, color=color)} "
             f"{paint(status.variable, 'bold', color=color)}  "
             f"{paint(value, 'dim' if status.ok else style, color=color)}")
@@ -191,7 +177,7 @@ def status_report(report=None, *, color: bool = False, frame=None) -> list[str]:
 
 
 def set_library(family: str, source: str) -> int:
-    """``--set DIR`` / ``--set-upaw DIR`` for ``family``.
+    """``--set DIR`` for ``family``.
 
     ``DIR`` must exist.  It is recorded, absolute, as the family's variable in
     the shell configuration (which asks before replacing a different value)
@@ -235,8 +221,8 @@ def set_library(family: str, source: str) -> int:
 
 
 def report_status(color: bool = False) -> int:
-    """``--status``: print the table; 1 while a required library is unset or
-    names no folder, or an optional one is set to something that is not."""
+    """``--status``: print the table; 1 while the library is unset or
+    names no folder."""
     report = library_status()
     print("\n".join(status_report(report, color=color)))
     return 0 if all(status.ok for status in report) else 1
@@ -245,13 +231,11 @@ def report_status(color: bool = False) -> int:
 def main(argv=None) -> int:
     parser = build_parser()
     options = parser.parse_args(argv)
-    if not (options.set or options.set_upaw or options.status):
-        parser.error("give at least one of --set, --set-upaw and --status")
+    if not (options.set or options.status):
+        parser.error("give at least one of --set and --status")
     code = 0
-    for option, family in SET_FAMILIES.items():
-        source = getattr(options, option)
-        if source is not None:
-            code = max(code, set_library(family, source))
+    if options.set is not None:
+        code = max(code, set_library("paw-lcao", options.set))
     if options.status:
         code = max(code, report_status(use_color(options.color)))
     return code

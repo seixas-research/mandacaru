@@ -8,7 +8,7 @@
 
 r"""The dataset record across the native boundary.
 
-A PAW-LCAO / UPAW-LCAO record travels in the layout of its own file: a JSON payload (every
+A PAW-LCAO record travels in the layout of its own file: a JSON payload (every
 scalar, matrix and block) and the radial tables by column name (``r``, ``v_local``,
 ``ae_wave_l0_0`` ...).  ``mandacaru-core`` (``paw::record``) reads and writes the files, applies
 the storage rule (stride, ten digits), and refuses what a file may not hold; this module

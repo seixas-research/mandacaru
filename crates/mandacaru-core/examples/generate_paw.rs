@@ -1,6 +1,6 @@
-//! Generate a PAW-LCAO (or UPAW-LCAO) dataset without Python and print its headline numbers.
+//! Generate a PAW-LCAO dataset without Python and print its headline numbers.
 //!
-//! `cargo run --release -p mandacaru-core --example generate_paw -- O lda [paw|upaw] [none|scalar] [output.parquet]`
+//! `cargo run --release -p mandacaru-core --example generate_paw -- O lda [none|scalar] [output.parquet]`
 use mandacaru_math::Context;
 use mandacaru_models::relativity::Treatment;
 use mandacaru_parquet::Codec;
@@ -12,13 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().collect::<Vec<_>>();
     let symbol = args.get(1).map_or("H", String::as_str);
     let functional = args.get(2).map_or("lda", String::as_str);
-    let family = args.get(3).map_or("paw", String::as_str);
-    let relativity = Treatment::parse(args.get(4).map_or("scalar", String::as_str))?;
-    let recipe = match family {
-        "paw" => Recipe::for_dataset(symbol, functional, relativity)?,
-        "upaw" => Recipe::upaw(symbol, functional, relativity)?,
-        other => return Err(format!("the family is paw or upaw, not {other:?}").into()),
-    };
+    let relativity = Treatment::parse(args.get(3).map_or("scalar", String::as_str))?;
+    let recipe = Recipe::for_dataset(symbol, functional, relativity)?;
     let ctx = Context::new(Some(1), 1 << 30)?;
     let generated = generate(&ctx, &recipe)?;
     let dataset: &PawDataset = &generated.dataset;
@@ -41,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "notes": generated.notes,
         })
     );
-    if let Some(path) = args.get(5) {
+    if let Some(path) = args.get(4) {
         dataset.write(
             &ctx,
             std::path::Path::new(path),

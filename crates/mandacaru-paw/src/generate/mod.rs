@@ -1,4 +1,4 @@
-//! Native PAW-LCAO / UPAW-LCAO dataset generation (Bloechl, PRB 50, 17953) in its frozen-core,
+//! Native PAW-LCAO dataset generation (Bloechl, PRB 50, 17953) in its frozen-core,
 //! one-center form with the one-center energies linearized at the reference atom. Atomic units.
 //!
 //! The construction, per species:
@@ -19,8 +19,7 @@
 //! The entry point is [`generate`], wired to the variational radial exchange-correlation scheme
 //! (the scheme of the molecular PAW path); there is no selector, and [`generate_with_atom`] takes
 //! a reference atom already solved with it. A [`recipe::Recipe`] is fully resolved from the
-//! policy tables of the dataset ([`tables_cutoffs`], [`tables_elements`], [`tables_repairs`],
-//! [`tables_upaw`]).
+//! policy tables of the dataset ([`tables_cutoffs`], [`tables_elements`], [`tables_repairs`]).
 //!
 //! This is the first construction of the ghost search: the result is returned unexamined. The
 //! search that repairs a construction binding a ghost state, scattering wrongly or missing a
@@ -47,7 +46,6 @@ pub mod tables_cutoffs;
 pub mod tables_elements;
 pub mod tables_hardness;
 pub mod tables_repairs;
-pub mod tables_upaw;
 pub mod tau;
 pub mod waves;
 

@@ -9,8 +9,8 @@ use mandacaru_math::Error;
 
 /// The keys of the basis dict besides its name.
 pub const KEYS: [&str; 3] = ["cutoff_energy", "paw_dataset", "family"];
-/// The dataset families of the route: the PAW-LCAO libraries and the unitary UPAW-LCAO one.
-pub const FAMILIES: [&str; 2] = ["paw-lcao", "upaw-lcao"];
+/// The dataset families of the route: the PAW-LCAO libraries.
+pub const FAMILIES: [&str; 1] = ["paw-lcao"];
 /// The functionals of the route: the semilocal ones (the meta-GGA's kinetic-energy density with
 /// its operator), the rVV10 correlation on the grid and the screened hybrid HSE06, alone or with
 /// rVV10.

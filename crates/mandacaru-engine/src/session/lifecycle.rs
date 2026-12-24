@@ -289,6 +289,8 @@ pub struct CalculateSpec<'a> {
     pub project_translation_false: bool,
     pub n_atoms: usize,
     pub is_paw_basis: bool,
+    /// The functional of the calculation (a double hybrid has no analytic forces or stress).
+    pub xc: &'a str,
     /// The ranks of the launch this process belongs to (one when it is alone).
     pub ranks: usize,
 }
@@ -303,6 +305,7 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
         project_translation_false,
         n_atoms,
         is_paw_basis,
+        xc,
         ranks,
     } = spec;
     let want_forces = properties.iter().any(|p| p == "forces");
@@ -328,6 +331,13 @@ pub fn validate_calculate(spec: CalculateSpec<'_>) -> Result<CalculatePlan, Requ
             project_translation: false,
             internal_forces: false,
         });
+    }
+    if (want_forces || want_stress) && matches!(xc, "b2plyp" | "pbe0-dh" | "hse06-dh") {
+        return Err(RequestError::Engine(Error::Unsupported(format!(
+            "analytical forces and stress are not implemented for double-hybrid functional {}; \
+             use single-point energy calculations",
+            repr(xc)
+        ))));
     }
     let project_translation = !project_translation_false && n_atoms > 1 && !is_periodic;
     let internal_forces = project_translation && capability.quantum && is_paw_basis;
@@ -705,6 +715,7 @@ mod tests {
             project_translation_false: false,
             n_atoms: 2,
             is_paw_basis: true,
+            xc: "lda",
             ranks: 1,
         })
         .expect("valid forces");
@@ -722,6 +733,7 @@ mod tests {
             project_translation_false: false,
             n_atoms: 2,
             is_paw_basis: false,
+            xc: "lda",
             ranks: 1,
         })
         .expect("float32 quantum forces are supported");
@@ -738,6 +750,7 @@ mod tests {
             project_translation_false: false,
             n_atoms: 2,
             is_paw_basis: true,
+            xc: "lda",
         })
         .expect("nonperiodic stress returns flag");
         assert!(stress_mol.stress_nonperiodic);

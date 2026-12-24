@@ -2,7 +2,7 @@
 //! raised by the element's offset (2 Ha for the 3d metals, a repair of the d channel), which
 //! left Cu's 3p one 0.6 Ha under its 4s; it belongs at the valence level the empty states scatter
 //! at. An empty channel's first reference follows `extra_anchor` and the table's anchor of the
-//! element's PAW-LCAO file, never the family UPAW-LCAO's.
+//! element's PAW-LCAO file.
 use mandacaru_math::Context;
 use mandacaru_models::relativity::Treatment;
 use mandacaru_paw::generate::generate;
@@ -51,17 +51,8 @@ fn the_empty_d_channel_of_the_sp_elements_is_anchored_at_the_threshold_by_the_re
             resolve(symbol, Family::PawLcao, "pbe", "none", Overrides::default()).unwrap();
         assert_eq!(paw.extra_anchor, Some(0.0), "{symbol}");
         assert_eq!(paw.highest_channel, Some(2), "{symbol}");
-        // The family UPAW-LCAO keeps its own table; `Recipe::for_dataset` is the generating
-        // route's recipe, so the datasets a process generates are the library's.
-        let (upaw, _) = resolve(
-            symbol,
-            Family::UpawLcao,
-            "pbe",
-            "none",
-            Overrides::default(),
-        )
-        .unwrap();
-        assert_eq!(upaw.extra_anchor, None, "{symbol}");
+        // `Recipe::for_dataset` is the generating route's recipe, so the datasets a process
+        // generates are the library's.
         let table = Recipe::for_dataset(symbol, "pbe", Treatment::None).unwrap();
         assert_eq!(
             (table.extra_anchor, table.highest_channel),

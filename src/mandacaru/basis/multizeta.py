@@ -8,7 +8,7 @@
 
 r"""Multiple-zeta and polarization orbitals for the numerical atomic basis.
 
-A single confined numerical atomic orbital (NAO) per valence subshell -- a
+A single confined numerical atomic orbital per valence subshell -- a
 **single-zeta** (SZ) basis -- has no radial freedom at all: the orbital can only
 be occupied, never reshaped.  Chemistry needs both.
 

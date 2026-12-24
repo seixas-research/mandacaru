@@ -22,7 +22,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 HARTREE = 27.211386245988
-BASIS = {"name": "NAO-AE", "tier": 1, "integration_level": 0}
+BASIS = {"name": "NAO-AE", "size": "DZP", "integration_level": 0}
 
 
 def energy(method, precision="float64", **options):

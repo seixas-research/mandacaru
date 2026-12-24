@@ -19,14 +19,14 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 1, "integration_level": 0, "points": 600}
+BASIS = {"name": "NAO-AE", "size": "DZP", "integration_level": 0, "points": 600}
 
 
-def cation(moments, method="dft", precision="float64"):
+def cation(moments, method="dft", precision="float64", xc="lda"):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=[8.0] * 3)
     atoms.center()
     atoms.set_initial_magnetic_moments(moments)
-    atoms.calc = Mandacaru(method=method, xc="lda", basis=BASIS, grid_spacing=0.5, charge=1, precision=precision, trace=False)
+    atoms.calc = Mandacaru(method=method, xc=xc, basis=BASIS, grid_spacing=0.5, charge=1, precision=precision, trace=False)
     return atoms
 
 
@@ -68,3 +68,11 @@ def test_the_force_of_a_spinor_state_on_an_all_electron_basis_is_the_unrestricte
     forces = tilted.get_forces()
     assert forces == pytest.approx(reference, abs=1e-4)
     assert forces.sum(axis=0) == pytest.approx(0.0, abs=1e-4)
+
+
+@pytest.mark.parametrize("xc", ["r2scan", "pbe0", "hse06"])
+def test_a_tilted_moment_gives_the_unrestricted_energy_and_force_with_a_meta_gga_or_a_hybrid(xc):
+    tilted = cation(np.array([[0.3, 0.0, 0.4], [0.3, 0.0, 0.4]]), xc=xc)
+    collinear = cation([0.5, 0.5], xc=xc)
+    assert tilted.get_potential_energy() == pytest.approx(collinear.get_potential_energy(), abs=1e-6)
+    assert tilted.get_forces() == pytest.approx(collinear.get_forces(), abs=1e-4)

@@ -7,15 +7,14 @@ read. The families are:
 | `basis=` | Family |
 | --- | --- |
 | `"HAO"` | one analytic hydrogenic orbital per occupied subshell, the cheapest basis |
-| `"NAO"` | numerical atomic orbitals with multiple zeta and polarization (this page) |
-| `"NAO-AE"` | all-electron numerical atomic orbitals in tiers ([NAO-AE](nao_ae.md)) |
+| `"NAO-AE"` | all-electron numerical atomic orbitals in sizes SZ to QZ2P ([NAO-AE](nao_ae.md)) |
 | `"STO-3G"`, `"cc-pVDZ"`, `"def2-SVP"`, … | named Gaussian families, generated natively (below) |
-| `"PAW-LCAO"`, `"UPAW-LCAO"` | valence-only PAW bases ([PAW-LCAO bases](pseudopotentials.md)) |
+| `"PAW-LCAO"` | valence-only PAW basis ([PAW-LCAO bases](pseudopotentials.md)) |
 
 ```python
 from mandacaru import Mandacaru
 
-Mandacaru(method="rhf", basis={"name": "NAO", "size": "DZP"})
+Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "DZP"})
 ```
 
 The number of basis functions is the number of spatial orbitals, and every
@@ -23,7 +22,7 @@ spatial orbital is two spin orbitals, hence two qubits for a quantum method.
 `estimate_qubits` counts them without computing anything ([dry run](dry_run.md)).
 
 (basis-sizes)=
-## The NAO sizes
+## The basis sizes
 
 A single-zeta (SZ) basis gives each occupied valence subshell one radial
 function: it can be occupied or emptied but not reshaped, so bonding cannot
@@ -46,13 +45,7 @@ Extra zetas supply the first, polarization shells at $l+1$ the second.
 | `QZ2P` | 4 | 2 |
 
 An explicit `(n_zeta, n_polarization)` pair works too. Sizes are
-case-insensitive. **The default `size` of `"NAO"`, `"PAW-LCAO"` and `"UPAW-LCAO"` is `"DZP"`.**
-
-The `NAO` dictionary accepts `size`, `r_c`, `n_grid`, `energy_shift` and
-`zeta_split`, and nothing else. `energy_shift` (eV, default 0.03) sets the
-confinement radius $r_c = \pi/\sqrt{2\,\delta E}$ with $\delta E$ in Hartree; a
-smaller shift means a longer-ranged, more diffuse orbital. `r_c` (Bohr) gives
-the radius directly; `n_grid` (default 2000) is the radial grid.
+case-insensitive. **The default `size` of `"NAO-AE"` and `"PAW-LCAO"` is `"DZP"`.**
 
 Polarization adds a whole $l+1$ shell: 3 functions for an s-valence atom, 5 for
 a p-valence atom, 7 for a d-valence one. The resulting counts:
@@ -90,8 +83,8 @@ alone. This page owns the option; the PAW-LCAO families take the same key.
 | each zeta splits | the **first** zeta | the **previous** zeta |
 
 ```python
-basis = {"name": "NAO", "size": "TZP"}                             # first_zeta
-basis = {"name": "NAO", "size": "TZP", "zeta_split": "last_zeta"}  # last_zeta
+basis = {"name": "PAW-LCAO", "size": "TZP"}                             # first_zeta
+basis = {"name": "PAW-LCAO", "size": "TZP", "zeta_split": "last_zeta"}  # last_zeta
 ```
 
 The two sets of numbers are not comparable digit for digit: a tail norm of
@@ -110,9 +103,6 @@ aliased, not represented. Refine `grid_spacing` before paying for `TZ` or `QZ`;
 `DZP` is the practical choice. Multiple zeta also approaches linear dependence,
 since each added function overlaps the one it was split from.
 ```
-
-`examples/basis_nao/01_nao_multizeta_h2.py` runs H₂ at Hartree–Fock in SZ, DZ,
-TZ and DZP; read its output for the energy ladder at the grid you choose.
 
 (basis-gaussian-families)=
 ## Named Gaussian families
@@ -189,8 +179,8 @@ matters and a minimal one on spectators keeps a large system inside a
 state-vector budget:
 
 ```python
-basis = {"O": {"name": "NAO", "size": "DZP"},
-         "H": {"name": "NAO", "size": "DZP"},
+basis = {"O": {"name": "NAO-AE", "size": "DZP"},
+         "H": {"name": "NAO-AE", "size": "DZP"},
          "*": "HAO"}                              # every other element
 Mandacaru(method="adapt-vqe", basis=basis)
 ```

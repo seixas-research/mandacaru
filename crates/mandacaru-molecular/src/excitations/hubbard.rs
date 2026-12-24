@@ -15,7 +15,7 @@ use num_complex::Complex;
 
 /// How the spin channels of a trial vector map onto the shell occupations.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Mode {
+pub(crate) enum Mode {
     /// A closed shell, equal changes of both spins (one restricted occupation change).
     Singlet,
     /// A closed shell, opposite changes of the two spins.
@@ -29,7 +29,7 @@ struct Projections<R: MolecularReal> {
     shells: Vec<(DMatrix<R>, DMatrix<R>)>,
 }
 
-pub(super) struct HubbardKernel<R: MolecularReal = f64> {
+pub(crate) struct HubbardKernel<R: MolecularReal = f64> {
     model: MolecularHubbard,
     /// One per channel of the trial vector (one for a closed shell, two unrestricted).
     channels: Vec<Projections<R>>,
@@ -38,7 +38,7 @@ pub(super) struct HubbardKernel<R: MolecularReal = f64> {
 impl<R: MolecularReal> HubbardKernel<R> {
     /// The kernel for the canonical orbitals `orbitals` (orthonormal frame) of each channel, with
     /// `o` occupied orbitals each.
-    pub(super) fn new(model: &MolecularHubbard, channels: &[(&DMatrix<R>, usize)]) -> Self {
+    pub(crate) fn new(model: &MolecularHubbard, channels: &[(&DMatrix<R>, usize)]) -> Self {
         let shells: Vec<DMatrix<R>> = model.shells.iter().map(|s| s.q.map(R::constant)).collect();
         let channels = channels
             .iter()
@@ -59,7 +59,7 @@ impl<R: MolecularReal> HubbardKernel<R> {
     }
     /// The +U kernel of the trial blocks `ys` (one per channel), symmetric (`antisymmetric =
     /// false`: the `A + B` channel) or antisymmetric (`A - B`), in `mode`.
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &self,
         ctx: &Context,
         mode: Mode,

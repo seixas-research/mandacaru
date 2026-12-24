@@ -25,7 +25,7 @@ fn build(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -268,6 +268,22 @@ fn the_spinor_force_of_a_collinear_moment_is_the_unrestricted_force_for_any_axis
     assert!(reference > 0.);
 }
 
+#[test]
+fn the_open_shell_bromine_atom_with_spin_orbit_converges_with_the_hole_in_the_upper_sublevels() {
+    // The 4p^5 atom: a hole among the near-degenerate spin-orbit sublevels of the p shell (a flat
+    // orientation mode) kept the integer-occupation iteration creeping for hundreds of steps.
+    // The spin-orbit term puts the j = 1/2 pair of the 4p shell below the j = 3/2 group, so the
+    // hole of the halogen sits in the upper four-fold group and the lower pair is full.
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = build(&ctx, &[35], vec![[7., 7., 7.]], "scalar", 0);
+    let state = integrals.spinor_kohn_sham("lda", 35, &options()).unwrap();
+    assert!(state.converged, "{} iterations", state.iterations.len());
+    let e = &state.energies[0];
+    // Levels 30 and 31 are the 4p1/2 pair, 32..35 the 4p3/2 group (34 occupied, 35 the hole).
+    let (gap, spread) = (e[32] - e[31], e[35] - e[32]);
+    assert!(gap > 0. && spread > 0., "{gap} {spread}");
+}
+
 fn hydrogen_bromide(ctx: &Context, bond: f64) -> MolecularIntegrals {
     build(
         ctx,
@@ -326,4 +342,165 @@ fn the_float32_spin_orbit_force_is_the_float64_one_to_float32_accuracy() {
         (f32_force - f64_force).abs() < 2e-4,
         "float32 {f32_force} against float64 {f64_force}"
     );
+}
+
+/// The dihydrogen molecule anion (three electrons, a doublet) stretched past its minimum, with an
+/// optional `+U` request on the hydrogen 1s shells.
+fn anion(ctx: &Context, request: Option<&str>) -> MolecularIntegrals {
+    let base = build(ctx, &[1, 1], vec![[7., 7., 6.], [7., 7., 8.1]], "none", 0);
+    match request {
+        Some(text) => base
+            .with_atomic_hubbard(&mandacaru_models::hubbard_request::Request::parse(text).unwrap())
+            .unwrap(),
+        None => base,
+    }
+}
+
+fn tight() -> ScfOptions {
+    ScfOptions {
+        tolerance: 1e-10,
+        max_iterations: 200,
+        ..Default::default()
+    }
+}
+
+/// The energy and the force on the second atom along the bond of the unrestricted state and of the
+/// spinor state with tilted moments, in that order.
+fn unrestricted_and_spinor(functional: &str, request: Option<&str>) -> ((f64, f64), (f64, f64)) {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = anion(&ctx, request);
+    let uks = integrals
+        .kohn_sham(functional, [2, 1], true, &tight())
+        .unwrap();
+    assert!(uks.converged);
+    let moments = [[0.15, 0.2, 0.3], [-0.1, 0.25, 0.3]];
+    let spinor = integrals
+        .spinor_kohn_sham_noncollinear(functional, -1, &moments, None, &tight())
+        .unwrap();
+    assert!(spinor.converged);
+    let (f_uks, _) = bond_force(&integrals, &uks);
+    let (f_spinor, net) = bond_force(&integrals, &spinor);
+    println!(
+        "{functional}: unrestricted E {:.9} F {f_uks:.9}; spinor E {:.9} F {f_spinor:.9} net {net:.1e}",
+        uks.electronic_energy, spinor.electronic_energy
+    );
+    assert!(net.abs() < 1e-5, "the pair has no net force: {net}");
+    (
+        (uks.electronic_energy, f_uks),
+        (spinor.electronic_energy, f_spinor),
+    )
+}
+
+fn assert_same_state(label: &str, uks: (f64, f64), spinor: (f64, f64)) {
+    assert!(
+        (uks.0 - spinor.0).abs() < 1e-7,
+        "{label}: spinor energy {} against unrestricted {}",
+        spinor.0,
+        uks.0
+    );
+    assert!(
+        (uks.1 - spinor.1).abs() < 1e-6,
+        "{label}: spinor force {} against unrestricted {}",
+        spinor.1,
+        uks.1
+    );
+}
+
+#[test]
+fn a_tilted_moment_with_a_global_hybrid_is_the_unrestricted_energy_and_force() {
+    let (uks, spinor) = unrestricted_and_spinor("pbe0", None);
+    assert_same_state("pbe0", uks, spinor);
+    assert!(
+        uks.1 < 0.,
+        "the stretched anion bond pulls the upper atom back down"
+    );
+}
+
+#[test]
+fn a_tilted_moment_with_hse06_is_the_unrestricted_energy_and_force() {
+    let (uks, spinor) = unrestricted_and_spinor("hse06", None);
+    assert_same_state("hse06", uks, spinor);
+}
+
+#[test]
+fn a_tilted_moment_with_r2scan_is_the_unrestricted_energy_and_force() {
+    let (uks, spinor) = unrestricted_and_spinor("r2scan", None);
+    assert_same_state("r2scan", uks, spinor);
+}
+
+#[test]
+fn a_tilted_moment_with_hubbard_shells_is_the_unrestricted_energy_and_force() {
+    let (uks, spinor) = unrestricted_and_spinor("pbe", Some(r#"{"H": {"l": "s", "U": 4.0}}"#));
+    assert_same_state("pbe+U", uks, spinor);
+    let (plain, _) = unrestricted_and_spinor("pbe", None);
+    assert!(
+        (uks.1 - plain.1).abs() > 1e-4,
+        "the +U term moves the force: {} against {}",
+        uks.1,
+        plain.1
+    );
+}
+
+#[test]
+fn generalized_hartree_fock_of_the_anion_is_the_unrestricted_energy_and_force() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = anion(&ctx, None);
+    let uhf = integrals.mean_field("uhf", [2, 1], &tight()).unwrap();
+    let ghf = integrals.mean_field("ghf", [2, 1], &tight()).unwrap();
+    assert!(uhf.converged && ghf.converged);
+    let (f_uhf, _) = bond_force(&integrals, &uhf);
+    let (f_ghf, net) = bond_force(&integrals, &ghf);
+    println!(
+        "uhf E {:.9} F {f_uhf:.9}; ghf E {:.9} F {f_ghf:.9} net {net:.1e}",
+        uhf.electronic_energy, ghf.electronic_energy
+    );
+    assert!(net.abs() < 1e-5, "{net}");
+    assert!(
+        ghf.electronic_energy <= uhf.electronic_energy + 1e-9,
+        "the generalized state is not above the unrestricted one"
+    );
+    assert!(
+        (ghf.electronic_energy - uhf.electronic_energy).abs() < 1e-7
+            && (f_ghf - f_uhf).abs() < 1e-6,
+        "ghf {f_ghf} against uhf {f_uhf}"
+    );
+}
+
+#[test]
+fn the_float32_hybrid_and_meta_gga_spinor_states_are_the_float64_ones_to_float32_accuracy() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let wide = hydrogen_cation(&ctx);
+    let narrow = wide.converted::<f32>().unwrap();
+    let tilted = [[0.3, 0.0, 0.4], [0.3, 0.0, 0.4]];
+    let loose = ScfOptions {
+        tolerance: 1e-4,
+        max_iterations: 150,
+        ..Default::default()
+    };
+    for functional in ["pbe0", "r2scan"] {
+        let a = wide
+            .spinor_kohn_sham_noncollinear(functional, 1, &tilted, None, &options())
+            .unwrap();
+        let b = narrow
+            .spinor_kohn_sham_noncollinear(functional, 1, &tilted, None, &loose)
+            .unwrap();
+        assert!(a.converged && b.converged, "{functional}");
+        let (f64_force, _) = bond_force(&wide, &a);
+        let g = narrow.gradient(&b).unwrap();
+        let f32_force = f64::from(g.total.as_slice()[5]);
+        println!(
+            "{functional}: float64 E {:.8} F {f64_force:.8}; float32 E {:.8} F {f32_force:.8}",
+            a.electronic_energy, b.electronic_energy
+        );
+        assert!(
+            (f64::from(b.electronic_energy) - a.electronic_energy).abs() < 5e-4,
+            "{functional}: float32 energy {} against float64 {}",
+            b.electronic_energy,
+            a.electronic_energy
+        );
+        assert!(
+            (f32_force - f64_force).abs() < 5e-4,
+            "{functional}: float32 force {f32_force} against float64 {f64_force}"
+        );
+    }
 }

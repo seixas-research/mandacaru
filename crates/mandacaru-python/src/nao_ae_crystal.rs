@@ -3,20 +3,16 @@
 //! numerics here.
 use super::{error, PyContext};
 use mandacaru_molecular::atom_centered::periodic::{
-    driver::{embedded_model, quantum_model, run, solve_bands, solve_density, Problem},
+    driver::{
+        embedded_model, hubbard_response, quantum_model, run, solve_bands, solve_density, Problem,
+    },
     Options,
 };
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
-/// The SCF of an all-electron crystal on the atom-centered grid. Positions and cell (one lattice
-/// vector per row) are in Bohr; `spec_json` is the `NAO-AE` recipe. `forces` and `stress` ask for
-/// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
-#[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None))]
+/// The problem of a crystal request: the geometry, the basis recipe and the state options (spin,
+/// smearing, spin-orbit, `+U` shells), shared by the SCF and the linear response of `U`.
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal<'py>(
-    context: PyRef<'_, PyContext>,
-    py: Python<'py>,
+pub(crate) fn problem_of(
     numbers: Vec<u8>,
     positions: Vec<[f64; 3]>,
     cell: [[f64; 3]; 3],
@@ -24,23 +20,38 @@ fn nao_ae_crystal<'py>(
     functional: &str,
     mesh: [usize; 3],
     smearing_ha: Option<f64>,
+    smearing: &str,
+    exxdiv_treatment: &str,
     tolerance: f64,
     max_iterations: usize,
     charge: f64,
     moments: Option<Vec<f64>>,
     ghosts: Vec<usize>,
-    forces: bool,
-    stress: bool,
-    precision: &str,
     unrestricted: bool,
     gamma: bool,
-    project_translation: bool,
     symmetry: bool,
     free_moment: bool,
-    path_kpoints: Option<Vec<[f64; 3]>>,
-    field_shape: Option<[usize; 3]>,
-) -> PyResult<Bound<'py, PyDict>> {
-    let ctx = &context.inner;
+    spin_orbit: bool,
+    moment_vectors: Option<Vec<[f64; 3]>>,
+    hubbard_u: Option<String>,
+    ghf: bool,
+) -> PyResult<(Problem, usize, f64, bool)> {
+    // A collinear start of a spin-orbit crystal is along z: its moments become the start vectors.
+    let moment_vectors = match moment_vectors {
+        None if (spin_orbit || ghf) && moments.iter().flatten().any(|v| *v != 0.) => {
+            Some(moments.iter().flatten().map(|m| [0., 0., *m]).collect())
+        }
+        other => other,
+    };
+    // Start vectors replace the collinear start moments.
+    let moments = if moment_vectors.is_some() {
+        Some(Vec::new())
+    } else {
+        moments
+    };
+    // The spin-orbit term of the scalar-relativistic basis, or a start moment turned in space,
+    // asks for the spinor (noncollinear) crystal: always a free moment, semilocal functional.
+    let spinor = spin_orbit || ghf || moment_vectors.is_some();
     let mut flags = vec![false; numbers.len()];
     for &atom in &ghosts {
         *flags.get_mut(atom).ok_or_else(|| {
@@ -76,6 +87,38 @@ fn nao_ae_crystal<'py>(
                 }
                 None => 0.003_674_932_217_565_499,
             },
+            scheme: match smearing {
+                "fermi-dirac" | "gaussian" | "methfessel-paxton" => {
+                    mandacaru_math::smearing::Smearing::parse(smearing)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?
+                }
+                other => {
+                    return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+                        "a NAO-AE crystal fills with smearing 'fermi-dirac', 'gaussian' or 'methfessel-paxton', not {other:?} (no tetrahedron weights on the atom-centered grid)"
+                    )))
+                }
+            },
+            gygi_baldereschi: match exxdiv_treatment {
+                "none" => false,
+                "gygi-baldereschi"
+                    if mandacaru_models::functional(functional)
+                        .map_err(|e| PyValueError::new_err(e.to_string()))?
+                        .screened_exchange
+                        .is_some_and(|(range, _)| range > 0.) =>
+                {
+                    true
+                }
+                "gygi-baldereschi" => {
+                    return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                        "exxdiv_treatment='gygi-baldereschi' of a NAO-AE crystal is built for the screened hybrid (hse06): the full-range exchange of pbe0, b3lyp and Hartree-Fock keeps the isolated-hole Madelung term",
+                    ))
+                }
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unknown exxdiv_treatment {other}; use 'none' or 'gygi-baldereschi'"
+                    )))
+                }
+            },
             tolerance,
             max_iterations,
             charge,
@@ -89,11 +132,85 @@ fn nao_ae_crystal<'py>(
             // that differ inside an orbit run on the full grid).
             symmetry,
             starts: moments.unwrap_or_default(),
+            spinor,
+            spinor_starts: moment_vectors.unwrap_or_default(),
+            hubbard: hubbard_u
+                .as_deref()
+                .map(mandacaru_models::hubbard_request::Request::parse)
+                .transpose()
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
             free_moment,
             shifted: mesh.map(|n| !gamma && n % 2 == 0),
             ..Options::default()
         },
     };
+    Ok((problem, spins, moment, spinor))
+}
+use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+
+/// The SCF of an all-electron crystal on the atom-centered grid. Positions and cell (one lattice
+/// vector per row) are in Bohr; `spec_json` is the `NAO-AE` recipe. `forces` and `stress` ask for
+/// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
+#[pyfunction]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false))]
+#[allow(clippy::too_many_arguments)]
+fn nao_ae_crystal<'py>(
+    context: PyRef<'_, PyContext>,
+    py: Python<'py>,
+    numbers: Vec<u8>,
+    positions: Vec<[f64; 3]>,
+    cell: [[f64; 3]; 3],
+    spec_json: &str,
+    functional: &str,
+    mesh: [usize; 3],
+    smearing_ha: Option<f64>,
+    smearing: &str,
+    exxdiv_treatment: &str,
+    tolerance: f64,
+    max_iterations: usize,
+    charge: f64,
+    moments: Option<Vec<f64>>,
+    ghosts: Vec<usize>,
+    forces: bool,
+    stress: bool,
+    precision: &str,
+    unrestricted: bool,
+    gamma: bool,
+    project_translation: bool,
+    symmetry: bool,
+    free_moment: bool,
+    path_kpoints: Option<Vec<[f64; 3]>>,
+    field_shape: Option<[usize; 3]>,
+    spin_orbit: bool,
+    moment_vectors: Option<Vec<[f64; 3]>>,
+    hubbard_u: Option<String>,
+    ghf: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ctx = &context.inner;
+    let (problem, spins, moment, spinor) = problem_of(
+        numbers,
+        positions,
+        cell,
+        spec_json,
+        functional,
+        mesh,
+        smearing_ha,
+        smearing,
+        exxdiv_treatment,
+        tolerance,
+        max_iterations,
+        charge,
+        moments,
+        ghosts,
+        unrestricted,
+        gamma,
+        symmetry,
+        free_moment,
+        spin_orbit,
+        moment_vectors,
+        hubbard_u,
+        ghf,
+    )?;
     let mut bands = None;
     let mut fields = None;
     let points: Vec<[f64; 3]> = field_shape.map_or_else(Vec::new, |shape| {
@@ -170,7 +287,7 @@ fn nao_ae_crystal<'py>(
     out.set_item("energy_hartree", output.energy)?;
     out.set_item(
         "magnetic_moment",
-        if free_moment {
+        if free_moment || spinor {
             output.magnetic_moment
         } else {
             moment
@@ -185,7 +302,25 @@ fn nao_ae_crystal<'py>(
     out.set_item("exchange_correlation_hartree", output.exchange_correlation)?;
     out.set_item("nuclear_repulsion_hartree", output.nuclear_repulsion)?;
     out.set_item("entropy_term_hartree", output.entropy_term)?;
+    out.set_item("second_order_hartree", output.second_order)?;
     out.set_item("exact_exchange_hartree", output.exact_exchange)?;
+    out.set_item("hubbard_energy_hartree", output.hubbard_energy)?;
+    if !output.hubbard.is_empty() {
+        // The occupation matrices of the correlated shells (real harmonics, row-major, one per
+        // spin channel).
+        let shells = pyo3::types::PyList::empty(py);
+        for shell in &output.hubbard {
+            let item = PyDict::new(py);
+            item.set_item("atom", shell.atom)?;
+            item.set_item("symbol", shell.symbol.clone())?;
+            item.set_item("l", shell.l)?;
+            item.set_item("u_hartree", shell.u)?;
+            item.set_item("j_hartree", shell.j)?;
+            item.set_item("occupations", shell.occupations.clone())?;
+            shells.append(item)?;
+        }
+        out.set_item("hubbard", shells)?;
+    }
     out.set_item("grid_electrons", output.grid_electrons)?;
     out.set_item("atomic_charges", output.atomic_charges.clone())?;
     out.set_item("mulliken_charges", output.mulliken_charges.clone())?;
@@ -221,6 +356,24 @@ fn nao_ae_crystal<'py>(
     out.set_item(
         "weights",
         output.kpoints.iter().map(|k| k.1).collect::<Vec<_>>(),
+    )?;
+    // The k-points the orbitals were solved at (the space group's irreducible ones) with the
+    // weight of their stars; the levels above are those of the whole list.
+    out.set_item(
+        "ibz_kpoints_fractional",
+        output
+            .irreducible_kpoints
+            .iter()
+            .map(|k| k.0)
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "ibz_weights",
+        output
+            .irreducible_kpoints
+            .iter()
+            .map(|k| k.1)
+            .collect::<Vec<_>>(),
     )?;
     if let Some(mut d) = derivatives {
         if forces {
@@ -550,6 +703,115 @@ fn nao_ae_crystal_embedded_model<'py>(
     Ok((model, energy, copies, out))
 }
 
+/// The linear-response `U` (Cococcioni) of the shells of the `hubbard_u` request of an
+/// all-electron crystal: per element `symbol`, `l`, `shells`, the bare and screened responses
+/// (`chi0`, `chi`, 1/Hartree per shell), `u_hartree` and `analytic`. `alpha_hartree` is the uniform
+/// shift of the element's shells (used by the difference of two shifted runs only). The state is
+/// the one `nao_ae_crystal` solves with the same options (smearing, spin, spin-orbit); a
+/// restricted or collinear semilocal state takes the coupled-perturbed response (`analytic`
+/// true), a hybrid or a spinor state the central difference. A smeared state carries the
+/// Fermi-surface term (a metal).
+#[pyfunction]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, hubbard_u, alpha_hartree, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, unrestricted = false, free_moment = false, spin_orbit = false, moment_vectors = None, precision = "float64", gamma = true, symmetry = false, energy_scale = 1.0, unit = "Ha", self_consistent = false))]
+#[allow(clippy::too_many_arguments)]
+fn nao_ae_crystal_hubbard_response<'py>(
+    context: PyRef<'_, PyContext>,
+    py: Python<'py>,
+    numbers: Vec<u8>,
+    positions: Vec<[f64; 3]>,
+    cell: [[f64; 3]; 3],
+    spec_json: &str,
+    hubbard_u: &str,
+    alpha_hartree: f64,
+    functional: &str,
+    mesh: [usize; 3],
+    smearing_ha: Option<f64>,
+    smearing: &str,
+    exxdiv_treatment: &str,
+    tolerance: f64,
+    max_iterations: usize,
+    charge: f64,
+    moments: Option<Vec<f64>>,
+    unrestricted: bool,
+    free_moment: bool,
+    spin_orbit: bool,
+    moment_vectors: Option<Vec<[f64; 3]>>,
+    precision: &str,
+    gamma: bool,
+    symmetry: bool,
+    energy_scale: f64,
+    unit: &str,
+    self_consistent: bool,
+) -> PyResult<Vec<Bound<'py, PyDict>>> {
+    if self_consistent {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "self_consistent hubbard_response is only implemented for PAW-LCAO crystals",
+        ));
+    }
+    if smearing != "fermi-dirac" {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "the linear response of U of a NAO-AE crystal is built for Fermi-Dirac smearing (its Fermi-surface term is the Fermi-Dirac slope)",
+        ));
+    }
+    let ctx = &context.inner;
+    let (mut problem, ..) = problem_of(
+        numbers,
+        positions,
+        cell,
+        spec_json,
+        functional,
+        mesh,
+        smearing_ha,
+        smearing,
+        exxdiv_treatment,
+        tolerance,
+        max_iterations,
+        charge,
+        moments,
+        Vec::new(),
+        unrestricted,
+        gamma,
+        symmetry,
+        free_moment,
+        spin_orbit,
+        moment_vectors,
+        Some(hubbard_u.to_string()),
+        false,
+    )?;
+    if precision == "float32" {
+        // the unperturbed state must converge: 1e-8 is below what float32 reaches, so the floor is set per type
+        problem.options.tolerance = problem.options.tolerance.max(1e-5);
+    }
+    let rows = match precision {
+        "float64" => py
+            .detach(|| hubbard_response::<f64>(ctx, &problem, alpha_hartree))
+            .map_err(error)?,
+        "float32" => py
+            .detach(|| hubbard_response::<f32>(ctx, &problem, alpha_hartree))
+            .map_err(error)?,
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "precision must be \"float32\" or \"float64\", not {other:?}"
+            )))
+        }
+    };
+    rows.into_iter()
+        .map(|row| {
+            let out = PyDict::new(py);
+            out.set_item("symbol", row.symbol)?;
+            out.set_item("l", row.l)?;
+            out.set_item("shells", row.shells)?;
+            out.set_item("chi0", row.bare)?;
+            out.set_item("chi", row.screened)?;
+            out.set_item("u_hartree", row.u)?;
+            out.set_item("analytic", row.analytic)?;
+            out.set_item("u", row.u * energy_scale)?;
+            out.set_item("unit", unit)?;
+            Ok(out)
+        })
+        .collect()
+}
+
 /// The options of the calculator a `NAO-AE` crystal does not build: given (not their default)
 /// they raise `NotImplementedError`, each named, never ignored. `options` is the constructor's
 /// option dict, `smearing` the resolved smearing kind.
@@ -562,8 +824,7 @@ fn nao_ae_crystal_refusals(
     pbc: [bool; 3],
     moments: Vec<f64>,
 ) -> PyResult<()> {
-    const REFUSED: [&str; 28] = [
-        "vdw",
+    const REFUSED: [&str; 24] = [
         "load_crystal",
         "save_crystal",
         "save_state",
@@ -574,10 +835,7 @@ fn nao_ae_crystal_refusals(
         "save_hamiltonian",
         "load_hamiltonian",
         "hamiltonian",
-        "exxdiv_treatment",
-        "gygi_baldereschi",
         "excited_state",
-        "hubbard_u",
         "solvent",
         "electric_field",
         "dipole_correction",
@@ -593,6 +851,16 @@ fn nao_ae_crystal_refusals(
         "mbd_r_sr_cut",
     ];
     let mut refused: Vec<String> = vec![];
+    // The Tkatchenko-Scheffler correction depends on the geometry and the functional only; the
+    // many-body one needs the Hirshfeld volumes of the state, which the atom-centered grid does
+    // not give.
+    if let Some(vdw) = options.get_item("vdw")? {
+        if !vdw.is_none() && !vdw.eq(false)? && !vdw.eq("ts")? {
+            refused.push(format!(
+                "vdw={vdw} (a NAO-AE crystal takes vdw='ts', which needs the geometry and the functional only)"
+            ));
+        }
+    }
     for key in REFUSED {
         if let Some(value) = options.get_item(key)? {
             let same = match key {
@@ -629,16 +897,17 @@ fn nao_ae_crystal_refusals(
                 .to_string(),
         );
     }
-    if method == "ghf" {
-        refused.push("method='ghf' (spinor orbitals on a crystal)".to_string());
+    if method != "dft" && options.get_item("hubbard_u")?.is_some_and(|u| !u.is_none()) {
+        refused.push("hubbard_u on a quantum or Hartree-Fock method (a method='dft' correction of the Kohn-Sham shells)".to_string());
     }
     if !["dft", "rhf", "uhf"].contains(&method) && moments.iter().any(|m| *m != 0.) {
         refused.push("initial magnetic moments on a quantum method (its model is the closed-shell Hartree-Fock one)".to_string());
     }
-    if smearing != "fermi-dirac" {
-        refused.push(format!(
-            "smearing={smearing:?} (the engine fills with Fermi-Dirac)"
-        ));
+    if smearing == "tetrahedron" {
+        refused.push(
+            "smearing=\"tetrahedron\" (no tetrahedron weights on the atom-centered grid)"
+                .to_string(),
+        );
     }
     if method == "dft"
         && options
@@ -656,9 +925,20 @@ fn nao_ae_crystal_refusals(
     )))
 }
 
+/// The `NAO-AE` recipe `spec_json` with `reference_functional` filled in from the functional `xc`
+/// (`mandacaru_basis::nao_ae::with_reference_functional`), as JSON text.
+#[pyfunction]
+fn nao_ae_reference_functional(spec_json: &str, xc: &str) -> PyResult<String> {
+    let spec: serde_json::Value =
+        serde_json::from_str(spec_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok(mandacaru_basis::nao_ae::with_reference_functional(&spec, xc).to_string())
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(nao_ae_reference_functional, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_refusals, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_ae_crystal_hubbard_response, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_model, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_embedded_model, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_quantum_gradient, m)?)?;

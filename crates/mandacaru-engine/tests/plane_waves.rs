@@ -60,15 +60,9 @@ fn every_option_the_route_does_not_build_is_named_together() {
 
 #[test]
 fn the_family_is_one_the_route_reads() {
-    assert_eq!(
-        family(Some("upaw-lcao"), "'UPAW-LCAO'").unwrap(),
-        "upaw-lcao"
-    );
+    assert_eq!(family(Some("paw-lcao"), "'PAW-LCAO'").unwrap(), "paw-lcao");
     let text = message(family(Some("sto-3g"), "'sto'").unwrap_err());
-    assert!(
-        text.ends_with("paw-lcao or upaw-lcao, not family='sto'"),
-        "{text}"
-    );
+    assert!(text.ends_with("paw-lcao, not family='sto'"), "{text}");
     assert!(family(None, "'none'").is_err());
 }
 

@@ -427,7 +427,13 @@ fn run<R: MolecularReal>(
             });
             (energies, vectors, occs, o)
         };
-        let _ = occupied;
+        // An empty spin channel propagates nothing: its matrix is not part of the width the step
+        // is held to (a gradient functional at full polarization gives its empty channel
+        // spurious levels of 140 Hartree on the all-electron basis, which are never occupied).
+        if occupied == 0 {
+            levels.push((energies, vectors, occs));
+            continue;
+        }
         let (min_e, max_e) = energies.iter().fold(
             (R::constant(f64::INFINITY), R::constant(f64::NEG_INFINITY)),
             |(lo, hi), &e| (if e < lo { e } else { lo }, if e > hi { e } else { hi }),
@@ -439,7 +445,17 @@ fn run<R: MolecularReal>(
     }
     let width = width.report();
     let limit = request.scheme.step_width_bound();
-    if request.time_step * width > limit {
+    // The width of an all-electron basis is set by its deepest core level (33.7 Hartree for neon,
+    // 22.3 for water), so the default step is far above the bound. Such a run keeps the sampling
+    // of its request and is propagated in the least number of equal sub-steps whose `dt W` is at
+    // 0.9 of the bound; the trace is read at the requested steps (the energy guard of the drive
+    // still runs on every sub-step). Any other basis is held to the bound, as before.
+    let substeps = if integrals.atomic.is_some() && request.time_step * width > limit {
+        (request.time_step * width / (0.9 * limit)).ceil() as usize
+    } else {
+        1
+    };
+    if substeps == 1 && request.time_step * width > limit {
         return Err(invalid(format!(
             "time_step = {} gives dt W = {:.3} with the basis width W = {width:.3} Hartree, above \
              the stability bound {limit} of propagator='{}'; lower time_step",
@@ -486,6 +502,16 @@ fn run<R: MolecularReal>(
             if request.kick == Kick::Spin {
                 return Err(invalid(
                     "a spin kick is a length-gauge kick; gauge='velocity' takes kick='density'",
+                ));
+            }
+            if spinor
+                && integrals.atomic.is_some()
+                && crate::spinor_dft::spin_orbit_term(integrals)?.is_some()
+            {
+                return Err(Error::Unsupported(
+                    "the velocity gauge of a spinor state with the ZORA spin-orbit term on the \
+                     NAO-AE basis (the vector potential enters that term): use gauge='length'"
+                        .into(),
                 ));
             }
             // P = -i <a|grad|b>, Hermitian for the antisymmetric gradient integrals.
@@ -541,7 +567,8 @@ fn run<R: MolecularReal>(
         )
     };
     let origin = dipole_of(&densities);
-    let mut options = Options::new(request.scheme, request.time_step);
+    let step = request.time_step / substeps as f64;
+    let mut options = Options::new(request.scheme, step);
     options.corrector_tolerance = effective_corrector_tolerance(request);
     options.max_corrector_iterations = request.max_corrector_iterations;
     // A matrix assembled from float32-stored samples is Hermitian to the rounding of those
@@ -559,7 +586,7 @@ fn run<R: MolecularReal>(
     let atomic_noise = if integrals.atomic.is_some() { 8. } else { 1. };
     let trace = mandacaru_math::propagator::drive(
         &mut propagator,
-        request.steps,
+        request.steps * substeps,
         ground,
         atomic_noise * mandacaru_math::propagator::energy_resolution(integrals.precision(), ground),
         true,
@@ -579,23 +606,28 @@ fn run<R: MolecularReal>(
             (dipole, momentum_of(propagator))
         },
     )?;
-    let (dipole, momentum): (Vec<[f64; 3]>, Vec<[f64; 3]>) = trace.observed.into_iter().unzip();
+    // The trace at the requested steps (every sub-step is one step when there are none).
+    fn every<T>(values: Vec<T>, substeps: usize) -> Vec<T> {
+        values.into_iter().step_by(substeps).collect()
+    }
+    let (dipole, momentum): (Vec<[f64; 3]>, Vec<[f64; 3]>) =
+        every(trace.observed, substeps).into_iter().unzip();
     Ok(RealTime {
-        times: trace.times,
+        times: every(trace.times, substeps),
         along: dipole
             .iter()
             .map(|d| (0..3).map(|k| d[k] * direction[k]).sum())
             .collect(),
         dipole,
         momentum,
-        energy: trace.energy,
-        norm_error: trace.norm_error,
+        energy: every(trace.energy, substeps),
+        norm_error: every(trace.norm_error, substeps),
         ground_energy: ground,
         kick_energy: trace.kick_energy,
         energy_drift: trace.energy_drift,
         width,
         largest_width: trace.largest_width,
-        step_width: request.time_step * width,
+        step_width: step * width,
         worst_norm_error: trace.worst_norm_error,
         corrector_tolerance: effective_corrector_tolerance(request),
         aliased_weight,

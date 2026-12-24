@@ -7,13 +7,15 @@ use mandacaru_molecular::atom_centered::{angular, Engine, Level};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
-fn spec(tier: u8) -> String {
+fn spec(size: u8) -> String {
+    // Size index: 0 is SZ, 1 is DZP, 2 is TZ2P (zetas, polarization shells).
+    let (zeta, pol) = (size + 1, size);
     format!(
-        r#"{{"name":"NAO-AE","tier":{tier},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}}"#
+        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}}"#
     )
 }
 
-fn setup(numbers: &[u8], centers: &[[f64; 3]], tier: u8, level: u8) -> (Context, Engine<f64>) {
+fn setup(numbers: &[u8], centers: &[[f64; 3]], size: u8, level: u8) -> (Context, Engine<f64>) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let geometry = Geometry::new(
         numbers.to_vec(),
@@ -23,7 +25,7 @@ fn setup(numbers: &[u8], centers: &[[f64; 3]], tier: u8, level: u8) -> (Context,
         LengthUnit::Bohr,
     )
     .unwrap();
-    let basis = Basis::build(&ctx, &geometry, &spec(tier)).unwrap();
+    let basis = Basis::build(&ctx, &geometry, &spec(size)).unwrap();
     let levels: Vec<Level> = numbers
         .iter()
         .map(|&z| Level::preset(level, z).unwrap())
@@ -167,7 +169,7 @@ fn water(level: u8) -> (Context, mandacaru_molecular::MolecularIntegrals) {
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.7; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","tier":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":3000,"r_max":25.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
+        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":3000,"r_max":25.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
     );
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, &spec, "spectral", None).unwrap();
     (ctx, integrals)

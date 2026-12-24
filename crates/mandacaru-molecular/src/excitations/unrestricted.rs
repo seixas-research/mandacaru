@@ -81,6 +81,9 @@ pub struct Unrestricted<'a, R: MolecularReal = f64> {
     /// The rVV10 correlation's reference fields (`pbe+rvv10`): its kernel acts on the total
     /// density change `dn_up + dn_dn`, the same potential change for both spins.
     nonlocal: Option<mandacaru_models::nonlocal::Reference>,
+    /// The Hartree and semilocal exchange-correlation response on the atom-centered grid of an
+    /// all-electron reference (`super::engine_kernel`): it replaces the uniform-grid pipeline.
+    engine: Option<super::engine_kernel::EngineKernel<R>>,
     /// The orbital-pair products applied so far (`super::restricted`).
     products: Products,
     /// The grid lanes of the operator and the whole-grid work they have done (`super::lane`).
@@ -184,6 +187,22 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                 factors: None,
             });
         }
+        // The degenerate multiplets of an all-electron molecule are turned into the frame of the
+        // point group's Abelian subgroup (one for both spins), so that the orbitals carry irreps.
+        if integrals.atomic.is_some() {
+            let adapted = crate::irreps::OrbitalIrreps::adapted_frames(
+                integrals,
+                &[
+                    (&channels[0].orbitals, channels[0].energies.as_slice()),
+                    (&channels[1].orbitals, channels[1].energies.as_slice()),
+                ],
+            )?;
+            if let Some(adapted) = adapted {
+                for (channel, orbitals) in channels.iter_mut().zip(adapted) {
+                    channel.orbitals = orbitals;
+                }
+            }
+        }
         let delta: Vec<R> = channels
             .iter()
             .flat_map(|c| {
@@ -214,6 +233,7 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
             hubbard: None,
             sphere: None,
             nonlocal: None,
+            engine: None,
             products: Products::default(),
             lanes: Lanes::default(),
         };
@@ -230,7 +250,14 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                     reference,
                     coupling == realtime::Kernel::Adiabatic,
                 );
-                operator.poisson = true;
+                operator.engine = super::engine_kernel::EngineKernel::new(
+                    integrals,
+                    name,
+                    &densities,
+                    coupling == realtime::Kernel::Adiabatic,
+                )?;
+                let on_grid = operator.engine.is_none();
+                operator.poisson = on_grid;
                 if let Some(paw) = paw {
                     operator.pair_weights = paw.pairs.weights().collect();
                     for channel in &mut operator.channels {
@@ -242,7 +269,7 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                     }
                 }
                 let requires_tau = mandacaru_models::functional(name)?.requires_tau;
-                if coupling == realtime::Kernel::Adiabatic && requires_tau {
+                if coupling == realtime::Kernel::Adiabatic && requires_tau && on_grid {
                     operator.meta = Some(super::meta::ground_kernel(
                         integrals,
                         &densities,
@@ -255,7 +282,7 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                         fields.valence.as_slice(),
                     )?);
                 }
-                if coupling == realtime::Kernel::Adiabatic && !requires_tau {
+                if coupling == realtime::Kernel::Adiabatic && !requires_tau && on_grid {
                     operator.xc = Some(super::lane::semilocal_kernel(
                         integrals,
                         name,
@@ -264,9 +291,11 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                 }
                 // The rVV10 kernel of the total change, beside the semilocal or the meta-GGA
                 // kernel alike (`super::lane`).
-                if let (Some(b), realtime::Kernel::Adiabatic) =
-                    (mandacaru_models::functional(name)?.nonlocal_b, coupling)
-                {
+                if let (Some(b), true, realtime::Kernel::Adiabatic) = (
+                    mandacaru_models::functional(name)?.nonlocal_b,
+                    on_grid,
+                    coupling,
+                ) {
                     operator.nonlocal = Some(super::lane::nonlocal_reference(
                         integrals,
                         fields.valence.as_slice(),
@@ -294,7 +323,7 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                 }
                 let meta = operator.meta.is_some();
                 for channel in &mut operator.channels {
-                    if channel.active() {
+                    if channel.active() && on_grid {
                         channel.samples = Some(mo_samples(integrals, &channel.orbitals)?);
                         if meta {
                             channel.gradients =
@@ -303,11 +332,7 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                     }
                 }
                 if coupling == realtime::Kernel::Adiabatic {
-                    if let Some(model) = integrals
-                        .corrections
-                        .as_ref()
-                        .and_then(|c| c.hubbard.as_ref())
-                    {
+                    if let Some(model) = integrals.hubbard() {
                         let [a, b] = &operator.channels;
                         operator.hubbard = Some(super::hubbard::HubbardKernel::new(
                             model,
@@ -516,6 +541,16 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
             }
         }
         for (k, y) in kernels.iter_mut().zip(&ys) {
+            if let Some(engine) = &self.engine {
+                let [a, b] = &self.channels;
+                let parts = engine.unrestricted(
+                    self.integrals,
+                    [(&a.orbitals, a.o), (&b.orbitals, b.o)],
+                    [&y[0], &y[1]],
+                )?;
+                k[0] += &parts[0];
+                k[1] += &parts[1];
+            }
             // tr(dD_total B) = 2 sum_s B_s . y_s for each pair factor.
             for (p, &w) in self.pair_weights.iter().enumerate() {
                 let moment: R = (0..2)
@@ -870,6 +905,27 @@ impl<R: MolecularReal> View<R> for UnrestrictedView<'_, '_, R> {
                     R::constant(w) * moment,
                     &mut k[s],
                 );
+            }
+        }
+        if let Some(engine) = &p.engine {
+            let [a, b] = &p.channels;
+            let mut blocks = [DMatrix::zeros(a.o, a.v), DMatrix::zeros(b.o, b.v)];
+            for s in 0..2 {
+                for (&(i, e), &value) in sel[s].pairs.iter().zip(y[s]) {
+                    blocks[s][(i, e)] = value;
+                }
+            }
+            let parts = engine
+                .unrestricted(
+                    p.integrals,
+                    [(&a.orbitals, a.o), (&b.orbitals, b.o)],
+                    [&blocks[0], &blocks[1]],
+                )
+                .expect("the engine's response kernel of a converged reference");
+            for s in 0..2 {
+                for (x, &(i, e)) in k[s].iter_mut().zip(&sel[s].pairs) {
+                    *x += parts[s][(i, e)];
+                }
             }
         }
         if let Some(sphere) = &p.sphere {

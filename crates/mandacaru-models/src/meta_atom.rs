@@ -312,11 +312,33 @@ fn fields(
     density: &[f64],
     tau: &[f64],
     functional: &str,
-    relativistic: bool,
+    (relativistic, origin): (bool, bool),
 ) -> Result<Fields> {
     let hartree = spherical::hartree(ctx, grid.r(), density)?
         .as_slice()
         .to_vec();
+    if origin {
+        // The point-nucleus atom evaluates the functional on the nodes of its mapped grid, as the
+        // local density functional does (see `atom::potentials`): the first node is at
+        // `1e-5` bohr, so no shell is missing below it, and the nodes resolve the `1s` cusp that
+        // the uniform recipe does not (`Z h = 0.19` for zinc at 4000 points: 78 mHa).
+        let physical = density.iter().map(|d| d.max(0.)).collect::<Vec<_>>();
+        let kinetic = tau.iter().map(|t| t.max(0.)).collect::<Vec<_>>();
+        let meta = spherical::exchange_correlation_meta(
+            ctx,
+            grid.r(),
+            &physical,
+            &kinetic,
+            functional,
+            relativistic,
+        )?;
+        return Ok(Fields {
+            hartree,
+            vxc: meta.xc.potential.as_slice().to_vec(),
+            derivative: meta.tau_derivative.as_slice().to_vec(),
+            exc: meta.xc.energy,
+        });
+    }
     let physical = grid.to_recipe(&density.iter().map(|d| d.max(0.)).collect::<Vec<_>>());
     let kinetic = grid.to_recipe(&tau.iter().map(|t| t.max(0.)).collect::<Vec<_>>());
     let (vxc, derivative, exc) =
@@ -391,6 +413,7 @@ pub fn solve(
     options: &AtomOptions,
     model: &AtomModel,
     configuration_spec: Option<&[(usize, usize, f64)]>,
+    point_mapped: bool,
 ) -> Result<Atom> {
     if !xc::semilocal_atomic(&model.functional)?.meta() {
         return Err(invalid("the generalized Kohn-Sham atom is for a meta-GGA"));
@@ -447,7 +470,12 @@ pub fn solve(
     let _workspace = ctx.reserve(product(&[n, 12, 64])?)?;
     let electrons = occupations.iter().map(|s| s.2).sum::<f64>();
     let z_f = z as f64;
-    let grid = RadialGrid::for_treatment(treatment, n, options.r_max, z)?;
+    let origin = point_mapped && treatment == Treatment::None;
+    let grid = if origin {
+        RadialGrid::mapped_point_nucleus(n, options.r_max, z)?
+    } else {
+        RadialGrid::for_treatment(treatment, n, options.r_max, z)?
+    };
     let r = grid.r().to_vec();
     let h = grid.step();
     let shell = grid.shell();
@@ -490,7 +518,14 @@ pub fn solve(
     // never at a mixture of two. `tau - tau_W[rho]` is a thousandth of `tau` in a valence tail and
     // `tau_W` is convex in `rho`, so a mixed pair carries a spurious iso-orbital indicator of order
     // one there (and `mu = de/dtau` flips between 0.5 and 0); an orbital-consistent pair does not.
-    let start = fields(ctx, &grid, &density, &first_tau, functional, relativistic)?;
+    let start = fields(
+        ctx,
+        &grid,
+        &density,
+        &first_tau,
+        functional,
+        (relativistic, origin),
+    )?;
     let mut x = density.clone();
     x.extend_from_slice(&start.vxc);
     x.extend_from_slice(&start.derivative);
@@ -507,7 +542,7 @@ pub fn solve(
         let effective = (0..n)
             .map(|i| nuclear[i] + hartree[i] + x[n + i])
             .collect::<Vec<_>>();
-        let terms = if treatment == Treatment::None {
+        let terms = if !grid.is_mapped() {
             None
         } else {
             let smooth = (0..n).map(|i| hartree[i] + x[n + i]).collect::<Vec<_>>();
@@ -559,7 +594,14 @@ pub fn solve(
             eigenvalues[index] = eps;
         }
         // The functional at the orbitals' own pair.
-        let f = fields(ctx, &grid, &next, &next_tau, functional, relativistic)?;
+        let f = fields(
+            ctx,
+            &grid,
+            &next,
+            &next_tau,
+            functional,
+            (relativistic, origin),
+        )?;
         let mut output = next.clone();
         output.extend_from_slice(&f.vxc);
         output.extend_from_slice(&f.derivative);
@@ -728,6 +770,7 @@ mod tests {
             &options(points, r_max),
             &model,
             Some(configuration),
+            false,
         )
         .unwrap()
     }
@@ -1110,7 +1153,7 @@ mod tests {
             tolerance: 1e-5,
             mixing: 0.25,
         };
-        let atom = solve(&ctx, 29, &options, &model, Some(&configuration)).unwrap();
+        let atom = solve(&ctx, 29, &options, &model, Some(&configuration), false).unwrap();
         assert!(
             atom.converged,
             "not converged in {} iterations",

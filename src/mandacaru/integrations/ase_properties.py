@@ -701,11 +701,11 @@ class ASEProperties(OrbitalFields):
         Raises ``NotImplementedError`` for a
         structure with no symmetry, for a molecule with initial magnetic moments, for positions
         that left the group, for a change of a crystal's cell and for a repeat into a supercell;
-        ``ValueError`` outside a PAW-LCAO, UPAW-LCAO or NAO-AE basis and for a selection of the atoms.
+        ``ValueError`` outside a PAW-LCAO or NAO-AE basis and for a selection of the atoms.
         """
         calculation = self._calculation_owner()
         if calculation._basis_spec is not None and calculation._basis_spec.get("name") != "NAO-AE":
-            raise ValueError("a symmetry constraint needs a PAW-LCAO, UPAW-LCAO or NAO-AE calculation: relaxation uses no other forces")
+            raise ValueError("a symmetry constraint needs a PAW-LCAO or NAO-AE calculation: relaxation uses no other forces")
         geometry, options = _kspace.detection_arguments(calculation)
         return _native.SymmetryConstraint(geometry, context=calculation.context, **options)
 

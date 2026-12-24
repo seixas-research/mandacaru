@@ -48,34 +48,14 @@ def basis_specification(value):
         if set(spec) - {"virtual_orbitals"}:
             raise TypeError("HAO accepts virtual_orbitals")
         return dict(name=name, **spec)
-    if name == "NAO":
-        from .models.radial import (
-            DEFAULT_NAO_SIZE,
-            DEFAULT_SPLIT_NORM,
-            resolve_zeta,
-            resolve_split_scheme,
-        )
-
-        if set(spec) - {"size", "r_c", "n_grid", "energy_shift", "zeta_split"}:
-            raise TypeError(
-                "NAO accepts size, r_c, n_grid, energy_shift and zeta_split"
-            )
-        zetas, polarization = resolve_zeta(spec.get("size", DEFAULT_NAO_SIZE))
-        split, tails = resolve_split_scheme(spec.get("zeta_split"))
-        radius = spec.get("r_c")
-        if radius is None:
-            shift = float(spec.get("energy_shift", 0.03))
-            if not shift > 0:
-                raise ValueError("energy_shift must be positive")
-            radius = _native.energy_shift_radius(shift)
-        return dict(name=name, r_c=radius, n_grid=spec.get("n_grid", 2000),
-                    n_zeta=zetas, n_polarization=polarization,
-                    split_norm=DEFAULT_SPLIT_NORM if split is None else split, tail_norms=tails)
     if name == "NAO-AE":
-        from .models.radial import NAO_AE_DEFAULTS
+        from .models.radial import NAO_AE_DEFAULTS, ZETA_NAMES, resolve_zeta
         if set(spec) - NAO_AE_DEFAULTS.keys():
             raise TypeError(f"NAO-AE accepts {tuple(NAO_AE_DEFAULTS)}")
         result = dict(NAO_AE_DEFAULTS, **spec)
+        result["n_zeta"], result["n_polarization"] = size = resolve_zeta(result.pop("size"))
+        if size not in ZETA_NAMES.values() or repr(result["diffuse"]) not in ("0", "1", "2"):
+            raise ValueError("NAO-AE size is SZ to QZ2P (1-4 zetas, 0-2 polarization shells) and diffuse is 0, 1 or 2")
         if result["spin_orbit"] and result["relativity"] != "scalar":
             raise ValueError('NAO-AE spin_orbit=True needs relativity="scalar" (the ZORA spin-orbit term of the scalar-relativistic basis)')
         result["onset"], result["width"], result["wall_radius"] = _native.nao_ae_wall_radii(result["onset"], result["width"])

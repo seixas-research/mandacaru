@@ -497,15 +497,13 @@ fn a_hostile_footer_of_empty_chunks_is_refused() {
 }
 
 /// Parse the real footer of every `.parquet` file under `MANDACARU_PAW_PATH`
-/// (and `MANDACARU_UPAW_PATH` when set). Skipped when neither is set.
+/// (and the repo's Hamiltonian cache example). Skipped when none is found.
 #[test]
 fn real_library_footers_parse_and_validate() {
     use std::io::{Read, Seek, SeekFrom};
     let mut roots = Vec::new();
-    for var in ["MANDACARU_PAW_PATH", "MANDACARU_UPAW_PATH"] {
-        if let Ok(dir) = std::env::var(var) {
-            roots.push(std::path::PathBuf::from(dir));
-        }
+    if let Ok(dir) = std::env::var("MANDACARU_PAW_PATH") {
+        roots.push(std::path::PathBuf::from(dir));
     }
     // Repo file: the Hamiltonian cache example.
     let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

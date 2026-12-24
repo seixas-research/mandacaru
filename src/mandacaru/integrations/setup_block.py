@@ -20,12 +20,11 @@ def spin_orbit_symbols(atoms, options: dict | None = None, family: str = "paw-lc
     """The chemical symbols of ``atoms`` whose datasets (of ``options``' ``paw_dataset``) carry a
     spin-orbit term, sorted; empty on a scalar set. The datasets are cached, one load per element."""
     from ..pseudopotentials.families import resolve_family
-    from ..pseudopotentials.paw import get_paw, get_upaw
+    from ..pseudopotentials.paw import get_paw
 
     options = resolve_family(family).resolved_options(dict(options or {}))
-    load = get_upaw if family == "upaw-lcao" else get_paw
     return sorted(s for s in set(atoms.get_chemical_symbols())
-                  if getattr(load(s, options.get("paw_dataset")), "has_spin_orbit", False))
+                  if getattr(get_paw(s, options.get("paw_dataset")), "has_spin_orbit", False))
 
 
 def native_setup(driver, atoms, family, options, moments, spinor, start):
@@ -51,7 +50,7 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     from ..units import to_bohr
     from ..integrals import Grid
     from ..models.setup import monkhorst_pack_kpts
-    from ..pseudopotentials.paw import get_paw, get_upaw
+    from ..pseudopotentials.paw import get_paw
 
     cell = atoms.cell.array
     if driver._explicit_grid is None:
@@ -65,9 +64,8 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     symbols = list(atoms.symbols)
     ghosts_opt = options.get("ghosts")
     extra = {g["symbol"] for g in (ghosts_opt or ()) if isinstance(g, dict)}
-    load = get_upaw if family.name == "upaw-lcao" else get_paw
     unique_species = sorted(set(symbols) | extra)
-    datasets = [load(s, options.get("paw_dataset"), xc="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc) for s in unique_species]
+    datasets = [get_paw(s, options.get("paw_dataset"), xc="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc) for s in unique_species]
     from ..models.datasets import _warn_functional_mismatch
     _warn_functional_mismatch(datasets, "hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc)
 

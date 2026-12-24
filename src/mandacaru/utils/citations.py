@@ -180,10 +180,7 @@ _OPTIMIZER_KEYS = {
 }
 
 #: Pseudopotential family -> the papers its datasets are generated from.
-_FAMILY_KEYS = {
-    "paw-lcao": ("Bloechl1994", "Hamann2013"),
-    "upaw-lcao": ("Bloechl1994", "Hamann2013", "Ivanov2025"),
-}
+_FAMILY_KEYS = {"paw-lcao": ("Bloechl1994", "Hamann2013")}
 
 
 #: What an ``active_space`` method cites.  The energy ordering is the canonical
@@ -213,7 +210,7 @@ def _basis_keys(name, options) -> list:
     """References for an all-electron basis name and its options."""
     upper = str(name).upper()
     keys = []
-    if upper in ("NAO", "NAO-AE"):
+    if upper == "NAO-AE":
         keys += ["Sankey1989", "Junquera2001"]
     elif upper == "PLANEWAVE":
         keys.extend(("Bloechl1994", "Kresse1999", "Davidson1975", "Olsen1990", "Teter1989", "Pulay1980", "Kerker1981", "Ewald1921"))
@@ -226,7 +223,7 @@ def _basis_keys(name, options) -> list:
     elif upper[:1].isdigit() and "G" in upper:
         # A Pople name: 6-31G(d), 6-311+G(2df,2p), 3-21G, ...
         keys += ["Slater1930", "Hehre1969", "Hehre1972"]
-    if upper in ("NAO", "NAO-AE") and options.get("size", DEFAULT_NAO_SIZE) != "SZ":
+    if upper == "NAO-AE" and options.get("size", DEFAULT_NAO_SIZE) != "SZ":
         keys.append("Artacho1999")
     return keys
 
@@ -286,8 +283,8 @@ def _pseudo_keys(family, options) -> list:
 #: What a ``two_body`` representation cites (the dense default, ``None``, is the
 #: integrals themselves and cites nothing); the Cholesky factors have their papers.
 _TWO_BODY_KEYS = {
-    "cholesky": ("BeebeLinderberg1977", "Koch2003", "Folkestad2019",
-                 "Aquilante2008"),
+    "cholesky": ("BeebeLinderberg1977", "Koch2003", "Folkestad2019", "Aquilante2008"),
+    "ri-v": ("Whitten1973", "Vahtras1993", "Ren2012"), "ri-lvl": ("Whitten1973", "Vahtras1993", "Ren2012", "Ihrig2015"),
 }
 
 

@@ -25,6 +25,7 @@ use nalgebra::DMatrix;
 use num_complex::Complex;
 
 mod analytic;
+mod atomic;
 
 type Matrix<R> = DMatrix<Complex<R>>;
 
@@ -576,15 +577,16 @@ fn default_options<R: MolecularReal>(alphas: &[f64]) -> Result<Options> {
 }
 
 /// Evaluates molecular linear-response Hubbard `U` parameters with custom response options. A
-/// float32 reference the analytic route covers ([`hubbard_response_analytic`]) is solved by it;
-/// every other reference measures the response by the finite difference of shifted SCFs.
+/// float32 reference, or an all-electron `+U` shell reference at any precision, that the analytic
+/// route covers ([`hubbard_response_analytic`]) is solved by it; every other reference measures
+/// the response by the finite difference of shifted SCFs.
 pub fn hubbard_response_with_options<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     ground_state: &MeanField<R>,
     functional: &str,
     options: &Options,
 ) -> Result<ResponseResult> {
-    if R::ANALYTIC_HUBBARD_RESPONSE
+    if (R::ANALYTIC_HUBBARD_RESPONSE || integrals.atomic_hubbard.is_some())
         && analytic::refusal(integrals, ground_state, functional).is_none()
     {
         return analytic_with_options(integrals, ground_state, functional, options);

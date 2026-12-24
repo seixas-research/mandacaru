@@ -55,6 +55,10 @@ pub struct CircuitExecution<'a> {
     /// The verifier the device reads its bit strings through, when the run post-selects on the
     /// symmetries: it knows how many shots each basis kept ([`Verifier::settle`]).
     verifier: Option<std::sync::Arc<Verifier>>,
+    /// Measure the pool gradients by the shift rule of the energy (two energies per Pauli
+    /// rotation of each generator) instead of the commutators `[H, A_k]`: the energy is measured
+    /// by the problem's own plan, so a fit-leaf Hamiltonian never forms its Pauli expansion.
+    shifted_pool: bool,
 }
 /// The answers to a batch, with the register they live on when they are state vectors.
 struct Readings {
@@ -166,7 +170,17 @@ impl<'a> CircuitExecution<'a> {
             error_plan: None,
             errors: std::collections::HashMap::new(),
             verifier: None,
+            shifted_pool: false,
         }
+    }
+    /// Measure the pool gradients by the parameter-shift rule of the energy: `<[H, A_k]>` is the
+    /// derivative of the energy at the end of the circuit with respect to the angle of `A_k`, the
+    /// sum over its commuting Pauli rotations of `s_a (E(+pi/4) - E(-pi/4))`. Memory stays that of
+    /// the energy plan, whatever the register; the price is `2 R_k` energies for a generator of
+    /// `R_k` rotations, on the run budget of the device.
+    pub fn with_shifted_pool_gradients(mut self, shifted: bool) -> Self {
+        self.shifted_pool = shifted;
+        self
     }
     /// A sampled device taking `shots` per basis: register-free energies report their error.
     pub fn with_shots(mut self, shots: u64) -> Self {
@@ -616,6 +630,9 @@ impl CircuitExecution<'_> {
         problem: &QuantumProblem<T>,
         circuit: &Circuit,
     ) -> Result<Vec<T>> {
+        if self.shifted_pool {
+            return self.pool_gradients_shifted(problem, circuit);
+        }
         let bound = self
             .batch_bytes
             .unwrap_or_else(|| pool_measurement::batch_bytes(&problem.context));
@@ -633,6 +650,61 @@ impl CircuitExecution<'_> {
             }
             Ok(())
         })?;
+        Ok(gradients)
+    }
+}
+
+impl CircuitExecution<'_> {
+    /// `dE/d theta_k` of every pool generator appended to `circuit` at angle zero, by the shift
+    /// rule of each Pauli rotation of the generator (the same rule, and the same energy
+    /// measurement, as the parameter gradient of [`CircuitExecution::evaluate`]).
+    fn pool_gradients_shifted<T: Scalar>(
+        &mut self,
+        problem: &QuantumProblem<T>,
+        circuit: &Circuit,
+    ) -> Result<Vec<T>> {
+        let mut extended = Circuit {
+            labels: circuit.labels.clone(),
+            angles: circuit.angles.clone(),
+            links: circuit.links.clone(),
+        };
+        let base = extended.labels.len();
+        let mut gradients = Vec::with_capacity(problem.pool.len());
+        for generator in &problem.pool {
+            let operator = &generator.operator;
+            if !operator.is_antihermitian() {
+                return Err(invalid("circuit generators must be anti-Hermitian"));
+            }
+            for first in &operator.terms {
+                for second in &operator.terms {
+                    if ((first.x & second.z).count_ones() + (first.z & second.x).count_ones()) % 2
+                        != 0
+                    {
+                        return Err(invalid(
+                            "a pool generator has noncommuting terms: its gradient has no shift rule",
+                        ));
+                    }
+                }
+            }
+            let mut gradient = 0.0;
+            for (label, coefficient) in operator.labels() {
+                if label.chars().all(|c| c == 'I') {
+                    continue;
+                }
+                let sine = coefficient.im.report();
+                extended.labels.truncate(base);
+                extended.angles.truncate(base);
+                extended.links.truncate(base);
+                extended.labels.push(label);
+                extended.angles.push(std::f64::consts::FRAC_PI_4);
+                extended.links.push((0, 0.0));
+                let plus = self.energy(problem, &extended)?;
+                extended.angles[base] = -std::f64::consts::FRAC_PI_4;
+                let minus = self.energy(problem, &extended)?;
+                gradient += sine * (plus - minus);
+            }
+            gradients.push(T::constant(gradient));
+        }
         Ok(gradients)
     }
 }

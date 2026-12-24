@@ -1,0 +1,1011 @@
+//! The spinor (noncollinear, spin-orbit) Kohn-Sham solution of a crystal: `2m x 2m` Bloch Fock
+//! matrices at every k-point, one electron per spinor band, the four-component density
+//! `(n, m_x, m_y, m_z)` at the points with the noncollinear point functional, the charge-only
+//! Hartree potential of the lattice electrostatics and the scalar-relativistic (ZORA) spin-orbit
+//! operator `sum_c sigma_c x (-i A_c(k))` with the Bloch sums
+//! `A_c(k)[a, b] = int chi_a^* (grad K x grad chi_b)_c`.
+use super::super::bloch::{self, Cx};
+use super::fock::{average_scalar, average_vector};
+use super::{flatten, hermitian, Matrix, Options, Output, Solid};
+use crate::atom_centered::double_group::Solver;
+use crate::atom_centered::spinor::xc_point_fields_weighted;
+use crate::{invalid, real::MolecularReal};
+use mandacaru_basis::Basis;
+use mandacaru_math::{smearing::fermi, Result};
+use nalgebra::{DMatrix, DVector};
+use num_complex::Complex;
+
+/// The average of the magnetization (an axial vector field) and its gradient over the operations
+/// of a magnetic space group: `m(g p) = det(S) S m(p)` for a unitary operation and the reverse
+/// for one combined with time reversal (the sign `-1`), so
+/// `m_sym(p) = (1/|G|) sum_g det(S_g) S_g^T m(g p)` and the gradient tensor
+/// `d_i m_a` is rotated on both indices the same way.
+pub(super) fn average_axial<R: MolecularReal>(
+    sym: &super::super::grid::Symmetric,
+    rho: &mut [Vec<R>],
+    slope: &mut [[Vec<R>; 3]],
+    gradient: bool,
+) {
+    let inverse = R::constant(1. / sym.len() as f64);
+    let n = rho[0].len();
+    let source: Vec<Vec<R>> = rho[1..4].to_vec();
+    let tensor: Vec<[Vec<R>; 3]> = slope[1..4].to_vec();
+    let det = |s: &[[f64; 3]; 3]| {
+        let d = s[0][0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
+            - s[0][1] * (s[1][0] * s[2][2] - s[1][2] * s[2][0])
+            + s[0][2] * (s[1][0] * s[2][1] - s[1][1] * s[2][0]);
+        if d < 0. {
+            -1.
+        } else {
+            1.
+        }
+    };
+    for p in 0..n {
+        for a in 0..3 {
+            let mut total = R::ZERO;
+            for ((perm, s), anti) in sym.perm.iter().zip(&sym.rotations).zip(&sym.reversal) {
+                let q = perm[p] as usize;
+                let d = det(s) * if *anti { -1. } else { 1. };
+                for b in 0..3 {
+                    total += R::constant(d * s[b][a]) * source[b][q];
+                }
+            }
+            rho[a + 1][p] = total * inverse;
+        }
+        if !gradient {
+            continue;
+        }
+        for a in 0..3 {
+            for i in 0..3 {
+                let mut total = R::ZERO;
+                for ((perm, s), anti) in sym.perm.iter().zip(&sym.rotations).zip(&sym.reversal) {
+                    let q = perm[p] as usize;
+                    let d = det(s) * if *anti { -1. } else { 1. };
+                    for j in 0..3 {
+                        for b in 0..3 {
+                            total += R::constant(d * s[j][i] * s[b][a]) * tensor[b][j][q];
+                        }
+                    }
+                }
+                slope[a + 1][i][p] = total * inverse;
+            }
+        }
+    }
+}
+
+/// Zeroed four-component density, gradient and kinetic-density arrays of `n` points.
+pub(super) fn spinor_arrays<R: MolecularReal>(
+    n: usize,
+    gradient: bool,
+    meta: bool,
+) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>) {
+    (
+        (0..4).map(|_| vec![R::ZERO; n]).collect(),
+        (0..4)
+            .map(|_| std::array::from_fn(|_| vec![R::ZERO; if gradient { n } else { 0 }]))
+            .collect(),
+        (0..4)
+            .map(|_| vec![R::ZERO; if meta { n } else { 0 }])
+            .collect(),
+    )
+}
+
+pub(super) fn blkdiag<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
+    let m = a.nrows();
+    let mut out = Matrix::<R>::zeros(2 * m, 2 * m);
+    out.view_mut((0, 0), (m, m)).copy_from(a);
+    out.view_mut((m, m), (m, m)).copy_from(a);
+    out
+}
+
+/// The `2m x 2m` matrix `f_0 + sigma . f` of four Hermitian `m x m` blocks `(f_0, f_x, f_y, f_z)`.
+pub(super) fn assemble<R: MolecularReal>(f: &[Matrix<R>; 4]) -> Matrix<R> {
+    let m = f[0].nrows();
+    let i = Complex::new(R::ZERO, R::ONE);
+    let mut out = Matrix::<R>::zeros(2 * m, 2 * m);
+    out.view_mut((0, 0), (m, m)).copy_from(&(&f[0] + &f[3]));
+    out.view_mut((m, m), (m, m)).copy_from(&(&f[0] - &f[3]));
+    let lower = &f[1] + f[2].map(|z| z * i);
+    let upper = &f[1] - f[2].map(|z| z * i);
+    out.view_mut((0, m), (m, m)).copy_from(&upper);
+    out.view_mut((m, 0), (m, m)).copy_from(&lower);
+    out
+}
+
+/// What the analytic forces of a converged spinor crystal differentiate: the spinors (`2m` per
+/// k-point), their levels and filling, the Hartree potential, the potentials and fluxes of the
+/// four-component exchange-correlation functional and its energy density at the points, and the
+/// charge that sources the Hartree fields.
+pub struct SpinorState<R: MolecularReal> {
+    pub coefficients: Vec<Matrix<R>>,
+    pub occupations: Vec<Vec<R>>,
+    pub eigenvalues: Vec<Vec<R>>,
+    pub hartree: Vec<R>,
+    pub potential: Vec<Vec<R>>,
+    pub flux: Vec<[Vec<R>; 3]>,
+    pub energy_density: Vec<R>,
+    pub adjoint_density: Vec<R>,
+    /// `dE / d tau_c` of the four kinetic densities of a meta-GGA (empty otherwise).
+    pub tau: Vec<Vec<R>>,
+    /// The exact-exchange fraction and range of a hybrid functional (zero: none).
+    pub exchange_fraction: f64,
+    pub exchange_omega: f64,
+    /// The rVV10 parameter `b` (None: no nonlocal term), its pair-sum reach and the gradient of
+    /// the total density it was evaluated at.
+    pub nonlocal_b: Option<f64>,
+    pub nonlocal_reach: f64,
+    pub total_gradient: Vec<Vec<R>>,
+}
+
+impl<R: MolecularReal> Solid<R> {
+    /// The spin-orbit channels `-i A_c(k)` (Hermitian) of every k-point, `A_c` the antisymmetric
+    /// part of `int chi^* (grad K x grad chi)_c`.
+    fn spin_orbit_channels(&self, basis: &Basis) -> Vec<[Matrix<R>; 3]> {
+        let slope = bloch::zora_gradient(basis, &self.grid);
+        if slope.is_empty() {
+            let zero = Matrix::<R>::zeros(self.m(), self.m());
+            return self
+                .bloch
+                .iter()
+                .map(|_| [zero.clone(), zero.clone(), zero.clone()])
+                .collect();
+        }
+        let n = self.grid.len();
+        let field = |axis: usize| -> Vec<R> {
+            (0..n)
+                .map(|g| {
+                    let k = self.kernel[g];
+                    let scale = k * k * R::constant(0.5 / mandacaru_basis::TWO_C2);
+                    scale * R::constant(slope[g][axis]) * self.weight[g]
+                })
+                .collect()
+        };
+        let [wx, wy, wz] = [field(0), field(1), field(2)];
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let minus_i = Complex::new(R::ZERO, -R::ONE);
+        self.bloch
+            .iter()
+            .map(|b| {
+                let part = |w: &[R], axis: usize| Cx::cross(&b.value, &b.gradient[axis], w);
+                let raw = [
+                    part(&wy, 2) - part(&wz, 1),
+                    part(&wz, 0) - part(&wx, 2),
+                    part(&wx, 1) - part(&wy, 0),
+                ];
+                raw.map(|r| {
+                    let anti = (&r - r.adjoint()).map(|z| z * half);
+                    hermitian(&anti.map(|z| z * minus_i))
+                })
+            })
+            .collect()
+    }
+
+    /// The four-component density and its gradients at the points of the spinors `coefficients`
+    /// (`2m x bands` per k-point) filled as `occupations` say.
+    pub(super) fn spinor_density(
+        &self,
+        coefficients: &[Matrix<R>],
+        occupations: &[Vec<R>],
+        gradient: bool,
+        meta: bool,
+    ) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>) {
+        let n = self.grid.len();
+        let (mut rho, mut slope, mut tau) = spinor_arrays::<R>(n, gradient, meta);
+        for (k, c) in coefficients.iter().enumerate() {
+            let b = &self.bloch[k];
+            self.accumulate_spinor_density(
+                k,
+                c,
+                &occupations[k],
+                (&b.value, &b.gradient),
+                (&mut rho, &mut slope, &mut tau),
+                (gradient, meta),
+            );
+        }
+        (rho, slope, tau)
+    }
+
+    /// The contribution of the spinors of k-point `k` to the four-component density, its
+    /// gradients and the Pauli kinetic densities at the points of the Bloch tables `tables`
+    /// (the whole grid, or the irreducible points of the little group of `k`).
+    pub(super) fn accumulate_spinor_density(
+        &self,
+        k: usize,
+        c: &Matrix<R>,
+        occupation: &[R],
+        tables: (&Cx<R>, &[Cx<R>; 3]),
+        (rho, slope, tau): (&mut [Vec<R>], &mut [[Vec<R>; 3]], &mut [Vec<R>]),
+        (gradient, meta): (bool, bool),
+    ) {
+        let m = self.m();
+        let two = R::constant(2.);
+        let half = R::constant(0.5);
+        let used: Vec<usize> = (0..c.ncols())
+            .filter(|&i| occupation[i] > R::constant(1e-14))
+            .collect();
+        if used.is_empty() {
+            return;
+        }
+        let n = rho[0].len();
+        let up = DMatrix::from_fn(m, used.len(), |a, i| c[(a, used[i])]);
+        let dn = DMatrix::from_fn(m, used.len(), |a, i| c[(m + a, used[i])]);
+        let wk = R::constant(self.kpoints[k].weight);
+        let (value, derivative) = tables;
+        let (ur, ui) = value.bands(&up);
+        let (vr, vi) = value.bands(&dn);
+        for (i, &band) in used.iter().enumerate() {
+            let f = wk * occupation[band];
+            for g in 0..n {
+                let (a, bb, cc, d) = (ur[(g, i)], ui[(g, i)], vr[(g, i)], vi[(g, i)]);
+                rho[0][g] += f * (a * a + bb * bb + cc * cc + d * d);
+                rho[1][g] += f * two * (a * cc + bb * d);
+                rho[2][g] += f * two * (a * d - bb * cc);
+                rho[3][g] += f * (a * a + bb * bb - cc * cc - d * d);
+            }
+        }
+        if !gradient && !meta {
+            return;
+        }
+        for ax in 0..3 {
+            let (gur, gui) = derivative[ax].bands(&up);
+            let (gvr, gvi) = derivative[ax].bands(&dn);
+            for (i, &band) in used.iter().enumerate() {
+                let f = two * wk * occupation[band];
+                for g in 0..n {
+                    let (ar, ai, br, bi) = (ur[(g, i)], ui[(g, i)], vr[(g, i)], vi[(g, i)]);
+                    let (cr, ci, dr, di) = (gur[(g, i)], gui[(g, i)], gvr[(g, i)], gvi[(g, i)]);
+                    if gradient {
+                        let upu = ar * cr + ai * ci;
+                        let dnd = br * dr + bi * di;
+                        slope[0][ax][g] += f * (upu + dnd);
+                        slope[3][ax][g] += f * (upu - dnd);
+                        slope[1][ax][g] += f * ((cr * br + ci * bi) + (ar * dr + ai * di));
+                        slope[2][ax][g] += f * ((cr * bi - ci * br) + (ar * di - ai * dr));
+                    }
+                    if meta {
+                        // The Pauli kinetic densities tau_c = 1/2 sum_i grad psi^+ sigma_c grad psi.
+                        let fh = half * wk * occupation[band];
+                        let (uu, dd) = (cr * cr + ci * ci, dr * dr + di * di);
+                        tau[0][g] += fh * (uu + dd);
+                        tau[1][g] += fh * two * (cr * dr + ci * di);
+                        tau[2][g] += fh * two * (cr * di - ci * dr);
+                        tau[3][g] += fh * (uu - dd);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The scalar-relativistic spin-orbit solution of the crystal (a noncollinear spinor state):
+    /// the energy, the spinor levels per k-point (`2m` each), the four-component density
+    /// reported through the moment. `starts` is the initial magnetic moment vector of each atom
+    /// (empty: none; a nonzero start biases the first iterations along it). The moment is free.
+    /// Needs the solid built without a space group (`Solid::with_symmetry(..., None)`): the
+    /// spinor rotation of the density over a star is not built yet. A semilocal functional
+    /// only.
+    pub fn solve_spinor(
+        &self,
+        basis: &Basis,
+        options: &Options,
+        starts: &[[f64; 3]],
+    ) -> Result<Output> {
+        Ok(self.solve_spinor_state(basis, options, starts)?.0)
+    }
+
+    /// [`Solid::solve_spinor`] with the converged [`SpinorState`] the forces differentiate.
+    pub fn solve_spinor_state(
+        &self,
+        basis: &Basis,
+        options: &Options,
+        starts: &[[f64; 3]],
+    ) -> Result<(Output, SpinorState<R>)> {
+        let magnetic_start = starts.iter().any(|v| v.iter().any(|c| c.abs() > 1e-12));
+        if self.flip.is_some() || (self.sym.is_some() && magnetic_start && !self.axial) {
+            return Err(invalid(
+                "a magnetic spinor crystal needs the plain grid or the magnetic space group of its moments: build the solid with Solid::with_magnetic_symmetry",
+            ));
+        }
+        // A non-magnetic crystal (no start moment) keeps time reversal: its magnetization is
+        // zero, the density is a scalar field of the space group, and the double group acts on
+        // the spinor bands of every k-point through the symmetric Fock matrix alone.
+        let definition = mandacaru_models::functional(&options.functional)?;
+        if definition.double_hybrid.is_some() {
+            return Err(invalid(
+                "the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional is not built for a crystal",
+            ));
+        }
+        // A hybrid solves its exact exchange of one k-point on the plain point set (the pair
+        // densities are not symmetric), the semilocal part and rVV10 as in the collinear route.
+        let nonlocal_b = definition.nonlocal_b;
+        let mut omega = 0.;
+        let exact = match definition.screened_exchange {
+            None if self.fit.is_some() => {
+                return Err(invalid(
+                    "a density fit (two_body ri-v, ri-lvl) fits the exact exchange, and the functional has none: use a hybrid",
+                ))
+            }
+            None => 0.,
+            Some((range, fraction)) => {
+                omega = range;
+                if omega > 0. && self.screened.get().is_none() {
+                    // On a grid with a space group the kernel can evaluate the pair potentials at
+                    // the irreducible points (the exchange on the pair classes of the group).
+                    let mut kernel = match self.sym.as_ref() {
+                        Some(sym) => super::super::ewald::Electrostatics::<R>::screened_symmetric(
+                            &self.grid,
+                            self.es.lmax,
+                            omega,
+                            sym,
+                        )?,
+                        None => super::super::ewald::Electrostatics::<R>::screened(
+                            &self.grid,
+                            self.es.lmax,
+                            omega,
+                        )?,
+                    };
+                    kernel.gygi_baldereschi = options.gygi_baldereschi;
+                    let _ = self.screened.set(kernel);
+                }
+                if self.kpoints.len() != 1 {
+                    return Err(invalid(
+                        "the periodic NAO-AE engine builds the exact exchange of one k-point (the mesh 1x1x1) only",
+                    ));
+                }
+                fraction
+            }
+        };
+        if nonlocal_b.is_some() && !definition.semilocal.gradient() {
+            return Err(invalid("rVV10 needs a gradient functional"));
+        }
+        // The group averages the density of the semilocal part and the electrostatics; the exact
+        // exchange of a closed-shell state (an invariant density matrix) is invariant itself and is
+        // built from the pair densities of the bands on every point.
+        let sym = self.sym.as_ref();
+        let meta = definition.semilocal.meta();
+        let gradient = definition.semilocal.gradient();
+        let (m, n, nk) = (self.m(), self.grid.len(), self.kpoints.len());
+        let m2 = 2 * m;
+        let electrons = self.electrons(options.charge);
+        let smeared = options.smearing > 0.;
+        if !smeared && (electrons - electrons.round()).abs() > 1e-6 {
+            return Err(invalid(
+                "a fractional electron count needs a smearing width",
+            ));
+        }
+        let one = vec![R::ONE; n];
+        let x: Vec<Matrix<R>> = (0..nk)
+            .map(|k| self.orthogonalizer(k).map(|x| blkdiag(&x)))
+            .collect::<Result<_>>()?;
+        let s2: Vec<Matrix<R>> = self.overlap.iter().map(blkdiag).collect();
+        // The spinor Fock matrix of a k-point in the blocks of its double group (the operations
+        // of the space group that keep k) and Kramers pairs, the whole matrix when the solid has
+        // no group.
+        let group_data = self.double_group(basis);
+        let solvers: Vec<Solver<R>> = (0..nk).map(|_| Solver::new()).collect();
+        let blocked_eigen = |k: usize, transformed: Matrix<R>| -> Result<(Vec<R>, Matrix<R>)> {
+            match &group_data {
+                Some(data) => {
+                    let make = |g: usize, adjoint: bool| -> Matrix<R> {
+                        let u = self.bloch_lift(data, k, g, adjoint);
+                        x[k].adjoint() * &s2[k] * u * &x[k]
+                    };
+                    solvers[k].eigen(transformed, true, &data.little[k], &make)
+                }
+                // No space group: the plain solver, timed.
+                None => solvers[k].eigen(transformed, false, &[], &|_, _| Matrix::<R>::zeros(0, 0)),
+            }
+        };
+        let channels = self.spin_orbit_channels(basis);
+        let zero = Matrix::<R>::zeros(m, m);
+        let t_full: Vec<Matrix<R>> = self.kinetic.iter().map(blkdiag).collect();
+        let v_full: Vec<Matrix<R>> = self.nuclear.iter().map(blkdiag).collect();
+        let so_full: Vec<Matrix<R>> = channels
+            .iter()
+            .map(|c| assemble(&[zero.clone(), c[0].clone(), c[1].clone(), c[2].clone()]))
+            .collect();
+        let core: Vec<Matrix<R>> = (0..nk)
+            .map(|k| hermitian(&(&t_full[k] + &v_full[k] + &so_full[k])))
+            .collect();
+        let weights: Vec<R> = self.kpoints.iter().map(|k| R::constant(k.weight)).collect();
+        let half = R::constant(0.5);
+        let biased = starts.len() == self.numbers.len()
+            && starts.iter().any(|v| v.iter().any(|c| c.abs() > 1e-12));
+        let scale = starts
+            .iter()
+            .flat_map(|v| v.iter())
+            .fold(0., |a: f64, v| a.max(v.abs()))
+            .max(1e-12);
+        let mut fock = core.clone();
+        let mut previous: Option<Vec<Matrix<R>>> = None;
+        let mut history: Vec<(Vec<R>, Vec<R>)> = vec![];
+        let mut energy_old = R::ZERO;
+        let mut out = Output {
+            energy: 0.,
+            kinetic: 0.,
+            electron_nuclear: 0.,
+            hartree: 0.,
+            exchange_correlation: 0.,
+            nuclear_repulsion: self.es.nuclear_repulsion,
+            entropy_term: 0.,
+            second_order: 0.,
+            exact_exchange: 0.,
+            hubbard_energy: 0.,
+            hubbard: vec![],
+            grid_electrons: 0.,
+            atomic_charges: vec![],
+            mulliken_charges: vec![],
+            mulliken_spin: vec![],
+            magnetic_moment: 0.,
+            fermi: 0.,
+            iterations: 0,
+            symmetry_operations: 1,
+            spin_flip_operations: 0,
+            antiunitary_operations: 0,
+            converged: false,
+            eigenvalues: vec![],
+            kpoints: self
+                .full_kpoints
+                .iter()
+                .map(|k| (k.fraction, k.weight))
+                .collect(),
+            irreducible_kpoints: self
+                .kpoints
+                .iter()
+                .map(|k| (k.fraction, k.weight))
+                .collect(),
+            scaled_zora: None,
+            spin_orbit: 0.,
+            eigensolve: Default::default(),
+        };
+        let mut levels: Vec<Vec<R>> = vec![];
+        let mut captured: Option<SpinorState<R>> = None;
+        for iteration in 0..options.max_iterations {
+            let mut damped: Vec<Matrix<R>> = match (&previous, iteration) {
+                (Some(p), 1..=2) => fock
+                    .iter()
+                    .zip(p)
+                    .map(|(f, p)| (f + p).map(|z| z * Complex::new(half, R::ZERO)))
+                    .collect(),
+                _ => fock.clone(),
+            };
+            if biased && iteration < 3 {
+                for (k, f) in damped.iter_mut().enumerate() {
+                    let s = &self.overlap[k];
+                    for i in 0..m {
+                        for j in 0..m {
+                            let (ai, aj) = (self.function_atom[i], self.function_atom[j]);
+                            let v: [f64; 3] = std::array::from_fn(|c| {
+                                -0.05 * 0.5 * (starts[ai][c] + starts[aj][c]) / scale
+                            });
+                            let sij = s[(i, j)];
+                            let mut block = |r: usize, c: usize, z: Complex<f64>| {
+                                f[(r, c)] +=
+                                    sij * Complex::new(R::constant(z.re), R::constant(z.im));
+                            };
+                            block(i, j, Complex::new(v[2], 0.));
+                            block(m + i, m + j, Complex::new(-v[2], 0.));
+                            block(i, m + j, Complex::new(v[0], -v[1]));
+                            block(m + i, j, Complex::new(v[0], v[1]));
+                        }
+                    }
+                }
+            }
+            let mut coefficients = Vec::with_capacity(nk);
+            levels.clear();
+            for k in 0..nk {
+                let transformed = hermitian(&(x[k].adjoint() * &damped[k] * &x[k]));
+                let (values, vectors) = blocked_eigen(k, transformed)?;
+                coefficients.push(&x[k] * vectors);
+                levels.push(values.to_vec());
+            }
+            // One electron per spinor band.
+            let mu;
+            let mut occupations: Vec<Vec<R>> = vec![];
+            if smeared {
+                mu = fermi(
+                    &levels,
+                    &weights,
+                    R::constant(electrons),
+                    options.scheme,
+                    R::constant(options.smearing),
+                    R::ONE,
+                )?;
+                for e in &levels {
+                    occupations.push(
+                        e.iter()
+                            .map(|&v| {
+                                options
+                                    .scheme
+                                    .occupation((v - mu) / R::constant(options.smearing))
+                            })
+                            .collect(),
+                    );
+                }
+            } else {
+                let filled = electrons.round() as usize;
+                if filled > m2 {
+                    return Err(invalid("the basis has fewer spinors than occupied bands"));
+                }
+                for e in &levels {
+                    occupations.push(
+                        (0..e.len())
+                            .map(|i| if i < filled { R::ONE } else { R::ZERO })
+                            .collect(),
+                    );
+                }
+                let mut top = levels[0][0];
+                if filled > 0 {
+                    for e in &levels {
+                        if e[filled - 1] > top {
+                            top = e[filled - 1];
+                        }
+                    }
+                }
+                mu = top;
+            }
+            // The k-points whose little group the spinors keep sweep the points irreducible under
+            // it; the others the whole grid.
+            let active = if sym.is_some() && self.flip.is_none() {
+                self.active_k_groups_spinor(&coefficients, &occupations)
+            } else {
+                (0..nk).map(|_| None).collect()
+            };
+            eprintln!(
+                "DBG spinor kgroups active {}/{} available {} (ops {:?})",
+                active.iter().filter(|a| a.is_some()).count(),
+                nk,
+                self.k_groups().iter().filter(|k| k.is_some()).count(),
+                self.k_groups()
+                    .iter()
+                    .map(|k| k.as_ref().map_or(1, |g| g.ops.len()))
+                    .collect::<Vec<_>>()
+            );
+            let (mut rho_c, mut slope_c, mut tau_c) = if active.iter().any(|a| a.is_some()) {
+                self.spinor_density_groups(
+                    &coefficients,
+                    &occupations,
+                    &active,
+                    (gradient, meta, magnetic_start),
+                )
+            } else {
+                self.spinor_density(&coefficients, &occupations, gradient, meta)
+            };
+            if let Some(sym) = sym {
+                // The scalar density is averaged over the space group; the magnetization of a
+                // non-magnetic crystal is zero (time reversal pairs k and -k).
+                average_scalar(sym, &mut rho_c[0]);
+                if gradient {
+                    average_vector(sym, &mut slope_c[0]);
+                }
+                if meta {
+                    average_scalar(sym, &mut tau_c[0]);
+                }
+                if magnetic_start {
+                    average_axial(sym, &mut rho_c, &mut slope_c, gradient);
+                    if meta {
+                        let mut none: Vec<[Vec<R>; 3]> = (0..4)
+                            .map(|_| std::array::from_fn(|_| Vec::new()))
+                            .collect();
+                        average_axial(sym, &mut tau_c, &mut none, false);
+                    }
+                } else {
+                    for c in 1..4 {
+                        if meta {
+                            tau_c[c].iter_mut().for_each(|v| *v = R::ZERO);
+                        }
+                    }
+                    for c in 1..4 {
+                        rho_c[c].iter_mut().for_each(|v| *v = R::ZERO);
+                        for a in 0..3 {
+                            slope_c[c][a].iter_mut().for_each(|v| *v = R::ZERO);
+                        }
+                    }
+                }
+            }
+            let rho = rho_c[0].clone();
+            let v_h: Vec<R> = {
+                let (a, b) = match sym {
+                    Some(sym) => (
+                        self.es.hartree_sym(&self.grid, sym, &rho)?,
+                        self.es.hartree_adjoint_sym(&self.grid, sym, &rho)?,
+                    ),
+                    None => (
+                        self.es.hartree(&self.grid, &rho)?,
+                        self.es.hartree_adjoint(&self.grid, &rho)?,
+                    ),
+                };
+                a.iter().zip(&b).map(|(a, b)| (*a + *b) * half).collect()
+            };
+            let e_h: R = (0..n).map(|g| self.weight[g] * rho[g] * v_h[g]).sum::<R>() * half;
+            let mut xc = xc_point_fields_weighted(
+                &self.weight,
+                &options.functional,
+                gradient,
+                &rho_c,
+                &slope_c,
+                &tau_c,
+            )?;
+            // The rVV10 pair sum depends on the charge density alone: its potential joins the
+            // charge channel, its flux the charge gradient field, its weight derivative the
+            // energy per unit weight.
+            if let Some(b) = nonlocal_b {
+                let sigma: Vec<R> = (0..n)
+                    .map(|g| (0..3).map(|a| slope_c[0][a][g] * slope_c[0][a][g]).sum())
+                    .collect();
+                let nl = super::super::nonlocal::evaluate(
+                    &self.grid.points,
+                    &self.weight,
+                    (&rho, &sigma),
+                    (b, R::WEIGHT_CUTOFF),
+                    (&self.grid.cell, options.nonlocal_reach),
+                );
+                xc.energy += nl.energy;
+                for g in 0..n {
+                    xc.potential[0][g] += nl.density[g];
+                    xc.density[g] += nl.weight_derivative[g];
+                    for a in 0..3 {
+                        xc.flux[0][a][g] += R::constant(2.) * nl.sigma[g] * slope_c[0][a][g];
+                    }
+                }
+            }
+            let grid_electrons = (0..n).map(|g| self.weight[g] * rho[g]).sum::<R>();
+            let moment: [R; 3] = std::array::from_fn(|c| {
+                (0..n).map(|g| self.weight[g] * rho_c[c + 1][g]).sum::<R>()
+            });
+            // The energies of the density just diagonalized.
+            let (mut e_kin, mut e_en, mut e_so) = (R::ZERO, R::ZERO, R::ZERO);
+            for k in 0..nk {
+                for (i, f) in occupations[k].iter().enumerate() {
+                    if *f <= R::constant(1e-14) {
+                        continue;
+                    }
+                    let c = coefficients[k].column(i);
+                    let wf = weights[k] * *f;
+                    e_kin += wf * (c.adjoint() * &t_full[k] * c)[(0, 0)].re;
+                    e_en += wf * (c.adjoint() * &v_full[k] * c)[(0, 0)].re;
+                    e_so += wf * (c.adjoint() * &so_full[k] * c)[(0, 0)].re;
+                }
+            }
+            let mut entropy = R::ZERO;
+            if smeared {
+                for (k, e) in levels.iter().enumerate() {
+                    for v in e {
+                        entropy += weights[k]
+                            * options
+                                .scheme
+                                .entropy((*v - mu) / R::constant(options.smearing));
+                    }
+                }
+                entropy *= R::constant(options.smearing);
+            }
+            let (exchange_operators, e_exact) = if exact > 0. {
+                // The pair classes of the double group when the occupied space is invariant under
+                // it, the whole grid otherwise.
+                match self.spinor_exchange_matrices_group(
+                    group_data.as_ref(),
+                    &coefficients,
+                    &occupations,
+                    (exact, omega),
+                )? {
+                    Some(done) => done,
+                    None => {
+                        self.spinor_exchange_matrices(&coefficients, &occupations, (exact, omega))?
+                    }
+                }
+            } else {
+                (vec![], R::ZERO)
+            };
+            captured = Some(SpinorState {
+                exchange_fraction: exact,
+                exchange_omega: omega,
+                nonlocal_b,
+                nonlocal_reach: options.nonlocal_reach,
+                total_gradient: if nonlocal_b.is_some() {
+                    slope_c[0].to_vec()
+                } else {
+                    vec![]
+                },
+                coefficients: coefficients.clone(),
+                occupations: occupations.clone(),
+                eigenvalues: levels.clone(),
+                hartree: v_h.clone(),
+                potential: xc.potential.clone(),
+                flux: xc.flux.clone(),
+                energy_density: xc.density.clone(),
+                adjoint_density: rho.clone(),
+                tau: xc.tau.clone(),
+            });
+            // The `+U` shells: occupations of the Loewdin shells (spin blocks), energy and the
+            // potential each k-point receives.
+            let (mut e_hubbard, mut hubbard_v) = (R::ZERO, vec![]);
+            if self.has_hubbard() {
+                let hubbard_n = self.hubbard_spinor_occupations(&coefficients, &occupations, exact);
+                let shifts = self.hubbard_shifts(&options.hubbard_shift);
+                (e_hubbard, hubbard_v) = self.hubbard_spinor_potentials(&hubbard_n, &shifts)?;
+                out.hubbard = self.hubbard_spinor_report(&hubbard_n);
+            }
+            out.hubbard_energy = e_hubbard.report();
+            // The new Fock matrices.
+            let mut next = Vec::with_capacity(nk);
+            for k in 0..nk {
+                if let Some((kg, lifts)) = &active[k] {
+                    // The matrix elements on the points irreducible under the little group of
+                    // k, completed over its operations (`U F U^dagger`, with the conjugate
+                    // for an antiunitary one).
+                    let pk = &kg.points;
+                    let npk = pk.len();
+                    let ones = vec![R::ONE; npk];
+                    let mut parts: Vec<Matrix<R>> = vec![];
+                    for c in 0..(if magnetic_start { 4 } else { 1 }) {
+                        let potential: Vec<R> = (0..npk)
+                            .map(|g| {
+                                let p = pk[g];
+                                let v = xc.potential[c][p] + if c == 0 { v_h[p] } else { R::ZERO };
+                                v * kg.share[g]
+                            })
+                            .collect();
+                        let mut f = Cx::cross(&kg.value, &kg.value, &potential);
+                        if meta {
+                            let factor: Vec<R> = (0..npk)
+                                .map(|g| xc.tau[c][pk[g]] * half * kg.share[g])
+                                .collect();
+                            for a in 0..3 {
+                                f += Cx::cross(&kg.gradient[a], &kg.gradient[a], &factor);
+                            }
+                        }
+                        if gradient {
+                            let u: [Vec<R>; 3] = std::array::from_fn(|a| {
+                                (0..npk)
+                                    .map(|g| xc.flux[c][a][pk[g]] * kg.share[g])
+                                    .collect()
+                            });
+                            let grad = Cx::combine(&kg.gradient, &u);
+                            f += Cx::cross(&kg.value, &grad, &ones);
+                            f += Cx::cross(&grad, &kg.value, &ones);
+                        }
+                        parts.push(f);
+                    }
+                    while parts.len() < 4 {
+                        parts.push(Matrix::<R>::zeros(m, m));
+                    }
+                    let wedge_full = assemble(&[
+                        parts[0].clone(),
+                        parts[1].clone(),
+                        parts[2].clone(),
+                        parts[3].clone(),
+                    ]);
+                    let conjugate = wedge_full.map(|z| z.conj());
+                    let mut done = Matrix::<R>::zeros(m2, m2);
+                    for (u, anti) in lifts {
+                        if *anti {
+                            done += u * &conjugate * u.adjoint();
+                        } else {
+                            done += u * &wedge_full * u.adjoint();
+                        }
+                    }
+                    let mut full = hermitian(&done) + &core[k];
+                    if exact > 0. {
+                        full += &exchange_operators[k];
+                    }
+                    if !hubbard_v.is_empty() {
+                        full += self.hubbard_spinor_fock(k, &hubbard_v);
+                    }
+                    next.push(hermitian(&full));
+                    continue;
+                }
+                let b = &self.bloch[k];
+                let mut parts: Vec<Matrix<R>> = vec![];
+                for c in 0..(if sym.is_some() && !magnetic_start {
+                    1
+                } else {
+                    4
+                }) {
+                    let potential: Vec<R> = (0..n)
+                        .map(|g| {
+                            let v = xc.potential[c][g] + if c == 0 { v_h[g] } else { R::ZERO };
+                            v * self.weight[g]
+                        })
+                        .collect();
+                    let mut f = Cx::cross(&b.value, &b.value, &potential);
+                    if meta {
+                        let factor: Vec<R> = (0..n)
+                            .map(|g| xc.tau[c][g] * half * self.weight[g])
+                            .collect();
+                        for a in 0..3 {
+                            f += Cx::cross(&b.gradient[a], &b.gradient[a], &factor);
+                        }
+                    }
+                    if gradient {
+                        let u: [Vec<R>; 3] = std::array::from_fn(|a| {
+                            (0..n).map(|g| xc.flux[c][a][g] * self.weight[g]).collect()
+                        });
+                        let grad = Cx::combine(&b.gradient, &u);
+                        f += Cx::cross(&b.value, &grad, &one);
+                        f += Cx::cross(&grad, &b.value, &one);
+                    }
+                    parts.push(f);
+                }
+                while parts.len() < 4 {
+                    parts.push(Matrix::<R>::zeros(m, m));
+                }
+                let mut f0 = &parts[0] + &self.kinetic[k] + &self.nuclear[k];
+                f0 = hermitian(&f0);
+                let [p0, p1, p2, p3] = [f0, parts[1].clone(), parts[2].clone(), parts[3].clone()];
+                let channel = &channels[k];
+                let full = assemble(&[
+                    p0,
+                    hermitian(&(&p1 + &channel[0])),
+                    hermitian(&(&p2 + &channel[1])),
+                    hermitian(&(&p3 + &channel[2])),
+                ]);
+                let full = if exact > 0. {
+                    full + &exchange_operators[k]
+                } else {
+                    full
+                };
+                let full = if hubbard_v.is_empty() {
+                    full
+                } else {
+                    full + self.hubbard_spinor_fock(k, &hubbard_v)
+                };
+                next.push(hermitian(&full));
+            }
+            let total = e_kin
+                + e_en
+                + e_so
+                + e_h
+                + xc.energy
+                + e_exact
+                + e_hubbard
+                + R::constant(self.es.nuclear_repulsion)
+                - entropy;
+            out.exact_exchange = e_exact.report();
+            out.energy = total.report();
+            out.kinetic = e_kin.report();
+            out.electron_nuclear = e_en.report();
+            out.spin_orbit = e_so.report();
+            out.hartree = e_h.report();
+            out.exchange_correlation = xc.energy.report();
+            out.entropy_term = entropy.report();
+            out.grid_electrons = grid_electrons.report();
+            out.fermi = mu.report();
+            out.iterations = iteration + 1;
+            out.magnetic_moment = moment
+                .iter()
+                .map(|v| v.report() * v.report())
+                .sum::<f64>()
+                .sqrt();
+            // The Mulliken charges of the spinor populations.
+            out.mulliken_charges = self.charges.clone();
+            for (k, c) in coefficients.iter().enumerate() {
+                let sc = &s2[k] * c;
+                for (band, occupation) in occupations[k].iter().enumerate() {
+                    let f = *occupation * weights[k];
+                    for mu_i in 0..m2 {
+                        let gross = (c[(mu_i, band)].conj() * sc[(mu_i, band)]).re;
+                        out.mulliken_charges[self.function_atom[mu_i % m]] -= (f * gross).report();
+                    }
+                }
+            }
+            if sym.is_some() {
+                let mut population: Vec<f64> = self
+                    .charges
+                    .iter()
+                    .zip(&out.mulliken_charges)
+                    .map(|(z, q)| z - q)
+                    .collect();
+                self.average_atoms(&mut population, 0.);
+                for ((q, z), p) in out
+                    .mulliken_charges
+                    .iter_mut()
+                    .zip(&self.charges)
+                    .zip(&population)
+                {
+                    *q = z - p;
+                }
+            }
+            out.symmetry_operations = sym.map_or(1, |s| s.reversal.iter().filter(|r| !**r).count());
+            out.antiunitary_operations =
+                sym.map_or(0, |s| s.reversal.iter().filter(|r| **r).count());
+            // Convergence: the commutator error and the energy change.
+            let mut error = vec![];
+            let mut size = R::ZERO;
+            for k in 0..nk {
+                let c = &coefficients[k];
+                let occupied = DMatrix::from_fn(m2, m2, |i, j| {
+                    if i == j {
+                        Complex::new(occupations[k][i], R::ZERO)
+                    } else {
+                        Complex::new(R::ZERO, R::ZERO)
+                    }
+                });
+                let d = c * occupied * c.adjoint();
+                let commutator = &next[k] * &d * &s2[k] - &s2[k] * &d * &next[k];
+                let e = x[k].adjoint() * commutator * &x[k];
+                size += e.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
+                error.extend(flatten(&e));
+            }
+            let size = size.root();
+            let change = (total - energy_old).mag();
+            energy_old = total;
+            if size.report() < options.tolerance.sqrt() * 1e-1
+                && change.report() < options.tolerance
+            {
+                out.converged = true;
+                // The levels of the Fock matrix of the converged density. The orbitals and levels
+                // the forces read are its eigenvectors too (the loop's own come from the Fock
+                // matrix of the step before, which a symmetric dimer's start already diagonalizes
+                // to the converged orbitals with stale levels: the energy-weighted overlap term
+                // of the forces needs the levels of the converged Fock matrix).
+                levels.clear();
+                for k in 0..nk {
+                    let transformed = hermitian(&(x[k].adjoint() * &next[k] * &x[k]));
+                    let (values, vectors) = blocked_eigen(k, transformed)?;
+                    levels.push(values.to_vec());
+                    if let Some(state) = captured.as_mut() {
+                        state.coefficients[k] = &x[k] * vectors;
+                        state.eigenvalues[k] = values.to_vec();
+                    }
+                }
+                break;
+            }
+            previous = Some(fock.clone());
+            history.push((next.iter().flat_map(flatten).collect(), error));
+            if history.len() > 8 {
+                history.remove(0);
+            }
+            let count = history.len();
+            let mixing = if count > 1 && iteration >= 2 {
+                let mut gram = DMatrix::<R>::zeros(count + 1, count + 1);
+                for i in 0..count {
+                    for j in 0..count {
+                        gram[(i, j)] = history[i]
+                            .1
+                            .iter()
+                            .zip(&history[j].1)
+                            .map(|(a, b)| *a * *b)
+                            .sum();
+                    }
+                    gram[(i, count)] = -R::ONE;
+                    gram[(count, i)] = -R::ONE;
+                }
+                let mut rhs = DVector::<R>::zeros(count + 1);
+                rhs[count] = -R::ONE;
+                gram.lu()
+                    .solve(&rhs)
+                    .map(|s| s.iter().take(count).copied().collect::<Vec<R>>())
+            } else {
+                None
+            };
+            fock = match mixing {
+                Some(w) if w.iter().all(|v| v.is_finite_value()) => {
+                    let mut mixed = vec![R::ZERO; history[0].0.len()];
+                    for (wi, (f, _)) in w.iter().zip(&history) {
+                        for (a, b) in mixed.iter_mut().zip(f) {
+                            *a += *wi * *b;
+                        }
+                    }
+                    let mut it = mixed.chunks(2 * m2 * m2);
+                    (0..nk)
+                        .map(|_| {
+                            let chunk = it.next().unwrap_or(&[]);
+                            Matrix::<R>::from_fn(m2, m2, |i, j| {
+                                let p = 2 * (j * m2 + i);
+                                Complex::new(chunk[p], chunk[p + 1])
+                            })
+                        })
+                        .collect()
+                }
+                _ => next,
+            };
+        }
+        let reported: Vec<Vec<f64>> = levels
+            .iter()
+            .map(|e| e.iter().map(|v| v.report()).collect())
+            .collect();
+        out.eigenvalues = self.unfold_blocks(&reported, 1);
+        out.eigensolve = Self::eigensolve_report(&solvers);
+        let state = captured.ok_or_else(|| invalid("the spinor solve ran no iteration"))?;
+        Ok((out, state))
+    }
+}

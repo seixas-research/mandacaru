@@ -17,7 +17,7 @@ Four things are pinned here, in this order:
    once already in the polarization shell);
 2. **the option** -- ``True`` / ``"auto"`` / a number in eV / ``False``
    accepted, everything else refused with a clear message;
-3. **the default** -- on for PAW-LCAO and UPAW-LCAO, declared in the
+3. **the default** -- on for PAW-LCAO, declared in the
    registry, and ``filter_cutoff=False`` reproducing the unfiltered basis **byte for
    byte** (this is what makes the PAW-LCAO flip auditable);
 4. **what it buys** -- the rigid-shift energy ripple shrinks, and the analytic
@@ -384,7 +384,7 @@ class TestOption:
 
 class TestDefault:
     @pytest.mark.parametrize("family, expected", [
-        ("paw-lcao", "default"), ("upaw-lcao", "default"),
+        ("paw-lcao", "default"),
     ])
     def test_declared_in_the_registry(self, family, expected):
         """The default lives in one place -- the family spec -- so a new
@@ -397,7 +397,7 @@ class TestDefault:
             {"filter_cutoff": False})["filter_cutoff"] is False
 
 
-    @pytest.mark.parametrize("family", ["paw-lcao", "upaw-lcao"])
+    @pytest.mark.parametrize("family", ["paw-lcao"])
     def test_filter_off_is_byte_identical_to_an_unfiltered_basis(self, family):
         """``filter_cutoff=False`` must reproduce the historical basis **exactly**.
 

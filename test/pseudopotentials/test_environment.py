@@ -6,7 +6,7 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-"""Library locations from ``MANDACARU_{PAW,UPAW}_PATH``
+"""Library locations from ``MANDACARU_PAW_PATH``
 (:mod:`mandacaru.pseudopotentials.environment`)."""
 
 import os
@@ -17,7 +17,7 @@ import pytest
 from mandacaru.pseudopotentials import environment
 from mandacaru.pseudopotentials.environment import (
     FAMILY_VARIABLES, LibraryPathError, paw_dataset_folder, library_folder,
-    library_status, repository_path, upaw_dataset_folder)
+    library_status, repository_path)
 
 
 @pytest.fixture
@@ -29,8 +29,7 @@ def checkout(tmp_path):
 
 
 @pytest.mark.parametrize("family, command", [
-    ("paw-lcao", "mandacaru-paw --set"),
-    ("upaw-lcao", "mandacaru-paw --set-upaw")])
+    ("paw-lcao", "mandacaru-paw --set")])
 def test_an_unset_variable_names_the_command_that_sets_it(monkeypatch, family,
                                                           command):
     monkeypatch.delenv(FAMILY_VARIABLES[family], raising=False)
@@ -108,46 +107,19 @@ def test_a_user_path_is_expanded(monkeypatch, checkout):
     assert repository_path("paw-lcao") == str(checkout)
 
 
-def test_upaw_is_generated_on_demand_without_the_variable(monkeypatch,
-                                                         checkout, tmp_path_factory):
-    monkeypatch.delenv("MANDACARU_UPAW_PATH", raising=False)
-    assert upaw_dataset_folder() is None
-    monkeypatch.setenv("MANDACARU_UPAW_PATH", str(checkout))
-    assert upaw_dataset_folder() == os.path.join(str(checkout), "lda-sr")
-    # UPAW-LCAO keeps one folder per functional; the scalar-relativistic
-    # ``lda-sr/`` naming is for the shipped library.
-    # Optional does not mean unchecked: a variable that names no folder
-    # is still an error.
-    monkeypatch.setenv("MANDACARU_UPAW_PATH",
-                       str(tmp_path_factory.mktemp("u") / "missing"))
-    with pytest.raises(LibraryPathError, match="mandacaru-paw --set-upaw /path/to/mandacaru-upaw"):
-        upaw_dataset_folder()
-
-
-def test_status_reports_every_family(monkeypatch, paw_checkout,
-                                    tmp_path_factory):
+def test_status_reports_every_family(monkeypatch, paw_checkout):
     monkeypatch.setenv("MANDACARU_PAW_PATH", str(paw_checkout))
-    monkeypatch.setenv("MANDACARU_UPAW_PATH",
-                       str(tmp_path_factory.mktemp("x") / "missing"))
     report = {status.family: status for status in library_status()}
-    assert set(report) == {"paw-lcao", "upaw-lcao"}
+    assert set(report) == {"paw-lcao"}
     paw = report["paw-lcao"]
     assert paw.state == "ok" and paw.ok
     sets = {item.name: item for item in paw.sets}
     assert sets["lda-sr"].count == 1 and sets["lda-fr"].count == 1
     assert (sets["lda-fr"].functional, sets["lda-fr"].relativity) == ("lda",
                                                                       "dirac")
-    assert report["upaw-lcao"].state == "invalid"
-    assert not report["upaw-lcao"].ok
     monkeypatch.delenv("MANDACARU_PAW_PATH")
     paw = {s.family: s for s in library_status()}["paw-lcao"]
-    assert paw.state == "unset" and not paw.ok and not paw.optional
-
-
-def test_an_unset_optional_family_is_fine(monkeypatch):
-    monkeypatch.delenv("MANDACARU_UPAW_PATH", raising=False)
-    upaw = {s.family: s for s in library_status()}["upaw-lcao"]
-    assert upaw.state == "unset" and upaw.optional and upaw.ok
+    assert paw.state == "unset" and not paw.ok
 
 
 def test_a_loader_refuses_before_any_file_is_read(monkeypatch):
@@ -155,8 +127,6 @@ def test_a_loader_refuses_before_any_file_is_read(monkeypatch):
 
     for variable in FAMILY_VARIABLES.values():
         monkeypatch.delenv(variable, raising=False)
-    # UPAW-LCAO is optional: without its variable it is generated on demand,
-    # so only PAW-LCAO is asked to refuse here.
     with pytest.raises(LibraryPathError, match="mandacaru-paw --set"):
         get_paw("H")
 
@@ -238,7 +208,7 @@ def test_a_basis_and_a_calculator_cannot_name_two_folders():
 def test_a_folder_needs_a_library_basis():
     from mandacaru import Mandacaru
 
-    with pytest.raises(ValueError, match="applies to a PAW-LCAO or UPAW-LCAO"):
+    with pytest.raises(ValueError, match="applies to a PAW-LCAO"):
         Mandacaru(method="rhf", basis="HAO", paw_dataset="lda-fr")
     # The functional's own set is chosen only where a library is read, so an
     # all-electron basis with xc="pbe" is not an error.
@@ -251,8 +221,7 @@ def test_a_folder_needs_a_library_basis():
     ("r2scan+rvv10", "pbe-sr")])
 def test_the_functional_picks_its_own_set(xc, folder):
     """The shared selection (molecule and crystal alike): without a named
-    folder, Kohn-Sham reads the set of its functional; a named folder wins;
-    UPAW-LCAO has no functional sets."""
+    folder, Kohn-Sham reads the set of its functional; a named folder wins."""
     from mandacaru.pseudopotentials.environment import (
         default_library_folder, with_functional_set)
 
@@ -263,7 +232,6 @@ def test_the_functional_picks_its_own_set(xc, folder):
                                xc or "lda") == {"paw_dataset": folder}
     assert with_functional_set("paw-lcao", {"paw_dataset": "lda-fr"},
                                xc or "lda") == {"paw_dataset": "lda-fr"}
-    assert with_functional_set("upaw-lcao", {}, xc or "lda") == {}
 
 
 # --------------------------------------------------------------------------- #

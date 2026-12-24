@@ -81,7 +81,7 @@ class TestMessage:
             "scattering errors": {"ghosts": {}, "phases": {1: (0.1, 0.4)}},
         }
         for head, defects in heads.items():
-            assert f" has {head} (" in d.defect_message("X", "upaw-lcao", defects)
+            assert f" has {head} (" in d.defect_message("X", "paw-lcao", defects)
 
     def test_a_branch_ghost_names_its_branch(self):
         text = d.defect_message("Pb", "paw-lcao", {"ghosts": {}, "phases": {},

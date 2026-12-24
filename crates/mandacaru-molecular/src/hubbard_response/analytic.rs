@@ -26,6 +26,10 @@
 //! response itself, and every limit and diagnostic of the kernel applies as it does to a
 //! computed one.
 //!
+//! An all-electron atom-centered reference (LDA or GGA, closed shell or unrestricted) runs the same
+//! solve on the operator of [`super::atomic`], whose Hartree and exchange-correlation kernels are
+//! the exact derivatives of the matrices of the atom-centered SCF.
+//!
 //! An unrestricted reference runs the same solve on the two spins' transitions together
 //! ([`Unrestricted`]), one right-hand side per shell and spin (a shift on one spin only), and the
 //! spin degeneracy is 1.
@@ -34,6 +38,7 @@
 //! with integer occupations (the smearing's own width resolves nothing a gap does not already),
 //! with or without `+U`; any other reference (a spinor, fractional occupations) is refused by
 //! [`refusal`] and keeps the finite difference.
+use super::atomic::Atomic;
 use super::{extract_shell_occupations, response_layout};
 use crate::excitations::{Response, Spin, Unrestricted};
 use crate::hubbard::MolecularHubbard;
@@ -130,8 +135,16 @@ pub(super) fn refusal<R: MolecularReal>(
     if integrals.has_spin_orbit() {
         return Some("a spin-orbit reference has no analytic response");
     }
-    if integrals.atomic_hubbard.is_some() {
-        return Some("an all-electron +U shell has no analytic response kernel yet");
+    if integrals.atomic.is_some() {
+        // The atom-centered kernel covers the pure LDA and GGA functionals.
+        let covered = mandacaru_models::functional(functional).is_ok_and(|definition| {
+            definition.screened_exchange.is_none()
+                && definition.nonlocal_b.is_none()
+                && !definition.requires_tau
+        });
+        if !covered {
+            return Some("an all-electron reference has an analytic response for LDA and GGA only");
+        }
     }
     if integrals.grid.periodic || integrals.supercell.is_some() {
         return Some("a periodic supercell has no analytic response");
@@ -285,7 +298,18 @@ pub(super) fn linearize<R: MolecularReal>(
     let tolerance = raised_tolerance::<R>(RESIDUAL, RESIDUAL_UNITS);
     // The space of the transitions: the spin channels' orbitals (columns, occupied first) and
     // their counts, one block of `o * v` amplitudes (index `i * v + a`) per channel, in order.
-    let (spaces, delta, x_and_rhs) = if ground_state.method == SpinRep::Unrestricted {
+    let (spaces, delta, x_and_rhs) = if integrals.atomic.is_some() {
+        let functional = ground_state
+            .functional
+            .as_deref()
+            .ok_or_else(|| invalid("the analytic response needs a Kohn-Sham reference"))?;
+        let operator = Atomic::new(integrals, ground_state, functional)?;
+        let spaces = operator.spaces();
+        let delta = operator.delta().to_vec();
+        let rhs = shift_columns(hub, &spaces);
+        let solved = solve(&|block| operator.sum(block), &delta, &rhs, tolerance)?;
+        (spaces, delta, (solved, rhs))
+    } else if ground_state.method == SpinRep::Unrestricted {
         let operator = Unrestricted::new(integrals, ground_state, Kernel::Adiabatic)?;
         let spaces: Vec<(DMatrix<R>, usize, usize)> = (0..2)
             .map(|s| {

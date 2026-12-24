@@ -1,6 +1,7 @@
-//! TEMPORARY diagnostic of the NAO-AE lane: the equilibrium bond length of a diatomic from the
-//! analytic force (secant on the axial gradient), without Python.
-//! `nao_ae_bond Z1 Z2 UP DOWN TIER LEVEL RELATIVITY XC R0_ANGSTROM ONSET_ANGSTROM`
+//! The equilibrium bond length of a NAO-AE diatomic from the analytic force (secant on the axial
+//! gradient of the Rust molecular engine, no Python). The optional trailing arguments are
+//! `VALENCE_TAIL` (a fraction or `null`), `outer_polarization` (`on`/`off`) and a JSON `extra`.
+//! `nao_ae_bond Z1 Z2 UP DOWN ZETA,POLARIZATION LEVEL RELATIVITY XC R0_ANGSTROM ONSET_ANGSTROM`
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
@@ -8,15 +9,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let a: Vec<String> = std::env::args().collect();
     let numbers = vec![a[1].parse::<u8>()?, a[2].parse::<u8>()?];
     let electrons = [a[3].parse::<usize>()?, a[4].parse::<usize>()?];
-    let (tier, level) = (a[5].parse::<u8>()?, a[6].parse::<u8>()?);
+    let (n_zeta, n_pol) = {
+        let mut it = a[5].split(',');
+        (
+            it.next().unwrap().parse::<u8>()?,
+            it.next().unwrap().parse::<u8>()?,
+        )
+    };
+    let diffuse: u8 = std::env::var("NAO_DIFFUSE")
+        .ok()
+        .map_or(0, |v| v.parse().unwrap());
+    let level = a[6].parse::<u8>()?;
     let (relativity, xc) = (a[7].as_str(), a[8].as_str());
     let r0: f64 = a[9].parse()?;
     let onset: f64 = a[10].parse()?;
+    let tail = a.get(11).cloned().unwrap_or_else(|| "null".to_string());
+    let polarization = a.get(12).is_none_or(|v| v != "off");
+    let extra = a.get(13).cloned().unwrap_or_else(|| "null".to_string());
     let unrestricted = electrons[0] != electrons[1];
     let ctx = Context::new(Some(3), 4usize << 30)?;
     let (on, width, end) = mandacaru_basis::nao_ae::wall_radii(onset, 1.0);
     let spec = format!(
-        r#"{{"name":"NAO-AE","tier":{tier},"onset":{on},"width":{width},"wall_radius":{end},"scale":1.0,"points":4000,"r_max":25.0,"linear_dependence_tol":0.0001,"tail_norm":0.0001,"integration_level":{level},"relativity":"{relativity}","extra":null}}"#
+        r#"{{"name":"NAO-AE","n_zeta":{n_zeta},"n_polarization":{n_pol},"diffuse":{diffuse},"onset":{on},"width":{width},"wall_radius":{end},"scale":1.0,"points":4000,"r_max":25.0,"linear_dependence_tol":0.0001,"tail_norm":0.0001,"integration_level":{level},"relativity":"{relativity}","extra":{extra},"valence_tail":{tail},"outer_polarization":{polarization}}}"#
     );
     let bohr = LengthUnit::Angstrom.to_bohr(1.0);
     let force = |d: f64| -> Result<(f64, f64), Box<dyn std::error::Error>> {
@@ -61,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     println!(
-        "Z={}-{} tier={tier} level={level} {relativity} {xc} onset={onset}: r_e={d1:.4} A (dE/dd {g1:.2e} Ha/Bohr) E={e1:.6} Ha",
+        "Z={}-{} size={n_zeta},{n_pol} diffuse={diffuse} level={level} {relativity} {xc} onset={onset}: r_e={d1:.4} A (dE/dd {g1:.2e} Ha/Bohr) E={e1:.6} Ha",
         numbers[0], numbers[1]
     );
     Ok(())

@@ -1,4 +1,4 @@
-//! The recipe of a PAW-LCAO / UPAW-LCAO dataset (`paw::generate::recipe` and the policy tables
+//! The recipe of a PAW-LCAO dataset (`paw::generate::recipe` and the policy tables
 //! behind it, A3): every tabulated dataset resolves to a valid recipe that carries its own
 //! table entries, and the refusals.
 use mandacaru_models::relativity::Treatment;
@@ -6,7 +6,6 @@ use mandacaru_paw::record::Family;
 use mandacaru_paw::{generate::recipe::Cutoffs, generate::recipe::Nlcc, generate::recipe::Recipe};
 use mandacaru_paw::{
     generate::tables_cutoffs, generate::tables_elements as elements, generate::tables_repairs,
-    generate::tables_upaw,
 };
 use std::collections::BTreeMap;
 
@@ -74,20 +73,6 @@ fn every_tabulated_dataset_resolves_to_a_valid_recipe_that_carries_its_table_ent
 }
 
 #[test]
-fn every_tabulated_upaw_dataset_resolves_to_a_valid_recipe_without_a_norm_deficit() {
-    let mut checked = 0;
-    for (symbol, functional, _) in tables_upaw::entries() {
-        let recipe = Recipe::upaw(symbol, functional, Treatment::Scalar)
-            .unwrap_or_else(|e| panic!("{symbol}/{functional}: {e}"));
-        assert_eq!(recipe.family, Family::UpawLcao);
-        assert_eq!(recipe.norm_deficit, Some(0.), "{symbol}/{functional}");
-        recipe.validate().unwrap();
-        checked += 1;
-    }
-    assert!(checked > 0);
-}
-
-#[test]
 fn what_the_generator_cannot_honor_is_refused() {
     let refused = |result: mandacaru_math::Result<Recipe>, needle: &str| {
         let message = result.expect_err("must be refused").to_string();
@@ -123,13 +108,6 @@ fn what_the_generator_cannot_honor_is_refused() {
     assert!(broken(&|r| r.cutoffs = Cutoffs::Uniform(0.)).contains("r_cut"));
     assert!(broken(&|r| r.nlcc = Nlcc::Radius(f64::INFINITY)).contains("nlcc"));
     assert!(broken(&|r| r.functional = "hse06".into()).contains("supports the functionals"));
-    let mut upaw = Recipe::upaw("O", "lda", Treatment::Scalar).unwrap();
-    upaw.norm_deficit = Some(0.05);
-    assert!(upaw
-        .validate()
-        .unwrap_err()
-        .to_string()
-        .contains("UPAW-LCAO"));
 }
 
 /// Cd and Zn, variant S3 (owner orders 2026-12-15, report section 8): the semicore stays, the s taken

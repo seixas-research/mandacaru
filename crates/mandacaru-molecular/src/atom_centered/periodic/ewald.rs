@@ -17,6 +17,7 @@ use crate::atom_centered::{
 };
 use mandacaru_math::{smearing::Erfc, Result};
 use mandacaru_models::grid_xc::GridReal;
+use mandacaru_periodic::screened_exchange::gygi_baldereschi_screened_kernel;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
@@ -65,6 +66,10 @@ pub struct Electrostatics<R: GridReal + Erfc> {
     /// radial kernels of the remainders.
     pub(super) omega: Option<f64>,
     screen: Option<Screened<R>>,
+    /// The divergence treatment of a screened exchange kernel: its `G = 0` value is the average of
+    /// the kernel over the Voronoi sphere of the cell's one k-point (Gygi-Baldereschi), not the
+    /// point limit `pi / omega^2`.
+    pub(super) gygi_baldereschi: bool,
 }
 
 /// What unfolds a sum over the irreducible points to the full one.
@@ -148,6 +153,23 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// sum that needs no neutralizing background, so its potential keeps the `G = 0` term.
     pub fn screened(grid: &PeriodicGrid, lmax: usize, omega: f64) -> Result<Self> {
         Self::build(grid, lmax, &vec![0.; grid.rules.len()], Some(omega), None)
+    }
+
+    /// [`Self::screened`] on a grid invariant under `sym`: the potential of any density can be
+    /// evaluated at the irreducible points ([`Self::hartree_irreducible`]).
+    pub fn screened_symmetric(
+        grid: &PeriodicGrid,
+        lmax: usize,
+        omega: f64,
+        sym: &Symmetric,
+    ) -> Result<Self> {
+        Self::build(
+            grid,
+            lmax,
+            &vec![0.; grid.rules.len()],
+            Some(omega),
+            Some(sym),
+        )
     }
 
     fn build(
@@ -235,6 +257,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 let radials: Vec<_> = grid.rules.iter().map(|r| &r.radial).collect();
                 Screened::new(&radials, lmax, w)
             }),
+            gygi_baldereschi: false,
         })
     }
 
@@ -351,7 +374,43 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     }
 
     pub(super) fn zero_coefficient(&self, omega: f64) -> R {
-        R::constant(PI / (omega * omega * self.cell.volume))
+        if self.gygi_baldereschi {
+            R::constant(self.zero_kernel(omega) / self.cell.volume)
+        } else {
+            // The point limit keeps its one expression: float64 results are bit-identical.
+            R::constant(PI / (omega * omega * self.cell.volume))
+        }
+    }
+
+    /// The `G = 0` value of the screened kernel: the point limit `pi / omega^2`, or the average
+    /// over the Voronoi sphere of radius `(6 pi^2 / V)^(1/3)` of the one k-point of the cell.
+    fn zero_kernel(&self, omega: f64) -> f64 {
+        if self.gygi_baldereschi {
+            gygi_baldereschi_screened_kernel(self.voronoi_radius(), omega)
+        } else {
+            PI / (omega * omega)
+        }
+    }
+
+    fn voronoi_radius(&self) -> f64 {
+        (6. * PI * PI / self.cell.volume).cbrt()
+    }
+
+    /// `d c / d eps_ii` of the coefficient `c = kernel(q_c(V)) / V` under a strain that scales
+    /// every axis (`dV = V eps_ii`): the point limit gives `-c`.
+    pub(super) fn zero_strain(&self, omega: f64) -> R {
+        if !self.gygi_baldereschi {
+            return R::ZERO - self.zero_coefficient(omega);
+        }
+        let c = self.zero_kernel(omega) / self.cell.volume;
+        let q = self.voronoi_radius();
+        // d kernel / dq by the central difference of the analytic kernel (smooth; relative step 1e-4).
+        let h = 1e-4 * q;
+        let slope = (gygi_baldereschi_screened_kernel(q + h, omega)
+            - gygi_baldereschi_screened_kernel(q - h, omega))
+            / (2. * h);
+        // dq/dV = -q / (3 V), and d(kernel / V)/d eps = dV d(kernel / V)/dV = kernel_V - c.
+        R::constant(-slope * q / (3. * self.cell.volume) - c)
     }
 
     pub(super) fn model_charge(&self, moments: &[Vec<R>]) -> R {
@@ -361,6 +420,18 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// The Hartree potential of `rho` (zero cell average) at the points.
     pub fn hartree(&self, grid: &PeriodicGrid, rho: &[R]) -> Result<Vec<R>> {
         self.hartree_core(grid, rho, self.near_all(grid), None)
+    }
+
+    /// The potential of any density `rho` at the irreducible points of `sym` only (the values
+    /// of [`Self::hartree`] there); the exact exchange of an invariant occupied space sweeps the
+    /// pair classes of the group with it.
+    pub fn hartree_irreducible(
+        &self,
+        grid: &PeriodicGrid,
+        sym: &Symmetric,
+        rho: &[R],
+    ) -> Result<Vec<R>> {
+        self.hartree_core(grid, rho, &self.near_irr, Some(&sym.irr))
     }
 
     /// [`Self::hartree`] of a density invariant under `sym`: the potential is evaluated at the
@@ -465,12 +536,27 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// atom and its part of the reciprocal model summed): `out[atom][g]`. Moving the atom (all its
     /// images) by `d` changes the potential by `-field . d`.
     pub fn hartree_fields(&self, grid: &PeriodicGrid, rho: &[R]) -> Vec<Vec<[R; 3]>> {
-        let near = self.near_all(grid);
+        self.hartree_fields_at(grid, rho, None)
+    }
+
+    /// [`Self::hartree_fields`] at the irreducible points of `sym` only (in the order of
+    /// `Symmetric::irr`) when it is given.
+    pub fn hartree_fields_at(
+        &self,
+        grid: &PeriodicGrid,
+        rho: &[R],
+        sym: Option<&Symmetric>,
+    ) -> Vec<Vec<[R; 3]>> {
+        let near: &[Vec<(u32, [f64; 3])>] = match sym {
+            Some(_) => &self.near_irr,
+            None => self.near_all(grid),
+        };
         let lmax = self.lmax;
         let nlm = count(lmax);
         let nmodel = count(self.lmodel);
         let atoms = grid.rules.len();
-        let n = grid.len();
+        let n = near.len();
+        let point_of = |i: usize| sym.map_or(i, |s| s.irr[i] as usize);
         let (potential, nodes, moments, _) = self.atom_potentials(grid, rho);
         let ng = self.gvectors.len();
         // The model density's Fourier coefficients of each atom.
@@ -501,9 +587,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         [vec![R::ZERO; nlm], vec![R::ZERO; nlm], vec![R::ZERO; nlm]],
                     )
                 },
-                |(y, dy), g| {
+                |(y, dy), i| {
+                    let g = point_of(i);
                     let mut total = vec![[R::ZERO; 3]; atoms];
-                    for &(a, delta) in &near[g] {
+                    for &(a, delta) in &near[i] {
                         let a = a as usize;
                         let rule = &grid.rules[a];
                         let nr = rule.radial.len();
@@ -587,12 +674,23 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// float64 geometry rounded into `R`; the electron-nuclear energy of a density is
     /// `sum_g w rho v_N(g)`.
     pub fn nuclear_fields(&self, grid: &PeriodicGrid, charges: &[f64]) -> Vec<Vec<[R; 3]>> {
+        self.nuclear_fields_at(grid, charges, None)
+    }
+
+    /// [`Self::nuclear_fields`] at the irreducible points of `sym` only when it is given.
+    pub fn nuclear_fields_at(
+        &self,
+        grid: &PeriodicGrid,
+        charges: &[f64],
+        sym: Option<&Symmetric>,
+    ) -> Vec<Vec<[R; 3]>> {
         let sa = ALPHA.sqrt();
         let z: Vec<f64> = charges.to_vec();
-        let n = grid.len();
+        let n = sym.map_or(grid.len(), |s| s.irr.len());
         let rows: Vec<Vec<[f64; 3]>> = (0..n)
             .into_par_iter()
-            .map(|g| {
+            .map(|i| {
+                let g = sym.map_or(i, |s| s.irr[i] as usize);
                 let p = grid.points[g];
                 let mut total = vec![[0.; 3]; z.len()];
                 for (j, image) in grid.images.iter().enumerate() {
@@ -645,13 +743,29 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// with their owner are strained; the reciprocal vectors, the volume and the pair phases
     /// follow (`d phase = -G_i o_j` with `o` the offset of the point from its owner).
     pub fn virial(&self, grid: &PeriodicGrid, rho: &[R], charges: &[f64]) -> [[R; 3]; 3] {
-        let near = self.near_all(grid);
+        self.virial_at(grid, rho, charges, None)
+    }
+
+    /// [`Self::virial`] summed over the irreducible points of `sym` only, each weighted by its
+    /// orbit size, when it is given: the tensor is then one that the average over the group
+    /// `sum_g S_g v S_g^T / |G|` completes to the full one.
+    pub fn virial_at(
+        &self,
+        grid: &PeriodicGrid,
+        rho: &[R],
+        charges: &[f64],
+        sym: Option<&Symmetric>,
+    ) -> [[R; 3]; 3] {
+        let near: &[Vec<(u32, [f64; 3])>] = match sym {
+            Some(_) => &self.near_irr,
+            None => self.near_all(grid),
+        };
         let lmax = self.lmax;
         let nlm = count(lmax);
         let lmodel = self.lmodel;
         let nmodel = count(lmodel);
         let atoms = grid.rules.len();
-        let n = grid.len();
+        let n = near.len();
         let ng = self.gvectors.len();
         let (potential, nodes, moments, mean) = self.atom_potentials(grid, rho);
         let z: Vec<f64> = charges.to_vec();
@@ -761,11 +875,15 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 let mut sums = vec![[R::ZERO; 8]; ng];
                 let mut yl = vec![R::ZERO; nlm];
                 let mut dyl: [Vec<R>; 3] = std::array::from_fn(|_| vec![R::ZERO; nlm]);
-                for g in block * chunk..((block + 1) * chunk).min(n) {
+                for i in block * chunk..((block + 1) * chunk).min(n) {
+                    let g = sym.map_or(i, |s| s.irr[i] as usize);
                     let p = grid.points[g];
                     let centre = grid.rules[grid.owner[g] as usize].center;
                     let o: [f64; 3] = std::array::from_fn(|k| p[k] - centre[k]);
-                    let wr = R::constant(grid.weight[g]) * rho[g];
+                    let wr = match sym {
+                        Some(s) => R::constant(grid.weight[g] * s.mult[i]) * rho[g],
+                        None => R::constant(grid.weight[g]) * rho[g],
+                    };
                     total += wr;
                     // The nuclei's erfc images.
                     for (j, image) in grid.images.iter().enumerate() {
@@ -783,7 +901,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         }
                     }
                     // The Hartree remainder of the atoms in reach.
-                    for &(a, delta) in &near[g] {
+                    for &(a, delta) in &near[i] {
                         let a = a as usize;
                         let rule = &grid.rules[a];
                         let nr = rule.radial.len();
@@ -909,7 +1027,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             vir[i][i] += electrons * (half * mean - nuclear_constant);
             if let Some(w) = self.omega {
                 let q = self.model_charge(&moments);
-                vir[i][i] -= half * self.zero_coefficient(w) * q * q;
+                vir[i][i] += half * self.zero_strain(w) * q * q;
             }
         }
         vir

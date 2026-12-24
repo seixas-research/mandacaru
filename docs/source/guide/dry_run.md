@@ -19,7 +19,7 @@ water.center(vacuum=3.0)
 estimate = estimate_qubits(water, basis="HAO")
 print(estimate.n_qubits, estimate.n_spatial_orbitals, estimate.mapping)
 
-reduced = estimate_qubits(water, basis={"name": "NAO", "size": "DZP"},
+reduced = estimate_qubits(water, basis="cc-pVDZ",
                           mapping="parity_reduced")
 ```
 
@@ -46,8 +46,8 @@ The Jordan–Wigner, parity and Bravyi–Kitaev mappings all use this many qubit
 The estimate is the size of the **full** basis. It does not apply a frozen core
 or any other [active space](active_space.md), so a run that truncates its active
 space needs a smaller register; after the run, `calc.n_qubits` reports the size
-of the register that was actually used. The pseudopotential families
-(`PAW-LCAO`, `UPAW-LCAO`) are built from datasets and are not counted by this
+of the register that was actually used. The pseudopotential family
+(`PAW-LCAO`) is built from datasets and is not counted by this
 function.
 
 A shot-based run does not simulate a state vector, so memory is not the limit

@@ -14,6 +14,7 @@ num-complex.workspace = true
 serde_json.workspace = true
 libm.workspace = true
 mandacaru-kernels.workspace = true
+nalgebra.workspace = true
 
 [lints]
 workspace = true

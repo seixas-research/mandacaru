@@ -31,10 +31,10 @@ def reference(calculation, request="get_real_time"):
         calculation.calculate(atoms, properties=("energy",))
     if calculation.result.periodic is not None:
         return calculation.result.periodic, True
-    mean_field = calculation.result.reference
+    mean_field = calculation.result.reference or (calculation.result if hasattr(calculation.result, "propagate") else None)
     if mean_field is None:
-        raise NotImplementedError("real-time propagation of a NAO-AE crystal is not built (a molecule runs)") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else ValueError("this calculation kept no mean-field state to propagate")
-    return mean_field, False
+        raise ValueError("this calculation kept no mean-field state to propagate")
+    return mean_field, mean_field is calculation.result
 
 
 def real_time(calculation, duration=40.0, time_step=0.005, *, direction="x", strength=0.002,
@@ -42,7 +42,7 @@ def real_time(calculation, duration=40.0, time_step=0.005, *, direction="x", str
               max_energy_drift=0.05, kernel="adiabatic", kpts=None):
     state, periodic = reference(calculation)
     started = time.perf_counter()
-    run = _native.Session.crystal_real_time if periodic else _native.Session.molecular_real_time
+    run = state.propagate if state is calculation.result else _native.Session.crystal_real_time if periodic else _native.Session.molecular_real_time
     data = run(state, direction=direction, strength=strength, time_step=time_step,
                duration=duration, atomic_units=calculation._atomic_units, kick=kick, gauge=gauge,
                kernel=kernel, propagator=propagator, corrector_tolerance=corrector_tolerance,
@@ -60,7 +60,7 @@ def dielectric_function(calculation, energies=None, damping=0.1, **options):
     state, periodic = reference(calculation, "get_dielectric_function")
     if not periodic:
         raise ValueError("get_dielectric_function needs a crystal; a molecule has get_excitations")
-    view = DielectricFunction(_native.Session.crystal_dielectric_function(
+    view = DielectricFunction((state.dielectric if state is calculation.result else _native.Session.crystal_dielectric_function)(
         state, energies=energies, damping=damping, atomic_units=calculation._atomic_units,
         **options))
     from .reporting import write_record

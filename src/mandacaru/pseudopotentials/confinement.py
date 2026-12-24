@@ -7,7 +7,7 @@
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
 r"""Confined pseudo-atomic orbitals: the ``energy_shift`` of a pseudopotential
-basis (PAW-LCAO and UPAW-LCAO).
+basis (PAW-LCAO).
 
 Without this module the first zeta of such a basis is the dataset's bound smooth
 partial wave -- the valence orbital of the **free** atom, which has no range of
@@ -54,9 +54,8 @@ Each dataset supplies its operator through ``channel_operator_on(l, r)``,
 which returns the grid, the potential, the ``u``-form projectors, ``D`` and
 ``q``.
 
-``energy_shift`` is in **eV**, like the ``energy_shift`` of the
-all-electron ``"NAO"`` family.  It is on by default at
-:data:`DEFAULT_ENERGY_SHIFT` for PAW-LCAO and UPAW-LCAO; ``None`` /
+``energy_shift`` is in **eV**.  It is on by default at
+:data:`DEFAULT_ENERGY_SHIFT` for PAW-LCAO; ``None`` /
 ``False`` / ``0`` keep the free-atom orbital.
 """
 
@@ -79,7 +78,7 @@ DEFAULT_ENERGY_SHIFT = _native.DEFAULT_ENERGY_SHIFT
 DEFAULT_SEMICORE_ZETAS = _native.DEFAULT_SEMICORE_ZETAS
 MIN_ENERGY_SHIFT = _native.MIN_ENERGY_SHIFT
 
-#: The basis options this module provides to PAW-LCAO and UPAW-LCAO, whose
+#: The basis options this module provides to PAW-LCAO, whose
 #: datasets define ``channel_operator_on``, and their defaults (the polarization shell is derived from the
 #: confinement, :func:`resolve_polarization_method`, so it has none of its own).
 CONFINEMENT_OPTIONS = ("energy_shift", "confinement_potential",

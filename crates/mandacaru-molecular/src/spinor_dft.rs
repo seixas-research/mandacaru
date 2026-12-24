@@ -433,6 +433,26 @@ pub(crate) fn spinor_parts_realtime<R: MolecularReal>(
     shared: &Shared<R>,
     field: Option<[f64; 3]>,
 ) -> Result<SpinorEvaluation<R>> {
+    if integrals.atomic.is_some() {
+        // The atom-centered evaluation of the complex density: a functional enters through the
+        // real part of each Pauli channel, the exact exchange and the shell terms through the
+        // whole matrix, and the spin-orbit term is in the one-body operator. A meta-GGA would
+        // need the current of the imaginary part in its kinetic density.
+        let definition = mandacaru_models::functional(name)?;
+        if definition.requires_tau {
+            return Err(mandacaru_math::Error::Unsupported(
+                "the real-time propagation of a spinor meta-GGA on the NAO-AE basis needs the \
+                 current of the complex spinor density in its kinetic density, which is not built"
+                    .into(),
+            ));
+        }
+        return crate::atom_centered::spinor::evaluate(
+            integrals,
+            &crate::atom_centered::spinor::one_body(integrals)?,
+            d,
+            name,
+        );
+    }
     Ok(spinor_parts_with(integrals, d, name, spin_orbit, shared, true, field)?.0)
 }
 
@@ -514,6 +534,10 @@ fn spinor_parts_with<R: MolecularReal>(
     ))
 }
 
+/// The Fermi-Dirac width (Hartree) of the smeared run that settles an integer-occupation spinor SCF
+/// which did not converge ([`MolecularIntegrals::spinor_kohn_sham`]).
+const SETTLING_WIDTH: f64 = 2e-3;
+
 impl<R: MolecularReal> MolecularIntegrals<R> {
     /// Spinor Kohn-Sham with `electrons` in one `2m x 2m` set of orbitals (the `ghf` state shape
     /// with a functional). One start, the core guess (the orbitals of the core Hamiltonian with the
@@ -525,7 +549,48 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         electrons: usize,
         options: &super::scf::ScfOptions,
     ) -> Result<super::scf::MeanField<R>> {
-        self.spinor_kohn_sham_from(functional, electrons, options, None)
+        let plain = self.spinor_kohn_sham_from(functional, electrons, options, None)?;
+        if plain.converged {
+            return Ok(plain);
+        }
+        self.settled_by_smearing(functional, electrons, options, None, plain)
+    }
+    /// The state an integer-occupation spinor SCF that did not converge reaches from the density of
+    /// a lightly smeared run: an open shell of a heavy atom (a hole among the near-degenerate
+    /// spin-orbit sublevels of a p shell, whose orientation is a flat mode) leaves the plain
+    /// iteration creeping along it, while the ensemble of width [`SETTLING_WIDTH`] converges in a
+    /// few steps to the neighborhood of the same state. Its density starts the integer run, which
+    /// then only has to refine it. `plain`, the run that did not converge, is returned when this
+    /// does not converge either (the state of every earlier release).
+    fn settled_by_smearing(
+        &self,
+        functional: &str,
+        electrons: usize,
+        options: &super::scf::ScfOptions,
+        start: Option<Matrix<R>>,
+        plain: super::scf::MeanField<R>,
+    ) -> Result<super::scf::MeanField<R>> {
+        let smeared = self.spinor_kohn_sham_solve(
+            functional,
+            electrons,
+            options,
+            start,
+            None,
+            Some((
+                mandacaru_math::smearing::Smearing::FermiDirac,
+                SETTLING_WIDTH,
+            )),
+        )?;
+        if !smeared.converged {
+            return Ok(plain);
+        }
+        let refined = self.spinor_kohn_sham_from(
+            functional,
+            electrons,
+            options,
+            Some(smeared.densities[0].clone()),
+        )?;
+        Ok(if refined.converged { refined } else { plain })
     }
     /// Validate per-atom initial moment vectors and return their Euclidean lengths.
     pub(crate) fn validate_moment_vectors(&self, moments: &[[f64; 3]]) -> Result<Vec<f64>> {
@@ -677,15 +742,24 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
         collinear_width: f64,
     ) -> Result<super::scf::MeanField<R>> {
-        // Before the collinear stage, which would otherwise run projected and refuse afterwards.
-        options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
+        // The atom-centered engine sweeps the wedge of its point group in the spinor stage (a
+        // state that is not invariant is swept whole); the grid route has no projection.
+        if self.atomic.is_none() {
+            options.refuse_symmetrize("noncollinear spinor Kohn-Sham")?;
+        }
+        // The collinear start stage never projects: a start that carries moments is not
+        // invariant under every operation of the geometry, and a projection would erase them.
+        let staged = super::scf::ScfOptions {
+            symmetrize: false,
+            ..options.clone()
+        };
         let lengths = self.validate_moment_vectors(moments)?;
         let particles = self.particles_from_moments(charge, &lengths, electrons)?;
         let collinear = self.collinear_kohn_sham(
             functional,
             particles,
             true,
-            options,
+            &staged,
             "fermi-dirac",
             collinear_width,
         )?;
@@ -695,13 +769,23 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             moments,
             &lengths,
         );
-        self.spinor_kohn_sham_solve(
+        let plain = self.spinor_kohn_sham_solve(
+            functional,
+            particles[0] + particles[1],
+            options,
+            Some(start.clone()),
+            None,
+            smearing,
+        )?;
+        if plain.converged || smearing.is_some() {
+            return Ok(plain);
+        }
+        self.settled_by_smearing(
             functional,
             particles[0] + particles[1],
             options,
             Some(start),
-            None,
-            smearing,
+            plain,
         )
     }
     /// Spinor Kohn-Sham with ensemble occupations at `width` Hartree (`U3`).
@@ -786,6 +870,19 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     ) -> Result<super::scf::MeanField<R>> {
         self.spinor_kohn_sham_solve(functional, electrons, options, density, None, None)
     }
+    /// Spinor Kohn-Sham started from `density` (a `2m x 2m` density matrix in the frame of
+    /// [`super::scf::MeanField::densities`]): the first orbitals are those of its Fock matrix and
+    /// are filled by the aufbau rule, so a density of an excited hole is a start and not a
+    /// constraint.
+    pub fn spinor_kohn_sham_from_density(
+        &self,
+        functional: &str,
+        electrons: usize,
+        options: &super::scf::ScfOptions,
+        density: &Matrix<R>,
+    ) -> Result<super::scf::MeanField<R>> {
+        self.spinor_kohn_sham_from(functional, electrons, options, Some(density.clone()))
+    }
     /// Evaluates the `2m x 2m` spinor Fock matrix and energy at `density`.
     pub(crate) fn spinor_kohn_sham_fock(
         &self,
@@ -807,6 +904,14 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let e = spinor_parts(self, density, functional, spin_orbit.as_ref(), &shared)?.0;
         Ok((e.fock, e.energy))
     }
+    /// The eigenpairs of a spinor Fock matrix: through the double-group blocks of the
+    /// atom-centered engine when its group is on, the plain eigensolver otherwise.
+    fn spinor_eigen(&self, f: Matrix<R>) -> Result<(Vec<R>, Matrix<R>)> {
+        match self.atomic.as_ref() {
+            Some(engine) if f.nrows() == 2 * self.m() => engine.spinor_eigen(f, &self.lowdin),
+            _ => mandacaru_math::linalg::eigen(f),
+        }
+    }
     fn spinor_kohn_sham_solve(
         &self,
         functional: &str,
@@ -816,7 +921,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         shift: Option<&Matrix<R>>,
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
     ) -> Result<super::scf::MeanField<R>> {
-        options.refuse_symmetrize("spinor Kohn-Sham")?;
+        match self.atomic.as_ref() {
+            Some(engine) if options.symmetrize => {
+                // The exchange-correlation sweeps the wedge of the point group (double group and
+                // time reversal included) while the state is invariant.
+                engine.enable_group(crate::atom_centered::groups::GROUP_TOLERANCE);
+            }
+            Some(engine) => engine.disable_group(),
+            None => options.refuse_symmetrize("spinor Kohn-Sham")?,
+        }
         if self.paw_supercell.is_some() {
             if density.is_some() || shift.is_some() {
                 return Err(mandacaru_math::Error::Unsupported(
@@ -897,7 +1010,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             let (start, start_levels) = match &density {
                 Some(d) => {
                     let (levels, orbitals) =
-                        mandacaru_math::linalg::eigen(self.fock_hermitian(evaluate(d)?.fock))?;
+                        self.spinor_eigen(self.fock_hermitian(evaluate(d)?.fock))?;
                     (orbitals, levels)
                 }
                 None => (core, core_levels),
@@ -923,8 +1036,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             let (c, d, history, converged) =
                 (run.coefficients, run.densities, run.history, run.converged);
             let value = evaluate(&d[0])?;
-            let (energies, _) =
-                mandacaru_math::linalg::eigen(self.fock_hermitian(value.fock.clone()))?;
+            let (energies, _) = self.spinor_eigen(self.fock_hermitian(value.fock.clone()))?;
             let column_levels: Vec<R> = (0..c[0].ncols())
                 .map(|j| (c[0].column(j).adjoint() * &value.fock * c[0].column(j))[(0, 0)].re)
                 .collect();

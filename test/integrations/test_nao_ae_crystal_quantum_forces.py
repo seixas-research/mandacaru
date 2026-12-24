@@ -18,7 +18,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-BASIS = {"name": "NAO-AE", "tier": 0, "integration_level": 0, "points": 400}
+BASIS = {"name": "NAO-AE", "size": "SZ", "integration_level": 0, "points": 400}
 
 
 def cell_of_h2(method, precision="float64"):

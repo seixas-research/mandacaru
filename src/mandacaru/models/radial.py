@@ -61,7 +61,7 @@ def resolve_split_scheme(zeta_split=None):
     return DEFAULT_SPLIT_NORM, None
 
 
-#: Default NAO size.  Double zeta plus polarization: single zeta gives a shell
+#: Default basis size of PAW-LCAO and NAO-AE.  Double zeta plus polarization: single zeta gives a shell
 #: no radial freedom (it cannot contract or expand) and no angular freedom (it
 #: cannot bend into a bond), and both matter for chemistry.  DZP is also where
 #: the real-space grid stops being the limiting approximation -- see the module
@@ -102,14 +102,7 @@ def resolve_zeta(name):
 
 
 NAO_AE_DEFAULTS = dict(
-    tier=1,
-    onset=3.0,
-    width=1.0,
-    scale=1.0,
-    extra=None,
-    linear_dependence_tol=1e-4,
-    tail_norm=1e-4,
-    valence_tail=0.01,
-    points=4000,
+    size=DEFAULT_NAO_SIZE, diffuse=0, onset=3.0, width=1.0, scale=1.0, extra=None,
+    linear_dependence_tol=1e-4, tail_norm=1e-4, valence_tail=0.01, reference_functional=None, points=4000,
     r_max=25.0, integration_level=1, relativity="none", spin_orbit=False,
 )

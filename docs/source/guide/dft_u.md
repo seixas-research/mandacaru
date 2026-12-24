@@ -599,7 +599,7 @@ Every unsupported combination raises an explicit error; none silently runs a dif
 | Isolated molecule (`pbc=False`) | **Supported** for `method="dft"` on a PAW-LCAO basis ([Molecules](#dft-u-molecules)), both collinear and spinor (a spin-orbit dataset or noncollinear moments, both forms); its analytic forces include the +U term. |
 | Molecule stress with `hubbard_u` | `get_stress()` raises `PropertyNotImplementedError`: stress is only available for periodic structures. |
 | Excited-state forces (`excited_state=`) of a spinor molecule with `hubbard_u` | Raises `NotImplementedError`; the forces of a collinear +U molecule run. |
-| Basis without PAW datasets (`HAO`, Gaussian STO-3G) | Raises `ValueError` ("hubbard_u needs a PAW-LCAO or UPAW-LCAO basis"). |
+| Basis without PAW datasets (`HAO`, Gaussian STO-3G) | Raises `ValueError` ("hubbard_u needs a PAW-LCAO basis"). |
 | Element not in system, or channel absent from dataset | Raises `ValueError` naming element and shell. |
 | Shell with no occupied reference wave (e.g. Ba 5d, Au 5f in `lda-sr`) | Raises `ValueError` naming the element and channel. |
 | Crystal forces or stress with `hubbard_u` | **Supported** for collinear and spinor semilocal crystals ([Forces and stresses](#dft-u-forces)). A DFT+U hybrid crystal has them wherever its collinear SCF runs ([Crystals on the screened hybrid](#dft-u-hybrid-crystals)); a spinor hybrid crystal raises `NotImplementedError` naming the case. |

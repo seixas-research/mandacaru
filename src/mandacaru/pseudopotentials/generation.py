@@ -6,7 +6,7 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-r"""Generating a PAW-LCAO or UPAW-LCAO dataset: the options, and the call into the engine.
+r"""Generating a PAW-LCAO dataset: the options, and the call into the engine.
 
 The construction (reference atom, smooth partial waves, projectors, one-center terms, the
 Dirac spin-orbit chain) and the search that repairs a ghost state or a wrong scattering are
@@ -35,7 +35,6 @@ from .record import dataset_from_record
 
 
 PAW_FAMILY = "paw-lcao"
-UPAW_FAMILY = "upaw-lcao"
 
 
 @dataclass(frozen=True)
@@ -209,40 +208,3 @@ def generate_paw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
                      semicore_subshells=semicore_subshells,
                      reference_configuration=reference_configuration,
                      q_cut_by_l=q_cut_by_l)
-
-
-def generate_upaw(symbol: str, *, r_cut=None, rc_factor=None, r_cut_local=None,
-                  local_factor=None, local_shift=None, q_cut=None, energy_offset=None,
-                  second_reference=None, n_bessel=None, points=None, r_max=None,
-                  atom=None, xc: str = "lda", relativity: str = "scalar", nlcc=None,
-                  extra_l=None, frozen_subshells=None, semicore_subshells=None,
-                  reference_configuration=None, ghosts: str = "repair", **unknown):
-    r"""Generate a **unitary** PAW-LCAO (UPAW-LCAO) dataset: the ``norm_deficit = 0`` PAW-LCAO.
-
-    The smooth partial waves carry the full all-electron inner norm, so :math:`q_{ij} = 0`,
-    the transformation satisfies :math:`T^\dagger T = I` and the overlap operator is the
-    identity -- the construction of Ivanov *et al.* (arXiv:2408.03159).  The per-element
-    recipes of the family (empty channels, semicore shells, radii, raises) are policy
-    tables of the engine and lie under the options named here.  Everything else is
-    :func:`generate_paw`.
-
-    ``norm_deficit`` is not accepted: it *is* what distinguishes the two families, and a
-    UPAW-LCAO dataset with a nonzero deficit would be a PAW-LCAO dataset wearing the wrong
-    name.
-    """
-    if "norm_deficit" in unknown:
-        raise TypeError(
-            "generate_upaw does not take `norm_deficit`: UPAW-LCAO is defined by "
-            "norm_deficit = 0 (use generate_paw for any other value)")
-    if unknown:
-        raise TypeError(f"generate_upaw got unexpected keyword argument(s) "
-                        f"{sorted(unknown)}")
-    return _generate(symbol, UPAW_FAMILY, xc=xc, relativity=relativity, ghosts=ghosts,
-                     atom=atom, r_cut=r_cut, rc_factor=rc_factor, r_cut_local=r_cut_local,
-                     local_factor=local_factor, local_shift=local_shift, q_cut=q_cut,
-                     energy_offset=energy_offset, second_reference=second_reference,
-                     n_bessel=n_bessel, norm_deficit="default", points=points,
-                     r_max=r_max, nlcc=nlcc, extra_l=extra_l,
-                     frozen_subshells=frozen_subshells,
-                     semicore_subshells=semicore_subshells,
-                     reference_configuration=reference_configuration)

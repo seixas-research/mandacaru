@@ -90,6 +90,108 @@ pub(crate) fn locals<R: Real>(n: &[R], sigma: &[R], b: f64, cutoff: R) -> Vec<Op
         .collect()
 }
 
+/// The second derivatives of the local quantities at one point, for the linear response of the
+/// pair sum: `T''` and the second partials of `h` with respect to `n` and `sigma`.
+pub(crate) struct Second<R> {
+    pub(crate) t2: R,
+    pub(crate) h_nn: R,
+    pub(crate) h_ns: R,
+    pub(crate) h_ss: R,
+}
+
+/// `d^2 h / d q^2` of [`saturation`].
+fn saturation_second<R: Real>(q: R, cut: f64) -> R {
+    let cut_s = R::constant(cut);
+    if q >= R::constant(2. * cut) {
+        return R::ZERO;
+    }
+    let x = q / cut_s;
+    let (mut sum, mut slope, mut curvature) = (R::ZERO, R::ZERO, R::ZERO);
+    // `power` is x^(m-1), `lower` is x^(m-2) (from m = 2 on).
+    let (mut power, mut lower) = (R::ONE, R::ZERO);
+    for m in 1..=12 {
+        slope += power;
+        if m >= 2 {
+            curvature += R::constant((m - 1) as f64) * lower;
+        }
+        lower = power;
+        power *= x;
+        sum += power / R::constant(m as f64);
+    }
+    (-sum).exp() * (curvature - slope * slope) / cut_s
+}
+
+/// [`Second`] at every point where `n > cutoff` (the points [`locals`] keeps). A point whose second
+/// derivatives are not finite in the arithmetic of `R` (a density so small that `n^-4`
+/// overflows) takes zeros: its share of the response is below the rounding.
+pub(crate) fn seconds<R: Real>(n: &[R], sigma: &[R], b: f64, cutoff: R) -> Vec<Option<Second<R>>> {
+    let options = Options {
+        b,
+        ..Default::default()
+    };
+    let kappa_scale = R::constant(b * 1.5 * PI * (9. * PI).powf(-1. / 6.));
+    let c = R::constant(options.c);
+    (0..n.len())
+        .map(|g| {
+            if n[g] <= cutoff {
+                return None;
+            }
+            let (density, s) = (n[g], sigma[g]);
+            let inverse = R::ONE / density;
+            let kappa = kappa_scale * density.powf(R::constant(1. / 6.));
+            let ratio = s * inverse * inverse;
+            let gap2 = c * ratio * ratio;
+            let u = gap2 + R::constant(4. * PI) * density / R::constant(3.);
+            let omega = u.sqrt();
+            let q = omega / kappa;
+            // u = C sigma^2 n^-4 + 4 pi n / 3 and its derivatives.
+            let n2 = inverse * inverse;
+            let u_n = R::constant(-4.) * gap2 * inverse + R::constant(4. * PI / 3.);
+            let u_s = R::constant(2.) * c * ratio * n2;
+            let u_nn = R::constant(20.) * gap2 * n2;
+            let u_ns = R::constant(-8.) * c * ratio * n2 * inverse;
+            let u_ss = R::constant(2.) * c * n2 * n2;
+            let two_w = R::constant(2.) * omega;
+            let (w_n, w_s) = (u_n / two_w, u_s / two_w);
+            let quarter = R::constant(0.25) / (omega * u);
+            let w_nn = u_nn / two_w - u_n * u_n * quarter;
+            let w_ns = u_ns / two_w - u_n * u_s * quarter;
+            let w_ss = u_ss / two_w - u_s * u_s * quarter;
+            let big_q = R::ONE / kappa;
+            let q_deriv = -big_q * inverse / R::constant(6.);
+            let q_second = R::constant(7. / 36.) * big_q * n2;
+            let q_n = w_n * big_q + omega * q_deriv;
+            let q_s = w_s * big_q;
+            let q_nn = w_nn * big_q + R::constant(2.) * w_n * q_deriv + omega * q_second;
+            let q_ns = w_ns * big_q + w_s * q_deriv;
+            let q_ss = w_ss * big_q;
+            let (_, h1) = saturation(q, options.q_cut);
+            let h2 = saturation_second(q, options.q_cut);
+            let t = density * kappa.powf(R::constant(-1.5));
+            let out = Second {
+                t2: R::constant(-0.1875) * t * n2,
+                h_nn: h2 * q_n * q_n + h1 * q_nn,
+                h_ns: h2 * q_n * q_s + h1 * q_ns,
+                h_ss: h2 * q_s * q_s + h1 * q_ss,
+            };
+            let finite = out.t2.is_finite_value()
+                && out.h_nn.is_finite_value()
+                && out.h_ns.is_finite_value()
+                && out.h_ss.is_finite_value();
+            Some(if finite {
+                out
+            } else {
+                Second {
+                    t2: R::ZERO,
+                    h_nn: R::ZERO,
+                    h_ns: R::ZERO,
+                    h_ss: R::ZERO,
+                }
+            })
+        })
+        .collect()
+}
+
 pub fn evaluate<R: Real>(
     points: &[[f64; 3]],
     weight: &[R],

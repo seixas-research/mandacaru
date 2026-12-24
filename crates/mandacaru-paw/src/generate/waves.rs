@@ -7,7 +7,7 @@
 //! matrix is set to `(1 - s)` times the all-electron one, so the overlap correction
 //! `q = s <phi_i|phi_j>` is positive definite and the PAW-LCAO overlap operator is bounded below
 //! by one. A dataset built with free waves has no such guarantee. `s = 0` is the unitary
-//! construction (UPAW-LCAO): `q` vanishes identically. A channel without a bound state (an
+//! construction: `q` vanishes identically. A channel without a bound state (an
 //! `extra_l` channel) carries no charge, so asking it to also give up norm would over-constrain
 //! the expansion; its norm is conserved exactly and its `q` is identically zero.
 use super::{

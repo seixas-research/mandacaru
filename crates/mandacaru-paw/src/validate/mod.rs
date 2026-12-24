@@ -1,4 +1,4 @@
-//! The validation entry of a PAW-LCAO / UPAW-LCAO dataset file: every per-file gate of the
+//! The validation entry of a PAW-LCAO dataset file: every per-file gate of the
 //! regeneration plan (G1-G11, G13 and G14; G12 is a crystal calculation, and G15, the geometry
 //! gate, and G16, the confined-atom energy, runs the caller makes) evaluated on one record and
 //! returned as a [`GateReport`] with each row's value, threshold and status.

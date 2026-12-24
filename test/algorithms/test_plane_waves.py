@@ -14,7 +14,6 @@ option, its refusals, the run, the precision and the run log. One diamond silico
 Gamma (113 plane waves at 109 eV, 331 at 245 eV) carries every run.
 """
 
-import warnings
 
 import numpy as np
 import pytest
@@ -519,29 +518,8 @@ class TestTheScreenedHybrid:
         assert np.abs(levels["spinor"] - levels["scalar"]).max() < 0.05
 
 
-class TestTheUnitaryFamily:
-    """``family="UPAW-LCAO"``: the datasets of the unitary family (overlap the identity) on the same path.
-    They are generated on demand (written to a folder of the process); their smooth waves keep the full
-    inner norm, so they converge more slowly with the cutoff than the PAW-LCAO ones."""
-
-    @pytest.fixture(scope="class")
-    def energies(self):
-        out = {}
-        for family, cutoff in (("PAW-LCAO", 300.0), ("UPAW-LCAO", 150.0), ("UPAW-LCAO", 400.0)):
-            atoms = silicon()
-            atoms.calc = calculator(cutoff, family=family, xc="lda")
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", RuntimeWarning)
-                out[family, cutoff] = atoms.get_potential_energy()
-        return out
-
-    def test_the_energy_is_finite_and_falls_with_the_cutoff(self, energies):
-        assert np.isfinite(energies["UPAW-LCAO", 400.0]) and energies["UPAW-LCAO", 400.0] < energies["UPAW-LCAO", 150.0] - 0.1
-
-    def test_it_is_close_to_the_paw_energy_of_the_same_crystal(self, energies):
-        # eV, of -213: the unitary set at 400 eV, where it is 36 meV above its converged energy, and the
-        # PAW-LCAO set at 300 eV; two different datasets differ by tens of meV at convergence
-        assert abs(energies["UPAW-LCAO", 400.0] - energies["PAW-LCAO", 300.0]) < 0.2
+class TestTheFamily:
+    """``family`` names a PAW-LCAO library; another family is refused."""
 
     def test_another_family_raises_naming_it(self):
         with pytest.raises(ValueError, match="family"):

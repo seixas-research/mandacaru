@@ -240,17 +240,6 @@ calc = atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.2, txt="
 with phase("energy"):
     atoms.get_potential_energy()
 '''),
-    Case("benzene_nao_rhf", "benzene, NAO SZ (radial solves of the basis), RHF, grid 0.2 A", 20.0, '''\
-from ase.build import molecule
-from mandacaru import Mandacaru
-
-atoms = molecule("C6H6")
-atoms.center(vacuum=2.5)
-calc = atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO", "size": "SZ"}, grid_spacing=0.2,
-                              txt="output.txt")
-with phase("energy"):
-    atoms.get_potential_energy()
-'''),
     Case("bda_paw_lda", "1,4-benzenediamine (16 atoms), PAW-LCAO SZ, LDA, grid 0.2 A, energy", 60.0,
          _molecule("BDA", "lda", "SZ", 0.2, forces=False)),
     Case("si_pbe_4x4x4", "Si diamond, PAW-LCAO SZ, PBE, 4x4x4 Gamma mesh, energy and forces", 50.0,
@@ -418,7 +407,7 @@ def launch(case: Case, threads: int, index: int, args) -> Run:
     (folder / "driver.py").write_text(DRIVER_HEAD + case.body + DRIVER_TAIL)
     env = {key: value for key, value in os.environ.items()
            if not key.startswith(("MANDACARU_", "OMP_", "OPENBLAS_", "MKL_", "VECLIB_"))
-           or key in ("MANDACARU_PAW_PATH", "MANDACARU_UPAW_PATH")}
+           or key == "MANDACARU_PAW_PATH"}
     env.update(MANDACARU_NUM_THREADS=str(threads), OMP_NUM_THREADS=str(threads),
                TMPDIR=str(folder / "tmp"))
     settle(threads, args.settle)

@@ -87,6 +87,24 @@ impl RadialGrid {
                 nucleus: None,
             });
         }
+        Ok(Self::mapped(recipe, z, Some(nuclear_radius(z))))
+    }
+
+    /// The mapped grid of a nonrelativistic atom with a point nucleus: the exponential map of a
+    /// relativistic atom resolves the `1s` cusp, which the uniform grid does not (neon, 4000
+    /// points: the total energy is 0.1 Ha high and converges as `h^2`). The atom is reported on
+    /// the uniform grid of its recipe, as a relativistic one is.
+    pub fn mapped_point_nucleus(points: usize, r_max: f64, z: u8) -> Result<Self> {
+        if points < 4 {
+            return Err(invalid("a radial grid needs at least 4 points"));
+        }
+        let h = r_max / (points as f64 + 1.);
+        let recipe = (1..=points).map(|i| i as f64 * h).collect::<Vec<_>>();
+        Ok(Self::mapped(recipe, z as f64, None))
+    }
+
+    fn mapped(recipe: Vec<f64>, z: f64, nucleus: Option<f64>) -> Self {
+        let n = recipe.len();
         let dt = 1. / (n as f64 + 1.);
         let beta = STRETCH;
         let r0 = recipe[n - 1] / (beta * n as f64 * dt).exp_m1();
@@ -108,15 +126,15 @@ impl RadialGrid {
         let off = (0..n - 1)
             .map(|i| -1. / ((jac[i] * jac[i + 1]).sqrt() * half[i + 1] * dt2))
             .collect();
-        Ok(Self {
+        Self {
             r,
             jac,
             step: dt,
             stencil: Some((diagonal, off)),
             recipe,
             z,
-            nucleus: Some(nuclear_radius(z)),
-        })
+            nucleus,
+        }
     }
 
     pub fn r(&self) -> &[f64] {

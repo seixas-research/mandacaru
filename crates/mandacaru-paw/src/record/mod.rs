@@ -1,4 +1,4 @@
-//! The typed PAW-LCAO / UPAW-LCAO dataset record and its file codec.
+//! The typed PAW-LCAO dataset record and its file codec.
 //!
 //! A dataset file is either Parquet (the shipped library: every radial table is
 //! a `double` column, everything else is the JSON text stored under the key
@@ -21,7 +21,7 @@
 //!
 //! Refusals, all of them `Error::Invalid("paw record: ...")`: a format other
 //! than `mandacaru-pseudopotential`, a version above 3, a family other than
-//! `paw-lcao` / `upaw-lcao`, a bare-matrix (first-order) spin-orbit entry,
+//! `paw-lcao`, a bare-matrix (first-order) spin-orbit entry,
 //! spin-orbit projectors off the dataset's radial grid, a missing norm
 //! correction (there is no recovery), a version-3 record whose core density holds charge but
 //! lists no core state, an unknown or missing key. The only
@@ -70,27 +70,24 @@ pub const CONTENT_TAG: &str = "mandacaru-paw-content/1\n";
 /// Key of the Parquet metadata that holds the JSON payload.
 pub const METADATA_KEY: &str = "mandacaru.pseudopotential";
 
-/// The two pseudopotential families that share this layout.
+/// The pseudopotential family of this layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     PawLcao,
-    UpawLcao,
 }
 
 impl Family {
     pub fn name(self) -> &'static str {
         match self {
             Self::PawLcao => "paw-lcao",
-            Self::UpawLcao => "upaw-lcao",
         }
     }
 
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             "paw-lcao" => Ok(Self::PawLcao),
-            "upaw-lcao" => Ok(Self::UpawLcao),
             other => Err(invalid(format!(
-                "paw record: family {other:?} is not readable; the families are paw-lcao and upaw-lcao"
+                "paw record: family {other:?} is not readable; the family is paw-lcao"
             ))),
         }
     }

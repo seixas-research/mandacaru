@@ -261,6 +261,12 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
                     return unsupported("a hybrid's exact exchange is not frozen")
                 }
                 Theory::SpinorKohnSham { name, .. } => {
+                    if self.integrals.atomic.is_some() {
+                        return unsupported(
+                            "the frozen exchange-correlation of a spinor state on the NAO-AE \
+                             basis (its Hartree matrix is the engine's multipole map)",
+                        );
+                    }
                     if mandacaru_models::functional(name)?
                         .screened_exchange
                         .is_some()

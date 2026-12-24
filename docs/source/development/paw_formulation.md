@@ -93,9 +93,6 @@ polynomial shape $g_L(r) \propto r^L (1 - r^2 / r_g^2)^3$. On molecules:
   `pseudopotentials.generation` search unitarily (`norm_deficit = 0 (unitary)`)
   for ghost-free parameters; in `mode="refuse"` or `"enforce"`, a failing
   search raises `GhostStateError` rather than emitting a defective dataset.
-- **`UPAW-LCAO` (`norm_deficit = 0`):** The unitary variant fixes $q = 0$,
-  yielding unitary augmentation ($T^\dagger T = I$) with exact norm
-  conservation (`norm_deficit = 0 (unitary)`).
 - **Nodal vs. nodeless `s`/`p` partial-wave root diagnostic (`paw/diagnose/sp_roots.rs`):**
   `Diagnosis::sp_roots` classifies each scalar `s` (`l = 0`) and `p` (`l = 1`)
   primary partial wave inside `r_cut` (`nodeless`, `nodal`, or `spurious_node`)

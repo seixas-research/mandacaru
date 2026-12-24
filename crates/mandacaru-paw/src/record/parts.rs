@@ -153,7 +153,7 @@ pub(crate) fn spin_orbit(
                 format!(
                     "the {symbol} dataset carries the first-order spin-orbit term (a bare \
                      matrix), which the j-resolved construction replaced: regenerate it with \
-                     mandacaru-build --pp PAW --dirac"
+                     mandacaru-build --dirac"
                 ),
             ))
         }
@@ -175,7 +175,7 @@ pub(crate) fn spin_orbit(
                 &what,
                 format!(
                     "the {symbol} dataset's spin-orbit projectors are not on its {points}-point \
-                     radial grid: regenerate it with mandacaru-build --pp PAW --dirac"
+                     radial grid: regenerate it with mandacaru-build --dirac"
                 ),
             ));
         }

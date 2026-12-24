@@ -20,7 +20,7 @@ from mandacaru.pseudopotentials.library_cli import main
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("SHELL", "/bin/zsh")
-    for variable in ("MANDACARU_PAW_PATH", "MANDACARU_UPAW_PATH"):
+    for variable in ("MANDACARU_PAW_PATH",):
         # setenv first so monkeypatch records the original state, even when
         # unset: `--set` writes os.environ itself, and a bare delenv of an
         # unset variable would not undo that at teardown.
@@ -114,39 +114,20 @@ def _status(capsys, *extra):
     return code, capsys.readouterr().out
 
 
-def test_set_upaw_records_its_own_variable(home, capsys):
-    upaw = _checkout(home, "mandacaru-upaw")
-    assert main(["--set-upaw", str(upaw)]) == 0
-    assert f"MANDACARU_UPAW_PATH={upaw} added to" in capsys.readouterr().out
-    text = (home / ".zshrc").read_text()
-    assert f"export MANDACARU_UPAW_PATH={upaw}" in text
-    assert "MANDACARU_PAW_PATH" not in text
-    assert os.environ["MANDACARU_UPAW_PATH"] == str(upaw)
-
-
-def test_set_upaw_refuses_a_missing_folder(home, capsys):
-    assert main(["--set-upaw", str(home / "nowhere")]) == 1
-    assert "MANDACARU_UPAW_PATH" in capsys.readouterr().out
-    assert not (home / ".zshrc").exists()
-
-
-def test_both_libraries_and_the_status_in_one_call(home, capsys, monkeypatch):
+def test_the_library_and_the_status_in_one_call(home, capsys, monkeypatch):
     monkeypatch.chdir(home)
     _checkout(home, "mandacaru-paw")
-    _checkout(home, "mandacaru-upaw")
-    code = main(["--set", "mandacaru-paw", "--set-upaw", "mandacaru-upaw",
-                 "--status", "--color", "never"])
+    code = main(["--set", "mandacaru-paw", "--status", "--color", "never"])
     out = capsys.readouterr().out
     assert code == 0
     text = (home / ".zshrc").read_text()
     # Recorded absolute, so it means the same thing from anywhere.
     assert f"MANDACARU_PAW_PATH={home}/mandacaru-paw" in text
-    assert f"MANDACARU_UPAW_PATH={home}/mandacaru-upaw" in text
-    # The status ran after the writes, so it already sees both. The anchor is the
+    # The status ran after the writes, so it already sees the library. The anchor is the
     # table's header cell: the bare word "Library" also sits in the folders of a
     # path (the home of a macOS user, say) that the first lines print.
     assert out.index("added to") < out.index("│ Library")
-    assert "paw-lcao" in out and "upaw-lcao" in out
+    assert "paw-lcao" in out
 
 
 def test_status_draws_one_row_per_set(home, capsys, monkeypatch):
@@ -183,15 +164,6 @@ def test_status_marks_a_complete_set(home, capsys, monkeypatch):
     assert "92" in out and "complete" in out and "partial" not in out
 
 
-def test_status_reports_an_unset_optional_library_without_failing(
-        home, capsys, monkeypatch):
-    monkeypatch.setenv("MANDACARU_PAW_PATH", str(_checkout(home)))
-    code, out = _status(capsys)
-    assert code == 0
-    assert "optional, generated on demand" in out
-    assert "mandacaru-paw --set-upaw DIR" not in out   # nothing to fix
-
-
 def test_status_fails_while_the_variable_is_unset(home, capsys):
     code, out = _status(capsys)
     assert code == 1
@@ -204,15 +176,6 @@ def test_status_fails_when_the_variable_names_no_folder(home, capsys,
     monkeypatch.setenv("MANDACARU_PAW_PATH", str(home / "gone"))
     code, out = _status(capsys)
     assert code == 1 and "not a folder" in out
-
-
-def test_status_fails_for_an_optional_library_that_names_no_folder(
-        home, capsys, monkeypatch):
-    monkeypatch.setenv("MANDACARU_PAW_PATH", str(_checkout(home)))
-    monkeypatch.setenv("MANDACARU_UPAW_PATH", str(home / "gone"))
-    code, out = _status(capsys)
-    assert code == 1
-    assert "mandacaru-paw --set-upaw DIR" in out
 
 
 def test_a_checkout_with_no_dataset_folder_is_reported(home, capsys,

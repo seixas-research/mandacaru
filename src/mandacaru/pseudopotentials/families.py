@@ -43,8 +43,8 @@ Registered today:
     :math:`2\times2` overlap-correction block :math:`q` (``norm_conserving
     = False``), compensation multipoles in the one- and two-body terms and a
     frozen one-center constant.  Registered when :mod:`.paw` is imported
-    (the package does so).  It and its ``"upaw-lcao"`` variant declare
-    ``default_options = {"filter_cutoff": "auto"}``: their smooth partial waves are
+    (the package does so).  It declares
+    ``default_options = {"filter_cutoff": "auto"}``: its smooth partial waves are
     built to be band-limited, so filtering them to the grid's Nyquist
     wave-vector is nearly free and removes most of the egg-box.
 
@@ -114,7 +114,7 @@ class FamilySpec:
         before any integral is computed.
     default_options : dict
         Option values this family uses when the user does not say
-        (``{"filter_cutoff": "auto"}`` for PAW-LCAO / UPAW-LCAO, whose smooth partial waves are
+        (``{"filter_cutoff": "auto"}`` for PAW-LCAO, whose smooth partial waves are
         built to be band-limited and lose little by being filtered).  Declaring the default **here** rather
         than in the builder is what keeps it discoverable: one place says what
         every family does, a new family declares its own, and
@@ -308,7 +308,7 @@ def family_listing() -> str:
 def lookup_family(name) -> FamilySpec | None:
     """The :class:`FamilySpec` registered under ``name``, or ``None``.
 
-    Case-insensitive, aliases accepted (``"PAW-LCAO"``, ``"unitary-paw-lcao"``);
+    Case-insensitive, aliases accepted (``"PAW-LCAO"``);
     anything that is not a registered family name -- ``"HAO"``, ``"cc-pVTZ"``,
     a per-element mapping -- gives ``None``.  This is how
     :class:`~mandacaru.Mandacaru` tells a pseudopotential basis from an
@@ -318,7 +318,7 @@ def lookup_family(name) -> FamilySpec | None:
         return name
     if not isinstance(name, str):
         return None
-    if _key(name) in ("paw-lcao", "upaw-lcao", "unitary-paw-lcao") and _key(name) not in _ALIASES:
+    if _key(name) == "paw-lcao" and _key(name) not in _ALIASES:
         # Built-in registration must not depend on which public module a user
         # happened to import first.
         from importlib import import_module

@@ -1572,6 +1572,17 @@ impl PyMeanField {
             ))
         })
     }
+    /// The exact-exchange energy (Hartree) of a converged hybrid state on an all-electron
+    /// molecule, `None` for a state without exact exchange.
+    fn exact_exchange_energy(&self, py: Python<'_>) -> PyResult<Option<f64>> {
+        with_held!(&self.held, (R, integrals, state_arc) => {
+            let state = state_arc.clone();
+            let value = py
+                .detach(|| integrals.exact_exchange_energy(&state))
+                .map_err(error)?;
+            Ok(value.map(|v| v.report()))
+        })
+    }
     #[pyo3(signature=(*,include_hamiltonian=false))]
     fn snapshot<'py>(
         &self,

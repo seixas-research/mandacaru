@@ -246,5 +246,5 @@ def test_the_calculator_passes_its_spinor_flag_and_its_moments_to_the_constraint
 
 
 def test_the_calculator_refuses_the_constraint_outside_a_paw_basis():
-    with pytest.raises(ValueError, match="PAW-LCAO, UPAW-LCAO or NAO-AE"):
+    with pytest.raises(ValueError, match="PAW-LCAO or NAO-AE"):
         attached(basis="HAO").calc.symmetry_constraint()

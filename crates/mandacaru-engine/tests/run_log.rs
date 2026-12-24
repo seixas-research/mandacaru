@@ -142,6 +142,7 @@ fn factors(rank: Option<usize>, residual_ha: Option<f64>, tolerance_ha: f64) -> 
         rank,
         residual_ha,
         basis_functions: 2,
+        fit: None,
     }
 }
 
@@ -184,6 +185,23 @@ fn a_requested_factorization_states_tolerance_rank_and_residual() {
         two_body_text(&built, &dense(), None, "Ha").unwrap(),
         "Cholesky factors, tolerance 3.675e-08 Ha, rank 3 (basis functions 2), largest residual \
          diagonal 2.500e-07 Ha"
+    );
+}
+
+#[test]
+fn a_density_fit_states_its_auxiliary_settings_and_count() {
+    let mut fitted = factors(Some(30), None, 1e-9);
+    fitted.fit = Some(("ri-v", 1e-4, 8));
+    assert_eq!(
+        two_body_text(&fitted, &dense(), None, "eV").unwrap(),
+        "density fit in the Coulomb metric (ri-v), auxiliary threshold 1.0e-4, l_max 8, 30 \
+         auxiliary functions (basis functions 2)"
+    );
+    fitted.fit = Some(("ri-lvl", 1e-4, 8));
+    assert_eq!(
+        two_body_text(&fitted, &dense(), None, "eV").unwrap(),
+        "localized density fit in the Coulomb metric (ri-lvl), auxiliary threshold 1.0e-4, \
+         l_max 8, 30 auxiliary functions (basis functions 2)"
     );
 }
 

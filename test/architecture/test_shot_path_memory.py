@@ -338,3 +338,94 @@ def test_a_fifty_qubit_crystal_shot_run_keeps_polynomial_memory(no_exponential_n
         assert rss_bytes() - resident_before < PROCESS_GROWTH
         with pytest.raises(Exception, match="register-free"):
             prob.dimension
+
+
+class LeafLandscape(Landscape):
+    """The Landscape that also records how many circuits (measurement bases) each call carried."""
+
+    def __init__(self):
+        super().__init__()
+        self.requests = []
+
+    def __call__(self, n_qubits, occupied, requests, max_bases_per_job=None):
+        self.requests.append(len(requests))
+        return super().__call__(n_qubits, occupied, requests, max_bases_per_job)
+
+
+def methane_fit_calculator(method, route, orbitals=ORBITALS, **options):
+    """Methane (all-electron NAO-AE, DZP) with the four lowest orbitals frozen and ``orbitals`` active
+    ones (50 qubits for 25, one alpha and one beta electron), the leaves of a density fit, measured
+    in the double-factorized bases."""
+    from ase.build import molecule
+
+    atoms = molecule("CH4")
+    atoms.center(vacuum=4.0)
+    atoms.calc = Mandacaru(
+        method=method, pool="fermionic", basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0, "points": 600},
+        grid_spacing=0.5, trace=False, active_space={"frozen": 4, "orbitals": orbitals},
+        two_body={"method": route, "representation": "double-factorized", "truncation": 1e-2},
+        measurement_scheme="double-factorized", shots=64, backend_provider="qiskit", max_iterations=1,
+        optimizer={"method": "COBYLA", "maxiter": 2, "maxfev": 4}, measurement_budget=MEASUREMENT_BUDGET,
+        parallelization={"threads": 1}, **options)
+    return atoms
+
+
+FIT_NATIVE_PEAK = 3 * 10 ** 9
+
+
+def run_fit_leaves(route, orbitals):
+    """One shot run of the fit leaves of methane in ``orbitals`` active orbitals, with no state vector
+    allowed; returns the calculator, the circuits per call and the result."""
+    atoms = methane_fit_calculator("vqe", route, orbitals)
+    calc = atoms.calc
+    landscape = LeafLandscape()
+    calc.provider.expectation_batch = landscape
+
+    def statevector(*args, **kwargs):
+        raise AssertionError("a shot-based run asked the SDK for a state vector")
+
+    calc.provider.statevector = statevector
+    return calc, landscape, calc.run()
+
+
+def test_a_fifty_qubit_shot_run_of_fit_leaves_measures_one_basis_per_leaf_in_polynomial_memory(
+        no_exponential_numpy):
+    """The 50-qubit mission with the leaves of a density fit: a real molecule's double-factorized
+    Hamiltonian runs on the shot path through its leaf bases (one circuit per leaf and one for the
+    one-body part, ``measurement_scheme="double-factorized"``), with no state vector and no 2^25
+    array. Its native peak (2.1 GB at 25 orbitals) grows as a power of the orbital count, not as the
+    register: 10 to 25 orbitals multiplies it by about 26, where the register grows 2^30 times.
+    The default qubit-wise grouping would measure the Pauli expansion of the same Hamiltonian: 3.2
+    times the circuits (430 against 134 at 9 orbitals) and far more resident memory at 24 qubits
+    (a 5.9 GB peak was logged, its record file was empty: unverified). The test covers 2 active
+    electrons only (4 of 5 occupied orbitals frozen); a 10-electron fermionic pool is not covered.
+    (The localized fit of the same molecule takes 90 s and 1.7 GB: too large for a test.)"""
+    small, _, _ = run_fit_leaves("ri-v", 10)
+    resident_before = rss_bytes()
+    calc, landscape, result = run_fit_leaves("ri-v", ORBITALS)
+    problem = calc.problem
+    leaves = calc.result.hamiltonian.two_body_report["leaves"]
+    assert problem.register_free and problem.num_qubits == 2 * ORBITALS
+    assert 0 < leaves < 1000
+    assert landscape.calls > 0 and set(landscape.requests) == {leaves + 1}
+    assert "state" not in result._raw and result._raw["state_kind"] == "none"
+    assert np.isfinite(result.in_units("Ha"))
+    peak, peak_small = calc.context.memory_peak_bytes, small.context.memory_peak_bytes
+    assert peak < FIT_NATIVE_PEAK, peak
+    assert peak < 100 * peak_small, (peak, peak_small)
+    assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before
+
+
+def test_the_pool_gradients_of_a_fifty_qubit_fit_run_are_refused_by_the_budget_before_any_memory_is_spent(
+        no_exponential_numpy):
+    """The pool gradients of ``adapt-vqe`` stay on the commuting groups of the Pauli expansion
+    (the leaf bases measure the energy only): at 50 qubits that expansion is past the observable
+    ceiling, and the run says so by name instead of allocating."""
+    resident_before = rss_bytes()
+    atoms = methane_fit_calculator("adapt-vqe", "ri-v")
+    calc = atoms.calc
+    calc.provider.expectation_batch = LeafLandscape()
+    with pytest.raises(ValueError, match="budget exceeded"):
+        calc.run()
+    assert calc.context.memory_peak_bytes < FIT_NATIVE_PEAK, calc.context.memory_peak_bytes
+    assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before

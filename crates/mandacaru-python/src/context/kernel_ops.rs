@@ -66,38 +66,6 @@ impl PyContext {
         )
     }
 
-    pub(super) fn confined_radial_impl<'py>(
-        &self,
-        py: Python<'py>,
-        n: usize,
-        l: usize,
-        charge: f64,
-        radius_bohr: f64,
-        intervals: usize,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let table = py
-            .detach(|| {
-                mandacaru_basis::radial::confined(&self.inner, n, l, charge, radius_bohr, intervals)
-            })
-            .map_err(error)?;
-        let out = PyDict::new(py);
-        let size = table.values.as_slice().len();
-        out.set_item(
-            "r",
-            array(
-                py,
-                &[size],
-                (0..size).map(|i| i as f64 * table.step).collect::<Vec<_>>(),
-            )?,
-        )?;
-        out.set_item(
-            "radial",
-            array(py, &[size], table.values.as_slice().to_vec())?,
-        )?;
-        out.set_item("energy", table.energy)?;
-        Ok(out)
-    }
-
     pub(super) fn exchange_correlation_impl<'py>(
         &self,
         py: Python<'py>,

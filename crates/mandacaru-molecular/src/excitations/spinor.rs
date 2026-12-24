@@ -169,6 +169,9 @@ pub struct Spinor<'a, R: MolecularReal = f64> {
     /// The kernel of the four Pauli channels (`None` for two-component Hartree-Fock and for a
     /// meta-GGA).
     kernel: Option<NoncollinearKernel<R>>,
+    /// The same kernel on the points of an atom-centered engine (LDA and GGA), which the
+    /// first-order Fock reads instead of the uniform grid's.
+    engine_kernel: Option<crate::atom_centered::kernel::SpinorXcKernel<R>>,
     /// A meta-GGA's kernel of the twenty quantities, its orbital gradients, and its paramagnetic
     /// spin-current weights.
     meta: Option<SpinorMeta<R>>,
@@ -413,6 +416,7 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             }
         }
         let mut kernel = None;
+        let mut engine_kernel = None;
         let mut meta = None;
         let mut exchange = None;
         if let (Some(definition), Some(name)) = (&definition, reference.functional.as_deref()) {
@@ -495,6 +499,14 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                     });
                 }
                 kernel = Some(built);
+                // The atom-centered engine's own second derivative (its points, weights and
+                // multipole map), so the poles do not read `grid_spacing`.
+                if let (Some(engine), None) = (integrals.atomic.as_deref(), definition.nonlocal_b) {
+                    let l = &integrals.lowdin;
+                    let ao: Vec<DMatrix<R>> =
+                        channels.iter().map(|c| l * c * l.transpose()).collect();
+                    engine_kernel = Some(engine.spinor_xc_kernel(name, &ao)?);
+                }
             }
         } else {
             exchange = Some(Exchange::HartreeFock(R::whole_eri(integrals)?));
@@ -545,6 +557,7 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             orbitals,
             delta,
             kernel,
+            engine_kernel,
             meta,
             exchange,
             poisson,
@@ -820,6 +833,46 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         Ok((dtau, dslopes))
     }
 
+    /// The Hartree and exchange-correlation change of an atom-centered reference on the engine's
+    /// own points: the charge channel's Hartree matrix and the second derivative of the noncollinear
+    /// point function, in the orthonormal frame (`None` without an engine kernel).
+    #[allow(clippy::type_complexity)]
+    fn engine_first_order(
+        &self,
+        x: &DMatrix<Complex<R>>,
+    ) -> Result<Option<(DMatrix<Complex<R>>, spinor_dft::ChannelPotentials<R>)>> {
+        let Some(kernel) = &self.engine_kernel else {
+            return Ok(None);
+        };
+        let integrals = self.integrals;
+        let engine = integrals
+            .atomic
+            .as_deref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let (m, l) = (self.m, &integrals.lowdin);
+        let change: Vec<DMatrix<R>> = (0..4)
+            .map(|a| {
+                let c = noncollinear::component(x, m, a).map(|z| z.re);
+                l * c * l.transpose()
+            })
+            .collect();
+        let mut v = kernel.apply(engine, &change)?;
+        v[0] += engine.hartree_matrix(&change[0])?;
+        let matrices: Vec<DMatrix<Complex<R>>> = v
+            .iter()
+            .map(|f| (l.transpose() * f * l).map(|y| Complex::new(y, R::ZERO)))
+            .collect();
+        let mut fock = DMatrix::zeros(2 * m, 2 * m);
+        noncollinear::assemble_into(&mut fock, &matrices, m);
+        Ok(Some((
+            fock,
+            spinor_dft::ChannelPotentials {
+                v: integrals.context.allocate::<R>(0)?,
+                meta: None,
+            },
+        )))
+    }
+
     /// The first-order Fock `F1[x]` (`2m x 2m`) of a Hermitian change `x` (Hartree of the
     /// charge, the compensation pairs and the kernel of the four Pauli channels), and the
     /// kernel's exchange-correlation potential change (`ChannelPotentials`).
@@ -845,124 +898,128 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 )),
             };
         }
-        let delta = self.channel_densities(x)?;
-        let mut poisson = self
-            .poisson
-            .as_ref()
-            .ok_or_else(|| invalid("missing spinor Poisson solver"))?
-            .try_borrow_mut()
-            .map_err(|_| invalid("spinor Poisson solver is already borrowed"))?;
-        let mut source = ctx.allocate::<Complex<R>>(n)?;
-        let mut hartree = ctx.allocate::<Complex<R>>(n)?;
-        for k in 0..n {
-            source.as_mut_slice()[k] = Complex::new(delta.as_slice()[k], R::ZERO);
-        }
-        poisson.solve_into(source.as_slice(), hartree.as_mut_slice())?;
-        let (mut fock, xc) = if let Some(meta) = self.meta.as_ref() {
-            // The meta-GGA: the change's kinetic channels and product-rule gradients (no core),
-            // the kernel's changes of the potentials, kinetic potentials and fluxes, contracted
-            // per channel as the SCF contracts its own; the Hartree term in the charge channel;
-            // and the paramagnetic spin-current term from `Im(X_a)`.
-            let (dtau, dslopes) = self.meta_field_changes(meta, x)?;
-            let (dv, dk, dflux) = meta.kernel.apply(
-                ctx,
-                &integrals.grid,
-                delta.as_slice(),
-                dtau.as_slice(),
-                dslopes.as_slice(),
-            )?;
-            let mut local = ctx.copy_slice(dv.as_slice())?;
+        let (mut fock, xc) = if let Some(done) = self.engine_first_order(x)? {
+            done
+        } else {
+            let delta = self.channel_densities(x)?;
+            let mut poisson = self
+                .poisson
+                .as_ref()
+                .ok_or_else(|| invalid("missing spinor Poisson solver"))?
+                .try_borrow_mut()
+                .map_err(|_| invalid("spinor Poisson solver is already borrowed"))?;
+            let mut source = ctx.allocate::<Complex<R>>(n)?;
+            let mut hartree = ctx.allocate::<Complex<R>>(n)?;
             for k in 0..n {
-                local.as_mut_slice()[k] += hartree.as_slice()[k].re;
+                source.as_mut_slice()[k] = Complex::new(delta.as_slice()[k], R::ZERO);
             }
-            let mut matrices = self.meta_channel_matrices(
-                meta,
-                local.as_slice(),
-                dk.as_slice(),
-                dflux.as_slice(),
-            )?;
-            let imag_channels: Vec<DMatrix<R>> = (0..4)
-                .map(|a| noncollinear::component(x, m, a).map(|z| z.im))
-                .collect();
-            if imag_channels.iter().any(|c| c.amax() > R::ZERO) {
-                let mut currents = ctx.allocate::<R>(product(&[4, 3, n])?)?;
-                for a in 0..4 {
-                    super::meta::current(
-                        self.samples.as_slice(),
-                        meta.grad_samples.as_slice(),
-                        n,
-                        m,
-                        &imag_channels[a],
-                        &mut currents.as_mut_slice()[a * 3 * n..(a + 1) * 3 * n],
-                    )?;
+            poisson.solve_into(source.as_slice(), hartree.as_mut_slice())?;
+            if let Some(meta) = self.meta.as_ref() {
+                // The meta-GGA: the change's kinetic channels and product-rule gradients (no core),
+                // the kernel's changes of the potentials, kinetic potentials and fluxes, contracted
+                // per channel as the SCF contracts its own; the Hartree term in the charge channel;
+                // and the paramagnetic spin-current term from `Im(X_a)`.
+                let (dtau, dslopes) = self.meta_field_changes(meta, x)?;
+                let (dv, dk, dflux) = meta.kernel.apply(
+                    ctx,
+                    &integrals.grid,
+                    delta.as_slice(),
+                    dtau.as_slice(),
+                    dslopes.as_slice(),
+                )?;
+                let mut local = ctx.copy_slice(dv.as_slice())?;
+                for k in 0..n {
+                    local.as_mut_slice()[k] += hartree.as_slice()[k].re;
                 }
-                let j = currents.as_slice();
-                let fields = meta.fields.as_slice();
-                let vt = meta.v_tau.as_slice();
-                let mut all_fields = ctx.allocate::<R>(product(&[4, 3, n])?)?;
-                for pt in 0..n {
-                    let n_pauli = [
-                        RealField::max(fields[pt], R::ZERO),
-                        fields[n + pt],
-                        fields[2 * n + pt],
-                        fields[3 * n + pt],
-                    ];
-                    let u: [[R; 3]; 4] = std::array::from_fn(|c| {
-                        std::array::from_fn(|axis| j[(3 * c + axis) * n + pt])
-                    });
-                    let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
-                    let (_, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
+                let mut matrices = self.meta_channel_matrices(
+                    meta,
+                    local.as_slice(),
+                    dk.as_slice(),
+                    dflux.as_slice(),
+                )?;
+                let imag_channels: Vec<DMatrix<R>> = (0..4)
+                    .map(|a| noncollinear::component(x, m, a).map(|z| z.im))
+                    .collect();
+                if imag_channels.iter().any(|c| c.amax() > R::ZERO) {
+                    let mut currents = ctx.allocate::<R>(product(&[4, 3, n])?)?;
                     for a in 0..4 {
-                        for axis in 0..3 {
-                            all_fields.as_mut_slice()[(3 * a + axis) * n + pt] =
-                                R::constant(0.5) * w[a][axis];
+                        super::meta::current(
+                            self.samples.as_slice(),
+                            meta.grad_samples.as_slice(),
+                            n,
+                            m,
+                            &imag_channels[a],
+                            &mut currents.as_mut_slice()[a * 3 * n..(a + 1) * 3 * n],
+                        )?;
+                    }
+                    let j = currents.as_slice();
+                    let fields = meta.fields.as_slice();
+                    let vt = meta.v_tau.as_slice();
+                    let mut all_fields = ctx.allocate::<R>(product(&[4, 3, n])?)?;
+                    for pt in 0..n {
+                        let n_pauli = [
+                            RealField::max(fields[pt], R::ZERO),
+                            fields[n + pt],
+                            fields[2 * n + pt],
+                            fields[3 * n + pt],
+                        ];
+                        let u: [[R; 3]; 4] = std::array::from_fn(|c| {
+                            std::array::from_fn(|axis| j[(3 * c + axis) * n + pt])
+                        });
+                        let v_tau = [vt[pt], vt[n + pt], vt[2 * n + pt], vt[3 * n + pt]];
+                        let (_, w) = noncollinear::current_tau_derivatives(n_pauli, u, v_tau);
+                        for a in 0..4 {
+                            for axis in 0..3 {
+                                all_fields.as_mut_slice()[(3 * a + axis) * n + pt] =
+                                    R::constant(0.5) * w[a][axis];
+                            }
                         }
                     }
+                    let dv_cell = R::constant(integrals.grid.index.dv());
+                    for a in 0..4 {
+                        let f_im = super::meta::current_fock(
+                            self.samples.as_slice(),
+                            meta.grad_samples.as_slice(),
+                            n,
+                            m,
+                            &all_fields.as_slice()[3 * a * n..3 * (a + 1) * n],
+                            dv_cell,
+                        )?;
+                        matrices[a] += f_im.map(|y| Complex::new(R::ZERO, y));
+                    }
                 }
-                let dv_cell = R::constant(integrals.grid.index.dv());
-                for a in 0..4 {
-                    let f_im = super::meta::current_fock(
-                        self.samples.as_slice(),
-                        meta.grad_samples.as_slice(),
-                        n,
-                        m,
-                        &all_fields.as_slice()[3 * a * n..3 * (a + 1) * n],
-                        dv_cell,
-                    )?;
-                    matrices[a] += f_im.map(|y| Complex::new(R::ZERO, y));
+                let mut fock = DMatrix::zeros(2 * m, 2 * m);
+                noncollinear::assemble_into(&mut fock, &matrices, m);
+                (
+                    fock,
+                    spinor_dft::ChannelPotentials {
+                        v: dv,
+                        meta: Some((dk, dflux)),
+                    },
+                )
+            } else {
+                let kernel = self
+                    .kernel
+                    .as_ref()
+                    .ok_or_else(|| invalid("missing semilocal spinor kernel"))?;
+                let mut xc = ctx.allocate::<R>(product(&[4, n])?)?;
+                let mut scratch = kernel.scratch(ctx)?;
+                kernel.apply(
+                    ctx,
+                    &integrals.grid,
+                    delta.as_slice(),
+                    xc.as_mut_slice(),
+                    &mut scratch,
+                )?;
+                let mut potentials = ctx.copy_slice(xc.as_slice())?;
+                for k in 0..n {
+                    potentials.as_mut_slice()[k] += hartree.as_slice()[k].re;
                 }
+                (
+                    self.local_fock(potentials.as_slice())?,
+                    spinor_dft::ChannelPotentials { v: xc, meta: None },
+                )
             }
-            let mut fock = DMatrix::zeros(2 * m, 2 * m);
-            noncollinear::assemble_into(&mut fock, &matrices, m);
-            (
-                fock,
-                spinor_dft::ChannelPotentials {
-                    v: dv,
-                    meta: Some((dk, dflux)),
-                },
-            )
-        } else {
-            let kernel = self
-                .kernel
-                .as_ref()
-                .ok_or_else(|| invalid("missing semilocal spinor kernel"))?;
-            let mut xc = ctx.allocate::<R>(product(&[4, n])?)?;
-            let mut scratch = kernel.scratch(ctx)?;
-            kernel.apply(
-                ctx,
-                &integrals.grid,
-                delta.as_slice(),
-                xc.as_mut_slice(),
-                &mut scratch,
-            )?;
-            let mut potentials = ctx.copy_slice(xc.as_slice())?;
-            for k in 0..n {
-                potentials.as_mut_slice()[k] += hartree.as_slice()[k].re;
-            }
-            (
-                self.local_fock(potentials.as_slice())?,
-                spinor_dft::ChannelPotentials { v: xc, meta: None },
-            )
         };
         // The compensation pairs see the charge: `w_k tr[B_k D_0]`, the factors lifted into `R`
         // once (`PawKohnSham::pairs` stores them as float64 tables).
@@ -1817,8 +1874,11 @@ pub(super) fn spinor_excitations<R: MolecularReal>(
         }
         let norm = x.norm_squared() - y.norm_squared();
         // `h(s, s) = P . Q = 1` for a root; a partner (or a combination of the group's states)
-        // leaves nothing.
-        if norm < per_type::<R>(1e-6, 1e-3) {
+        // leaves nothing but the solver's residual: its leftover is the square of the admixture
+        // of a neighboring level, `(residual / gap)^2` (1e-3 for the argon `3p -> 4s` states, 3e-2
+        // eV apart, at the default tolerance, where `1e-6` read the partner as a second state),
+        // while a state of another direction keeps the whole norm. Half separates the two.
+        if norm < R::constant(0.5) {
             continue;
         }
         let scale = Complex::new(norm.sqrt().recip(), R::ZERO);

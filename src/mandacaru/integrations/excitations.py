@@ -29,9 +29,9 @@ def _reference(calculation, atoms=None):
         calculation.get_property("energy", atoms)
     if calculation.result.periodic is not None:
         return calculation.result.periodic
-    reference = calculation.result.reference
+    reference = calculation.result.reference or (calculation.result if hasattr(calculation.result, "propagate") else None)
     if reference is None:
-        raise NotImplementedError("excitations and response of a NAO-AE crystal is not built (a molecule runs)") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else ValueError("this calculation kept no mean-field state to respond")
+        raise ValueError("this calculation kept no mean-field state to respond")
     return reference
 
 
@@ -40,8 +40,8 @@ def excitations(calculation, num_states=5, *, approximation="tda", spin=None,
     from .reporting import write_excitations, write_record
 
     reference = _reference(calculation)
-    if calculation.result.periodic is not None:
-        view = CrystalExcitations(_native.Session.crystal_excitations(
+    if reference is calculation.result or calculation.result.periodic is not None:
+        view = CrystalExcitations((reference.response if reference is calculation.result else _native.Session.crystal_excitations)(
             reference, num_states=num_states, approximation=approximation, spin=spin, kernel=kernel,
             tolerance=tolerance, max_iterations=max_iterations, atomic_units=calculation._atomic_units, **crystal))
         write_record(calculation, "[EXCITED STATES]", view)

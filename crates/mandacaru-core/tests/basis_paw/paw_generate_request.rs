@@ -22,16 +22,6 @@ fn nothing_named_is_the_table() {
         !pinned.any(),
         "nothing was named and a PAW-LCAO table pins nothing"
     );
-    let (upaw, _) = resolve(
-        "Cr",
-        Family::UpawLcao,
-        "lda",
-        "scalar",
-        Overrides::default(),
-    )
-    .unwrap();
-    assert_eq!(upaw, Recipe::upaw("Cr", "lda", Treatment::Scalar).unwrap());
-    assert_eq!(upaw.family, Family::UpawLcao);
 }
 
 #[test]
@@ -64,20 +54,6 @@ fn a_named_choice_is_applied_and_pinned_even_when_it_equals_the_table() {
     );
     assert!(matches!(recipe.cutoffs, Cutoffs::PerChannel(_)));
     assert!(pinned.r_cut && pinned.r_cut_local && pinned.local_shift);
-}
-
-#[test]
-fn the_radii_a_family_table_lays_under_the_caller_are_pinned_too() {
-    let (recipe, pinned) = resolve(
-        "Cr",
-        Family::UpawLcao,
-        "lda",
-        "scalar",
-        Overrides::default(),
-    )
-    .unwrap();
-    assert!(matches!(recipe.cutoffs, Cutoffs::PerChannel(_)));
-    assert!(pinned.r_cut, "the UPAW-LCAO table assigns the radii of Cr");
 }
 
 #[test]
