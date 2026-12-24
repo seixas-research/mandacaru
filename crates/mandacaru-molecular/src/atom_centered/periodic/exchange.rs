@@ -101,7 +101,11 @@ impl<R: MolecularReal> Solid<R> {
         }
     }
 
-    pub(super) fn mean_potential(es: &Electrostatics<R>, grid: &PeriodicGrid, x: &[R]) -> Result<Vec<R>> {
+    pub(super) fn mean_potential(
+        es: &Electrostatics<R>,
+        grid: &PeriodicGrid,
+        x: &[R],
+    ) -> Result<Vec<R>> {
         let v = es.hartree(grid, x)?;
         let u = es.hartree_adjoint(grid, x)?;
         let half = R::constant(0.5);
@@ -177,7 +181,12 @@ impl<R: MolecularReal> Solid<R> {
         degeneracy: f64,
     ) -> Result<(Vec<Matrix<R>>, R)> {
         if self.fit_is_local() {
-            return self.fit_local_matrices(coefficients, occupations, (fraction, omega), degeneracy);
+            return self.fit_local_matrices(
+                coefficients,
+                occupations,
+                (fraction, omega),
+                degeneracy,
+            );
         }
         if self.fit_on_mesh() {
             return self.fit_exchange_mesh(
@@ -208,7 +217,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut matrices = vec![];
         let mut energy = R::ZERO;
         for (b, c) in coefficients.iter().enumerate() {
-            let (pr, pi) = self.bloch[0].value.bands(c);
+            let (pr, pi) = self.bloch_k(0).value.bands(c);
             let used = Self::used_bands(&occupations[b]);
             let mut op = Matrix::<R>::zeros(m, m);
             if self.fit_active() {
@@ -334,7 +343,7 @@ impl<R: MolecularReal> Solid<R> {
             madelung(&self.grid.cell, &self.es.gvectors).0
         };
         let frac = R::constant(fraction);
-        let (pr, pi) = self.bloch[0].value.bands(&Matrix::<R>::identity(m, m));
+        let (pr, pi) = self.bloch_k(0).value.bands(&Matrix::<R>::identity(m, m));
         let nirr = sym.irr.len();
         let order = R::constant(sym.len() as f64);
         let share: Vec<R> = (0..nirr)
@@ -347,7 +356,7 @@ impl<R: MolecularReal> Solid<R> {
             let occ = &occupations[b];
             let used = Self::used_bands(occ);
             let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
-            let (ur, ui) = self.bloch[0].value.bands(&cu);
+            let (ur, ui) = self.bloch_k(0).value.bands(&cu);
             let mut partial = Matrix::<R>::zeros(m, m);
             for (ji, &j) in used.iter().enumerate() {
                 let nj = occ[j] / R::constant(degeneracy);
@@ -441,7 +450,7 @@ impl<R: MolecularReal> Solid<R> {
         for (b, c) in state.coefficients.iter().enumerate() {
             let used = Self::used_bands(&state.occupations[b]);
             let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
-            let (pr, pi) = self.bloch[0].value.bands(&cu);
+            let (pr, pi) = self.bloch_k(0).value.bands(&cu);
             let mut ar = DMatrix::<R>::zeros(n, used.len());
             let mut ai = DMatrix::<R>::zeros(n, used.len());
             for (ji, &j) in used.iter().enumerate() {

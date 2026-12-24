@@ -12,9 +12,9 @@
 //! weights of their k-point ([`super::ri`]).
 use super::{
     bloch,
+    ewald::Electrostatics,
     exchange::Terms,
     lattice::KPoint,
-    ewald::Electrostatics,
     ri::Bands,
     ri_k::{reduced, WaveTables},
     ri_virial::image_virial_phased,
@@ -86,7 +86,7 @@ impl<R: MolecularReal> Solid<R> {
             .enumerate()
             .map(|(b, c)| {
                 let cu = DMatrix::from_fn(c.nrows(), used[b].len(), |a, i| c[(a, used[b][i])]);
-                vec![self.bloch[b % nk].value.bands(&cu)]
+                vec![self.bloch_k(b % nk).value.bands(&cu)]
             })
             .collect();
         let occupations: Vec<Vec<R>> = used
@@ -265,13 +265,7 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
-        self.wave_tail(
-            (es, q),
-            (&chi, &grad, &phi),
-            (r_sum, gamma),
-            stress,
-            terms,
-        )
+        self.wave_tail((es, q), (&chi, &grad, &phi), (r_sum, gamma), stress, terms)
     }
 
     /// The auxiliary functions of the wave vector `q` at the grid points and their gradients (real

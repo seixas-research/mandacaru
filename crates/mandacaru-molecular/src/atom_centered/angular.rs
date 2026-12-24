@@ -16,6 +16,79 @@ impl Sphere {
             .ok_or_else(|| invalid("no angular rule of that degree (at most 47)"))?;
         Ok(Self { direction, weight })
     }
+
+    /// A Gauss-Legendre in `cos(theta)` times uniform azimuthal `phi` product rule on the unit
+    /// sphere, oriented in the orthonormal frame `[e1, e2, e3]` (`e3` the polar axis): exact for
+    /// every spherical harmonic up to `degree` and invariant under the full hexagonal point group
+    /// `D_6h` about `e3` (with mirrors/two-fold axes aligned at multiples of `pi / 6` from `e1`).
+    pub fn hexagonal(degree: usize, frame: [[f64; 3]; 3]) -> Self {
+        let n_theta = (degree + 1).div_ceil(2).max(2);
+        let n_phi = (degree + 1).div_ceil(6).max(1) * 6;
+        let (nodes, weights) = gauss_legendre(n_theta);
+        let phi_weight = 2. * PI / n_phi as f64;
+        let [e1, e2, e3] = frame;
+        let mut direction = Vec::with_capacity(n_theta * n_phi);
+        let mut weight = Vec::with_capacity(n_theta * n_phi);
+        for (&t, &wt) in nodes.iter().zip(&weights) {
+            let sin_t = (1. - t * t).max(0.).sqrt();
+            let w = wt * phi_weight;
+            for j in 0..n_phi {
+                let phi = j as f64 * phi_weight;
+                let (cp, sp) = (phi.cos(), phi.sin());
+                let x = sin_t * cp;
+                let y = sin_t * sp;
+                direction.push([
+                    x * e1[0] + y * e2[0] + t * e3[0],
+                    x * e1[1] + y * e2[1] + t * e3[1],
+                    x * e1[2] + y * e2[2] + t * e3[2],
+                ]);
+                weight.push(w);
+            }
+        }
+        Self { direction, weight }
+    }
+}
+
+/// The `n`-point Gauss-Legendre nodes in `(-1, 1)` and weights summing to `2`, symmetric about 0.
+fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut nodes = vec![0.; n];
+    let mut weights = vec![0.; n];
+    let half = n.div_ceil(2);
+    for i in 0..half {
+        let mut x = (PI * (i as f64 + 0.75) / (n as f64 + 0.5)).cos();
+        for _ in 0..32 {
+            let mut p0 = 1.;
+            let mut p1 = x;
+            for k in 2..=n {
+                let p2 = ((2 * k - 1) as f64 * x * p1 - (k - 1) as f64 * p0) / k as f64;
+                p0 = p1;
+                p1 = p2;
+            }
+            let dp = n as f64 * (x * p1 - p0) / (x * x - 1.);
+            let step = p1 / dp;
+            x -= step;
+            if step.abs() <= 1e-16 {
+                break;
+            }
+        }
+        if n % 2 == 1 && i == half - 1 {
+            x = 0.;
+        }
+        let mut p0 = 1.;
+        let mut p1 = x;
+        for k in 2..=n {
+            let p2 = ((2 * k - 1) as f64 * x * p1 - (k - 1) as f64 * p0) / k as f64;
+            p0 = p1;
+            p1 = p2;
+        }
+        let dp = n as f64 * (x * p1 - p0) / (x * x - 1.);
+        let w = 2. / ((1. - x * x) * dp * dp);
+        nodes[i] = x;
+        nodes[n - 1 - i] = -x;
+        weights[i] = w;
+        weights[n - 1 - i] = w;
+    }
+    (nodes, weights)
 }
 
 /// The number of real harmonics up to `lmax`.

@@ -12,9 +12,10 @@
 //! follow the free-atom potentials of the atoms (their gradients and Hessians), the partition
 //! weights move among the lattice images, and the Ewald repulsion of the nuclei is added. The sums
 //! over the irreducible k-points are completed by the average over the group.
-use super::bloch::{self, Cx};
+use super::bloch;
 use super::gradient::{
-    k_mesh_sets, nuclear_repulsion_forces, nuclear_repulsion_virial, weight_derivatives, SweepSet,
+    k_mesh_sets, nuclear_repulsion_forces, nuclear_repulsion_virial, sorted_images_by_atom,
+    weight_derivatives, SweepSet,
 };
 use super::grid::PeriodicGrid;
 use super::solid::{Solid, SpinorState};
@@ -217,6 +218,7 @@ pub fn derivatives<R: MolecularReal>(
         &state.occupations,
         state.exchange_fraction,
     )?;
+    let sorted_images = sorted_images_by_atom(grid);
     let chunk = 256;
     type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3]);
     let tasks: Vec<(usize, usize)> = sets
@@ -240,39 +242,39 @@ pub fn derivatives<R: MolecularReal>(
             let mut dedr = vec![[R::ZERO; 3]; atoms];
             let mut dedr_other = vec![[R::ZERO; 3]; atoms];
             let mut vir = [[R::ZERO; 3]; 3];
-            let chosen: Option<Vec<usize>> = sweep.map(|s| {
-                s.irr[first..first + count]
+            let chunk_pts: Vec<usize> = match sweep {
+                Some(s) => s.irr[first..first + count]
                     .iter()
                     .map(|&p| p as usize)
-                    .collect()
-            });
-            let sub = |c: &Cx<R>| match &chosen {
-                Some(columns) => Cx {
-                    re: c.re.select_columns(columns),
-                    im: c.im.as_ref().map(|i| i.select_columns(columns)),
-                },
-                None => Cx {
-                    re: c.re.columns(first, count).into_owned(),
-                    im: c.im.as_ref().map(|i| i.columns(first, count).into_owned()),
-                },
+                    .collect(),
+                None => (first..first + count).collect(),
             };
+            let real = solid.bloch.eval_real(grid, &chunk_pts, true);
+            let mut k_chunk: Vec<Option<bloch::Bloch<R>>> = (0..nk).map(|_| None).collect();
+            for k in 0..nk {
+                if in_set[k] || hubbard_z.is_some() {
+                    let mut buf = bloch::Bloch::zeros([0.; 3], 0, 0, false, false);
+                    solid.bloch.project_k(&real, k, &mut buf);
+                    k_chunk[k] = Some(buf);
+                }
+            }
             // Band values and gradients of both components at the chunk, per k-point.
             let mut psi: Vec<[Bands<R>; 2]> = vec![];
             let mut dpsi: Vec<[[Bands<R>; 3]; 2]> = vec![];
             for k in 0..nk {
                 if !in_set[k] {
-                    psi.push(std::array::from_fn(|_| (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0))));
+                    psi.push(std::array::from_fn(|_| {
+                        (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0))
+                    }));
                     dpsi.push(std::array::from_fn(|_| {
                         std::array::from_fn(|_| (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0)))
                     }));
                     continue;
                 }
-                let bl = &solid.bloch[k];
-                let value = sub(&bl.value);
-                let grads: [Cx<R>; 3] = std::array::from_fn(|a| sub(&bl.gradient[a]));
-                psi.push(std::array::from_fn(|s| value.bands(&comp[k][s])));
+                let bl = k_chunk[k].as_ref().expect("k chunk built");
+                psi.push(std::array::from_fn(|s| bl.value.bands(&comp[k][s])));
                 dpsi.push(std::array::from_fn(|s| {
-                    std::array::from_fn(|a| grads[a].bands(&comp[k][s]))
+                    std::array::from_fn(|a| bl.gradient[a].bands(&comp[k][s]))
                 }));
             }
             // The `+U` overlap response at the chunk: the Bloch sums of every function and
@@ -281,7 +283,7 @@ pub fn derivatives<R: MolecularReal>(
                 hubbard_z.as_ref().map(|z| {
                     (0..nk)
                         .map(|k| {
-                            let value = sub(&solid.bloch[k].value);
+                            let value = &k_chunk[k].as_ref().expect("k chunk built").value;
                             let phi = DMatrix::from_fn(m, count, |i, g| {
                                 C::new(
                                     value.re[(i, g)],
@@ -587,7 +589,7 @@ pub fn derivatives<R: MolecularReal>(
                     kernel_g * kin + e_so - ovl
                 };
                 let factor = R::constant(orbit * grid.weight[point] / grid.share[point]) * f_g;
-                for (j, d) in weight_derivatives(&grid.images, p, owner) {
+                for (j, d) in weight_derivatives(&grid.images, &sorted_images[owner], p, owner) {
                     let a = grid.image_of[j] as usize;
                     for k in 0..3 {
                         dedr[a][k] += factor * R::constant(d[k]);

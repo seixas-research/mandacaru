@@ -44,3 +44,11 @@ def test_the_switch_builds_with_the_mpi_feature(hook):
 def test_a_misspelled_switch_raises_instead_of_building_the_default(hook):
     with pytest.raises(RuntimeError, match="MANDACARU_MPI='maybe'"):
         hook.cargo_command("cargo", "Cargo.toml", {"MANDACARU_MPI": "maybe"})
+
+
+def test_target_directory_uses_target_macos_on_darwin_when_present(hook, tmp_path):
+    assert hook.target_directory(tmp_path, platform="darwin") == tmp_path / "target"
+    macos_target = tmp_path / "target-macos"
+    macos_target.mkdir()
+    assert hook.target_directory(tmp_path, platform="darwin") == macos_target
+    assert hook.target_directory(tmp_path, platform="linux") == tmp_path / "target"

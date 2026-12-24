@@ -47,8 +47,9 @@ impl<R: MolecularReal> Solid<R> {
         let m = c.nrows() / 2;
         let up = DMatrix::from_fn(m, c.ncols(), |a, i| c[(a, i)]);
         let dn = DMatrix::from_fn(m, c.ncols(), |a, i| c[(m + a, i)]);
-        let (ur, ui) = self.bloch[block].value.bands(&up);
-        let (vr, vi) = self.bloch[block].value.bands(&dn);
+        let bloch_b = self.bloch_k(block);
+        let (ur, ui) = bloch_b.value.bands(&up);
+        let (vr, vi) = bloch_b.value.bands(&dn);
         (ur, ui, vr, vi)
     }
 
@@ -250,7 +251,7 @@ impl<R: MolecularReal> Solid<R> {
         let frac = R::constant(fraction);
         let cu = DMatrix::from_fn(m2, used.len(), |a, i| c[(a, used[i])]);
         let values = self.spinor_values(0, &cu);
-        let (pr, pi) = self.bloch[0].value.bands(&Matrix::<R>::identity(m, m));
+        let (pr, pi) = self.bloch_k(0).value.bands(&Matrix::<R>::identity(m, m));
         let nirr = sym.irr.len();
         let order = R::constant(sym.len() as f64);
         let share: Vec<R> = (0..nirr)

@@ -3,7 +3,7 @@
 //! multipole/Ewald split, semilocal exchange-correlation at the points, and the generalized
 //! Hermitian eigenproblem at every k-point.
 use super::{
-    bloch::{self, Bloch, Cx},
+    bloch::{self, Bloch, BlochTable, Cx, CHUNK},
     ewald::Electrostatics,
     flip::Flip,
     grid::PeriodicGrid,
@@ -23,6 +23,7 @@ use mandacaru_math::{
 };
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
+use rayon::prelude::*;
 
 type Matrix<R> = DMatrix<Complex<R>>;
 
@@ -131,6 +132,16 @@ impl Default for Options {
     }
 }
 
+/// One completed SCF iteration of a periodic all-electron solve (energies in Hartree).
+#[derive(Clone, Debug)]
+pub struct ScfRow {
+    pub iteration: usize,
+    pub energy: f64,
+    pub delta: Option<f64>,
+    pub residual: f64,
+    pub moment: Option<f64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Output {
     /// The total energy (the free energy when smeared).
@@ -192,6 +203,12 @@ pub struct Output {
     pub irreducible_kpoints: Vec<([f64; 3], f64)>,
     /// The scaled-ZORA levels and total-energy correction of a scalar-relativistic basis.
     pub scaled_zora: Option<ScaledZora>,
+    /// Integration grid point count, orbital count, working Bloch buffer size (MiB) and per-step
+    /// SCF history (energies in Hartree) for structured run logging.
+    pub grid_points: usize,
+    pub orbitals: usize,
+    pub bloch_memory_mib: f64,
+    pub scf_iterations: Vec<ScfRow>,
 }
 
 /// The scaled-ZORA correction of a converged crystal state (Hartree): the levels
@@ -246,7 +263,7 @@ pub struct Solid<R: MolecularReal> {
     /// For each point of `full_kpoints`, the index into `kpoints` of its star.
     pub star: Vec<usize>,
     pub(super) weight: Vec<R>,
-    pub(super) bloch: Vec<Bloch<R>>,
+    pub(super) bloch: BlochTable<R>,
     /// The atomic ZORA kernel at the points (empty: nonrelativistic).
     pub(super) kernel: Vec<R>,
     pub(super) es: Electrostatics<R>,
@@ -294,15 +311,15 @@ mod field;
 mod fock;
 mod hubbard;
 mod kgroups;
-pub(in crate::atom_centered::periodic) use kgroups::KGroup;
 pub use hubbard::{HubbardOccupation, ShellGroup};
-mod model;
+pub(in crate::atom_centered::periodic) use kgroups::KGroup;
 pub(in crate::atom_centered::periodic) mod blocks;
+mod model;
 mod spinor;
 pub use spinor::SpinorState;
-mod variational;
 pub mod excited;
 pub mod realtime;
+mod variational;
 
 /// The start moments an operation of the space group is tested against.
 #[derive(Clone, Copy)]
@@ -687,7 +704,7 @@ impl<R: MolecularReal> Solid<R> {
             Flip::<R>::build(cell, basis, &stars.points, &flips)
         });
         let sym_present = sym.is_some();
-        let bloch = bloch::build::<R>(ctx, basis, &grid, &stars.points)?;
+        let bloch = BlochTable::<R>::new(&basis.orbitals, &grid, &stars.points);
         let lmax = levels.iter().map(|l| l.lmax).max().unwrap_or(0);
         let es = match &sym {
             Some(table) => Electrostatics::<R>::new_symmetric(&grid, lmax, charges, table)?,
@@ -695,9 +712,6 @@ impl<R: MolecularReal> Solid<R> {
         };
         let weight: Vec<R> = grid.weight.iter().map(|&w| R::constant(w)).collect();
         let ones = vec![R::ONE; grid.len()];
-        let mut overlap = vec![];
-        let mut kinetic = vec![];
-        let mut nuclear = vec![];
         let weighted =
             |f: &[R]| -> Vec<R> { f.iter().zip(&weight).map(|(f, w)| *f * *w).collect() };
         let w_one = weighted(&ones);
@@ -711,15 +725,86 @@ impl<R: MolecularReal> Solid<R> {
         } else {
             weighted(&kernel)
         };
-        let half = Complex::new(R::constant(0.5), R::ZERO);
-        for b in &bloch {
-            overlap.push(hermitian(&Cx::cross(&b.value, &b.value, &w_one)));
-            let mut t = Matrix::<R>::zeros(basis.orbitals.len(), basis.orbitals.len());
-            for c in 0..3 {
-                t += Cx::cross(&b.gradient[c], &b.gradient[c], &w_kin);
+        let nk = stars.points.len();
+        let m = basis.orbitals.len();
+        let n = grid.len();
+        let sym_ops = sym.as_ref().map_or(1, |s| s.len());
+        let bloch_mib = bloch.working_bytes() as f64 / (1024. * 1024.);
+        ctx.report(|| {
+            mandacaru_math::progress::Progress::new("setup")
+                .text("section", "SCF SETUP")
+                .count("n_points", n)
+                .count("nk_full", kpoints.len())
+                .count("nk_ibz", nk)
+                .count("symmetry_operations", sym_ops)
+                .count("m_orbitals", m)
+                .number("bloch_memory_mib", bloch_mib)
+        });
+        let _chunk_mem = ctx.reserve(bloch.working_bytes())?;
+        // For small systems whose full Bloch tables fit inside the cache budget (<= 64 MiB),
+        // populate the cache once and build one-body matrices directly; larger multi-k solids
+        // stream in bounded parallel batches of cache-sized chunks.
+        let mut overlap: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+        let mut kinetic: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+        let mut nuclear: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+        if bloch.fast_cache() {
+            for ik in 0..nk {
+                let b = bloch.full(ctx, &grid, ik);
+                overlap[ik] = Cx::cross(&b.value, &b.value, &w_one);
+                let mut t = Matrix::<R>::zeros(m, m);
+                for c in 0..3 {
+                    t += Cx::cross(&b.gradient[c], &b.gradient[c], &w_kin);
+                }
+                kinetic[ik] = t;
+                nuclear[ik] = Cx::cross(&b.value, &b.value, &w_nuc);
             }
-            kinetic.push(hermitian(&t.map(|z| z * half)));
-            nuclear.push(hermitian(&Cx::cross(&b.value, &b.value, &w_nuc)));
+        } else {
+            let n_chunks = n.div_ceil(CHUNK);
+            let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
+            type OneBodyChunk<T> = (Vec<Matrix<T>>, Vec<Matrix<T>>, Vec<Matrix<T>>);
+            for base in (0..n_chunks).step_by(batch) {
+                let stop = (base + batch).min(n_chunks);
+                let partials: Vec<OneBodyChunk<R>> = (base..stop)
+                    .into_par_iter()
+                    .map(|ci| {
+                        let first = ci * CHUNK;
+                        let end = (first + CHUNK).min(n);
+                        let pts: Vec<usize> = (first..end).collect();
+                        let real = bloch.eval_real(&grid, &pts, true);
+                        let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                        let mut ovl = Vec::with_capacity(nk);
+                        let mut kin = Vec::with_capacity(nk);
+                        let mut nuc = Vec::with_capacity(nk);
+                        let wo = &w_one[first..end];
+                        let wk = &w_kin[first..end];
+                        let wn = &w_nuc[first..end];
+                        for ik in 0..nk {
+                            bloch.project_k(&real, ik, &mut buf);
+                            ovl.push(Cx::cross(&buf.value, &buf.value, wo));
+                            let mut t = Matrix::<R>::zeros(m, m);
+                            for c in 0..3 {
+                                t += Cx::cross(&buf.gradient[c], &buf.gradient[c], wk);
+                            }
+                            kin.push(t);
+                            nuc.push(Cx::cross(&buf.value, &buf.value, wn));
+                        }
+                        (ovl, kin, nuc)
+                    })
+                    .collect();
+                for (ovl, kin, nuc) in partials {
+                    for ik in 0..nk {
+                        overlap[ik] += &ovl[ik];
+                        kinetic[ik] += &kin[ik];
+                        nuclear[ik] += &nuc[ik];
+                    }
+                }
+            }
+        }
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        for ik in 0..nk {
+            overlap[ik] = hermitian(&overlap[ik]);
+            kinetic[ik] = hermitian(&kinetic[ik].map(|z| z * half));
+            nuclear[ik] = hermitian(&nuclear[ik]);
         }
         Ok(Self {
             grid,
@@ -813,6 +898,11 @@ impl<R: MolecularReal> Solid<R> {
             self.es.hartree_adjoint_sym(&self.grid, sym, rho)?,
         )))
     }
+    /// Materializes a full `m x n` [`Bloch`] for k-point `k` on demand.
+    pub(in crate::atom_centered::periodic) fn bloch_k(&self, k: usize) -> std::sync::Arc<Bloch<R>> {
+        self.bloch.full(&self.ctx, &self.grid, k)
+    }
+
     pub fn m(&self) -> usize {
         self.overlap[0].nrows()
     }
@@ -998,6 +1088,10 @@ impl<R: MolecularReal> Solid<R> {
                 .collect(),
             scaled_zora: None,
             fock: StateBlocks::Empty,
+            grid_points: n,
+            orbitals: m,
+            bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
+            scf_iterations: vec![],
         };
         // A hybrid solves the full set of k-points, but its grid is invariant under the group and
         // the exchange derivatives sweep the irreducible points: the group's order is reported.
@@ -1146,7 +1240,6 @@ impl<R: MolecularReal> Solid<R> {
                 flip,
             )?;
             out.grid_electrons = grid_electrons;
-            out.atomic_charges = self.becke_charges(&rho)?;
             out.magnetic_moment = 0.;
             if channels == 2 {
                 for (b, row) in occupations.iter().enumerate() {
@@ -1207,10 +1300,14 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 entropy *= R::constant(options.smearing);
             }
-            let total =
-                e_kin + e_en + e_h + e_xc + e_exact + e_hubbard
-                    + R::constant(self.es.nuclear_repulsion)
-                    - entropy;
+            let total = e_kin
+                + e_en
+                + e_h
+                + e_xc
+                + e_exact
+                + e_hubbard
+                + R::constant(self.es.nuclear_repulsion)
+                - entropy;
             out.energy = total.report();
             out.exact_exchange = e_exact.report();
             out.hubbard_energy = e_hubbard.report();
@@ -1261,8 +1358,29 @@ impl<R: MolecularReal> Solid<R> {
                 error.extend(flatten(&e));
             }
             let size = size.root();
-            let change = (total - energy_old).mag();
+            let diff = total - energy_old;
+            let change = diff.mag();
+            let delta = (iteration > 0).then_some(diff.report());
             energy_old = total;
+            out.scf_iterations.push(ScfRow {
+                iteration: iteration + 1,
+                energy: total.report(),
+                delta,
+                residual: size.report(),
+                moment: (channels == 2).then_some(out.magnetic_moment),
+            });
+            self.ctx.report(|| {
+                let row = mandacaru_math::progress::Progress::new("crystal_scf")
+                    .count("iteration", iteration + 1)
+                    .energy("energy", total.report())
+                    .energy_if("delta", delta)
+                    .number("residual", size.report());
+                if channels == 2 {
+                    row.number("moment", out.magnetic_moment)
+                } else {
+                    row
+                }
+            });
             // The energy of a float32 solve is known to a few units of its precision: a tolerance
             // below that is unreachable and is met at the precision the type has (float64 keeps
             // the tolerance it is given).
@@ -1356,6 +1474,7 @@ impl<R: MolecularReal> Solid<R> {
             out.fock = numbers_of(&fock);
         }
         let state = captured.ok_or_else(|| invalid("the SCF ran no iteration"))?;
+        out.atomic_charges = self.becke_charges(&state.adjoint_density)?;
         // The levels of a converged state are those of the Fock matrix of its density (the loop's
         // own come from the extrapolated matrix, whose empty bands are not constrained).
         let levels = if out.converged {
@@ -1383,6 +1502,8 @@ impl<R: MolecularReal> Solid<R> {
             return None;
         }
         let nk = self.kpoints.len();
+        let m = self.m();
+        let n = self.grid.len();
         let scale = R::constant(1. / mandacaru_basis::TWO_C2);
         let w_sq: Vec<R> = self
             .kernel
@@ -1391,13 +1512,40 @@ impl<R: MolecularReal> Solid<R> {
             .map(|(k, w)| *k * *k * scale * *w)
             .collect();
         let half = Complex::new(R::constant(0.5), R::ZERO);
-        let mut operator = Vec::with_capacity(nk);
-        for b in &self.bloch {
-            let mut t = Matrix::<R>::zeros(self.m(), self.m());
-            for c in 0..3 {
-                t += Cx::cross(&b.gradient[c], &b.gradient[c], &w_sq);
+        let n_chunks = n.div_ceil(CHUNK);
+        let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
+        let mut operator: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+        for base in (0..n_chunks).step_by(batch) {
+            let stop = (base + batch).min(n_chunks);
+            let partials: Vec<Vec<Matrix<R>>> = (base..stop)
+                .into_par_iter()
+                .map(|ci| {
+                    let first = ci * CHUNK;
+                    let end = (first + CHUNK).min(n);
+                    let pts: Vec<usize> = (first..end).collect();
+                    let real = self.bloch.eval_real(&self.grid, &pts, true);
+                    let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                    let w = &w_sq[first..end];
+                    (0..nk)
+                        .map(|ik| {
+                            self.bloch.project_k(&real, ik, &mut buf);
+                            let mut t = Matrix::<R>::zeros(m, m);
+                            for c in 0..3 {
+                                t += Cx::cross(&buf.gradient[c], &buf.gradient[c], w);
+                            }
+                            t
+                        })
+                        .collect()
+                })
+                .collect();
+            for part in partials {
+                for ik in 0..nk {
+                    operator[ik] += &part[ik];
+                }
             }
-            operator.push(hermitian(&t.map(|z| z * half)));
+        }
+        for op in &mut operator {
+            *op = hermitian(&op.map(|z| z * half));
         }
         let mut correction = R::ZERO;
         let mut levels = vec![];

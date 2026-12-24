@@ -709,16 +709,18 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 let g = sym.map_or(i, |s| s.irr[i] as usize);
                 let p = grid.points[g];
                 let mut total = vec![[0.; 3]; z.len()];
-                for (j, image) in grid.images.iter().enumerate() {
-                    let r: [f64; 3] = std::array::from_fn(|k| p[k] - image[k]);
-                    let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
-                    if d < NUCLEAR_REACH && d > 1e-12 {
-                        let a = grid.image_of[j] as usize;
-                        let f = z[a]
-                            * (libm::erfc(sa * d) / (d * d)
-                                + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
-                        for k in 0..3 {
-                            total[a][k] += f * r[k] / d;
+                for (a, rule) in grid.rules.iter().enumerate() {
+                    let delta: [f64; 3] = std::array::from_fn(|k| p[k] - rule.center[k]);
+                    for t in self.cell.translations_around(delta, NUCLEAR_REACH) {
+                        let r: [f64; 3] = std::array::from_fn(|k| delta[k] - t.vector[k]);
+                        let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                        if d < NUCLEAR_REACH && d > 1e-12 {
+                            let f = z[a]
+                                * (libm::erfc(sa * d) / (d * d)
+                                    + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
+                            for k in 0..3 {
+                                total[a][k] += f * r[k] / d;
+                            }
                         }
                     }
                 }
@@ -902,16 +904,20 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     };
                     total += wr;
                     // The nuclei's erfc images.
-                    for (j, image) in grid.images.iter().enumerate() {
-                        let r: [f64; 3] = std::array::from_fn(|k| p[k] - image[k]);
-                        let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
-                        if d < NUCLEAR_REACH && d > 1e-12 {
-                            let f = z[grid.image_of[j] as usize]
-                                * (libm::erfc(sa * d) / (d * d)
-                                    + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
-                            for i in 0..3 {
-                                for jj in 0..3 {
-                                    acc[i][jj] += wr * R::constant(f * r[i] / d * (r[jj] - o[jj]));
+                    for (a, rule) in grid.rules.iter().enumerate() {
+                        let delta: [f64; 3] = std::array::from_fn(|k| p[k] - rule.center[k]);
+                        for t in self.cell.translations_around(delta, NUCLEAR_REACH) {
+                            let r: [f64; 3] = std::array::from_fn(|k| delta[k] - t.vector[k]);
+                            let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                            if d < NUCLEAR_REACH && d > 1e-12 {
+                                let f = z[a]
+                                    * (libm::erfc(sa * d) / (d * d)
+                                        + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
+                                for i in 0..3 {
+                                    for jj in 0..3 {
+                                        acc[i][jj] +=
+                                            wr * R::constant(f * r[i] / d * (r[jj] - o[jj]));
+                                    }
                                 }
                             }
                         }
@@ -1427,13 +1433,16 @@ fn nuclear<R: GridReal + Erfc>(
         .map(|g| {
             let p = grid.points[g];
             let mut direct = 0.;
-            for (j, image) in grid.images.iter().enumerate() {
-                let d = ((p[0] - image[0]).powi(2)
-                    + (p[1] - image[1]).powi(2)
-                    + (p[2] - image[2]).powi(2))
-                .sqrt();
-                if d < NUCLEAR_REACH {
-                    direct += z[grid.image_of[j] as usize] * libm::erfc(sa * d) / d;
+            for (a, rule) in grid.rules.iter().enumerate() {
+                let delta: [f64; 3] = std::array::from_fn(|k| p[k] - rule.center[k]);
+                for t in cell.translations_around(delta, NUCLEAR_REACH) {
+                    let d = ((delta[0] - t.vector[0]).powi(2)
+                        + (delta[1] - t.vector[1]).powi(2)
+                        + (delta[2] - t.vector[2]).powi(2))
+                    .sqrt();
+                    if d < NUCLEAR_REACH {
+                        direct += z[a] * libm::erfc(sa * d) / d;
+                    }
                 }
             }
             let f = fractional[g];
@@ -1458,15 +1467,18 @@ fn nuclear<R: GridReal + Erfc>(
     // The repulsion energy.
     let mut e = 0.;
     for (a, rule) in grid.rules.iter().enumerate() {
-        for (j, image) in grid.images.iter().enumerate() {
-            let d = ((rule.center[0] - image[0]).powi(2)
-                + (rule.center[1] - image[1]).powi(2)
-                + (rule.center[2] - image[2]).powi(2))
-            .sqrt();
-            if d < 1e-9 || d >= NUCLEAR_REACH {
-                continue;
+        for (b, other) in grid.rules.iter().enumerate() {
+            let delta: [f64; 3] = std::array::from_fn(|k| rule.center[k] - other.center[k]);
+            for t in cell.translations_around(delta, NUCLEAR_REACH) {
+                let d = ((delta[0] - t.vector[0]).powi(2)
+                    + (delta[1] - t.vector[1]).powi(2)
+                    + (delta[2] - t.vector[2]).powi(2))
+                .sqrt();
+                if d < 1e-9 || d >= NUCLEAR_REACH {
+                    continue;
+                }
+                e += 0.5 * z[a] * z[b] * libm::erfc(sa * d) / d;
             }
-            e += 0.5 * z[a] * z[grid.image_of[j] as usize] * libm::erfc(sa * d) / d;
         }
     }
     for (_, g) in gvectors {

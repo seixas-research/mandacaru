@@ -2018,6 +2018,34 @@ fn a_live_file_appends_flushed_rows_and_cuts_them_for_the_record() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+#[test]
+fn live_setup_blocks_render_before_scf_iterations() {
+    let mut live = run_log::live::LiveLog::new("Ha").unwrap();
+    let setup = mandacaru_math::progress::Progress::new("setup")
+        .text("section", "SCF SETUP")
+        .count("n_points", 141034)
+        .count("nk_full", 41)
+        .count("nk_ibz", 12)
+        .count("symmetry_operations", 12)
+        .count("m_orbitals", 76)
+        .number("bloch_memory_mib", 9.5);
+    let lines = live.lines(&setup, "12:00:00").unwrap();
+    assert!(lines.iter().any(|l| l.contains("[SCF SETUP]")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("nk_ibz") && l.contains("12")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("n_points") && l.contains("141034")));
+    let scf = mandacaru_math::progress::Progress::new("crystal_scf")
+        .count("iteration", 1)
+        .energy("energy", -10.5)
+        .number("residual", 1e-3);
+    let scf_lines = live.lines(&scf, "12:00:01").unwrap();
+    assert!(scf_lines.iter().any(|l| l.contains("[SCF ITERATIONS]")));
+    assert!(scf_lines.iter().any(|l| l.contains("-10.5")));
+}
+
 // ---- [EMBEDDING]
 
 fn spade_diagnostics() -> serde_json::Value {

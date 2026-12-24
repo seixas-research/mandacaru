@@ -3,12 +3,17 @@
 //! hybrid, the energies of the density and the new Fock matrix of every block. The
 //! self-consistent loop in [`super::Solid::solve_state`] calls it once per iteration; the
 //! embedding calls it for fixed densities.
-use super::super::{bloch::Cx, grid::Symmetric, nonlocal};
+use super::super::{
+    bloch::{Bloch, Cx, CHUNK},
+    grid::Symmetric,
+    nonlocal,
+};
 use super::{hermitian, Flip, Matrix, Options, Solid};
 use crate::atom_centered::gradient::xc_fields;
 use crate::real::MolecularReal;
 use mandacaru_math::Result;
 use nalgebra::DMatrix;
+use rayon::prelude::*;
 
 /// The result of one Fock build.
 pub(super) struct Pass<R: MolecularReal> {
@@ -106,23 +111,6 @@ impl<R: MolecularReal> Solid<R> {
             None => (0..n).collect(),
         };
         let np = pts.len();
-        let owned: Option<Vec<(Cx<R>, [Cx<R>; 3])>> = wedge.as_ref().map(|_| {
-            self.bloch
-                .iter()
-                .map(|b| {
-                    (
-                        pick_points(&b.value, &pts),
-                        std::array::from_fn(|a| pick_points(&b.gradient[a], &pts)),
-                    )
-                })
-                .collect()
-        });
-        let at = |k: usize| -> (&Cx<R>, &[Cx<R>; 3]) {
-            match &owned {
-                Some(v) => (&v[k].0, &v[k].1),
-                None => (&self.bloch[k].value, &self.bloch[k].gradient),
-            }
-        };
         // The weight each sweep point carries into a matrix element: its own weight on the whole
         // grid, `w mult / |G|` on a representative (the group sum restores the orbit).
         let share: Vec<R> = match &wedge {
@@ -131,7 +119,8 @@ impl<R: MolecularReal> Solid<R> {
                 .collect(),
             None => self.weight.clone(),
         };
-        // The density and its gradient at the sweep points.
+        // The density and its gradient at the sweep points, streamed in chunks so multi-k runs
+        // never materialize dense `nk x 8 x m x n` Bloch matrices or `pick_points` copies.
         let mut rho_c: Vec<Vec<R>> = (0..channels).map(|_| vec![R::ZERO; np]).collect();
         let mut grho_c: Vec<[Vec<R>; 3]> = (0..channels)
             .map(|_| std::array::from_fn(|_| vec![R::ZERO; np]))
@@ -139,6 +128,15 @@ impl<R: MolecularReal> Solid<R> {
         let mut tau_c: Vec<Vec<R>> = (0..channels).map(|_| vec![R::ZERO; np]).collect();
         // With a spin-flip operation the down density is the up density turned, below.
         let summed = if flip.is_some() { nk } else { blocks };
+        let need_grad = gradient || meta;
+        let sweep = (gradient, meta);
+        let mut plain_blocks: Vec<(
+            usize,
+            usize,
+            DMatrix<num_complex::Complex<R>>,
+            Vec<usize>,
+            usize,
+        )> = vec![];
         for b in 0..summed {
             let (k, ch) = (nk_of(b), b / nk);
             let used: Vec<usize> = (0..m)
@@ -149,19 +147,56 @@ impl<R: MolecularReal> Solid<R> {
             }
             let c = DMatrix::from_fn(m, used.len(), |a, i| coefficients[b][(a, used[i])]);
             let wk = R::constant(self.kpoints[k].weight);
-            let sweep = (gradient, meta);
             match kgroups[k] {
                 Some(kg) => {
                     let np_k = kg.points.len();
+                    let parts: Vec<(Vec<R>, [Vec<R>; 3], Vec<R>)> = (0..np_k.div_ceil(CHUNK))
+                        .into_par_iter()
+                        .map(|ci| {
+                            let first = ci * CHUNK;
+                            let end = (first + CHUNK).min(np_k);
+                            let slice = &kg.points[first..end];
+                            let bch = self.bloch.chunk(&self.grid, k, slice, need_grad);
+                            let mut rk = vec![R::ZERO; slice.len()];
+                            let mut gk: [Vec<R>; 3] = if gradient {
+                                std::array::from_fn(|_| vec![R::ZERO; slice.len()])
+                            } else {
+                                std::array::from_fn(|_| vec![])
+                            };
+                            let mut tk = if meta {
+                                vec![R::ZERO; slice.len()]
+                            } else {
+                                vec![]
+                            };
+                            add_density(
+                                (&bch.value, &bch.gradient),
+                                (&c, &used, &occupations[b], wk),
+                                sweep,
+                                (&mut rk, &mut gk, &mut tk),
+                            );
+                            (rk, gk, tk)
+                        })
+                        .collect();
                     let mut rho_k = vec![R::ZERO; np_k];
-                    let mut grho_k: [Vec<R>; 3] = std::array::from_fn(|_| vec![R::ZERO; np_k]);
-                    let mut tau_k = vec![R::ZERO; np_k];
-                    add_density(
-                        (&kg.value, &kg.gradient),
-                        (&c, &used, &occupations[b], wk),
-                        sweep,
-                        (&mut rho_k, &mut grho_k, &mut tau_k),
-                    );
+                    let mut grho_k: [Vec<R>; 3] = if gradient {
+                        std::array::from_fn(|_| vec![R::ZERO; np_k])
+                    } else {
+                        std::array::from_fn(|_| vec![])
+                    };
+                    let mut tau_k = if meta { vec![R::ZERO; np_k] } else { vec![] };
+                    for (ci, (rk, gk, tk)) in parts.into_iter().enumerate() {
+                        let first = ci * CHUNK;
+                        let count = rk.len();
+                        rho_k[first..first + count].copy_from_slice(&rk);
+                        if gradient {
+                            for a in 0..3 {
+                                grho_k[a][first..first + count].copy_from_slice(&gk[a]);
+                            }
+                        }
+                        if meta {
+                            tau_k[first..first + count].copy_from_slice(&tk);
+                        }
+                    }
                     let sub = &kg.sub;
                     let r = expand_scalar(sub, &rho_k);
                     rho_c[ch].iter_mut().zip(&r).for_each(|(t, v)| *t += *v);
@@ -179,14 +214,79 @@ impl<R: MolecularReal> Solid<R> {
                         tau_c[ch].iter_mut().zip(&t).for_each(|(a, v)| *a += *v);
                     }
                 }
-                None => {
-                    let (value, derivative) = at(k);
+                None => plain_blocks.push((k, ch, c, used, b)),
+            }
+        }
+        if !plain_blocks.is_empty() {
+            if self.bloch.fast_cache() && wedge.is_none() {
+                for (k, ch, c, used, b) in &plain_blocks {
+                    let bl = self.bloch_k(*k);
+                    let wk = R::constant(self.kpoints[*k].weight);
                     add_density(
-                        (value, derivative),
-                        (&c, &used, &occupations[b], wk),
+                        (&bl.value, &bl.gradient),
+                        (c, used, &occupations[*b], wk),
                         sweep,
-                        (&mut rho_c[ch], &mut grho_c[ch], &mut tau_c[ch]),
+                        (&mut rho_c[*ch], &mut grho_c[*ch], &mut tau_c[*ch]),
                     );
+                }
+            } else {
+                type DensChunk<T> = (Vec<Vec<T>>, Vec<[Vec<T>; 3]>, Vec<Vec<T>>);
+                let chunks: Vec<DensChunk<R>> = (0..np.div_ceil(CHUNK))
+                    .into_par_iter()
+                    .map(|ci| {
+                        let first = ci * CHUNK;
+                        let end = (first + CHUNK).min(np);
+                        let slice = &pts[first..end];
+                        let count = slice.len();
+                        let real = self.bloch.eval_real(&self.grid, slice, need_grad);
+                        let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                        let mut rc: Vec<Vec<R>> =
+                            (0..channels).map(|_| vec![R::ZERO; count]).collect();
+                        let mut gc: Vec<[Vec<R>; 3]> = (0..channels)
+                            .map(|_| {
+                                if gradient {
+                                    std::array::from_fn(|_| vec![R::ZERO; count])
+                                } else {
+                                    std::array::from_fn(|_| vec![])
+                                }
+                            })
+                            .collect();
+                        let mut tc: Vec<Vec<R>> = (0..channels)
+                            .map(|_| if meta { vec![R::ZERO; count] } else { vec![] })
+                            .collect();
+                        for (k, ch, c, used, b) in &plain_blocks {
+                            self.bloch.project_k(&real, *k, &mut buf);
+                            let wk = R::constant(self.kpoints[*k].weight);
+                            add_density(
+                                (&buf.value, &buf.gradient),
+                                (c, used, &occupations[*b], wk),
+                                sweep,
+                                (&mut rc[*ch], &mut gc[*ch], &mut tc[*ch]),
+                            );
+                        }
+                        (rc, gc, tc)
+                    })
+                    .collect();
+                for (ci, (rc, gc, tc)) in chunks.into_iter().enumerate() {
+                    let first = ci * CHUNK;
+                    let count = rc[0].len();
+                    for ch in 0..channels {
+                        for i in 0..count {
+                            rho_c[ch][first + i] += rc[ch][i];
+                        }
+                        if gradient {
+                            for a in 0..3 {
+                                for i in 0..count {
+                                    grho_c[ch][a][first + i] += gc[ch][a][i];
+                                }
+                            }
+                        }
+                        if meta {
+                            for i in 0..count {
+                                tau_c[ch][first + i] += tc[ch][i];
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -391,34 +491,141 @@ impl<R: MolecularReal> Solid<R> {
             let shifts = self.hubbard_shifts(&options.hubbard_shift);
             (e_hubbard, hubbard_v) = self.hubbard_potentials(&hubbard_n, &shifts)?;
         }
-        let mut next = vec![];
+        let tau_w: Vec<Vec<R>> = if meta {
+            (0..channels)
+                .map(|c| (0..np).map(|g| half * tau_slope[c][g] * share[g]).collect())
+                .collect()
+        } else {
+            vec![]
+        };
+        let plain_fock_blks: Vec<(usize, usize, usize)> = (0..summed)
+            .filter(|&blk| kgroups[nk_of(blk)].is_none())
+            .map(|blk| (blk, nk_of(blk), blk / nk))
+            .collect();
+        let mut plain_acc: Vec<Matrix<R>> = (0..plain_fock_blks.len())
+            .map(|_| Matrix::<R>::zeros(m, m))
+            .collect();
+        let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
+        if !plain_fock_blks.is_empty() {
+            if self.bloch.fast_cache() && wedge.is_none() {
+                let ones = vec![R::ONE; np];
+                for (pos, &(_, k, ch)) in plain_fock_blks.iter().enumerate() {
+                    let bl = self.bloch_k(k);
+                    let mut f = Cx::cross(&bl.value, &bl.value, &v_eff[ch]);
+                    if let Some(u) = &field[ch] {
+                        let grad = Cx::combine(&bl.gradient, u);
+                        let cross = Cx::cross(&bl.value, &grad, &ones);
+                        f += &cross + cross.adjoint();
+                    }
+                    if meta {
+                        for ax in 0..3 {
+                            f += Cx::cross(&bl.gradient[ax], &bl.gradient[ax], &tau_w[ch]);
+                        }
+                    }
+                    plain_acc[pos] = f;
+                }
+            } else {
+                let n_chunks = np.div_ceil(CHUNK);
+                for base in (0..n_chunks).step_by(batch) {
+                    let stop = (base + batch).min(n_chunks);
+                    let partials: Vec<Vec<Matrix<R>>> = (base..stop)
+                        .into_par_iter()
+                        .map(|ci| {
+                            let first = ci * CHUNK;
+                            let end = (first + CHUNK).min(np);
+                            let slice = &pts[first..end];
+                            let count = slice.len();
+                            let real = self.bloch.eval_real(&self.grid, slice, need_grad);
+                            let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                            let ones = vec![R::ONE; count];
+                            plain_fock_blks
+                                .iter()
+                                .map(|&(_, k, ch)| {
+                                    self.bloch.project_k(&real, k, &mut buf);
+                                    let mut f =
+                                        Cx::cross(&buf.value, &buf.value, &v_eff[ch][first..end]);
+                                    if let Some(u) = &field[ch] {
+                                        let grad = Cx::combine_slices(
+                                            &buf.gradient,
+                                            [
+                                                &u[0][first..end],
+                                                &u[1][first..end],
+                                                &u[2][first..end],
+                                            ],
+                                        );
+                                        let cross = Cx::cross(&buf.value, &grad, &ones);
+                                        f += &cross + cross.adjoint();
+                                    }
+                                    if meta {
+                                        let w = &tau_w[ch][first..end];
+                                        for ax in 0..3 {
+                                            f += Cx::cross(&buf.gradient[ax], &buf.gradient[ax], w);
+                                        }
+                                    }
+                                    f
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    for part in partials {
+                        for (dst, src) in plain_acc.iter_mut().zip(part) {
+                            *dst += src;
+                        }
+                    }
+                }
+            }
+        }
+        let mut plain_pos = 0usize;
+        let mut next = Vec::with_capacity(summed);
         for blk in 0..summed {
             let (k, ch) = (nk_of(blk), blk / nk);
             if let Some(kg) = kgroups[k] {
                 // The block on the points irreducible under the little group of its k-point.
                 let pk = &kg.points;
                 let npk = pk.len();
-                let v: Vec<R> = (0..npk)
-                    .map(|g| (v_h[pk[g]] + scalar[ch][pk[g]]) * kg.share[g])
-                    .collect();
-                let ones = vec![R::ONE; npk];
-                let mut f = Cx::cross(&kg.value, &kg.value, &v);
-                if gradient {
-                    let u: [Vec<R>; 3] = std::array::from_fn(|a| {
-                        (0..npk)
-                            .map(|g| vector[ch][a][pk[g]] * kg.share[g])
-                            .collect()
-                    });
-                    let grad = Cx::combine(&kg.gradient, &u);
-                    f += Cx::cross(&kg.value, &grad, &ones);
-                    f += Cx::cross(&grad, &kg.value, &ones);
-                }
-                if meta {
-                    let w: Vec<R> = (0..npk)
-                        .map(|g| half * tau_slope[ch][pk[g]] * kg.share[g])
+                let n_chunks = npk.div_ceil(CHUNK);
+                let mut f = Matrix::<R>::zeros(m, m);
+                for base in (0..n_chunks).step_by(batch) {
+                    let stop = (base + batch).min(n_chunks);
+                    let partials: Vec<Matrix<R>> = (base..stop)
+                        .into_par_iter()
+                        .map(|ci| {
+                            let first = ci * CHUNK;
+                            let end = (first + CHUNK).min(npk);
+                            let slice = &pk[first..end];
+                            let count = slice.len();
+                            let bch = self.bloch.chunk(&self.grid, k, slice, need_grad);
+                            let v: Vec<R> = (0..count)
+                                .map(|i| {
+                                    let p = slice[i];
+                                    (v_h[p] + scalar[ch][p]) * kg.share[first + i]
+                                })
+                                .collect();
+                            let mut f = Cx::cross(&bch.value, &bch.value, &v);
+                            if gradient {
+                                let ones = vec![R::ONE; count];
+                                let u: [Vec<R>; 3] = std::array::from_fn(|a| {
+                                    (0..count)
+                                        .map(|i| vector[ch][a][slice[i]] * kg.share[first + i])
+                                        .collect()
+                                });
+                                let grad = Cx::combine(&bch.gradient, &u);
+                                let cross = Cx::cross(&bch.value, &grad, &ones);
+                                f += &cross + cross.adjoint();
+                            }
+                            if meta {
+                                let w: Vec<R> = (0..count)
+                                    .map(|i| half * tau_slope[ch][slice[i]] * kg.share[first + i])
+                                    .collect();
+                                for ax in 0..3 {
+                                    f += Cx::cross(&bch.gradient[ax], &bch.gradient[ax], &w);
+                                }
+                            }
+                            f
+                        })
                         .collect();
-                    for ax in 0..3 {
-                        f += Cx::cross(&kg.gradient[ax], &kg.gradient[ax], &w);
+                    for part in partials {
+                        f += part;
                     }
                 }
                 let mut done = Matrix::<R>::zeros(m, m);
@@ -435,32 +642,16 @@ impl<R: MolecularReal> Solid<R> {
                 next.push(hermitian(&f));
                 continue;
             }
-            let (value, derivative) = at(k);
-            let mut f = if wedge.is_some() {
-                Matrix::<R>::zeros(m, m)
-            } else {
-                &self.kinetic[k] + &self.nuclear[k]
-            };
-            f += Cx::cross(value, value, &v_eff[ch]);
-            if let Some(u) = &field[ch] {
-                let grad = Cx::combine(derivative, u);
-                f += Cx::cross(value, &grad, &vec![R::ONE; np]);
-                f += Cx::cross(&grad, value, &vec![R::ONE; np]);
-            }
-            if meta {
-                let w: Vec<R> = (0..np)
-                    .map(|g| half * tau_slope[ch][g] * share[g])
-                    .collect();
-                for ax in 0..3 {
-                    f += Cx::cross(&derivative[ax], &derivative[ax], &w);
-                }
-            }
+            let mut f = std::mem::replace(&mut plain_acc[plain_pos], Matrix::<R>::zeros(0, 0));
+            plain_pos += 1;
             if let Some((_, lifts)) = &wedge {
                 let mut done = Matrix::<R>::zeros(m, m);
                 for u in lifts {
                     done += u * &f * u.adjoint();
                 }
                 f = &self.kinetic[k] + &self.nuclear[k] + done;
+            } else {
+                f += &self.kinetic[k] + &self.nuclear[k];
             }
             if exact > 0. {
                 f += &exchange_operators[blk];
@@ -535,14 +726,6 @@ pub(super) fn add_density<R: MolecularReal>(
                 }
             }
         }
-    }
-}
-
-/// The columns `points` of a Bloch-sum table.
-fn pick_points<R: MolecularReal>(c: &Cx<R>, points: &[usize]) -> Cx<R> {
-    Cx {
-        re: c.re.select_columns(points.iter()),
-        im: c.im.as_ref().map(|i| i.select_columns(points.iter())),
     }
 }
 

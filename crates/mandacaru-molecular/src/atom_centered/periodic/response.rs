@@ -418,7 +418,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut momentum: Vec<[Complex<R>; 3]> = vec![[Complex::new(R::ZERO, R::ZERO); 3]; nu];
         for b in 0..channels * nk {
             let (k, ch) = (b % nk, b / nk);
-            let bloch = &self.bloch[k];
+            let bloch = self.bloch_k(k);
             let c = &state.coefficients[b];
             let (vr, vi) = bloch.value.bands(c);
             let grads: Vec<(DMatrix<R>, DMatrix<R>)> = if gradient_on || meta_on {
@@ -851,7 +851,7 @@ impl<R: MolecularReal> Solid<R> {
         let w = &self.weight;
         for block in 0..state.coefficients.len() {
             let o = occupied[block];
-            let (pr, pi) = self.bloch[0].value.bands(&state.coefficients[block]);
+            let (pr, pi) = self.bloch_k(0).value.bands(&state.coefficients[block]);
             let index = |i: usize, a: usize| -> Option<usize> {
                 elements
                     .iter()

@@ -7,10 +7,11 @@
 //! the file back to where the step began when the step's record is about to replace them.
 use super::from_hartree;
 use super::render::{
-    render_chain_heading, render_chain_row, render_evaluation_heading, render_evaluation_row,
-    render_iteration_heading, render_iteration_row, render_live_banner, render_live_stop,
-    render_scf_heading, render_scf_row, ChainStepInput, IterationRowInput,
+    render_block, render_chain_heading, render_chain_row, render_evaluation_heading,
+    render_evaluation_row, render_iteration_heading, render_iteration_row, render_live_banner,
+    render_live_stop, render_scf_heading, render_scf_row, ChainStepInput, IterationRowInput,
 };
+use super::Fields;
 use mandacaru_math::progress::{Progress, Value};
 use mandacaru_math::{Error, Result};
 use std::fs::{File, OpenOptions};
@@ -75,7 +76,7 @@ impl LiveLog {
         let table = row.table;
         if !matches!(
             table,
-            "scf" | "crystal_scf" | "evaluation" | "growth" | "chain"
+            "setup" | "scf" | "crystal_scf" | "evaluation" | "growth" | "chain"
         ) {
             return Ok(Vec::new());
         }
@@ -85,6 +86,34 @@ impl LiveLog {
             render_live_banner()
         };
         self.started = true;
+        if table == "setup" {
+            if self.table.is_some() {
+                out.push(String::new());
+            }
+            let section = match row.value("section") {
+                Some(Value::Text(s)) => s.as_str(),
+                _ => "SCF SETUP",
+            };
+            let mut fields: Fields = Vec::new();
+            for (name, value) in &row.values {
+                if *name == "section" {
+                    continue;
+                }
+                let text = match value {
+                    Value::Energy(ha) => {
+                        format!("{:.6} {}", from_hartree(*ha, &self.unit)?, self.unit)
+                    }
+                    Value::Number(v) => format!("{v:.3}"),
+                    Value::Count(n) => n.to_string(),
+                    Value::Flag(b) => if *b { "true" } else { "false" }.to_string(),
+                    Value::Text(s) => s.clone(),
+                };
+                fields.push(((*name).to_string(), text));
+            }
+            out.extend(render_block(section, &fields, false));
+            self.table = Some("setup");
+            return Ok(out);
+        }
         let restart = matches!(table, "scf" | "crystal_scf")
             && self.table == Some(table)
             && Self::count(row, "iteration") == 1;

@@ -44,6 +44,14 @@ def cargo_command(cargo, manifest, environ) -> list[str]:
     return command
 
 
+def target_directory(root: Path, platform: str = sys.platform) -> Path:
+    """Select ``target-macos`` on macOS when present, keeping ``target`` for Linux/CI."""
+    macos_target = root / "target-macos"
+    if platform == "darwin" and macos_target.exists():
+        return macos_target
+    return root / "target"
+
+
 class NativeBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
         if self.target_name != "wheel":
@@ -57,7 +65,7 @@ class NativeBuildHook(BuildHookInterface):
         # makes the artifact location independent of a user's Cargo config
         # and, crucially, avoids a second `cargo metadata` resolution after a
         # successful build just to discover that location.
-        target = root / "target"
+        target = target_directory(root)
         env = dict(os.environ, PYO3_PYTHON=sys.executable,
                    CARGO_TARGET_DIR=str(target))
         if env.get("CARGO_BUILD_TARGET"):

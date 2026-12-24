@@ -230,7 +230,7 @@ impl<R: MolecularReal> Solid<R> {
         }
         let zero = Complex::new(R::ZERO, R::ZERO);
         for b in 0..nk {
-            let bloch = &self.bloch[b];
+            let bloch = self.bloch_k(b);
             let c = &state.coefficients[b];
             let up = DMatrix::from_fn(m, m2, |r, j| c[(r, j)]);
             let dn = DMatrix::from_fn(m, m2, |r, j| c[(m + r, j)]);
@@ -508,8 +508,9 @@ impl<R: MolecularReal> Solid<R> {
         let coefficients = &state.coefficients[0];
         let up = DMatrix::from_fn(m, m2, |r, j| coefficients[(r, j)]);
         let dn = DMatrix::from_fn(m, m2, |r, j| coefficients[(m + r, j)]);
-        let (ur, ui) = self.bloch[0].value.bands(&up);
-        let (dr, di) = self.bloch[0].value.bands(&dn);
+        let bloch0 = self.bloch_k(0);
+        let (ur, ui) = bloch0.value.bands(&up);
+        let (dr, di) = bloch0.value.bands(&dn);
         let index = |i: usize, a: usize| -> Option<usize> {
             elements
                 .iter()

@@ -157,7 +157,7 @@ impl<R: MolecularReal> Solid<R> {
             };
             let mut next = Vec::with_capacity(nk);
             for k in 0..nk {
-                let b = &self.bloch[k];
+                let b = self.bloch_k(k);
                 let mut parts: Vec<Matrix<R>> = vec![];
                 for ch in 0..4 {
                     let potential: Vec<R> = (0..n)

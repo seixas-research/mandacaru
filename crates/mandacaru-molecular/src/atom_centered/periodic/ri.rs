@@ -267,7 +267,7 @@ impl<R: MolecularReal> Solid<R> {
                 let used = Self::used_bands(&state.occupations[b]);
                 let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
                 let occ = used.iter().map(|&i| state.occupations[b][i]).collect();
-                (Bands(vec![self.bloch[0].value.bands(&cu)]), occ)
+                (Bands(vec![self.bloch_k(0).value.bands(&cu)]), occ)
             })
             .collect();
         self.fit_terms_of(

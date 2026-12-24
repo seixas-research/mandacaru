@@ -122,7 +122,7 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<mandacaru_math::Buffer<Complex<R>>> {
         let m = self.m();
         let n = self.grid.len();
-        let (pr, pi) = self.bloch[0].value.bands(c);
+        let (pr, pi) = self.bloch_k(0).value.bands(c);
         // The pair densities rho_pr = conj(psi_p) psi_r and the potentials of the pairs q <= s.
         let pair = |p: usize, r: usize| -> (Vec<R>, Vec<R>) {
             let re = (0..n)

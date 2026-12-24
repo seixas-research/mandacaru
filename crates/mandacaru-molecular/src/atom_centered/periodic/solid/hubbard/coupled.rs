@@ -226,7 +226,7 @@ impl<'a, R: MolecularReal> Coupled<'a, R> {
             let (k, ch) = (b % nk, b / nk);
             let wk = R::constant(solid.kpoints[k].weight);
             let c = &ground.coefficients[b];
-            let bloch = &solid.bloch[k];
+            let bloch = solid.bloch_k(k);
             let components: Vec<Matrix<R>> = if ground.spinor {
                 vec![c.rows(0, ao).into_owned(), c.rows(ao, ao).into_owned()]
             } else {
@@ -693,7 +693,7 @@ impl<'a, R: MolecularReal> Coupled<'a, R> {
         let mut out = Vec::with_capacity(blocks);
         for b in 0..blocks {
             let (k, ch) = (b % nk, b / nk);
-            let bloch = &solid.bloch[k];
+            let bloch = solid.bloch_k(k);
             let v_eff: Vec<R> = (0..n)
                 .map(|g| (v_h[g] + scalar[ch][g]) * solid.weight[g])
                 .collect();
@@ -1026,7 +1026,7 @@ impl<'a, R: MolecularReal> Coupled<'a, R> {
         let one = vec![R::ONE; n];
         let mut out = Vec::with_capacity(nk);
         for b in 0..nk {
-            let bloch = &solid.bloch[b];
+            let bloch = solid.bloch_k(b);
             let mut parts: Vec<Matrix<R>> = Vec::with_capacity(4);
             for c in 0..4 {
                 let potential: Vec<R> = (0..n)

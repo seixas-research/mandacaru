@@ -304,10 +304,49 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
     } else {
         geometry.with_ghosts(problem.ghosts.clone())?
     };
+    ctx.report(|| {
+        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "SYSTEM")
+            .count("atoms", problem.numbers.len())
+            .text(
+                "cell_lengths_bohr",
+                format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    len(problem.cell[0]),
+                    len(problem.cell[1]),
+                    len(problem.cell[2])
+                ),
+            )
+            .text(
+                "mesh",
+                format!(
+                    "{}x{}x{}",
+                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
+                ),
+            )
+            .text("functional", &problem.options.functional)
+    });
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
         .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+    ctx.report(|| {
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "BASIS")
+            .text("name", "NAO-AE")
+            .count("integration_level", usize::from(level))
+            .count("m_orbitals", basis.orbitals.len())
+            .count("atoms", problem.numbers.len())
+            .text("functional", &problem.options.functional)
+            .text(
+                "mesh",
+                format!(
+                    "{}x{}x{}",
+                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
+                ),
+            )
+    });
     let levels = problem
         .numbers
         .iter()
@@ -416,10 +455,49 @@ fn built_on<R: MolecularReal>(
     } else {
         geometry.with_ghosts(problem.ghosts.clone())?
     };
+    ctx.report(|| {
+        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "SYSTEM")
+            .count("atoms", problem.numbers.len())
+            .text(
+                "cell_lengths_bohr",
+                format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    len(problem.cell[0]),
+                    len(problem.cell[1]),
+                    len(problem.cell[2])
+                ),
+            )
+            .text(
+                "mesh",
+                format!(
+                    "{}x{}x{}",
+                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
+                ),
+            )
+            .text("functional", &problem.options.functional)
+    });
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
         .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+    ctx.report(|| {
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "BASIS")
+            .text("name", "NAO-AE")
+            .count("integration_level", usize::from(level))
+            .count("m_orbitals", basis.orbitals.len())
+            .count("atoms", problem.numbers.len())
+            .text("functional", &problem.options.functional)
+            .text(
+                "mesh",
+                format!(
+                    "{}x{}x{}",
+                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
+                ),
+            )
+    });
     let levels = problem
         .numbers
         .iter()
@@ -764,10 +842,49 @@ fn fold_and_solve<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<
     } else {
         geometry.with_ghosts(problem.ghosts.clone())?
     };
+    ctx.report(|| {
+        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "SYSTEM")
+            .count("atoms", problem.numbers.len())
+            .text(
+                "cell_lengths_bohr",
+                format!(
+                    "{:.4}, {:.4}, {:.4}",
+                    len(problem.cell[0]),
+                    len(problem.cell[1]),
+                    len(problem.cell[2])
+                ),
+            )
+            .text(
+                "mesh",
+                format!(
+                    "{}x{}x{}",
+                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
+                ),
+            )
+            .text("functional", &problem.options.functional)
+    });
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
         .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+    ctx.report(|| {
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "BASIS")
+            .text("name", "NAO-AE")
+            .count("integration_level", usize::from(level))
+            .count("m_orbitals", basis.orbitals.len())
+            .count("atoms", problem.numbers.len())
+            .text("functional", &problem.options.functional)
+            .text(
+                "mesh",
+                format!(
+                    "{}x{}x{}",
+                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
+                ),
+            )
+    });
     let levels = problem
         .numbers
         .iter()

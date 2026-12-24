@@ -257,9 +257,15 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<(Vec<Matrix<R>>, R)> {
         let nk = self.kpoints.len();
         let all: Vec<Vec<Planes<R>>> = (0..coefficients.len())
-            .map(|b| vec![self.bloch[b % nk].value.bands(&coefficients[b])])
+            .map(|b| vec![self.bloch_k(b % nk).value.bands(&coefficients[b])])
             .collect();
-        self.fit_exchange_mesh_of(&all, coefficients, occupations, (fraction, omega), degeneracy)
+        self.fit_exchange_mesh_of(
+            &all,
+            coefficients,
+            occupations,
+            (fraction, omega),
+            degeneracy,
+        )
     }
 
     /// [`Self::fit_exchange_mesh`] of the bands `all` of every block at the grid points (one part

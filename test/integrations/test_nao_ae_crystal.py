@@ -70,3 +70,38 @@ def test_vqe_and_adapt_vqe_run_on_the_hartree_fock_orbitals_of_a_crystal():
         energies[name] = atoms.get_potential_energy() / hartree
     assert energies["vqe"] < energies["hf"] - 1e-3
     assert abs(energies["adapt"] - energies["vqe"]) < 1e-5
+
+
+def test_hexagonal_monolayer_preserves_p6m2_symmetry_and_writes_incremental_log(tmp_path):
+    """A P-6m2 hexagonal monolayer keeps all 12 space-group operations (3 IBZ k-points on 3x3x1),
+    writes live setup and per-iteration rows while running, and records the full log blocks."""
+    a, c = 2.75, 9.5
+    cell = [[a, 0.0, 0.0], [-0.5 * a, 0.5 * np.sqrt(3.0) * a, 0.0], [0.0, 0.0, c]]
+    atoms = Atoms(
+        "BeH2",
+        scaled_positions=[(1 / 3, 2 / 3, 0.5), (2 / 3, 1 / 3, 0.5 + 1.05 / c), (2 / 3, 1 / 3, 0.5 - 1.05 / c)],
+        cell=cell,
+        pbc=True,
+    )
+    log_path = tmp_path / "output.txt"
+    atoms.calc = Mandacaru(
+        method="dft",
+        xc="pbe",
+        basis={**BASIS, "size": "SZ"},
+        kpts={"size": (3, 3, 1), "gamma": True},
+        smearing={"method": "fermi-dirac", "width": 0.05},
+        symmetry=True,
+        txt=str(log_path),
+        trace=False,
+    )
+    energy = atoms.get_potential_energy()
+    assert np.isfinite(energy)
+    raw = atoms.calc.result._raw
+    assert raw["symmetry_operations"] == 12
+    assert len(raw["ibz_kpoints_fractional"]) == 3
+    assert raw["bloch_memory_mib"] < 128.0
+    text = log_path.read_text(encoding="utf-8")
+    for block in ("[SYSTEM]", "[BASIS]", "[SCF SETUP]", "[SCF ITERATIONS]", "[SCF SUMMARY]"):
+        assert block in text, f"missing {block} in output.txt"
+    assert "symmetry_operations: 12" in text
+    assert "nk_ibz: 3" in text

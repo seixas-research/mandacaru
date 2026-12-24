@@ -47,27 +47,36 @@ impl<R: MolecularReal> Solid<R> {
         wave
     }
 
-    /// The exchange operator of the bands `bra` (`bands x points`, the bands of one k-point) from
-    /// the occupied bands `ket` of another (`points x bands`), added to `op` in the band basis of
-    /// `bra`; `wave` is the map of `q = k - k'` (`None` at Gamma).
-    fn exact_exchange_pair(
+    /// Evaluates the exchange contributions of a batch of `(k, kp, j, weight)` pairs that all
+    /// share the same reduced wave vector `wave` (`None` at Gamma), amortizing the Ewald real-space
+    /// harmonic/interpolation and reciprocal-phase setup across all pairs in the group.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_exchange_group(
         &self,
         (es, wave): (&Electrostatics<R>, Option<&Wave<R>>),
-        (bra_re, bra_im): (&DMatrix<R>, &DMatrix<R>),
-        (ket_re, ket_im): (&DMatrix<R>, &DMatrix<R>),
-        weights: &[R],
-        op: &mut Matrix<R>,
+        bra: &[(DMatrix<R>, DMatrix<R>)],
+        occupied: &[(DMatrix<R>, DMatrix<R>)],
+        items: &[(usize, usize, usize, R)],
+        ops: &mut [Matrix<R>],
     ) -> Result<()> {
-        let (m, n) = (bra_re.nrows(), bra_re.ncols());
-        for (j, &weight) in weights.iter().enumerate() {
-            // rho_ja = conj(psi_j) phi_a at the points (`bands x points`).
-            let mut re = DMatrix::<R>::zeros(m, n);
-            let mut im = DMatrix::<R>::zeros(m, n);
-            for g in 0..n {
-                let (xr, xi) = (ket_re[(g, j)], ket_im[(g, j)]);
-                for a in 0..m {
-                    re[(a, g)] = xr * bra_re[(a, g)] + xi * bra_im[(a, g)];
-                    im[(a, g)] = xr * bra_im[(a, g)] - xi * bra_re[(a, g)];
+        let m = self.m();
+        let n = self.grid.len();
+        let cap = (64 / m.max(1)).max(1);
+        for chunk in items.chunks(cap) {
+            let count = chunk.len();
+            let rows = count * m;
+            let mut re = DMatrix::<R>::zeros(rows, n);
+            let mut im = DMatrix::<R>::zeros(rows, n);
+            for (idx, &(k, kp, j, _)) in chunk.iter().enumerate() {
+                let (bra_re, bra_im) = &bra[k];
+                let (ket_re, ket_im) = &occupied[kp];
+                let row0 = idx * m;
+                for g in 0..n {
+                    let (xr, xi) = (ket_re[(g, j)], ket_im[(g, j)]);
+                    for a in 0..m {
+                        re[(row0 + a, g)] = xr * bra_re[(a, g)] + xi * bra_im[(a, g)];
+                        im[(row0 + a, g)] = xr * bra_im[(a, g)] - xi * bra_re[(a, g)];
+                    }
                 }
             }
             let (vre, vim) = match wave {
@@ -78,22 +87,30 @@ impl<R: MolecularReal> Solid<R> {
                     let vim = if im.iter().any(|v| v.mag() > small) {
                         es.mean_potential_many(&self.grid, &im)?
                     } else {
-                        DMatrix::zeros(m, n)
+                        DMatrix::zeros(rows, n)
                     };
                     (vre, vim)
                 }
             };
-            // `sum_g w_g conj(rho_a) V_b`.
-            let (wre, wim) = (
-                column_scaled(&re, &self.weight),
-                column_scaled(&im, &self.weight),
-            );
-            let (vre_t, vim_t) = (vre.transpose(), vim.transpose());
-            let gre = real_product(&wre, &vre_t) + real_product(&wim, &vim_t);
-            let gim = real_product(&wre, &vim_t) - real_product(&wim, &vre_t);
-            for a in 0..m {
-                for b in 0..m {
-                    op[(a, b)] += Complex::new(-weight * gre[(a, b)], -weight * gim[(a, b)]);
+            for (idx, &(k, _, _, weight)) in chunk.iter().enumerate() {
+                let row0 = idx * m;
+                let re_i = re.rows(row0, m).into_owned();
+                let im_i = im.rows(row0, m).into_owned();
+                let vre_i = vre.rows(row0, m).into_owned();
+                let vim_i = vim.rows(row0, m).into_owned();
+                // `sum_g w_g conj(rho_a) V_b`.
+                let (wre, wim) = (
+                    column_scaled(&re_i, &self.weight),
+                    column_scaled(&im_i, &self.weight),
+                );
+                let (vre_t, vim_t) = (vre_i.transpose(), vim_i.transpose());
+                let gre = real_product(&wre, &vre_t) + real_product(&wim, &vim_t);
+                let gim = real_product(&wre, &vim_t) - real_product(&wim, &vre_t);
+                let op = &mut ops[k];
+                for a in 0..m {
+                    for b in 0..m {
+                        op[(a, b)] += Complex::new(-weight * gre[(a, b)], -weight * gim[(a, b)]);
+                    }
                 }
             }
         }
@@ -124,7 +141,7 @@ impl<R: MolecularReal> Solid<R> {
             // Every band of every k-point at the grid points (`bands x points`), and the
             // occupied ones (`points x bands`).
             let all: Vec<(DMatrix<R>, DMatrix<R>)> = (0..nk)
-                .map(|k| self.bloch[k].value.bands(&coefficients[block(k)]))
+                .map(|k| self.bloch_k(k).value.bands(&coefficients[block(k)]))
                 .collect();
             let used: Vec<Vec<usize>> = (0..nk)
                 .map(|k| Self::used_bands(&occupations[block(k)]))
@@ -156,6 +173,51 @@ impl<R: MolecularReal> Solid<R> {
                         .unwrap_or(k)
                 })
                 .collect();
+            // Group all active `(k, kp, j)` pair densities by their reduced wave vector `q = k - kp`
+            // so each wave's Ewald geometry and harmonic pass is amortized across the whole mesh.
+            type WaveKey = Option<[i64; 3]>;
+            let mut groups: Vec<(WaveKey, Option<[f64; 3]>, Vec<(usize, usize, usize, R)>)> =
+                vec![];
+            for k in 0..nk {
+                if partner[k] < k {
+                    continue;
+                }
+                for kp in 0..nk {
+                    if used[kp].is_empty() {
+                        continue;
+                    }
+                    let q: [f64; 3] = std::array::from_fn(|i| {
+                        self.kpoints[k].fraction[i] - self.kpoints[kp].fraction[i]
+                    });
+                    let (qr, at_gamma) = reduced(q);
+                    let key = (!at_gamma).then(|| qr.map(|f| (f * 1e9).round() as i64));
+                    let pos = match groups.iter().position(|(gkey, _, _)| *gkey == key) {
+                        Some(p) => p,
+                        None => {
+                            groups.push((key, (!at_gamma).then_some(qr), vec![]));
+                            groups.len() - 1
+                        }
+                    };
+                    for (j, &band) in used[kp].iter().enumerate() {
+                        let w = frac
+                            * R::constant(self.kpoints[kp].weight)
+                            * occupations[block(kp)][band]
+                            / deg;
+                        groups[pos].2.push((k, kp, j, w));
+                    }
+                }
+            }
+            let mut ops: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+            for (_, qr_opt, items) in groups {
+                let wave = qr_opt.map(|qr| self.exchange_wave(omega, qr));
+                self.exact_exchange_group(
+                    (es, wave.as_deref()),
+                    &bra,
+                    &occupied,
+                    &items,
+                    &mut ops,
+                )?;
+            }
             let first = matrices.len();
             let mut energies = vec![R::ZERO; nk];
             for k in 0..nk {
@@ -166,28 +228,7 @@ impl<R: MolecularReal> Solid<R> {
                     continue;
                 }
                 let b = block(k);
-                let mut op = Matrix::<R>::zeros(m, m);
-                for kp in 0..nk {
-                    let q: [f64; 3] = std::array::from_fn(|i| {
-                        self.kpoints[k].fraction[i] - self.kpoints[kp].fraction[i]
-                    });
-                    let weights: Vec<R> = used[kp]
-                        .iter()
-                        .map(|&j| {
-                            frac * R::constant(self.kpoints[kp].weight) * occupations[block(kp)][j]
-                                / deg
-                        })
-                        .collect();
-                    let (qr, at_gamma) = reduced(q);
-                    let wave = (!at_gamma).then(|| self.exchange_wave(omega, qr));
-                    self.exact_exchange_pair(
-                        (es, wave.as_deref()),
-                        (&bra[k].0, &bra[k].1),
-                        (&occupied[kp].0, &occupied[kp].1),
-                        &weights,
-                        &mut op,
-                    )?;
-                }
+                let mut op = std::mem::replace(&mut ops[k], Matrix::<R>::zeros(0, 0));
                 // The potential of an isolated hole of the supercell: a constant per unit
                 // overlap of the occupied band.
                 for &a in &used[k] {

@@ -4,9 +4,9 @@
 //! Hartree potential of the lattice electrostatics and the scalar-relativistic (ZORA) spin-orbit
 //! operator `sum_c sigma_c x (-i A_c(k))` with the Bloch sums
 //! `A_c(k)[a, b] = int chi_a^* (grad K x grad chi_b)_c`.
-use super::super::bloch::{self, Cx};
+use super::super::bloch::{self, Bloch, Cx, CHUNK};
 use super::fock::{average_scalar, average_vector};
-use super::{flatten, hermitian, Matrix, Options, Output, Solid};
+use super::{flatten, hermitian, Matrix, Options, Output, ScfRow, Solid};
 use crate::atom_centered::double_group::Solver;
 use crate::atom_centered::spinor::xc_point_fields_weighted;
 use crate::{invalid, real::MolecularReal};
@@ -14,6 +14,7 @@ use mandacaru_basis::Basis;
 use mandacaru_math::{smearing::fermi_gapped as fermi, Result};
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
+use rayon::prelude::*;
 
 /// The average of the magnetization (an axial vector field) and its gradient over the operations
 /// of a magnetic space group: `m(g p) = det(S) S m(p)` for a unitary operation and the reverse
@@ -141,12 +142,12 @@ impl<R: MolecularReal> Solid<R> {
     /// The spin-orbit channels `-i A_c(k)` (Hermitian) of every k-point, `A_c` the antisymmetric
     /// part of `int chi^* (grad K x grad chi)_c`.
     pub(super) fn spin_orbit_channels(&self, basis: &Basis) -> Vec<[Matrix<R>; 3]> {
+        let nk = self.kpoints.len();
+        let m = self.m();
         let slope = bloch::zora_gradient(basis, &self.grid);
         if slope.is_empty() {
-            let zero = Matrix::<R>::zeros(self.m(), self.m());
-            return self
-                .bloch
-                .iter()
+            let zero = Matrix::<R>::zeros(m, m);
+            return (0..nk)
                 .map(|_| [zero.clone(), zero.clone(), zero.clone()])
                 .collect();
         }
@@ -163,17 +164,49 @@ impl<R: MolecularReal> Solid<R> {
         let [wx, wy, wz] = [field(0), field(1), field(2)];
         let half = Complex::new(R::constant(0.5), R::ZERO);
         let minus_i = Complex::new(R::ZERO, -R::ONE);
-        self.bloch
-            .iter()
-            .map(|b| {
-                let part = |w: &[R], axis: usize| Cx::cross(&b.value, &b.gradient[axis], w);
-                let raw = [
-                    part(&wy, 2) - part(&wz, 1),
-                    part(&wz, 0) - part(&wx, 2),
-                    part(&wx, 1) - part(&wy, 0),
-                ];
-                raw.map(|r| {
-                    let anti = (&r - r.adjoint()).map(|z| z * half);
+        let n_chunks = n.div_ceil(CHUNK);
+        let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
+        let mut raw: Vec<[Matrix<R>; 3]> = (0..nk)
+            .map(|_| std::array::from_fn(|_| Matrix::<R>::zeros(m, m)))
+            .collect();
+        for base in (0..n_chunks).step_by(batch) {
+            let stop = (base + batch).min(n_chunks);
+            let partials: Vec<Vec<[Matrix<R>; 3]>> = (base..stop)
+                .into_par_iter()
+                .map(|ci| {
+                    let first = ci * CHUNK;
+                    let end = (first + CHUNK).min(n);
+                    let pts: Vec<usize> = (first..end).collect();
+                    let real = self.bloch.eval_real(&self.grid, &pts, true);
+                    let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                    let (fx, fy, fz) = (&wx[first..end], &wy[first..end], &wz[first..end]);
+                    (0..nk)
+                        .map(|k| {
+                            self.bloch.project_k(&real, k, &mut buf);
+                            let part = |w: &[R], axis: usize| {
+                                Cx::cross(&buf.value, &buf.gradient[axis], w)
+                            };
+                            [
+                                part(fy, 2) - part(fz, 1),
+                                part(fz, 0) - part(fx, 2),
+                                part(fx, 1) - part(fy, 0),
+                            ]
+                        })
+                        .collect()
+                })
+                .collect();
+            for part in partials {
+                for k in 0..nk {
+                    for ax in 0..3 {
+                        raw[k][ax] += &part[k][ax];
+                    }
+                }
+            }
+        }
+        raw.into_iter()
+            .map(|r| {
+                r.map(|mat| {
+                    let anti = (&mat - mat.adjoint()).map(|z| z * half);
                     hermitian(&anti.map(|z| z * minus_i))
                 })
             })
@@ -190,17 +223,45 @@ impl<R: MolecularReal> Solid<R> {
         meta: bool,
     ) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>) {
         let n = self.grid.len();
+        let need_grad = gradient || meta;
+        let parts: Vec<(Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>)> = (0..n.div_ceil(CHUNK))
+            .into_par_iter()
+            .map(|ci| {
+                let first = ci * CHUNK;
+                let end = (first + CHUNK).min(n);
+                let pts: Vec<usize> = (first..end).collect();
+                let real = self.bloch.eval_real(&self.grid, &pts, need_grad);
+                let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                let (mut r, mut s, mut t) = spinor_arrays::<R>(pts.len(), gradient, meta);
+                for (k, c) in coefficients.iter().enumerate() {
+                    self.bloch.project_k(&real, k, &mut buf);
+                    self.accumulate_spinor_density(
+                        k,
+                        c,
+                        &occupations[k],
+                        (&buf.value, &buf.gradient),
+                        (&mut r, &mut s, &mut t),
+                        (gradient, meta),
+                    );
+                }
+                (r, s, t)
+            })
+            .collect();
         let (mut rho, mut slope, mut tau) = spinor_arrays::<R>(n, gradient, meta);
-        for (k, c) in coefficients.iter().enumerate() {
-            let b = &self.bloch[k];
-            self.accumulate_spinor_density(
-                k,
-                c,
-                &occupations[k],
-                (&b.value, &b.gradient),
-                (&mut rho, &mut slope, &mut tau),
-                (gradient, meta),
-            );
+        for (ci, (pr, ps, pt)) in parts.into_iter().enumerate() {
+            let first = ci * CHUNK;
+            let count = pr[0].len();
+            for comp in 0..4 {
+                rho[comp][first..first + count].copy_from_slice(&pr[comp]);
+                if gradient {
+                    for ax in 0..3 {
+                        slope[comp][ax][first..first + count].copy_from_slice(&ps[comp][ax]);
+                    }
+                }
+                if meta {
+                    tau[comp][first..first + count].copy_from_slice(&pt[comp]);
+                }
+            }
         }
         (rho, slope, tau)
     }
@@ -372,7 +433,6 @@ impl<R: MolecularReal> Solid<R> {
                 "a fractional electron count needs a smearing width",
             ));
         }
-        let one = vec![R::ONE; n];
         let x: Vec<Matrix<R>> = (0..nk)
             .map(|k| self.orthogonalizer(k).map(|x| blkdiag(&x)))
             .collect::<Result<_>>()?;
@@ -461,6 +521,10 @@ impl<R: MolecularReal> Solid<R> {
             spin_orbit: 0.,
             eigensolve: Default::default(),
             fock: super::StateBlocks::Empty,
+            grid_points: n,
+            orbitals: m,
+            bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
+            scf_iterations: vec![],
         };
         let mut levels: Vec<Vec<R>> = vec![];
         let mut captured: Option<SpinorState<R>> = None;
@@ -720,8 +784,117 @@ impl<R: MolecularReal> Solid<R> {
                 out.hubbard = self.hubbard_spinor_report(&hubbard_n);
             }
             out.hubbard_energy = e_hubbard.report();
-            // The new Fock matrices.
+            // The new Fock matrices, streamed in chunks.
+            let need_grad = gradient || meta;
+            let plain_ks: Vec<usize> = (0..nk).filter(|&k| active[k].is_none()).collect();
+            let ncomp_plain = if sym.is_some() && !magnetic_start {
+                1
+            } else {
+                4
+            };
+            let mut plain_parts: Vec<Vec<Matrix<R>>> = plain_ks
+                .iter()
+                .map(|_| (0..4).map(|_| Matrix::<R>::zeros(m, m)).collect())
+                .collect();
+            if !plain_ks.is_empty() {
+                let pot_full: Vec<Vec<R>> = (0..ncomp_plain)
+                    .map(|c| {
+                        (0..n)
+                            .map(|g| {
+                                let v = xc.potential[c][g] + if c == 0 { v_h[g] } else { R::ZERO };
+                                v * self.weight[g]
+                            })
+                            .collect()
+                    })
+                    .collect();
+                let tau_full: Vec<Vec<R>> = if meta {
+                    (0..ncomp_plain)
+                        .map(|c| {
+                            (0..n)
+                                .map(|g| xc.tau[c][g] * half * self.weight[g])
+                                .collect()
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                let flux_full: Vec<[Vec<R>; 3]> = if gradient {
+                    (0..ncomp_plain)
+                        .map(|c| {
+                            std::array::from_fn(|a| {
+                                (0..n).map(|g| xc.flux[c][a][g] * self.weight[g]).collect()
+                            })
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                let n_chunks = n.div_ceil(CHUNK);
+                let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
+                for base in (0..n_chunks).step_by(batch) {
+                    let stop = (base + batch).min(n_chunks);
+                    let partials: Vec<Vec<Vec<Matrix<R>>>> = (base..stop)
+                        .into_par_iter()
+                        .map(|ci| {
+                            let first = ci * CHUNK;
+                            let end = (first + CHUNK).min(n);
+                            let count = end - first;
+                            let pts: Vec<usize> = (first..end).collect();
+                            let real = self.bloch.eval_real(&self.grid, &pts, need_grad);
+                            let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                            let ones = vec![R::ONE; count];
+                            plain_ks
+                                .iter()
+                                .map(|&k| {
+                                    self.bloch.project_k(&real, k, &mut buf);
+                                    (0..ncomp_plain)
+                                        .map(|c| {
+                                            let mut f = Cx::cross(
+                                                &buf.value,
+                                                &buf.value,
+                                                &pot_full[c][first..end],
+                                            );
+                                            if meta {
+                                                let factor = &tau_full[c][first..end];
+                                                for a in 0..3 {
+                                                    f += Cx::cross(
+                                                        &buf.gradient[a],
+                                                        &buf.gradient[a],
+                                                        factor,
+                                                    );
+                                                }
+                                            }
+                                            if gradient {
+                                                let grad = Cx::combine_slices(
+                                                    &buf.gradient,
+                                                    [
+                                                        &flux_full[c][0][first..end],
+                                                        &flux_full[c][1][first..end],
+                                                        &flux_full[c][2][first..end],
+                                                    ],
+                                                );
+                                                let cross = Cx::cross(&buf.value, &grad, &ones);
+                                                f += &cross + cross.adjoint();
+                                            }
+                                            f
+                                        })
+                                        .collect()
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    for part in partials {
+                        for (ik, mats) in part.into_iter().enumerate() {
+                            for (c, mat) in mats.into_iter().enumerate() {
+                                plain_parts[ik][c] += mat;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut plain_pos = 0usize;
             let mut next = Vec::with_capacity(nk);
+            let batch_kg = (rayon::current_num_threads() * 2).clamp(4, 32);
             for k in 0..nk {
                 if let Some((kg, lifts)) = &active[k] {
                     // The matrix elements on the points irreducible under the little group of
@@ -729,39 +902,69 @@ impl<R: MolecularReal> Solid<R> {
                     // for an antiunitary one).
                     let pk = &kg.points;
                     let npk = pk.len();
-                    let ones = vec![R::ONE; npk];
-                    let mut parts: Vec<Matrix<R>> = vec![];
-                    for c in 0..(if magnetic_start { 4 } else { 1 }) {
-                        let potential: Vec<R> = (0..npk)
-                            .map(|g| {
-                                let p = pk[g];
-                                let v = xc.potential[c][p] + if c == 0 { v_h[p] } else { R::ZERO };
-                                v * kg.share[g]
+                    let ncomp_kg = if magnetic_start { 4 } else { 1 };
+                    let n_chunks = npk.div_ceil(CHUNK);
+                    let mut parts: Vec<Matrix<R>> =
+                        (0..4).map(|_| Matrix::<R>::zeros(m, m)).collect();
+                    for base in (0..n_chunks).step_by(batch_kg) {
+                        let stop = (base + batch_kg).min(n_chunks);
+                        let partials: Vec<Vec<Matrix<R>>> = (base..stop)
+                            .into_par_iter()
+                            .map(|ci| {
+                                let first = ci * CHUNK;
+                                let end = (first + CHUNK).min(npk);
+                                let slice = &pk[first..end];
+                                let count = slice.len();
+                                let bch = self.bloch.chunk(&self.grid, k, slice, need_grad);
+                                let ones = vec![R::ONE; count];
+                                (0..ncomp_kg)
+                                    .map(|c| {
+                                        let potential: Vec<R> = (0..count)
+                                            .map(|i| {
+                                                let p = slice[i];
+                                                let v = xc.potential[c][p]
+                                                    + if c == 0 { v_h[p] } else { R::ZERO };
+                                                v * kg.share[first + i]
+                                            })
+                                            .collect();
+                                        let mut f = Cx::cross(&bch.value, &bch.value, &potential);
+                                        if meta {
+                                            let factor: Vec<R> = (0..count)
+                                                .map(|i| {
+                                                    xc.tau[c][slice[i]] * half * kg.share[first + i]
+                                                })
+                                                .collect();
+                                            for a in 0..3 {
+                                                f += Cx::cross(
+                                                    &bch.gradient[a],
+                                                    &bch.gradient[a],
+                                                    &factor,
+                                                );
+                                            }
+                                        }
+                                        if gradient {
+                                            let u: [Vec<R>; 3] = std::array::from_fn(|a| {
+                                                (0..count)
+                                                    .map(|i| {
+                                                        xc.flux[c][a][slice[i]]
+                                                            * kg.share[first + i]
+                                                    })
+                                                    .collect()
+                                            });
+                                            let grad = Cx::combine(&bch.gradient, &u);
+                                            let cross = Cx::cross(&bch.value, &grad, &ones);
+                                            f += &cross + cross.adjoint();
+                                        }
+                                        f
+                                    })
+                                    .collect()
                             })
                             .collect();
-                        let mut f = Cx::cross(&kg.value, &kg.value, &potential);
-                        if meta {
-                            let factor: Vec<R> = (0..npk)
-                                .map(|g| xc.tau[c][pk[g]] * half * kg.share[g])
-                                .collect();
-                            for a in 0..3 {
-                                f += Cx::cross(&kg.gradient[a], &kg.gradient[a], &factor);
+                        for part in partials {
+                            for (c, mat) in part.into_iter().enumerate() {
+                                parts[c] += mat;
                             }
                         }
-                        if gradient {
-                            let u: [Vec<R>; 3] = std::array::from_fn(|a| {
-                                (0..npk)
-                                    .map(|g| xc.flux[c][a][pk[g]] * kg.share[g])
-                                    .collect()
-                            });
-                            let grad = Cx::combine(&kg.gradient, &u);
-                            f += Cx::cross(&kg.value, &grad, &ones);
-                            f += Cx::cross(&grad, &kg.value, &ones);
-                        }
-                        parts.push(f);
-                    }
-                    while parts.len() < 4 {
-                        parts.push(Matrix::<R>::zeros(m, m));
                     }
                     let wedge_full = assemble(&[
                         parts[0].clone(),
@@ -788,41 +991,8 @@ impl<R: MolecularReal> Solid<R> {
                     next.push(hermitian(&full));
                     continue;
                 }
-                let b = &self.bloch[k];
-                let mut parts: Vec<Matrix<R>> = vec![];
-                for c in 0..(if sym.is_some() && !magnetic_start {
-                    1
-                } else {
-                    4
-                }) {
-                    let potential: Vec<R> = (0..n)
-                        .map(|g| {
-                            let v = xc.potential[c][g] + if c == 0 { v_h[g] } else { R::ZERO };
-                            v * self.weight[g]
-                        })
-                        .collect();
-                    let mut f = Cx::cross(&b.value, &b.value, &potential);
-                    if meta {
-                        let factor: Vec<R> = (0..n)
-                            .map(|g| xc.tau[c][g] * half * self.weight[g])
-                            .collect();
-                        for a in 0..3 {
-                            f += Cx::cross(&b.gradient[a], &b.gradient[a], &factor);
-                        }
-                    }
-                    if gradient {
-                        let u: [Vec<R>; 3] = std::array::from_fn(|a| {
-                            (0..n).map(|g| xc.flux[c][a][g] * self.weight[g]).collect()
-                        });
-                        let grad = Cx::combine(&b.gradient, &u);
-                        f += Cx::cross(&b.value, &grad, &one);
-                        f += Cx::cross(&grad, &b.value, &one);
-                    }
-                    parts.push(f);
-                }
-                while parts.len() < 4 {
-                    parts.push(Matrix::<R>::zeros(m, m));
-                }
+                let parts = std::mem::take(&mut plain_parts[plain_pos]);
+                plain_pos += 1;
                 let mut f0 = &parts[0] + &self.kinetic[k] + &self.nuclear[k];
                 f0 = hermitian(&f0);
                 let [p0, p1, p2, p3] = [f0, parts[1].clone(), parts[2].clone(), parts[3].clone()];
@@ -921,8 +1091,25 @@ impl<R: MolecularReal> Solid<R> {
                 error.extend(flatten(&e));
             }
             let size = size.root();
-            let change = (total - energy_old).mag();
+            let diff = total - energy_old;
+            let change = diff.mag();
+            let delta = (iteration > 0).then_some(diff.report());
             energy_old = total;
+            out.scf_iterations.push(ScfRow {
+                iteration: iteration + 1,
+                energy: total.report(),
+                delta,
+                residual: size.report(),
+                moment: Some(out.magnetic_moment),
+            });
+            self.ctx.report(|| {
+                mandacaru_math::progress::Progress::new("crystal_scf")
+                    .count("iteration", iteration + 1)
+                    .energy("energy", total.report())
+                    .energy_if("delta", delta)
+                    .number("residual", size.report())
+                    .number("moment", out.magnetic_moment)
+            });
             // The energy of a float32 solve is known to a few units of its precision: a tolerance
             // below that is unreachable and is met at the precision the type has (float64 keeps
             // the tolerance it is given).

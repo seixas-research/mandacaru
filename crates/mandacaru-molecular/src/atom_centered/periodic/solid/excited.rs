@@ -147,8 +147,9 @@ impl<R: MolecularReal> Solid<R> {
         }
         let c: Dense<R> = coefficients.map(|z| z.re);
         let eps = &state.eigenvalues[0];
-        let phi = &self.bloch[0].value.re;
-        if self.bloch[0]
+        let bloch0 = self.bloch_k(0);
+        let phi = &bloch0.value.re;
+        if bloch0
             .value
             .im
             .as_ref()
@@ -296,8 +297,8 @@ impl<R: MolecularReal> Solid<R> {
         // The densities of the Lagrangian in the atomic-orbital basis.
         let half_t = &co * &x * cv.transpose();
         let t_ao: Dense<R> = &half_t + half_t.transpose();
-        let delta_ao: Dense<R> =
-            &cv * (x.transpose() * &x) * cv.transpose() - &co * (&x * x.transpose()) * co.transpose();
+        let delta_ao: Dense<R> = &cv * (x.transpose() * &x) * cv.transpose()
+            - &co * (&x * x.transpose()) * co.transpose();
 
         // The right-hand side of the Z-vector.
         let (f_delta, _) = fock1(&delta_ao, singlet, true)?;
@@ -473,7 +474,8 @@ impl<R: MolecularReal> Solid<R> {
         x: &DMatrix<R>,
     ) -> Result<(f64, Vec<[f64; 3]>)> {
         let (m, n) = (self.m(), self.grid.len());
-        let phi = &self.bloch[0].value.re;
+        let bloch0 = self.bloch_k(0);
+        let phi = &bloch0.value.re;
         let mp = real_product(x, phi);
         let rho: Vec<R> = (0..n)
             .map(|g| (0..m).map(|a| phi[(a, g)] * mp[(a, g)]).sum::<R>())

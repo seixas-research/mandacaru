@@ -68,7 +68,7 @@ impl<R: MolecularReal> Solid<R> {
         let stress = madelung_electrons.is_some();
         let density = |state: &State<R>| -> Vec<R> {
             let c = &state.coefficients[0];
-            let (re, im) = self.bloch[0].value.bands(c);
+            let (re, im) = self.bloch_k(0).value.bands(c);
             (0..self.grid.len())
                 .map(|g| {
                     (0..self.m())

@@ -203,7 +203,7 @@ impl PyCrystalState {
 /// vector per row) are in Bohr; `spec_json` is the `NAO-AE` recipe. `forces` and `stress` ask for
 /// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, atomic_units = true))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal<'py>(
     context: PyRef<'_, PyContext>,
@@ -238,6 +238,7 @@ fn nao_ae_crystal<'py>(
     ghf: bool,
     save_state: Option<std::path::PathBuf>,
     load_state: Option<std::path::PathBuf>,
+    atomic_units: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
     let (mut problem, spins, moment, spinor) = problem_of(
@@ -366,6 +367,33 @@ fn nao_ae_crystal<'py>(
     out.set_item("spins", spins)?;
     out.set_item("converged", output.converged)?;
     out.set_item("iterations", output.iterations)?;
+    out.set_item("n_points", output.grid_points)?;
+    out.set_item("m_orbitals", output.orbitals)?;
+    out.set_item("symmetry_operations", output.symmetry_operations)?;
+    out.set_item("bloch_memory_mib", output.bloch_memory_mib)?;
+    let unit = if atomic_units { "Ha" } else { "eV" };
+    let scf_rows = pyo3::types::PyList::empty(py);
+    for row in &output.scf_iterations {
+        let item = PyDict::new(py);
+        item.set_item("iter", row.iteration)?;
+        item.set_item(
+            "energy",
+            mandacaru_engine::run_log::from_hartree(row.energy, unit).map_err(error)?,
+        )?;
+        item.set_item(
+            "dE",
+            row.delta
+                .map(|d| mandacaru_engine::run_log::from_hartree(d, unit))
+                .transpose()
+                .map_err(error)?,
+        )?;
+        item.set_item("residual", row.residual)?;
+        if let Some(m) = row.moment {
+            item.set_item("moment", m)?;
+        }
+        scf_rows.append(item)?;
+    }
+    out.set_item("scf_iterations", scf_rows)?;
     out.set_item("kinetic_hartree", output.kinetic)?;
     out.set_item("electron_nuclear_hartree", output.electron_nuclear)?;
     out.set_item("hartree_hartree", output.hartree)?;

@@ -71,25 +71,40 @@ impl<R: MolecularReal> Solid<R> {
         let grid = &self.grid;
         let images = &grid.images;
         let na = self.charges.len();
+        let sorted_by_atom = super::super::gradient::sorted_images_by_atom(grid);
         let sums = (0..grid.len())
             .into_par_iter()
             .fold(
-                || vec![0.; na],
-                |mut acc, g| {
+                || (vec![0.; na], Vec::<(f64, usize)>::new()),
+                |(mut acc, mut near), g| {
                     let density = (self.weight[g] * rho[g]).report();
+                    if density == 0. {
+                        return (acc, near);
+                    }
                     let p = grid.points[g];
-                    let mut near: Vec<(f64, usize)> = images
-                        .iter()
-                        .enumerate()
-                        .map(|(j, c)| {
-                            let d = (0..3).map(|k| (p[k] - c[k]).powi(2)).sum::<f64>().sqrt();
-                            (d, j)
-                        })
-                        .collect();
+                    let owner = grid.owner[g] as usize;
+                    let rr = (0..3)
+                        .map(|k| (p[k] - grid.rules[owner].center[k]).powi(2))
+                        .sum::<f64>()
+                        .sqrt();
+                    let sorted = &sorted_by_atom[owner];
+                    // If the `NEAREST`-th closest image to `p` has distance at most `r_cap`, then
+                    // any image with `dist(center, img) > rr + r_cap` cannot be among the `NEAREST`
+                    // closest to `p`. Use the distance to the `NEAREST`-th image from `center`
+                    // plus `rr` as an exact upper bound on `r_cap`.
+                    let keep = NEAREST.min(sorted.len());
+                    let r_cap = sorted[keep - 1].0 + rr;
+                    let cand_end = sorted.partition_point(|&(d, _)| d <= r_cap + rr + 1e-9);
+                    near.clear();
+                    for &(_, j) in &sorted[..cand_end] {
+                        let c = images[j];
+                        let d = (0..3).map(|k| (p[k] - c[k]).powi(2)).sum::<f64>().sqrt();
+                        near.push((d, j));
+                    }
                     let keep = NEAREST.min(near.len());
                     near.select_nth_unstable_by(keep - 1, |a, b| a.0.total_cmp(&b.0));
                     near.truncate(keep);
-                    let mut cell = vec![1.; keep];
+                    let mut cell = [1.; NEAREST];
                     for a in 0..keep {
                         for b in 0..keep {
                             if a == b {
@@ -110,15 +125,16 @@ impl<R: MolecularReal> Solid<R> {
                             cell[a] *= becke_step(mu + adjust * (1. - mu * mu));
                         }
                     }
-                    let total: f64 = cell.iter().sum();
+                    let total: f64 = cell[..keep].iter().sum();
                     if total > 0. {
                         for a in 0..keep {
                             acc[grid.image_of[near[a].1] as usize] += density * cell[a] / total;
                         }
                     }
-                    acc
+                    (acc, near)
                 },
             )
+            .map(|(acc, _)| acc)
             .reduce(
                 || vec![0.; na],
                 |mut a, b| {

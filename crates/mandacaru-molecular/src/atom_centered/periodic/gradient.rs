@@ -25,48 +25,99 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+/// Pre-sorts `grid.images` by distance from each cell atom center, enabling exact triangle-
+/// inequality filtering in [`weight_derivatives`].
+pub(super) fn sorted_images_by_atom(grid: &PeriodicGrid) -> Vec<Vec<(f64, usize)>> {
+    grid.rules
+        .iter()
+        .map(|rule| {
+            let mut list: Vec<(f64, usize)> = grid
+                .images
+                .iter()
+                .enumerate()
+                .map(|(j, img)| (distance(rule.center, *img), j))
+                .collect();
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            list
+        })
+        .collect()
+}
+
 /// The derivative of the normalized weight of the owner (a cell atom, image `own`) at `point`
 /// carried by that atom, with respect to every image it depends on: `(image, d/dx)`.
 pub(super) fn weight_derivatives(
     images: &[[f64; 3]],
+    sorted_own: &[(f64, usize)],
     point: [f64; 3],
     own: usize,
 ) -> Vec<(usize, [f64; 3])> {
-    let ni = images.len();
-    let r: Vec<f64> = images.iter().map(|x| distance(point, *x)).collect();
-    let unit = |j: usize| -> [f64; 3] {
-        std::array::from_fn(|k| (point[k] - images[j][k]) / r[j].max(1e-300))
-    };
-    let rmin = r.iter().cloned().fold(f64::INFINITY, f64::min);
-    // Only the images within SKIP times the farthest image in play can enter a cell function.
-    let rfar = r
+    let rr = distance(point, images[own]);
+    let d_nearest = sorted_own
         .iter()
-        .cloned()
-        .filter(|&x| x < SKIP * rmin)
-        .fold(0., f64::max);
-    let candidates: Vec<usize> = (0..ni).filter(|&c| r[c] < SKIP * rfar).collect();
+        .find(|&&(_, j)| j != own)
+        .map_or(f64::INFINITY, |&(d, _)| d);
+    if d_nearest >= (1. + SKIP) * rr {
+        return vec![];
+    }
+    let own_end = sorted_own.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
+    let own_cands = &sorted_own[..own_end];
+    let mut r_own = Vec::with_capacity(own_cands.len());
+    let mut rmin = f64::INFINITY;
+    for &(_, j) in own_cands {
+        let d = if j == own {
+            rr
+        } else {
+            distance(point, images[j])
+        };
+        r_own.push(d);
+        rmin = rmin.min(d);
+    }
+    let mut active = Vec::new();
+    let mut rfar = 0.0_f64;
+    for (idx, &(_, j)) in own_cands.iter().enumerate() {
+        if r_own[idx] < SKIP * rmin {
+            active.push((j, r_own[idx]));
+            rfar = rfar.max(r_own[idx]);
+        }
+    }
+    let comp_end = sorted_own.partition_point(|&(dist, _)| dist < rr + SKIP * rfar);
+    let mut cand_r: Vec<(usize, f64)> = Vec::with_capacity(comp_end);
+    for (idx, &(_, j)) in own_cands.iter().enumerate() {
+        if r_own[idx] < SKIP * rfar {
+            cand_r.push((j, r_own[idx]));
+        }
+    }
+    for &(_, j) in &sorted_own[own_end..comp_end] {
+        let d = distance(point, images[j]);
+        if d < SKIP * rfar {
+            cand_r.push((j, d));
+        }
+    }
+    let unit = |j: usize, rj: f64| -> [f64; 3] {
+        std::array::from_fn(|k| (point[k] - images[j][k]) / rj.max(1e-300))
+    };
     let mut slope: std::collections::HashMap<usize, [f64; 3]> = std::collections::HashMap::new();
     // The cell function of image j and its derivative into `out` (sparse).
-    let cell = |j: usize, out: &mut std::collections::HashMap<usize, [f64; 3]>| -> f64 {
+    let cell = |j: usize, rj: f64, out: &mut std::collections::HashMap<usize, [f64; 3]>| -> f64 {
         let mut factors = vec![];
-        for &c in &candidates {
-            if c == j || r[c] >= SKIP * r[j] {
+        for &(c, rc) in &cand_r {
+            if c == j || rc >= SKIP * rj {
                 continue;
             }
             let d = distance(images[j], images[c]);
-            let u = (r[j] - r[c]) / d;
+            let u = (rj - rc) / d;
             if step(u) == 0. {
                 // One vanishing factor zeroes the cell function and its derivative.
                 return 0.;
             }
-            factors.push((c, u, d));
+            factors.push((c, rc, u, d));
         }
-        let steps: Vec<f64> = factors.iter().map(|&(_, u, _)| step(u)).collect();
+        let steps: Vec<f64> = factors.iter().map(|&(_, _, u, _)| step(u)).collect();
         let value: f64 = steps.iter().product();
         if value == 0. {
             return 0.;
         }
-        for (index, &(c, u, d)) in factors.iter().enumerate() {
+        for (index, &(c, rc, u, d)) in factors.iter().enumerate() {
             let slope_u = step_slope(u);
             if slope_u == 0. {
                 continue;
@@ -83,7 +134,7 @@ pub(super) fn weight_derivatives(
             }
             let e: [f64; 3] =
                 std::array::from_fn(|k| (images[j][k] - images[c][k]) / d.max(1e-300));
-            let (rj, rc) = (unit(j), unit(c));
+            let (uj, uc) = (unit(j, rj), unit(c, rc));
             let mut targets = vec![own];
             if j != own {
                 targets.push(j);
@@ -96,15 +147,15 @@ pub(super) fn weight_derivatives(
                 for k in 0..3 {
                     let (mut dra, mut drc, mut dist) = (0., 0., 0.);
                     if b == own {
-                        dra += rj[k];
-                        drc += rc[k];
+                        dra += uj[k];
+                        drc += uc[k];
                     }
                     if b == j {
-                        dra -= rj[k];
+                        dra -= uj[k];
                         dist += e[k];
                     }
                     if b == c {
-                        drc -= rc[k];
+                        drc -= uc[k];
                         dist -= e[k];
                     }
                     du[k] = (dra - drc) / d - u * dist / d;
@@ -120,12 +171,9 @@ pub(super) fn weight_derivatives(
     let mut total = 0.;
     let mut dtotal: std::collections::HashMap<usize, [f64; 3]> = std::collections::HashMap::new();
     let mut own_value = 0.;
-    for j in 0..ni {
-        if r[j] >= SKIP * rmin {
-            continue;
-        }
+    for &(j, rj) in &active {
         let mut local = std::collections::HashMap::new();
-        let v = cell(j, &mut local);
+        let v = cell(j, rj, &mut local);
         total += v;
         for (b, d) in &local {
             let e = dtotal.entry(*b).or_insert([0.; 3]);
@@ -167,18 +215,21 @@ pub(super) fn nuclear_repulsion_forces(
     let sa = ALPHA.sqrt();
     let mut force = vec![[0.; 3]; z.len()];
     for (a, rule) in grid.rules.iter().enumerate() {
-        for (j, image) in grid.images.iter().enumerate() {
-            let r: [f64; 3] = std::array::from_fn(|k| rule.center[k] - image[k]);
-            let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
-            if d < 1e-9 || d >= NUCLEAR_REACH {
-                continue;
-            }
-            let f = z[a]
-                * z[grid.image_of[j] as usize]
-                * (libm::erfc(sa * d) / (d * d)
-                    + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
-            for k in 0..3 {
-                force[a][k] += f * r[k] / d;
+        for (b, other) in grid.rules.iter().enumerate() {
+            let delta: [f64; 3] = std::array::from_fn(|k| rule.center[k] - other.center[k]);
+            for t in grid.cell.translations_around(delta, NUCLEAR_REACH) {
+                let r: [f64; 3] = std::array::from_fn(|k| delta[k] - t.vector[k]);
+                let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                if d < 1e-9 || d >= NUCLEAR_REACH {
+                    continue;
+                }
+                let f = z[a]
+                    * z[b]
+                    * (libm::erfc(sa * d) / (d * d)
+                        + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
+                for k in 0..3 {
+                    force[a][k] += f * r[k] / d;
+                }
             }
         }
     }
@@ -218,19 +269,22 @@ pub(super) fn nuclear_repulsion_virial(
     let sa = ALPHA.sqrt();
     let mut vir = [[0.; 3]; 3];
     for (a, rule) in grid.rules.iter().enumerate() {
-        for (j, image) in grid.images.iter().enumerate() {
-            let r: [f64; 3] = std::array::from_fn(|k| rule.center[k] - image[k]);
-            let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
-            if d < 1e-9 || d >= NUCLEAR_REACH {
-                continue;
-            }
-            let f = z[a]
-                * z[grid.image_of[j] as usize]
-                * (libm::erfc(sa * d) / (d * d)
-                    + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
-            for i in 0..3 {
-                for k in 0..3 {
-                    vir[i][k] -= 0.5 * f * r[i] * r[k] / d;
+        for (b, other) in grid.rules.iter().enumerate() {
+            let delta: [f64; 3] = std::array::from_fn(|k| rule.center[k] - other.center[k]);
+            for t in grid.cell.translations_around(delta, NUCLEAR_REACH) {
+                let r: [f64; 3] = std::array::from_fn(|k| delta[k] - t.vector[k]);
+                let d = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+                if d < 1e-9 || d >= NUCLEAR_REACH {
+                    continue;
+                }
+                let f = z[a]
+                    * z[b]
+                    * (libm::erfc(sa * d) / (d * d)
+                        + 2. * (ALPHA / PI).sqrt() * (-ALPHA * d * d).exp() / d);
+                for i in 0..3 {
+                    for k in 0..3 {
+                        vir[i][k] -= 0.5 * f * r[i] * r[k] / d;
+                    }
                 }
             }
         }
@@ -595,6 +649,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
             })
         })
         .collect::<Result<_>>()?;
+    let sorted_images = sorted_images_by_atom(grid);
     let blocks_max = preps.iter().map(|p| p.blocks).max().unwrap_or(0);
     let chunk = 256;
     type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3]);
@@ -620,23 +675,27 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
             let mut dedr = vec![[R::ZERO; 3]; atoms];
             let mut dedr_other = vec![[R::ZERO; 3]; atoms];
             let mut vir = [[R::ZERO; 3]; 3];
-            // Band values at the chunk, per pass and block.
-            let chosen: Option<Vec<usize>> = sweep.map(|s| {
-                s.irr[first..first + count]
+            // Band values at the chunk, per pass and block, evaluated from real-space orbitals
+            // once per chunk across all k-points.
+            let chunk_pts: Vec<usize> = match sweep {
+                Some(s) => s.irr[first..first + count]
                     .iter()
                     .map(|&p| p as usize)
-                    .collect()
-            });
-            let sub = |c: &super::bloch::Cx<R>| match &chosen {
-                Some(columns) => super::bloch::Cx {
-                    re: c.re.select_columns(columns),
-                    im: c.im.as_ref().map(|i| i.select_columns(columns)),
-                },
-                None => super::bloch::Cx {
-                    re: c.re.columns(first, count).into_owned(),
-                    im: c.im.as_ref().map(|i| i.columns(first, count).into_owned()),
-                },
+                    .collect(),
+                None => (first..first + count).collect(),
             };
+            let real = solid.bloch.eval_real(grid, &chunk_pts, true);
+            let mut k_chunk: Vec<Option<super::bloch::Bloch<R>>> =
+                (0..nk).map(|_| None).collect();
+            for b in 0..blocks_max {
+                let k = b % nk;
+                let need_hubbard = preps.iter().any(|p| b < p.blocks && p.hubbard.is_some());
+                if (in_set[b] || need_hubbard) && k_chunk[k].is_none() {
+                    let mut buf = super::bloch::Bloch::zeros([0.; 3], 0, 0, false, false);
+                    solid.bloch.project_k(&real, k, &mut buf);
+                    k_chunk[k] = Some(buf);
+                }
+            }
             type Bands<R> = (nalgebra::DMatrix<R>, nalgebra::DMatrix<R>);
             let mut psi: Vec<Vec<Bands<R>>> = vec![];
             let mut dpsi: Vec<Vec<[Bands<R>; 3]>> = vec![];
@@ -657,10 +716,10 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                         }));
                         continue;
                     }
-                    let bl = &solid.bloch[b % nk];
-                    p_psi.push(sub(&bl.value).bands(&prep.cmat[b]));
+                    let bl = k_chunk[b % nk].as_ref().expect("k chunk built");
+                    p_psi.push(bl.value.bands(&prep.cmat[b]));
                     p_dpsi.push(std::array::from_fn(|i| {
-                        sub(&bl.gradient[i]).bands(&prep.cmat[b])
+                        bl.gradient[i].bands(&prep.cmat[b])
                     }));
                 }
                 psi.push(p_psi);
@@ -675,7 +734,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                     (0..prep.blocks)
                         .map(|b| {
                             prep.hubbard.as_ref().map(|z| {
-                                let value = sub(&solid.bloch[b % nk].value);
+                                let value = &k_chunk[b % nk].as_ref().expect("k chunk built").value;
                                 let phi = nalgebra::DMatrix::from_fn(m, count, |i, g| {
                                     Cx::new(
                                         value.re[(i, g)],
@@ -923,7 +982,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                 let factor = R::constant(
                     sweep.map_or(1., |s| s.mult[pos]) * grid.weight[point] / grid.share[point],
                 ) * f_g;
-                for (j, d) in weight_derivatives(&grid.images, p, owner) {
+                for (j, d) in weight_derivatives(&grid.images, &sorted_images[owner], p, owner) {
                     let a = grid.image_of[j] as usize;
                     for k in 0..3 {
                         dedr[a][k] += factor * R::constant(d[k]);

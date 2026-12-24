@@ -175,7 +175,8 @@ impl<R: MolecularReal> Solid<R> {
     /// `first..first + width` (`width x m^2`, column `l m + b`).
     fn pair_rho(&self, kp: usize, k: usize, first: usize, width: usize) -> Planes<R> {
         let m = self.m();
-        let (bra, ket) = (&self.bloch[kp].value, &self.bloch[k].value);
+        let (bra_b, ket_b) = (self.bloch_k(kp), self.bloch_k(k));
+        let (bra, ket) = (&bra_b.value, &ket_b.value);
         let mut re = DMatrix::<R>::zeros(width, m * m);
         let mut im = DMatrix::<R>::zeros(width, m * m);
         for l in 0..m {
@@ -261,7 +262,9 @@ impl<R: MolecularReal> Solid<R> {
         let m = self.m();
         (0..x.0.nrows())
             .map(|p| {
-                Matrix::<R>::from_fn(m, m, |l, b| Complex::new(x.0[(p, l * m + b)], x.1[(p, l * m + b)]))
+                Matrix::<R>::from_fn(m, m, |l, b| {
+                    Complex::new(x.0[(p, l * m + b)], x.1[(p, l * m + b)])
+                })
             })
             .collect()
     }
@@ -536,7 +539,8 @@ impl<R: MolecularReal> Solid<R> {
             DMatrix::from_fn(naux * m, m, |row, l| e.0[(row / m, l * m + row % m)]),
             DMatrix::from_fn(naux * m, m, |row, l| e.1[(row / m, l * m + row % m)]),
         );
-        let bra_values = &self.bloch[kp].value;
+        let bra_b = self.bloch_k(kp);
+        let bra_values = &bra_b.value;
         for first in (0..n).step_by(CHUNK) {
             let width = CHUNK.min(n - first);
             let (rr, ri) = self.pair_rho(kp, k, first, width);
@@ -547,10 +551,10 @@ impl<R: MolecularReal> Solid<R> {
             let mut view = sums.r.1.columns_mut(first, width);
             view += add_im;
             let pre = bra_values.re.columns(first, width).into_owned();
-            let pim = bra_values
-                .im
-                .as_ref()
-                .map_or_else(|| DMatrix::zeros(m, width), |x| x.columns(first, width).into_owned());
+            let pim = bra_values.im.as_ref().map_or_else(
+                || DMatrix::zeros(m, width),
+                |x| x.columns(first, width).into_owned(),
+            );
             let z = cmul(&ee, &(pre, pim));
             for nu in 0..m {
                 for g in 0..width {

@@ -103,12 +103,9 @@ impl RealTime {
 impl<R: MolecularReal> Solid<R> {
     /// The momentum matrix `P_a(k) = <chi| -i d_a |chi>` of the basis at k-point `k` on the grid.
     fn momentum_matrices(&self, k: usize) -> [Matrix<R>; 3] {
+        let bloch = self.bloch_k(k);
         std::array::from_fn(|a| {
-            let cross = Cx::cross(
-                &self.bloch[k].value,
-                &self.bloch[k].gradient[a],
-                &self.weight,
-            );
+            let cross = Cx::cross(&bloch.value, &bloch.gradient[a], &self.weight);
             hermitian(&cross.map(|z| Complex::new(z.im, -z.re)))
         })
     }

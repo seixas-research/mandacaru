@@ -135,24 +135,165 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
-/// The cell function of image `j` at a point whose distances to the images are `r`.
-fn cell_function(j: usize, r: &[f64], images: &[[f64; 3]]) -> f64 {
-    let mut value = 1.;
-    for c in 0..images.len() {
-        if c == j || r[c] >= SKIP * r[j] {
-            continue;
-        }
-        let d = distance(images[j], images[c]);
-        value *= step((r[j] - r[c]) / d);
-        if value == 0. {
-            return 0.;
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn normalize3(v: [f64; 3]) -> Option<[f64; 3]> {
+    let n = dot3(v, v).sqrt();
+    (n > 1e-10).then(|| [v[0] / n, v[1] / n, v[2] / n])
+}
+
+/// If `ops` is a uniaxial trigonal or hexagonal point group (has a 3-fold or 6-fold rotation axis
+/// left invariant by every operation), returns an orthonormal frame `[e1, e2, e3]` with `e3` along
+/// that principal axis and `e1` aligned with a vertical mirror plane or in-plane two-fold axis
+/// (if any).
+fn hexagonal_frame(ops: &[Operation]) -> Option<[[f64; 3]; 3]> {
+    let det = |s: &[[f64; 3]; 3]| {
+        s[0][0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
+            - s[0][1] * (s[1][0] * s[2][2] - s[1][2] * s[2][0])
+            + s[0][2] * (s[1][0] * s[2][1] - s[1][1] * s[2][0])
+    };
+    let rotate = |s: &[[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|i| (0..3).map(|j| s[i][j] * v[j]).sum())
+    };
+    let mut axis = None;
+    for op in ops {
+        let r = &op.rotation;
+        let tr = r[0][0] + r[1][1] + r[2][2];
+        // Proper C_3 (trace 0) or C_6 (trace 2).
+        if det(r) > 0.5 && (tr.abs() < 1e-4 || (tr - 2.).abs() < 1e-4) {
+            let v = [r[2][1] - r[1][2], r[0][2] - r[2][0], r[1][0] - r[0][1]];
+            if let Some(mut u) = normalize3(v) {
+                if u[2] < -1e-6
+                    || (u[2].abs() <= 1e-6 && (u[1] < -1e-6 || (u[1].abs() <= 1e-6 && u[0] < 0.)))
+                {
+                    u = [-u[0], -u[1], -u[2]];
+                }
+                axis = Some(u);
+                break;
+            }
         }
     }
-    value
+    let e3 = axis?;
+    // Every operation must preserve the principal axis line.
+    if !ops
+        .iter()
+        .all(|op| dot3(rotate(&op.rotation, e3), e3).abs() > 1. - 1e-5)
+    {
+        return None;
+    }
+    // Seed unit vector orthogonal to e3.
+    let seed_axis = if e3[0].abs() <= e3[1].abs() && e3[0].abs() <= e3[2].abs() {
+        [1., 0., 0.]
+    } else if e3[1].abs() <= e3[2].abs() {
+        [0., 1., 0.]
+    } else {
+        [0., 0., 1.]
+    };
+    let proj_perp = |v: [f64; 3]| -> [f64; 3] {
+        let d = dot3(v, e3);
+        [v[0] - d * e3[0], v[1] - d * e3[1], v[2] - d * e3[2]]
+    };
+    let seed = normalize3(proj_perp(seed_axis))?;
+    // Align e1 with an in-plane mirror plane (det < 0, R e3 = +e3) or C_2' axis (det > 0, R e3 = -e3).
+    let mut e1 = seed;
+    for op in ops {
+        let r = &op.rotation;
+        let d = det(r);
+        let z = dot3(rotate(r, e3), e3);
+        let is_vertical_mirror = d < -0.5 && z > 1. - 1e-5;
+        let is_inplane_c2 = d > 0.5 && z < -1. + 1e-5;
+        if is_vertical_mirror || is_inplane_c2 {
+            let rw = rotate(r, seed);
+            let sum = proj_perp([seed[0] + rw[0], seed[1] + rw[1], seed[2] + rw[2]]);
+            e1 = normalize3(sum).unwrap_or_else(|| cross3(e3, seed));
+            break;
+        }
+    }
+    let e2 = normalize3(cross3(e3, e1))?;
+    Some([e1, e2, e3])
+}
+
+/// The lattice translations around `[0; 3]` that supply competing images for `PeriodicGrid::build`:
+/// isotropic cells keep the `3 * longest + nearest` sphere; anisotropic slabs and chains use a
+/// symmetry-invariant ellipsoid bounded along the short periodic axes and the vacuum normal so
+/// vacuum cells do not generate thousands of distant in-plane images.
+fn image_translations(cell: &Cell, nearest: f64, r_max: f64) -> Vec<super::lattice::Translation> {
+    let pad = if nearest.is_finite() { nearest } else { 0. };
+    let lengths: [f64; 3] = std::array::from_fn(|i| dot3(cell.a[i], cell.a[i]).sqrt());
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| lengths[i].total_cmp(&lengths[j]));
+    let shortest = lengths[order[0]];
+    let longest = lengths[order[2]];
+    let iso_reach = 3. * longest + pad;
+    if longest <= 1.5 * shortest {
+        return cell.translations_around([0.; 3], iso_reach);
+    }
+    // Identify the unique axis `u` (slab normal for 2D, chain axis for 1D) and the radii parallel
+    // and perpendicular to `u`.
+    let (u, r_par, r_perp) = if lengths[order[2]] > 1.5 * lengths[order[1]] {
+        // 2D slab (or general elongated cell): plane spanned by the two shorter lattice vectors.
+        let Some(normal) = normalize3(cross3(cell.a[order[0]], cell.a[order[1]])) else {
+            return cell.translations_around([0.; 3], iso_reach);
+        };
+        let h_normal = dot3(cell.a[order[2]], normal).abs();
+        let r_plane = (3. * lengths[order[1]] + pad)
+            .max(1.5 * r_max)
+            .min(iso_reach);
+        let r_normal = (2. * h_normal + pad).max(2.5 * r_max).min(iso_reach);
+        (normal, r_normal, r_plane)
+    } else {
+        // 1D chain: one short lattice vector and two long vacuum vectors.
+        let Some(axis) = normalize3(cell.a[order[0]]) else {
+            return cell.translations_around([0.; 3], iso_reach);
+        };
+        let r_axis = (3. * lengths[order[0]] + pad)
+            .max(1.5 * r_max)
+            .min(iso_reach);
+        let r_vacuum = (2. * longest + pad).max(2.5 * r_max).min(iso_reach);
+        (axis, r_axis, r_vacuum)
+    };
+    // Exact integer box for the ellipsoid `(T.u)^2 / r_par^2 + |T_perp|^2 / r_perp^2 <= 1`:
+    // max |b_i . T / (2 pi)| = sqrt(b_i^T Q^{-1} b_i) / (2 pi).
+    let tau = 2. * std::f64::consts::PI;
+    let inv_par2 = 1. / (r_par * r_par);
+    let inv_perp2 = 1. / (r_perp * r_perp);
+    let limits: [i32; 3] = std::array::from_fn(|i| {
+        let b = cell.b[i];
+        let bu = dot3(b, u);
+        let b_perp2 = (dot3(b, b) - bu * bu).max(0.);
+        let max_n = (r_par * r_par * bu * bu + r_perp * r_perp * b_perp2).sqrt() / tau;
+        max_n.ceil() as i32
+    });
+    let mut out = vec![];
+    for n0 in -limits[0]..=limits[0] {
+        for n1 in -limits[1]..=limits[1] {
+            for n2 in -limits[2]..=limits[2] {
+                let n = [n0, n1, n2];
+                let vector = cell.vector(n);
+                let par = dot3(vector, u);
+                let perp2 = (dot3(vector, vector) - par * par).max(0.);
+                if par * par * inv_par2 + perp2 * inv_perp2 <= 1. + 1e-12 {
+                    out.push(super::lattice::Translation { n, vector });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// For each radial node, the `(direction, share, cell function)` of the directions of atom `a`
-/// that carry weight.
+/// that carry weight. Uses the exact triangle inequality `dist(center, c) >= (1 + SKIP) * r` per
+/// shell so inner core shells and distant lattice images are skipped without approximation.
 fn rule_blocks(
     center: [f64; 3],
     radial: &Radial,
@@ -160,32 +301,108 @@ fn rule_blocks(
     images: &[[f64; 3]],
     a: usize,
 ) -> Vec<Vec<(usize, f64, f64)>> {
+    let mut sorted: Vec<(f64, usize)> = images
+        .iter()
+        .enumerate()
+        .map(|(j, img)| (distance(center, *img), j))
+        .collect();
+    sorted.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let d_nearest = sorted
+        .iter()
+        .find(|&&(_, j)| j != a)
+        .map_or(f64::INFINITY, |&(d, _)| d);
     (0..radial.len())
         .into_par_iter()
         .map(|k| {
+            let rr = radial.r[k];
+            // Core shells well inside the nearest neighbor have cell function 1 everywhere.
+            if d_nearest >= (1. + SKIP) * rr {
+                return (0..sphere.direction.len()).map(|d| (d, 1., 1.)).collect();
+            }
+            let own_end = sorted.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
+            let own_cands = &sorted[..own_end];
             let mut out = vec![];
-            let mut r = vec![0.; images.len()];
+            let mut r_own = vec![0.; own_cands.len()];
+            let mut r_extra = vec![];
+            let mut active = vec![];
             for (d, direction) in sphere.direction.iter().enumerate() {
-                let rr = radial.r[k];
                 let p = [
                     center[0] + rr * direction[0],
                     center[1] + rr * direction[1],
                     center[2] + rr * direction[2],
                 ];
                 let mut rmin = f64::INFINITY;
-                for (j, image) in images.iter().enumerate() {
-                    r[j] = distance(p, *image);
-                    rmin = rmin.min(r[j]);
+                for (idx, &(_, j)) in own_cands.iter().enumerate() {
+                    let dist = if j == a { rr } else { distance(p, images[j]) };
+                    r_own[idx] = dist;
+                    rmin = rmin.min(dist);
                 }
-                let own = cell_function(a, &r, images);
+                // Cell function of owning atom `a` using only candidates within `(1 + SKIP) * rr`.
+                let mut own = 1.;
+                for (idx, &(_, c)) in own_cands.iter().enumerate() {
+                    if c == a || r_own[idx] >= SKIP * rr {
+                        continue;
+                    }
+                    let dij = distance(images[a], images[c]);
+                    own *= step((rr - r_own[idx]) / dij);
+                    if own == 0. {
+                        break;
+                    }
+                }
                 if own == 0. {
                     continue;
                 }
-                let mut total = 0.;
-                for j in 0..images.len() {
-                    if r[j] < SKIP * rmin {
-                        total += cell_function(j, &r, images);
+                // Every image `j` with `r[j] < SKIP * rmin` lies in `own_cands` since `rmin <= rr`.
+                active.clear();
+                let mut rfar = rr;
+                for (idx, &(_, j)) in own_cands.iter().enumerate() {
+                    if r_own[idx] < SKIP * rmin {
+                        active.push((j, r_own[idx]));
+                        rfar = rfar.max(r_own[idx]);
                     }
+                }
+                if active.len() == 1 && active[0].0 == a {
+                    out.push((d, 1., own));
+                    continue;
+                }
+                let comp_end = sorted.partition_point(|&(dist, _)| dist < rr + SKIP * rfar);
+                r_extra.clear();
+                if comp_end > own_end {
+                    r_extra.reserve(comp_end - own_end);
+                    for &(_, c) in &sorted[own_end..comp_end] {
+                        r_extra.push(distance(p, images[c]));
+                    }
+                }
+                let mut total = own;
+                for &(j, rj) in &active {
+                    if j == a {
+                        continue;
+                    }
+                    let mut val = 1.;
+                    let limit = SKIP * rj;
+                    for (idx, &(_, c)) in own_cands.iter().enumerate() {
+                        if c == j || r_own[idx] >= limit {
+                            continue;
+                        }
+                        let dij = distance(images[j], images[c]);
+                        val *= step((rj - r_own[idx]) / dij);
+                        if val == 0. {
+                            break;
+                        }
+                    }
+                    if val != 0. {
+                        for (idx, &(_, c)) in sorted[own_end..comp_end].iter().enumerate() {
+                            if r_extra[idx] >= limit {
+                                continue;
+                            }
+                            let dij = distance(images[j], images[c]);
+                            val *= step((rj - r_extra[idx]) / dij);
+                            if val == 0. {
+                                break;
+                            }
+                        }
+                    }
+                    total += val;
                 }
                 out.push((d, own / total, own));
             }
@@ -203,13 +420,17 @@ impl PeriodicGrid {
         centers: &[[f64; 3]],
         levels: &[Level],
     ) -> Result<Self> {
-        Self::build(cell, numbers, centers, levels, None)
+        let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
+        let sphere = Sphere::new(degree)?;
+        Self::build(cell, numbers, centers, levels, sphere, None)
     }
 
     /// The grid invariant under the space group of the crystal with the group's tables, or the
     /// legacy grid and no tables when the group is the identity alone. `same(i, j)` says whether
     /// two atoms are equivalent (species, charge, basis, grid level, spin start); the group keeps
-    /// the k list invariant and maps the angular rule onto itself.
+    /// the k list invariant and maps the angular rule onto itself. For trigonal and hexagonal
+    /// crystals whose 3-fold or 6-fold operations are rejected by the cubic Lebedev rule, a
+    /// `D_6h`-invariant Gauss-Legendre times azimuthal rule of the same degree is chosen instead.
     pub fn symmetric(
         cell: &Cell,
         numbers: &[u8],
@@ -221,7 +442,33 @@ impl PeriodicGrid {
         tolerance: f64,
     ) -> Result<(Self, Option<(Symmetric, SpaceGroup)>)> {
         let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let sphere = Sphere::new(degree)?;
+        let lebedev = Sphere::new(degree)?;
+        // Detect the full crystal group first to decide whether a hexagonal angular rule is needed.
+        let full = SpaceGroup::detect(cell, centers, same, kpoints, tolerance, admit);
+        let leb_count = full
+            .ops
+            .iter()
+            .filter(|o| direction_map(&lebedev, &o.rotation).is_some())
+            .count();
+        let sphere = if leb_count < full.len() {
+            if let Some(frame) = hexagonal_frame(&full.ops) {
+                let hex = Sphere::hexagonal(degree, frame);
+                let hex_count = full
+                    .ops
+                    .iter()
+                    .filter(|o| direction_map(&hex, &o.rotation).is_some())
+                    .count();
+                if hex_count > leb_count {
+                    hex
+                } else {
+                    lebedev
+                }
+            } else {
+                lebedev
+            }
+        } else {
+            lebedev
+        };
         let mut banned: Vec<[[f64; 3]; 3]> = vec![];
         loop {
             let near = |a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]| {
@@ -246,6 +493,10 @@ impl PeriodicGrid {
                 numbers,
                 &group.positions,
                 levels,
+                Sphere {
+                    direction: sphere.direction.clone(),
+                    weight: sphere.weight.clone(),
+                },
                 Some((&group, &maps)),
             )?;
             match grid.close(&group, &maps) {
@@ -322,15 +573,22 @@ impl PeriodicGrid {
         numbers: &[u8],
         centers: &[[f64; 3]],
         levels: &[Level],
+        sphere: Sphere,
         group: Maps,
     ) -> Result<Self> {
         if numbers.len() != centers.len() || numbers.len() != levels.len() || numbers.is_empty() {
             return Err(invalid("a grid needs one level per atom"));
         }
-        let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let sphere = Sphere::new(degree)?;
         let na = sphere.weight.len();
-        // The images: every translated atom within a few cells of the cell's atoms.
+        let radials: Vec<Radial> = levels
+            .iter()
+            .map(|level| Radial::new(level.radial, level.scale))
+            .collect::<Result<_>>()?;
+        let r_max = radials
+            .iter()
+            .filter_map(|r| r.r.last().copied())
+            .fold(0., f64::max);
+        // The images: every translated atom within reach of the cell's atoms.
         let mut nearest = f64::INFINITY;
         for (i, a) in centers.iter().enumerate() {
             for (j, b) in centers.iter().enumerate() {
@@ -339,12 +597,11 @@ impl PeriodicGrid {
                 }
             }
         }
-        let length = cell.longest();
-        let reach = 3. * length + if nearest.is_finite() { nearest } else { 0. };
+        let translations = image_translations(cell, nearest, r_max);
         let mut images: Vec<[f64; 3]> = centers.to_vec();
         let mut image_of: Vec<u32> = (0..centers.len() as u32).collect();
         for (a, c) in centers.iter().enumerate() {
-            for t in cell.translations_around([0.; 3], reach) {
+            for t in &translations {
                 if t.n == [0, 0, 0] {
                     continue;
                 }
@@ -361,8 +618,7 @@ impl PeriodicGrid {
         let (mut owner, mut node, mut direction) = (vec![], vec![], vec![]);
         // (node, direction, share) of each atom's rule, kept for the images of its orbit.
         let mut tables: Vec<Vec<(usize, usize, f64)>> = vec![vec![]; levels.len()];
-        for (a, level) in levels.iter().enumerate() {
-            let radial = Radial::new(level.radial, level.scale)?;
+        for (a, (level, radial)) in levels.iter().zip(radials).enumerate() {
             let center = centers[a];
             let table: Vec<(usize, usize, f64)> = match group {
                 Some((g, maps)) if g.rep[a] != a => {

@@ -120,12 +120,13 @@ impl<R: MolecularReal> Solid<R> {
     /// The three-center integrals `T^P_{mu nu} = int w Phi_P chi_mu chi_nu` and the local fit
     /// coefficients `C^P_{mu nu}`.
     fn local_integrals(&self, tables: &Tables<R>) -> Result<(Vec<DMatrix<R>>, Vec<DMatrix<R>>)> {
-        if self.bloch[0].value.im.is_some() {
+        let bloch0 = self.bloch_k(0);
+        if bloch0.value.im.is_some() {
             return Err(invalid(
                 "the localized density fit (ri-lvl) of a crystal is built at the Gamma point (the mesh 1x1x1 without a shift)",
             ));
         }
-        let chi = &self.bloch[0].value.re;
+        let chi = &bloch0.value.re;
         let naux = tables.chi.nrows();
         let t: Vec<DMatrix<R>> = (0..naux)
             .map(|p| {
@@ -138,7 +139,12 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// The density matrix of a block: `sum_j n_j c_j c_j^dagger` (`n_j = f_j / degeneracy`).
-    pub(super) fn local_density(c: &Matrix<R>, occupation: &[R], used: &[usize], degeneracy: R) -> Matrix<R> {
+    pub(super) fn local_density(
+        c: &Matrix<R>,
+        occupation: &[R],
+        used: &[usize],
+        degeneracy: R,
+    ) -> Matrix<R> {
         let m = c.nrows();
         let mut d = Matrix::<R>::zeros(m, m);
         for &j in used {
@@ -227,7 +233,7 @@ impl<R: MolecularReal> Solid<R> {
                 let cu = DMatrix::from_fn(cb.nrows(), used.len(), |a, i| cb[(a, used[i])]);
                 LocalInput {
                     densities: vec![Self::local_density(cb, occ_all, &used, degeneracy)],
-                    bands: vec![self.bloch[0].value.bands(&cu)],
+                    bands: vec![self.bloch_k(0).value.bands(&cu)],
                     occupations: used.iter().map(|&j| occ_all[j]).collect(),
                 }
             })
@@ -266,7 +272,8 @@ impl<R: MolecularReal> Solid<R> {
             madelung(&self.grid.cell, &self.es.gvectors)
         };
         let (t, c) = self.local_integrals(&tables)?;
-        let chi = &self.bloch[0].value.re;
+        let bloch0 = self.bloch_k(0);
+        let chi = &bloch0.value.re;
         let mut density = vec![R::ZERO; n];
         let mut virial = [[R::ZERO; 3]; 3];
         let mut action = vec![];
@@ -413,7 +420,7 @@ impl<R: MolecularReal> Solid<R> {
                 let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
                 let part = |s: usize| {
                     let half = DMatrix::from_fn(m, used.len(), |a, i| cu[(s * m + a, i)]);
-                    self.bloch[b].value.bands(&half)
+                    self.bloch_k(b).value.bands(&half)
                 };
                 let d = Self::local_density(c, &occupations[b], &used, R::ONE);
                 LocalInput {

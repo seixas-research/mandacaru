@@ -55,13 +55,8 @@ def _request(driver, geometry):
 
     atoms, (size, gamma, _), options = atoms_from_geometry(geometry), monkhorst_pack_kpts(driver._kpts_spec), driver._periodic_options
     return dict(
-        numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(),
-        spec_json=json.dumps({**driver._basis_spec, **({"fit": json.loads(driver._two_body_fit)} if driver._two_body_fit and driver.method in ("dft", "rhf", "uhf") else {})}), functional="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc,
-        mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=driver.method == "uhf" or driver._unrestricted,
-        charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, symmetry=bool(driver._periodic_symmetry), free_moment=bool(driver._periodic_options.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments],
-        **({"spin_orbit": True} if driver._basis_spec.get("spin_orbit") else {}), **({"ghf": True} if driver.method == "ghf" else {}), **({"moment_vectors": geometry.moment_vectors.tolist()} if geometry.moment_vectors is not None else {}), **({"smearing_ha": float(options["width_ha"])} if "width_ha" in options else {}), **{k: options[k] for k in ("tolerance", "max_iterations", "smearing", "exxdiv_treatment") if k in options},
-        **({"ghosts": list(geometry.ghosts)} if geometry.ghosts else {}), **({"hubbard_u": driver._hubbard_u} if driver._hubbard_u is not None else {}),  # ghosts and the JSON text of the validated hubbard_u
-    )
+        numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(), spec_json=json.dumps({**driver._basis_spec, **({"fit": json.loads(driver._two_body_fit)} if driver._two_body_fit and driver.method in ("dft", "rhf", "uhf") else {})}), functional="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc, mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=driver.method == "uhf" or driver._unrestricted, charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, symmetry=bool(driver._periodic_symmetry), free_moment=bool(driver._periodic_options.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments],
+        **({"spin_orbit": True} if driver._basis_spec.get("spin_orbit") else {}), **({"ghf": True} if driver.method == "ghf" else {}), **({"moment_vectors": geometry.moment_vectors.tolist()} if geometry.moment_vectors is not None else {}), **({"smearing_ha": float(options["width_ha"])} if "width_ha" in options else {}), **{k: options[k] for k in ("tolerance", "max_iterations", "smearing", "exxdiv_treatment") if k in options}, **({"ghosts": list(geometry.ghosts)} if geometry.ghosts else {}), **({"hubbard_u": driver._hubbard_u} if driver._hubbard_u is not None else {}))
 
 
 class NaoAeCrystalResult(CalculationResult):
@@ -95,10 +90,8 @@ class NaoAeCrystalResult(CalculationResult):
 
 def solve(driver, geometry):
     """Solve the ``NAO-AE`` ground state of the crystal ``geometry`` and return the result."""
-    # The derivatives ride on the SCF of the request: a calculator that was asked for forces or stress (now or at an earlier geometry,
-    # as an optimizer or a molecular dynamics run asks at each step) solves once with them instead of solving the energy and again for each derivative.
     request = _request(driver, geometry)
-    solved = _native.nao_ae_crystal(driver.context, **driver._session.requested_derivatives(), save_state=driver._save_state, load_state=driver._load_state, **request)
+    solved = _native.nao_ae_crystal(driver.context, **driver._session.requested_derivatives(), save_state=driver._save_state, load_state=driver._load_state, atomic_units=driver._atomic_units, **request)
     result = NaoAeCrystalResult(method=driver.method, context=driver.context, atomic_units=driver._atomic_units, raw=dict(solved, energy=solved["energy_hartree"], free_energy=solved["energy_hartree"]), dispersion=driver._dispersion(geometry))
     result._request = request
     return result
@@ -110,11 +103,14 @@ def hubbard_response(driver, result, alpha, scale, unit, self_consistent):
 
 
 def write_log(targets, driver, result, geometry):
-    """The blocks of a ``NAO-AE`` crystal run in ``targets``: ``[SYSTEM]`` and ``[SCF SUMMARY]``."""
+    """The blocks of a ``NAO-AE`` crystal run in ``targets``: ``[SYSTEM]``, ``[BASIS]``, ``[SCF SETUP]``, ``[SCF ITERATIONS]`` and ``[SCF SUMMARY]``."""
     from ase.data import chemical_symbols
-
     from ..utils.logging import Logger
 
+    raw, spec = result._raw, driver._basis_spec
     with Logger(targets, n_qubits=None) as log:
         log.write_system(symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions, units=geometry.units, cell=geometry.cell, pbc=geometry.pbc, magmoms=geometry.magnetic_moments)
-        log.write_block("SCF SUMMARY", {"converged": result.success, "iterations": result._raw["iterations"], f"energy_{result.energy_unit}": result.optimal_energy}, framed=True)
+        log.write_basis({"name": NAME, "size": spec.get("size", "DZP"), "integration_level": spec.get("integration_level", 1), "m_orbitals": raw["m_orbitals"], "n_points": raw["n_points"], "precision": driver._precision, "integration_grid": "atom-centered (grid_spacing ignored for integration)"})
+        log.write_block("SCF SETUP", {"functional": result._request["functional"], "mesh": str(tuple(result._request["mesh"])), "nk_full": len(raw["kpoints_fractional"]), "nk_ibz": len(raw["ibz_kpoints_fractional"]), "symmetry_operations": raw["symmetry_operations"], "n_points": raw["n_points"], "m_orbitals": raw["m_orbitals"], "bloch_memory_mib": f"{raw['bloch_memory_mib']:.3f}"})
+        log.write_scf_iterations(raw.get("scf_iterations", ()), result.energy_unit, energy_name="free_energy")
+        log.write_block("SCF SUMMARY", {"converged": result.success, "iterations": raw["iterations"], f"energy_{result.energy_unit}": result.optimal_energy}, framed=True)
