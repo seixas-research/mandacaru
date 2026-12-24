@@ -484,7 +484,7 @@ pub fn relaxed_spinor_densities_with_bloch_truncation<R: MolecularReal>(
                 return Err(mandacaru_math::Error::Unsupported(
                     "the analytic variational force of a fully polarized spinor reference (no \
                      minority spin) with a gradient functional is not implemented: PBE's \
-                     phi(zeta) is not differentiable at full polarization; use xc='lda'"
+                     phi(zeta) is not differentiable at full polarization; use xc='lda', or xc='reg-pbe', the functional with its spin scaling smoothed at |zeta| = 1"
                         .into(),
                 ));
             }

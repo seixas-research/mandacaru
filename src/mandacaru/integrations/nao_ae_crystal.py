@@ -71,16 +71,12 @@ class NaoAeCrystalResult(CalculationResult):
         raise NotImplementedError("this analysis of a NAO-AE crystal is not built")
 
     natural_orbitals, dipole_moment, default_charge_method, volumetric_field = _refused, _refused, "mulliken", lambda self, *a, **k: volumetric_field(self, *a, **k)  # noqa: E731
-    _run, response, dielectric, propagate = (  # noqa: E731  the response and the propagation re-solve the state of the request
-        lambda self, atomic_units, **o: _native.nao_ae_crystal_excitations(self.context, **{**o, **self._request}, energy_scale=_native.to_user_units(1.0, "energy", atomic_units=atomic_units), unit="Ha" if atomic_units else "eV"),
-        lambda self, _r, atomic_units, **o: self._run(atomic_units, **o)["excitations"],
-        lambda self, _r, atomic_units, **o: self._run(atomic_units, dielectric=True, **{"approximation": "casida", **o})["dielectric"],
-        lambda self, _r, atomic_units, **o: _native.nao_ae_crystal_real_time(self.context, **{**o, **self._request}, atomic_units=atomic_units))
+    _run, response, dielectric, propagate = (lambda self, atomic_units, **o: _native.nao_ae_crystal_excitations(self.context, **{**o, **self._request}, energy_scale=_native.to_user_units(1.0, "energy", atomic_units=atomic_units), unit="Ha" if atomic_units else "eV"), lambda self, _r, atomic_units, **o: self._run(atomic_units, **{**o, "kernel": o.get("kernel") or "adiabatic"})["excitations"], lambda self, _r, atomic_units, **o: self._run(atomic_units, dielectric=True, **{"approximation": "casida", **o})["dielectric"], lambda self, _r, atomic_units, **o: _native.nao_ae_crystal_real_time(self.context, **{**o, **self._request}, atomic_units=atomic_units))  # noqa: E731  re-solve the state of the request
     magnetic_moments, partial_charges = (lambda self, **_: moments(self)), (lambda self, method="mulliken", **_: partial_charges(self, method))  # noqa: E731
 
     def _derivatives(self, key):
         if key not in self._raw:
-            self._raw.update(_native.nao_ae_crystal(self.context, **{"forces": key[0] == "f", "stress": key[0] == "s"}, **self._request))
+            self._raw.update(self._raw["crystal_state"].derivatives(stress=True) if "crystal_state" in self._raw else _native.nao_ae_crystal(self.context, **{"forces": key[0] == "f", "stress": key[0] == "s"}, **self._request))
         return self._raw[key]
 
     def forces(self, *, internal=False, project_translation=False, root=0):
@@ -99,7 +95,10 @@ class NaoAeCrystalResult(CalculationResult):
 
 def solve(driver, geometry):
     """Solve the ``NAO-AE`` ground state of the crystal ``geometry`` and return the result."""
-    request = _request(driver, geometry); solved = _native.nao_ae_crystal(driver.context, **request)  # noqa: E702
+    # The derivatives ride on the SCF of the request: a calculator that was asked for forces or stress (now or at an earlier geometry,
+    # as an optimizer or a molecular dynamics run asks at each step) solves once with them instead of solving the energy and again for each derivative.
+    request = _request(driver, geometry)
+    solved = _native.nao_ae_crystal(driver.context, **driver._session.requested_derivatives(), save_state=driver._save_state, load_state=driver._load_state, **request)
     result = NaoAeCrystalResult(method=driver.method, context=driver.context, atomic_units=driver._atomic_units, raw=dict(solved, energy=solved["energy_hartree"], free_energy=solved["energy_hartree"]), dispersion=driver._dispersion(geometry))
     result._request = request
     return result

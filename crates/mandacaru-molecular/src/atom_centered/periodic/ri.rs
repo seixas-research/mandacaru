@@ -40,9 +40,15 @@ pub(super) struct Fit<R> {
     pub orbitals: Vec<Orbital>,
     /// The fit of a pair uses the auxiliary functions of its two atoms only (RI-LVL).
     pub local: bool,
-    atom: Vec<usize>,
+    pub(super) atom: Vec<usize>,
     tables: Mutex<Vec<(u64, Arc<Tables<R>>)>>,
+    /// The tables of each wave vector of a k mesh (see [`super::ri_k`]), by kernel and vector.
+    pub(super) waves: Mutex<Vec<WaveKey<R>>>,
 }
+
+/// A wave vector's tables with the kernel (the bits of its range) and the vector (nanounits of
+/// the reciprocal basis) they were built for.
+pub(super) type WaveKey<R> = ((u64, [i64; 3]), Arc<super::ri_k::WaveTables<R>>);
 
 /// The auxiliary functions at the grid points and what the exchange needs of them.
 pub(super) struct Tables<R> {
@@ -94,6 +100,7 @@ impl<R: MolecularReal> Fit<R> {
             local,
             atom,
             tables: Mutex::new(vec![]),
+            waves: Mutex::new(vec![]),
         }))
     }
 }
@@ -125,7 +132,7 @@ fn pair_block<R: MolecularReal>(
 }
 
 /// The smallest eigenvalue of the metric of a crystal's fit that is kept, relative to the largest.
-const FIT_FLOOR: f64 = 1e-4;
+pub(super) const FIT_FLOOR: f64 = 1e-4;
 
 /// The grid points handled at once by the streamed sums.
 const CHUNK: usize = 1024;
@@ -160,17 +167,13 @@ impl<R: MolecularReal> Solid<R> {
             fraction: [0.; 3],
             weight: 1.,
         }];
-        let sums = bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &gamma)?;
+        let sums = {
+            let _tables = self.ctx.stage("fit: auxiliary functions at the points");
+            bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &gamma)?
+        };
         let chi = sums[0].value.re.clone();
         drop(sums);
-        let mut phi_t = DMatrix::<R>::zeros(n, naux);
-        for p in 0..naux {
-            let x: Vec<R> = chi.row(p).iter().copied().collect();
-            let v = Self::mean_potential(es, &self.grid, &x)?;
-            phi_t.column_mut(p).copy_from_slice(&v);
-        }
-        let phi = phi_t.transpose();
-        drop(phi_t);
+        let phi = self.mean_many(es, &chi, None)?;
         let phi_w = column_scaled(&phi, &self.weight);
         let metric = symmetrized(real_product(&chi, &phi_w.transpose()));
         let local = if fit.local {
@@ -253,6 +256,9 @@ impl<R: MolecularReal> Solid<R> {
         if self.fit_is_local() {
             return self.fit_local_terms(state, sweep, stress);
         }
+        if self.fit_on_mesh() {
+            return self.fit_terms_mesh(state, stress);
+        }
         let blocks: Vec<(Bands<R>, Vec<R>)> = state
             .coefficients
             .iter()
@@ -281,7 +287,23 @@ impl<R: MolecularReal> Solid<R> {
     pub(super) fn fit_terms_of(
         &self,
         blocks: &[(Bands<R>, Vec<R>)],
+        kernel: (f64, f64, f64),
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
+        self.fit_terms_weighted(blocks, kernel, None, sweep, stress)
+    }
+
+    /// [`Self::fit_terms_of`] of the blocks of a k mesh at its Gamma wave vector: block `b` is the
+    /// bands of one k-point with the weight `mesh.0[b]`, the pairs of each block are its own, and
+    /// `mesh.1` is the isolated-hole constant of the mesh (its supercell's Madelung potential)
+    /// and its strain derivative. Without `mesh` it is the Gamma-point fit.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn fit_terms_weighted(
+        &self,
+        blocks: &[(Bands<R>, Vec<R>)],
         (fraction, omega, degeneracy): (f64, f64, f64),
+        mesh: Option<(&[R], (f64, [[f64; 3]; 3]))>,
         sweep: Option<&Symmetric>,
         stress: bool,
     ) -> Result<Terms<R>> {
@@ -293,6 +315,8 @@ impl<R: MolecularReal> Solid<R> {
         let naux = tables.chi.nrows();
         let (vm, vir1) = if omega > 0. {
             (0., [[0.; 3]; 3])
+        } else if let Some((_, hole)) = &mesh {
+            *hole
         } else {
             madelung(&self.grid.cell, &self.es.gvectors)
         };
@@ -302,8 +326,11 @@ impl<R: MolecularReal> Solid<R> {
         // `R_P` summed over the blocks, and the weights of the fit coefficients `Gamma`.
         let mut r_sum = DMatrix::<R>::zeros(naux, n);
         let mut gamma_pq = DMatrix::<R>::zeros(naux, naux);
-        for (bands, occ) in blocks {
+        for (block, (bands, occ)) in blocks.iter().enumerate() {
             let nu = occ.len();
+            // The weight of the k-point of a mesh block (one for the Gamma fit): its pairs enter
+            // the energy with the square, the action on its bands with the weight of the partner.
+            let wk = mesh.as_ref().map_or(R::ONE, |(w, _)| w[block]);
             // The fit coefficients of every pair of used bands.
             let mut cre = Vec::with_capacity(nu);
             let mut cim = Vec::with_capacity(nu);
@@ -324,7 +351,7 @@ impl<R: MolecularReal> Solid<R> {
             for ji in 0..nu {
                 let nj = occ[ji] / degeneracy;
                 // gamma_ji over the bands i.
-                let weights: Vec<R> = occ.iter().map(|&fi| -frac * fi * nj).collect();
+                let weights: Vec<R> = occ.iter().map(|&fi| -frac * fi * nj * wk * wk).collect();
                 let scaled_re = column_scaled(&cre[ji], &weights);
                 let scaled_im = column_scaled(&cim[ji], &weights);
                 gamma_pq += real_product(&scaled_re, &cre[ji].transpose())
@@ -342,8 +369,8 @@ impl<R: MolecularReal> Solid<R> {
                             for i in 0..nu {
                                 // A_i += -f n_j psi_j V~_ji.
                                 let (yr, yi) = (vre[(g, i)], vim[(g, i)]);
-                                ar[s][(first + g, i)] -= frac * nj * (xr * yr - xi * yi);
-                                ai[s][(first + g, i)] -= frac * nj * (xr * yi + xi * yr);
+                                ar[s][(first + g, i)] -= frac * nj * wk * (xr * yr - xi * yi);
+                                ai[s][(first + g, i)] -= frac * nj * wk * (xr * yi + xi * yr);
                             }
                         }
                     }
@@ -361,12 +388,12 @@ impl<R: MolecularReal> Solid<R> {
                         ai[s][(g, ji)] += weight * pi[(g, ji)];
                         norm += pr[(g, ji)] * pr[(g, ji)] + pi[(g, ji)] * pi[(g, ji)];
                     }
-                    density[g] += occ[ji] * weight * norm;
+                    density[g] += occ[ji] * weight * norm * wk;
                 }
                 if stress {
                     for p in 0..3 {
                         for q in 0..3 {
-                            virial[p][q] += frac * occ[ji] * nj * R::constant(vir1[p][q]);
+                            virial[p][q] += frac * occ[ji] * nj * R::constant(vir1[p][q]) * wk;
                         }
                     }
                 }
@@ -412,33 +439,50 @@ impl<R: MolecularReal> Solid<R> {
         let mut direct = vec![[R::ZERO; 3]; atoms];
         let mut direct_virial = [[R::ZERO; 3]; 3];
         let half = R::constant(0.5);
+        let omega_all = self.mean_many(es, &r_sum, sweep)?;
+        let psi_all = self.mean_many(es, &y_sum, sweep)?;
+        // The points the sums run over, each with the size of its orbit (the sweep's irreducible
+        // points, whose group average completes the sums; every point otherwise).
+        let points: Vec<(usize, R)> = match sweep {
+            Some(s) => s
+                .irr
+                .iter()
+                .zip(&s.mult)
+                .map(|(&p, &m)| (p as usize, R::constant(m)))
+                .collect(),
+            None => (0..n).map(|g| (g, R::ONE)).collect(),
+        };
+        // The kernel is the mean of the Hartree map and its adjoint, and the two differ in their
+        // motion: `(a|dK b)` is not `(b|dK a)` for two different grid functions, so the field
+        // term is the mean of the two orders: `sum_P zp_P F[chi_P]` (`zp` the weight of the fit,
+        // `chi_P` the auxiliary function) and `sum_P chi_P F[zp_P]`.
+        let (first, second) = {
+            let _fields = self.ctx.stage("fit: field contractions");
+            (
+                es.fields_contract_many(&self.grid, &tables.chi, &z_sum, sweep),
+                es.fields_contract_many(&self.grid, &z_sum, &tables.chi, sweep),
+            )
+        };
+        for (a, (f, h)) in first.iter().zip(&second).enumerate() {
+            for g in 0..n {
+                for k in 0..3 {
+                    field[a][g][k] = half * (f[g][k] + h[g][k]);
+                }
+            }
+        }
         for p in 0..naux {
             let row = |m: &DMatrix<R>| -> Vec<R> { m.row(p).iter().copied().collect() };
             let rp = row(&r_sum);
             let sp = row(&s_sum);
             let chi_p = row(&tables.chi);
-            let omega_p = Self::mean_potential(es, &self.grid, &rp)?;
-            let psi_p = Self::mean_potential(es, &self.grid, &row(&y_sum))?;
-            for g in 0..n {
+            let omega_p = row(&omega_all);
+            let psi_p = row(&psi_all);
+            for &(g, _) in &points {
                 density[g] += tables.phi[(p, g)] * (rp[g] - sp[g]) + chi_p[g] * omega_p[g];
             }
-            // The kernel is the mean of the Hartree map and its adjoint, and the two differ in
-            // their motion: `(a|dK b)` is not `(b|dK a)` for two different grid functions, so the
-            // field term is the mean of the two orders (`zp` the weight of the fit, `chi_p` the
-            // auxiliary function).
-            let zp = row(&z_sum);
-            let fields_chi = es.hartree_fields_at(&self.grid, &chi_p, None);
-            let fields_z = es.hartree_fields_at(&self.grid, &zp, None);
-            for (a, (f, h)) in fields_chi.iter().zip(&fields_z).enumerate() {
-                for g in 0..n {
-                    for k in 0..3 {
-                        field[a][g][k] += half * (zp[g] * f[g][k] + chi_p[g] * h[g][k]);
-                    }
-                }
-            }
-            for g in 0..n {
+            for &(g, orbit) in &points {
                 let owner = self.grid.owner[g] as usize;
-                let wp = self.weight[g] * psi_p[g];
+                let wp = orbit * self.weight[g] * psi_p[g];
                 for k in 0..3 {
                     let t = wp * grads[k][(p, g)];
                     direct[tables.atom[p]][k] -= t;
@@ -447,27 +491,27 @@ impl<R: MolecularReal> Solid<R> {
             }
             if stress {
                 psis.push(psi_p);
-                // The strain derivative of the explicit image sums of the kernel:
-                // `sum_P B(R_P - S_P / 2, chi_P)` with `B(a, b) = v(a + b) - v(a) - v(b)`.
-                let a: Vec<R> = rp.iter().zip(&sp).map(|(r, s)| *r - half * *s).collect();
-                let ab: Vec<R> = a.iter().zip(&chi_p).map(|(a, c)| *a + *c).collect();
-                let none = vec![0.; atoms];
-                let (v_ab, v_a, v_b) = (
-                    es.virial_at(&self.grid, &ab, &none, None),
-                    es.virial_at(&self.grid, &a, &none, None),
-                    es.virial_at(&self.grid, &chi_p, &none, None),
-                );
-                for i in 0..3 {
-                    for j in 0..3 {
-                        virial[i][j] += v_ab[i][j] - v_a[i][j] - v_b[i][j];
-                    }
-                }
             }
         }
         if stress {
+            // The strain derivative of the explicit image sums of the kernel:
+            // `sum_P B(R_P - S_P / 2, chi_P)` with `B(a, b) = v(a + b) - v(a) - v(b)`.
+            let _strain = self.ctx.stage("fit: strain contractions");
+            let cross =
+                es.virial_cross_many(&self.grid, &(&r_sum - &s_sum * half), &tables.chi, sweep);
+            for i in 0..3 {
+                for j in 0..3 {
+                    virial[i][j] += cross[i][j];
+                }
+            }
             let fit = self.fit.as_ref().expect("the fit is active");
-            let strain =
-                super::ri_virial::image_virial(&self.grid, &fit.orbitals, &self.weight, &psis)?;
+            let strain = super::ri_virial::image_virial(
+                &self.grid,
+                &fit.orbitals,
+                &self.weight,
+                &psis,
+                sweep,
+            )?;
             for i in 0..3 {
                 for j in 0..3 {
                     direct_virial[i][j] += strain[i][j];
@@ -501,7 +545,39 @@ impl<R: MolecularReal> Solid<R> {
             direct,
             direct_virial,
             ao,
+            ao_im: None,
         })
+    }
+
+    /// The mean of the Hartree map and its adjoint (the potentials of the exact route) of every
+    /// row of `rho`, the two maps timed apart; with `sweep` at its irreducible points only (the
+    /// other columns are zero).
+    fn mean_many(
+        &self,
+        es: &Electrostatics<R>,
+        rho: &DMatrix<R>,
+        sweep: Option<&Symmetric>,
+    ) -> Result<DMatrix<R>> {
+        let v = {
+            let _forward = self.ctx.stage("fit: lattice potentials (map)");
+            es.hartree_many_at(&self.grid, rho, sweep)?
+        };
+        let u = {
+            let _adjoint = self.ctx.stage("fit: lattice potentials (adjoint)");
+            es.adjoint_many(&self.grid, rho)?
+        };
+        let half = R::constant(0.5);
+        let Some(sweep) = sweep else {
+            return Ok((v + u) * half);
+        };
+        let mut out = v * half;
+        for &g in &sweep.irr {
+            let g = g as usize;
+            for p in 0..out.nrows() {
+                out[(p, g)] += u[(p, g)] * half;
+            }
+        }
+        Ok(out)
     }
 
     /// The gradients of the auxiliary functions at the points: `[k]` is `naux x points`.

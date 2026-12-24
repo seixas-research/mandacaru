@@ -235,3 +235,108 @@ pub fn fermi<T: Erfc + Sum>(
     }
     Ok(half * (level + half * (below + above)))
 }
+
+/// The Fermi level of a fill that keeps whole bands exactly: when the electrons fill the states
+/// below a gap at least sixteen widths wide, the level is the middle of that gap (every
+/// occupation is then 1 or 0 to below rounding, whatever the occupation function). Otherwise
+/// the search of [`fermi`]. The Methfessel-Paxton occupation overshoots 1 below the level, so
+/// the bisection of [`fermi`] stops on a spurious root a width above the filled states with a
+/// free-energy error proportional to the width; this routine avoids it for a gapped cell.
+pub fn fermi_gapped<T: Erfc + Sum>(
+    eps: &[Vec<T>],
+    weights: &[T],
+    electrons: T,
+    method: Smearing,
+    width: T,
+    degeneracy: T,
+) -> Result<T> {
+    let level = fermi(eps, weights, electrons, method, width, degeneracy)?;
+    if method != Smearing::MethfesselPaxton {
+        return Ok(level);
+    }
+    let mut states: Vec<(T, T)> = eps
+        .iter()
+        .zip(weights)
+        .flat_map(|(e, w)| e.iter().map(move |e| (*e, *w * degeneracy)))
+        .collect();
+    let capacity = states.iter().map(|s| s.1).sum::<T>();
+    let tolerance = T::constant(1e-9) + T::CAPACITY_SLACK * capacity;
+    states.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    // Every state filled (no state above the electrons): the level sits sixteen widths above the top.
+    if (capacity - electrons).mag() <= tolerance {
+        if let Some(top) = states.last() {
+            return Ok(top.0 + T::constant(16.) * width);
+        }
+    }
+    let mut filled = T::ZERO;
+    for pair in states.windows(2) {
+        filled += pair[0].1;
+        let gap = pair[1].0 - pair[0].0;
+        if (filled - electrons).mag() > tolerance {
+            continue;
+        }
+        if gap >= T::constant(16.) * width {
+            return Ok(T::constant(0.5) * (pair[0].0 + pair[1].0));
+        }
+        // A gap of three to sixteen widths keeps tails of both sides, and the count of electrons
+        // has several roots in it (the Methfessel-Paxton occupation is not monotone): the one
+        // nearest the middle of the gap is the level of the filled states.
+        if gap >= T::constant(3.) * width {
+            if let Some(root) =
+                root_near_middle(&states, electrons, method, width, pair[0].0, pair[1].0)
+            {
+                return Ok(root);
+            }
+        }
+    }
+    Ok(level)
+}
+
+/// The root of `count(mu) = electrons` between the levels `lower` and `upper` that lies nearest
+/// their middle, found by a scan for sign changes and a bisection of each (`None`: no sign change).
+fn root_near_middle<T: Erfc + Sum>(
+    states: &[(T, T)],
+    electrons: T,
+    method: Smearing,
+    width: T,
+    lower: T,
+    upper: T,
+) -> Option<T> {
+    let count = |mu: T| {
+        states
+            .iter()
+            .map(|s| s.0)
+            .zip(states.iter().map(|s| s.1))
+            .map(|(e, w)| w * method.occupation((e - mu) / width))
+            .sum::<T>()
+            - electrons
+    };
+    let half = T::constant(0.5);
+    let middle = half * (lower + upper);
+    let steps = 64;
+    let mut best: Option<T> = None;
+    let mut previous = (lower, count(lower));
+    for i in 1..=steps {
+        let mu = lower + (upper - lower) * T::constant(f64::from(i) / f64::from(steps));
+        let value = count(mu);
+        if previous.1 * value <= T::ZERO {
+            let (mut a, mut b, mut fa) = (previous.0, mu, previous.1);
+            for _ in 0..48 {
+                let c = half * (a + b);
+                let fc = count(c);
+                if fa * fc <= T::ZERO {
+                    b = c;
+                } else {
+                    a = c;
+                    fa = fc;
+                }
+            }
+            let root = half * (a + b);
+            if best.is_none_or(|x| (root - middle).mag() < (x - middle).mag()) {
+                best = Some(root);
+            }
+        }
+        previous = (mu, value);
+    }
+    best
+}

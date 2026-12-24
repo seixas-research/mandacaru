@@ -3,7 +3,7 @@
 //! precision and the matrix-product-state job memory. Python formats what these return.
 use crate::arrays::error;
 use mandacaru_quantum::measurement;
-use pyo3::prelude::*;
+use pyo3::{prelude::*, types::PyDict};
 
 /// `sum |c_j| / sqrt(shots)` over the non-identity strings above `atol` (`measurement::shot_noise`).
 #[pyfunction]
@@ -73,6 +73,12 @@ pub fn run_cost(
 #[pyfunction]
 pub fn budget_refusal(key: &str, count: u64, limit: u64) -> String {
     measurement::budget_refusal(key, count, limit)
+}
+
+/// The message of an ADAPT pool refused for its gradient step (`measurement::pool_refusal`).
+#[pyfunction]
+pub fn pool_refusal(pool: &str, size: u64, generators: u64, strings: u64, limit: u64) -> String {
+    measurement::pool_refusal(pool, size, generators, strings, limit)
 }
 
 /// Whether a shot-based ADAPT run measures the pool's gradients on the device, from its growth
@@ -165,7 +171,59 @@ fn equal_chunks(total: usize, parts: usize) -> Vec<(usize, usize)> {
     measurement::equal_chunks(total, parts)
 }
 
+/// The gate stream `(gate, qubit)` that rotates each qubit into the eigenbasis of its letter in
+/// `basis` (`measurement::readout_rotation`).
+#[pyfunction]
+fn readout_rotation(basis: &str) -> Vec<(String, usize)> {
+    measurement::readout_rotation(basis)
+        .into_iter()
+        .map(|(gate, qubit)| (gate.to_owned(), qubit))
+        .collect()
+}
+
+/// The refusal of a submission past the run budget (`measurement::budget_overrun`).
+#[pyfunction]
+fn budget_overrun(owner: &str, used: (u64, u64), over: Vec<(String, u64, u64)>) -> String {
+    measurement::budget_overrun(owner, used, &over)
+}
+
+/// One step of a circuit as it is compared: the terms of its generator (label, real and imaginary
+/// parts as bits) and its angle as bits.
+type Step = (Vec<(String, u64, u64)>, u64);
+
+/// How many leading generators, with their angles, every circuit `(generators, angles)` of a
+/// batch shares; zero when sharing saves nothing (`measurement::shared_prefix`). A generator is
+/// anything with a `terms` mapping of label to coefficient.
+#[pyfunction]
+fn shared_prefix(circuits: Vec<(Vec<Bound<'_, PyAny>>, Bound<'_, PyAny>)>) -> PyResult<usize> {
+    let mut keyed: Vec<Vec<Step>> = Vec::with_capacity(circuits.len());
+    for (generators, angles) in &circuits {
+        let angles: Vec<f64> = if angles.hasattr("tolist")? {
+            angles.call_method0("tolist")?.extract()?
+        } else {
+            angles.extract()?
+        };
+        let mut steps = Vec::with_capacity(generators.len());
+        for (generator, angle) in generators.iter().zip(angles) {
+            let terms = generator.getattr("terms")?.cast_into::<PyDict>()?;
+            let mut key: Vec<(String, u64, u64)> = Vec::with_capacity(terms.len());
+            for (label, coefficient) in terms.iter() {
+                let real: f64 = coefficient.getattr("real")?.extract()?;
+                let imaginary: f64 = coefficient.getattr("imag")?.extract()?;
+                key.push((label.extract()?, real.to_bits(), imaginary.to_bits()));
+            }
+            key.sort();
+            steps.push((key, angle.to_bits()));
+        }
+        keyed.push(steps);
+    }
+    Ok(measurement::shared_prefix(&keyed))
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(shared_prefix, m)?)?;
+    m.add_function(wrap_pyfunction!(readout_rotation, m)?)?;
+    m.add_function(wrap_pyfunction!(budget_overrun, m)?)?;
     m.add_function(wrap_pyfunction!(reversed_wire, m)?)?;
     m.add_function(wrap_pyfunction!(equal_chunks, m)?)?;
     m.add_function(wrap_pyfunction!(device_force_cost, m)?)?;

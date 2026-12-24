@@ -33,7 +33,7 @@ use crate::{hybrid::require_all_present, hybrid::skip_present_levels_v1};
 use crate::{invalid, ColumnKind, Footer, MAGIC};
 use crate::{
     plain::append_byte_array, plain::append_dictionary_byte_array, plain::decode_dictionary_f64,
-    plain::decode_f64, plain::scan_byte_array, plain::scan_dictionary_byte_array,
+    plain::decode_f32, plain::decode_f64, plain::scan_byte_array, plain::scan_dictionary_byte_array,
 };
 use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result};
 
@@ -103,6 +103,7 @@ pub fn read_table(ctx: &Context, path: &Path) -> Result<Table> {
     for leaf in &leaves {
         outputs.push(match leaf.kind {
             ColumnKind::Double => Output::Double(ctx.allocate::<f64>(rows)?),
+            ColumnKind::Float => Output::Float(ctx.allocate::<f32>(rows)?),
             ColumnKind::Utf8 => Output::Utf8(Utf8Builder::new(ctx, rows)?),
         });
     }
@@ -141,6 +142,7 @@ pub fn read_table(ctx: &Context, path: &Path) -> Result<Table> {
     for (leaf, output) in leaves.into_iter().zip(outputs) {
         let column = match output {
             Output::Double(values) => Column::Double(values),
+            Output::Float(values) => Column::Float(values),
             Output::Utf8(builder) => Column::Utf8(builder.finish(ctx)?),
         };
         columns.push((leaf.name, column));
@@ -425,6 +427,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// The column being filled.
 enum Output {
     Double(Buffer<f64>),
+    Float(Buffer<f32>),
     Utf8(Utf8Builder),
 }
 
@@ -606,6 +609,11 @@ impl ChunkReader<'_> {
                         ColumnKind::Double => {
                             non_negative(page.num_values, "dictionary num_values")?
                                 .checked_mul(8)
+                                .and_then(|bytes| bytes.checked_add(PAGE_SLACK))
+                        }
+                        ColumnKind::Float => {
+                            non_negative(page.num_values, "dictionary num_values")?
+                                .checked_mul(4)
                                 .and_then(|bytes| bytes.checked_add(PAGE_SLACK))
                         }
                         // Checked after the scan (`load_dictionary`).
@@ -854,6 +862,9 @@ impl ChunkReader<'_> {
                     _memory: memory,
                 })
             }
+            ColumnKind::Float => Err(invalid(
+                "a dictionary page of FLOAT values is not supported (PLAIN FLOAT pages only)",
+            )),
             ColumnKind::Utf8 => {
                 // Every value needs at least its 4-byte length prefix.
                 if entries > payload.len() / 4 {
@@ -932,6 +943,18 @@ fn decode_values(
                 };
                 decode_dictionary_f64(payload, values, slot)?;
             }
+        }
+        Output::Float(buffer) => {
+            if dictionary_encoded {
+                return Err(invalid(
+                    "a dictionary-encoded page of FLOAT values is not supported (PLAIN FLOAT pages only)",
+                ));
+            }
+            let slot = buffer
+                .as_mut_slice()
+                .get_mut(at..at + count)
+                .ok_or_else(|| invalid("page values extend past the column"))?;
+            decode_f32(payload, slot)?;
         }
         Output::Utf8(builder) => {
             if builder.len() != at {

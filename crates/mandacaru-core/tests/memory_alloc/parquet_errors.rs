@@ -994,7 +994,6 @@ fn unsupported_types_and_layouts_name_themselves() {
         (physical::INT32, "INT32"),
         (physical::INT64, "INT64"),
         (physical::INT96, "INT96"),
-        (physical::FLOAT, "FLOAT"),
         (physical::FIXED_LEN_BYTE_ARRAY, "FIXED_LEN_BYTE_ARRAY"),
     ] {
         let bytes = build(

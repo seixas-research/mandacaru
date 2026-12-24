@@ -21,12 +21,18 @@ use mandacaru_periodic::screened_exchange::gygi_baldereschi_screened_kernel;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
+mod batch;
+mod images;
+mod wave;
+mod wave_gradient;
+pub use wave::Wave;
+
 /// The highest multipole of the Gaussian model.
 pub const LMODEL: usize = 6;
 /// The Gaussian exponent (Bohr^-2) of the model and of the nuclear split.
 pub const ALPHA: f64 = 0.6;
 /// `G^2` beyond which `exp(-G^2 / 4 alpha)` is below 1e-12.
-const GCUT: f64 = 4. * ALPHA * 27.6;
+pub(super) const GCUT: f64 = 4. * ALPHA * 27.6;
 /// The distance beyond which `erfc(sqrt(alpha) d)` is below 1e-12.
 pub(super) const NUCLEAR_REACH: f64 = 7.;
 
@@ -70,6 +76,10 @@ pub struct Electrostatics<R: GridReal + Erfc> {
     /// the kernel over the Voronoi sphere of the cell's one k-point (Gygi-Baldereschi), not the
     /// point limit `pi / omega^2`.
     pub(super) gygi_baldereschi: bool,
+    /// Whether a run that applies the map many times at one geometry asked for the tables of
+    /// the images (`images`), and the tables built at their first use (`None`: over budget).
+    cached: std::sync::atomic::AtomicBool,
+    images: std::sync::OnceLock<Option<images::Images<R>>>,
 }
 
 /// What unfolds a sum over the irreducible points to the full one.
@@ -258,6 +268,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 Screened::new(&radials, lmax, w)
             }),
             gygi_baldereschi: false,
+            cached: std::sync::atomic::AtomicBool::new(false),
+            images: std::sync::OnceLock::new(),
         })
     }
 
@@ -481,6 +493,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             rho_g[ig] = sum;
         }
         let constant = self.zero_term(&moments);
+        // The whole grid only: the tables of the images are those of every point.
+        if let Some(images) = points.map_or_else(|| self.images(grid), |_| None) {
+            return Ok(self.potential_cached(grid, images, &potential, &rho_g, (mean, constant)));
+        }
         let chunk = 128;
         let n = near.len();
         let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
@@ -1089,7 +1105,19 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         // E^T y and the transposed reciprocal sum, by blocks of points in fixed order.
         let chunk = 1024;
         type Part<R> = (Vec<Vec<R>>, Vec<(R, R)>);
-        let parts: Vec<Part<R>> = (0..count_points.div_ceil(chunk))
+        // A run that asked for the tables of the images reads them (the whole grid only); the
+        // blocks below then have no point to visit.
+        let cached = if sym.is_none() {
+            self.images(grid)
+        } else {
+            None
+        };
+        let blocks = if cached.is_some() {
+            0
+        } else {
+            count_points.div_ceil(chunk)
+        };
+        let parts: Vec<Part<R>> = (0..blocks)
             .into_par_iter()
             .map(|block| {
                 let mut t: Vec<Vec<R>> = grid
@@ -1155,6 +1183,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 (t, recip)
             })
             .collect();
+        let parts: Vec<Part<R>> = match cached {
+            Some(images) => self.adjoint_parts_cached(grid, images, &y),
+            None => parts,
+        };
         let mut t: Vec<Vec<R>> = grid
             .rules
             .iter()

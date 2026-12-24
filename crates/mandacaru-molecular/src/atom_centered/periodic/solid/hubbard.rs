@@ -22,6 +22,7 @@ use num_complex::Complex;
 mod coupled;
 mod response;
 mod spinor;
+mod transition;
 pub use response::ShellGroup;
 
 /// The `+U` shells of a crystal and the square roots of the overlap of every k-point.
@@ -175,7 +176,7 @@ impl<R: MolecularReal> Solid<R> {
         for b in 0..channels * nk {
             let (k, ch) = (b % nk, b / nk);
             let used: Vec<usize> = (0..m)
-                .filter(|&i| occupations[b][i] > R::constant(1e-14))
+                .filter(|&i| occupations[b][i].mag() > R::constant(1e-14))
                 .collect();
             if used.is_empty() {
                 continue;
@@ -342,6 +343,91 @@ impl<R: MolecularReal> Solid<R> {
         out
     }
 
+    /// What the imaginary (antisymmetric) part of the shell occupations of complex bands adds to
+    /// the shell potentials: `V(n) - V(Re n)` per channel and shell, complex Hermitian in the real
+    /// harmonics of the shell. The SCF forms the real occupations only (its bands are real at
+    /// every time-reversed pair); a propagated density carries the current through the shell in
+    /// `Im n`, and the Fock pass of a real-time step adds this difference to the real potentials
+    /// it already applied. The occupations are the unsymmetrized k sum (a kicked density keeps no
+    /// operation of the group).
+    pub(super) fn hubbard_imaginary_potentials(
+        &self,
+        coefficients: &[Matrix<R>],
+        occupations: &[Vec<R>],
+        channels: usize,
+    ) -> Result<Vec<Vec<Matrix<R>>>> {
+        let Some(h) = self.hubbard.as_ref() else {
+            return Ok(vec![]);
+        };
+        let (m, nk) = (self.m(), self.kpoints.len());
+        let mut n: Vec<Vec<Matrix<R>>> = (0..channels)
+            .map(|_| {
+                h.indices
+                    .iter()
+                    .map(|i| Matrix::<R>::zeros(i.len(), i.len()))
+                    .collect()
+            })
+            .collect();
+        for b in 0..channels * nk {
+            let (k, ch) = (b % nk, b / nk);
+            let used: Vec<usize> = (0..m)
+                .filter(|&i| occupations[b][i].mag() > R::constant(1e-14))
+                .collect();
+            if used.is_empty() {
+                continue;
+            }
+            let c = DMatrix::from_fn(m, used.len(), |a, i| coefficients[b][(a, used[i])]);
+            let wk = R::constant(self.kpoints[k].weight);
+            for (s, index) in h.indices.iter().enumerate() {
+                let p = index.len();
+                let rows = DMatrix::from_fn(p, m, |i, j| h.root[k][(index[i], j)]);
+                let g = rows * &c;
+                for (i, &band) in used.iter().enumerate() {
+                    let f = Complex::new(wk * occupations[b][band], R::ZERO);
+                    for a in 0..p {
+                        for d in 0..p {
+                            n[ch][s][(a, d)] += g[(a, i)] * g[(d, i)].conj() * f;
+                        }
+                    }
+                }
+            }
+        }
+        if channels == 1 {
+            for shell in &mut n[0] {
+                *shell *= Complex::new(R::constant(0.5), R::ZERO);
+            }
+        }
+        let mut out: Vec<Vec<Matrix<R>>> = vec![vec![]; channels];
+        for (s, shell) in h.model.shells.iter().enumerate() {
+            let full: Vec<Matrix<R>> = n.iter().map(|c| c[s].clone()).collect();
+            let real: Vec<Matrix<R>> = full
+                .iter()
+                .map(|x| x.map(|z| Complex::new(z.re, R::ZERO)))
+                .collect();
+            let with = h.model.shell_potentials(&self.ctx, shell, &full)?;
+            let without = h.model.shell_potentials(&self.ctx, shell, &real)?;
+            for (ch, (a, b)) in with.iter().zip(&without).enumerate() {
+                out[ch].push(a - b);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The Fock addition `S^(1/2) Q V Q^T S^(1/2)` of k-point `k` for complex Hermitian shell
+    /// potentials `v`.
+    pub(super) fn hubbard_fock_complex(&self, k: usize, v: &[Matrix<R>]) -> Matrix<R> {
+        let m = self.m();
+        let mut out = Matrix::<R>::zeros(m, m);
+        let Some(h) = self.hubbard.as_ref() else {
+            return out;
+        };
+        for (index, v) in h.indices.iter().zip(v) {
+            let a = DMatrix::from_fn(m, index.len(), |i, j| h.root[k][(i, index[j])]);
+            out += &a * v * a.adjoint();
+        }
+        out
+    }
+
     /// The report of the shells at the occupations `n`.
     pub(super) fn hubbard_report(&self, n: &Occupations<R>) -> Vec<HubbardOccupation> {
         let Some(h) = self.hubbard.as_ref() else {
@@ -388,7 +474,7 @@ impl<R: MolecularReal> Solid<R> {
         for b in 0..state.channels * nk {
             let (k, ch) = (b % nk, b / nk);
             let used: Vec<usize> = (0..m)
-                .filter(|&i| state.occupations[b][i] > R::constant(1e-14))
+                .filter(|&i| state.occupations[b][i].mag() > R::constant(1e-14))
                 .collect();
             let c = DMatrix::from_fn(m, used.len(), |a, i| state.coefficients[b][(a, used[i])]);
             let scaled = DMatrix::from_fn(m, used.len(), |a, i| {

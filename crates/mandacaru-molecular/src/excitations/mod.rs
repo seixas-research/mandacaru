@@ -38,6 +38,7 @@ pub(crate) mod response;
 mod restricted;
 mod sphere_kernel;
 pub mod spinor;
+mod spinor_labels;
 mod two_body;
 mod unrestricted;
 

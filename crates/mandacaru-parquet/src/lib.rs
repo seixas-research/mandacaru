@@ -82,6 +82,7 @@ impl Codec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
     Double,
+    Float,
     Utf8,
 }
 
@@ -89,6 +90,7 @@ impl ColumnKind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Double => "double",
+            Self::Float => "float",
             Self::Utf8 => "utf8",
         }
     }

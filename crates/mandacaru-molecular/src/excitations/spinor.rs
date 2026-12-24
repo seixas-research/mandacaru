@@ -43,9 +43,24 @@ use mandacaru_models::{
 use nalgebra::{DMatrix, RealField};
 use num_complex::Complex;
 
+pub mod atomic_gradient;
 pub mod gradient;
 
 const BLOCK: usize = 2048;
+
+type Matrix<R> = DMatrix<Complex<R>>;
+
+/// What one spinor state reports, read from its amplitudes ([`spinor_excitations`]).
+struct Described<R: MolecularReal> {
+    oscillator: R,
+    velocity_oscillator: R,
+    transitions: Vec<Transition<R>>,
+    nto_weights: Vec<R>,
+    dipole: [Complex<R>; 3],
+    velocity: [Complex<R>; 3],
+    plus: DMatrix<Complex<R>>,
+    minus: DMatrix<Complex<R>>,
+}
 
 /// The complex part of the excitations of a spinor reference ([`Excitations::spinor`]).
 ///
@@ -172,6 +187,13 @@ pub struct Spinor<'a, R: MolecularReal = f64> {
     /// The same kernel on the points of an atom-centered engine (LDA and GGA), which the
     /// first-order Fock reads instead of the uniform grid's.
     engine_kernel: Option<crate::atom_centered::kernel::SpinorXcKernel<R>>,
+    /// The meta-GGA's kernel on the engine's points (r2SCAN without the nonlocal correlation).
+    engine_meta: Option<crate::atom_centered::spinor_meta::SpinorMetaXc<R>>,
+    /// The response of the rVV10 nonlocal correlation of the charge density (its coarse rule).
+    pub(crate) engine_nonlocal: Option<(
+        f64,
+        crate::atom_centered::nonlocal_kernel::NonlocalResponse<R>,
+    )>,
     /// A meta-GGA's kernel of the twenty quantities, its orbital gradients, and its paramagnetic
     /// spin-current weights.
     meta: Option<SpinorMeta<R>>,
@@ -353,6 +375,30 @@ pub(super) fn project<R: MolecularReal>(modes: &[Vec<R>], x: &mut [R]) {
     }
 }
 
+/// The response of the rVV10 nonlocal correlation (`b`, or `None` for a functional without one)
+/// of the reference's charge density `charge` (AO frame) on the coarse rule it is summed on.
+fn engine_nonlocal_response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    b: Option<f64>,
+    charge: &DMatrix<R>,
+) -> Result<
+    Option<(
+        f64,
+        crate::atom_centered::nonlocal_kernel::NonlocalResponse<R>,
+    )>,
+> {
+    let Some(b) = b else { return Ok(None) };
+    let coarse = crate::atom_centered::kohn_sham::nonlocal_engine(integrals)?;
+    Ok(Some((
+        b,
+        crate::atom_centered::nonlocal_kernel::NonlocalResponse::new(
+            coarse,
+            b,
+            &[charge * R::constant(0.5)],
+        ),
+    )))
+}
+
 impl<'a, R: MolecularReal> Spinor<'a, R> {
     /// The operator of `reference`, a converged spinor Kohn-Sham state of `integrals`.
     pub fn new(integrals: &'a MolecularIntegrals<R>, reference: &MeanField<R>) -> Result<Self> {
@@ -417,6 +463,8 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         }
         let mut kernel = None;
         let mut engine_kernel = None;
+        let mut engine_meta = None;
+        let mut engine_nonlocal = None;
         let mut meta = None;
         let mut exchange = None;
         if let (Some(definition), Some(name)) = (&definition, reference.functional.as_deref()) {
@@ -465,6 +513,14 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 )?;
                 let grad_samples =
                     super::meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
+                if let Some(engine) = integrals.atomic.as_deref() {
+                    let l = &integrals.lowdin;
+                    let ao: Vec<DMatrix<R>> =
+                        channels.iter().map(|c| l * c * l.transpose()).collect();
+                    engine_meta = Some(engine.spinor_meta_kernel(&ao)?);
+                    engine_nonlocal =
+                        engine_nonlocal_response(integrals, definition.nonlocal_b, &ao[0])?;
+                }
                 meta = Some(SpinorMeta {
                     kernel: built,
                     grad_samples,
@@ -501,11 +557,13 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 kernel = Some(built);
                 // The atom-centered engine's own second derivative (its points, weights and
                 // multipole map), so the poles do not read `grid_spacing`.
-                if let (Some(engine), None) = (integrals.atomic.as_deref(), definition.nonlocal_b) {
+                if let Some(engine) = integrals.atomic.as_deref() {
                     let l = &integrals.lowdin;
                     let ao: Vec<DMatrix<R>> =
                         channels.iter().map(|c| l * c * l.transpose()).collect();
                     engine_kernel = Some(engine.spinor_xc_kernel(name, &ao)?);
+                    engine_nonlocal =
+                        engine_nonlocal_response(integrals, definition.nonlocal_b, &ao[0])?;
                 }
             }
         } else {
@@ -558,6 +616,8 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             delta,
             kernel,
             engine_kernel,
+            engine_meta,
+            engine_nonlocal,
             meta,
             exchange,
             poisson,
@@ -841,9 +901,9 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         &self,
         x: &DMatrix<Complex<R>>,
     ) -> Result<Option<(DMatrix<Complex<R>>, spinor_dft::ChannelPotentials<R>)>> {
-        let Some(kernel) = &self.engine_kernel else {
+        if self.engine_kernel.is_none() && self.engine_meta.is_none() {
             return Ok(None);
-        };
+        }
         let integrals = self.integrals;
         let engine = integrals
             .atomic
@@ -856,8 +916,15 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
                 l * c * l.transpose()
             })
             .collect();
-        let mut v = kernel.apply(engine, &change)?;
+        let mut v = match (&self.engine_kernel, &self.engine_meta) {
+            (Some(kernel), _) => kernel.apply(engine, &change)?,
+            (None, Some(meta)) => meta.apply(engine, &change)?,
+            (None, None) => return Ok(None),
+        };
         v[0] += engine.hartree_matrix(&change[0])?;
+        if let Some(nonlocal) = &self.engine_nonlocal {
+            v[0] += nonlocal.1.apply(&change[0]);
+        }
         let matrices: Vec<DMatrix<Complex<R>>> = v
             .iter()
             .map(|f| (l.transpose() * f * l).map(|y| Complex::new(y, R::ZERO)))
@@ -1854,6 +1921,39 @@ pub(super) fn spinor_excitations<R: MolecularReal>(
     // The states of the group of equal roots being read, `h`-orthonormal.
     let mut group: Vec<(DMatrix<Complex<R>>, DMatrix<Complex<R>>)> = vec![];
     let half = Complex::new(R::constant(0.5), R::ZERO);
+    // Everything a state reports, from its amplitudes `(x, y)` at the energy `omega`.
+    let describe = |omega: R, x: &Matrix<R>, y: &Matrix<R>| -> Result<Described<R>> {
+        let dipole = moment(&dipoles, x, y, R::ONE);
+        let velocity = moment(&gradients, x, y, -R::ONE);
+        let (plus, minus) = (x + y, x - y);
+        let mut transitions: Vec<Transition<R>> = (0..o)
+            .flat_map(|i| (0..v).map(move |a| (i, a)))
+            .map(|(i, a)| Transition {
+                channel: 0,
+                occupied: i,
+                virtual_orbital: o + a,
+                weight: (plus[(i, a)].conj() * minus[(i, a)]).re,
+            })
+            .collect();
+        properties::keep_dominant(&mut transitions);
+        let (values, _) = eigen(&plus * plus.adjoint())?;
+        let positive = |w: R| RealField::max(w, R::ZERO);
+        let total: R = values.iter().map(|&w| positive(w)).sum();
+        Ok(Described {
+            oscillator: R::constant(2. / 3.)
+                * omega
+                * dipole.iter().map(|z| z.norm_sqr()).sum::<R>(),
+            velocity_oscillator: R::constant(2. / 3.)
+                * velocity.iter().map(|z| z.norm_sqr()).sum::<R>()
+                / omega,
+            transitions,
+            nto_weights: values.iter().rev().map(|&w| positive(w) / total).collect(),
+            dipole,
+            velocity,
+            plus,
+            minus,
+        })
+    };
     for j in 0..count {
         let omega = solved.values[j];
         let column = |matrix: &DMatrix<R>| -> Vec<R> { matrix.column(j).iter().copied().collect() };
@@ -1883,37 +1983,58 @@ pub(super) fn spinor_excitations<R: MolecularReal>(
         }
         let scale = Complex::new(norm.sqrt().recip(), R::ZERO);
         let (x, y) = (x * scale, y * scale);
-        let mu = moment(&dipoles, &x, &y, R::ONE);
-        let velocity = moment(&gradients, &x, &y, -R::ONE);
-        let (plus, minus) = (&x + &y, &x - &y);
+        let state = describe(omega, &x, &y)?;
         out.energies.push(omega);
-        out.oscillator_strengths
-            .push(R::constant(2. / 3.) * omega * mu.iter().map(|z| z.norm_sqr()).sum::<R>());
+        out.oscillator_strengths.push(state.oscillator);
         out.velocity_oscillator_strengths
-            .push(R::constant(2. / 3.) * velocity.iter().map(|z| z.norm_sqr()).sum::<R>() / omega);
-        let mut transitions: Vec<Transition<R>> = (0..o)
-            .flat_map(|i| (0..v).map(move |a| (i, a)))
-            .map(|(i, a)| Transition {
-                channel: 0,
-                occupied: i,
-                virtual_orbital: o + a,
-                weight: (plus[(i, a)].conj() * minus[(i, a)]).re,
+            .push(state.velocity_oscillator);
+        out.transitions.push(state.transitions);
+        out.nto_weights.push(state.nto_weights);
+        out.residuals.push(solved.residuals[j]);
+        spinors.transition_dipoles.push(state.dipole);
+        spinors.transition_velocities.push(state.velocity);
+        group.push((x, y));
+        spinors.plus.push(state.plus);
+        spinors.minus.push(state.minus);
+    }
+    // The double-group irreps of the states: each group of equal roots is turned into the
+    // eigenvectors of the generators (the same root space), and every quantity of a turned state
+    // is read again from its amplitudes.
+    let adapted = super::spinor_labels::adapt(
+        integrals,
+        &operator.orbitals,
+        o,
+        &out.energies,
+        &spinors.plus,
+        &spinors.minus,
+    )?;
+    for (first, vectors) in &adapted.rotations {
+        let members: Vec<(Matrix<R>, Matrix<R>)> = (0..vectors.ncols())
+            .map(|a| {
+                let (p, q) = (&spinors.plus[first + a], &spinors.minus[first + a]);
+                ((p + q) * half, (p - q) * half)
             })
             .collect();
-        properties::keep_dominant(&mut transitions);
-        out.transitions.push(transitions);
-        let (values, _) = eigen(&plus * plus.adjoint())?;
-        let positive = |w: R| RealField::max(w, R::ZERO);
-        let total: R = values.iter().map(|&w| positive(w)).sum();
-        out.nto_weights
-            .push(values.iter().rev().map(|&w| positive(w) / total).collect());
-        out.residuals.push(solved.residuals[j]);
-        spinors.transition_dipoles.push(mu);
-        spinors.transition_velocities.push(velocity);
-        group.push((x, y));
-        spinors.plus.push(plus);
-        spinors.minus.push(minus);
+        for j in 0..vectors.ncols() {
+            let mut x = Matrix::<R>::zeros(o, v);
+            let mut y = Matrix::<R>::zeros(o, v);
+            for (a, (xa, ya)) in members.iter().enumerate() {
+                x += xa * vectors[(a, j)];
+                y += ya * vectors[(a, j)].conj();
+            }
+            let at = first + j;
+            let state = describe(out.energies[at], &x, &y)?;
+            out.oscillator_strengths[at] = state.oscillator;
+            out.velocity_oscillator_strengths[at] = state.velocity_oscillator;
+            out.transitions[at] = state.transitions;
+            out.nto_weights[at] = state.nto_weights;
+            spinors.transition_dipoles[at] = state.dipole;
+            spinors.transition_velocities[at] = state.velocity;
+            spinors.plus[at] = state.plus;
+            spinors.minus[at] = state.minus;
+        }
     }
+    out.symmetry = adapted.symmetry;
     // Each state is two real roots (its amplitude and `i` times it). At float32 a state whose
     // symmetry keeps it out of the starting subspace is reached from rounding, and Davidson may
     // converge one of its two roots only: the root still is the whole state (its partner is the

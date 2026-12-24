@@ -552,7 +552,8 @@ spin-flip states follow reconverged excitation energies to 3e-10 Ha/Bohr, and on
 (two up, one down) the spin-conserving state's force equals the unrestricted PBE one to
 9e-11 Ha/Bohr. A fully polarized state (no minority spin: every occupied spinor along one
 direction, such as H2+ with one electron) is the exception: PBE's correlation is not
-differentiable at full polarization, so it has roots but no forces.
+differentiable at full polarization, so it has roots but no forces; `xc="reg-pbe"` (the
+spin scaling smoothed at full polarization) has both.
 
 (excited-states-surface)=
 ## One excited state as the calculation: `excited_state=`
@@ -629,7 +630,7 @@ a spin-orbit dataset included) has them with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`,
 forces with a gradient functional at a fully polarized reference (no
 minority spin, such as H2+ with one electron) raise `NotImplementedError` by name when
 they are requested (the energy alone does not need the gradient; the refusal
-advises `xc="lda"`). Where both spins flip (or the magnetization is
+advises `xc="lda"` or `xc="reg-pbe"`). Where both spins flip (or the magnetization is
 noncollinear), `approximation="casida"` runs as the solve above, for the energy and
 the forces as for the other magnetized
 references, whatever the size of the basis. Two-component Hartree-Fock (`method="ghf"`) has

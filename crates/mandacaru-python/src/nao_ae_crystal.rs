@@ -4,7 +4,8 @@
 use super::{error, PyContext};
 use mandacaru_molecular::atom_centered::periodic::{
     driver::{
-        embedded_model, hubbard_response, quantum_model, run, solve_bands, solve_density, Problem,
+        embedded_model, hubbard_response, quantum_model, run, solve_bands, solve_density,
+        solve_kept, Held, Problem,
     },
     Options,
 };
@@ -77,6 +78,11 @@ pub(crate) fn problem_of(
             // Fermi-Dirac at 0.1 eV unless given, as the other crystals; a hybrid fills whole bands
             // (every occupied band costs a pair of Poisson solves).
             smearing: match smearing_ha {
+                Some(width) if width < 0. => {
+                    return Err(PyValueError::new_err(format!(
+                        "the smearing width must not be negative, got {width}"
+                    )))
+                }
                 Some(width) => width,
                 None if mandacaru_models::functional(functional)
                     .map_err(|e| PyValueError::new_err(e.to_string()))?
@@ -148,11 +154,56 @@ pub(crate) fn problem_of(
 }
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
+/// The converged state of a crystal solved for its energy only, at either precision.
+enum Kept {
+    F64(Held<f64>),
+    F32(Held<f32>),
+}
+
+/// The state of an energy-only crystal solve, kept so its forces and stress are a gradient sweep
+/// of that state and not another SCF.
+#[pyclass(name = "CrystalState", module = "mandacaru._native", frozen)]
+pub struct PyCrystalState {
+    kept: Kept,
+    project_translation: bool,
+}
+
+#[pymethods]
+impl PyCrystalState {
+    /// The forces (Hartree/Bohr, `forces_hartree_bohr`) and, when `stress` is asked, the stress
+    /// (Hartree/Bohr^3, `stress_hartree_bohr3`) of the kept state.
+    #[pyo3(signature = (*, stress = false))]
+    fn derivatives<'py>(&self, py: Python<'py>, stress: bool) -> PyResult<Bound<'py, PyDict>> {
+        let mut d = py
+            .detach(|| match &self.kept {
+                Kept::F64(held) => held.derivatives(stress),
+                Kept::F32(held) => held.derivatives(stress),
+            })
+            .map_err(error)?;
+        if self.project_translation && !d.forces.is_empty() {
+            let n = d.forces.len() as f64;
+            let mean: [f64; 3] =
+                std::array::from_fn(|x| d.forces.iter().map(|f| f[x]).sum::<f64>() / n);
+            for f in &mut d.forces {
+                for x in 0..3 {
+                    f[x] -= mean[x];
+                }
+            }
+        }
+        let out = PyDict::new(py);
+        out.set_item("forces_hartree_bohr", d.forces)?;
+        if stress {
+            out.set_item("stress_hartree_bohr3", d.stress)?;
+        }
+        Ok(out)
+    }
+}
+
 /// The SCF of an all-electron crystal on the atom-centered grid. Positions and cell (one lattice
 /// vector per row) are in Bohr; `spec_json` is the `NAO-AE` recipe. `forces` and `stress` ask for
 /// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal<'py>(
     context: PyRef<'_, PyContext>,
@@ -185,9 +236,11 @@ fn nao_ae_crystal<'py>(
     moment_vectors: Option<Vec<[f64; 3]>>,
     hubbard_u: Option<String>,
     ghf: bool,
+    save_state: Option<std::path::PathBuf>,
+    load_state: Option<std::path::PathBuf>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
-    let (problem, spins, moment, spinor) = problem_of(
+    let (mut problem, spins, moment, spinor) = problem_of(
         numbers,
         positions,
         cell,
@@ -211,8 +264,11 @@ fn nao_ae_crystal<'py>(
         hubbard_u,
         ghf,
     )?;
+    problem.options.save_state = save_state;
+    problem.options.load_state = load_state;
     let mut bands = None;
     let mut fields = None;
+    let mut kept = None;
     let points: Vec<[f64; 3]> = field_shape.map_or_else(Vec::new, |shape| {
         let n = shape.map(|v| v.max(1));
         let mut points = Vec::with_capacity(n[0] * n[1] * n[2]);
@@ -269,6 +325,20 @@ fn nao_ae_crystal<'py>(
                 .detach(|| solve_bands::<f32>(ctx, &problem, path))
                 .map_err(error)?;
             bands = Some(b);
+            (o, None)
+        }
+        ("float64", None) if !forces && !stress => {
+            let (o, held) = py
+                .detach(|| solve_kept::<f64>(ctx, &problem))
+                .map_err(error)?;
+            kept = Some(Kept::F64(held));
+            (o, None)
+        }
+        ("float32", None) if !forces && !stress => {
+            let (o, held) = py
+                .detach(|| solve_kept::<f32>(ctx, &problem))
+                .map_err(error)?;
+            kept = Some(Kept::F32(held));
             (o, None)
         }
         ("float64", None) => py
@@ -375,6 +445,14 @@ fn nao_ae_crystal<'py>(
             .map(|k| k.1)
             .collect::<Vec<_>>(),
     )?;
+    if let Some(kept) = kept {
+        // The converged state, for the forces and stress asked after the energy.
+        let state = PyCrystalState {
+            kept,
+            project_translation,
+        };
+        out.set_item("crystal_state", Py::new(py, state)?)?;
+    }
     if let Some(mut d) = derivatives {
         if forces {
             if project_translation && !d.forces.is_empty() {
@@ -437,7 +515,7 @@ fn hf_problem(
 /// crystal's Hartree-Fock model at Gamma: the densities of `state` relaxed for the response of the
 /// orbitals and differentiated on the atom-centered grid.
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, model, problem, state, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), gamma = true, indices = None, parameters = None, product_form = false, gradient_floor = None))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, model, problem, state, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), gamma = true, indices = None, parameters = None, product_form = false, gradient_floor = None, stress = false))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_quantum_gradient<'py>(
     context: PyRef<'_, PyContext>,
@@ -459,6 +537,7 @@ fn nao_ae_crystal_quantum_gradient<'py>(
     parameters: Option<numpy::PyReadonlyArray1<'py, f64>>,
     product_form: bool,
     gradient_floor: Option<f64>,
+    stress: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     use crate::molecular::{prepare_variational_inputs, write_stationarity, Native};
     use crate::quantum::Problem as Quantum;
@@ -498,23 +577,28 @@ fn nao_ae_crystal_quantum_gradient<'py>(
                             lagrangian,
                             internal: false,
                         },
+                        stress,
                     )
                 })
                 .map_err(error)?;
             (
                 response.forces,
+                response.stress,
                 response.energy,
                 response.stationarity,
                 response.reference_stationarity,
             )
         }};
     }
-    let (forces, energy, stationarity, reference) = match &problem.inner {
+    let (forces, sigma, energy, stationarity, reference) = match &problem.inner {
         Quantum::Float64(p) => run!(f64, p),
         Quantum::Float32(p) => run!(f32, p),
     };
     let out = PyDict::new(py);
     out.set_item("forces_hartree_bohr", forces)?;
+    if let Some(sigma) = sigma {
+        out.set_item("stress_hartree_bohr3", sigma)?;
+    }
     out.set_item("energy_ha", energy)?;
     out.set_item("reference_stationarity", reference)?;
     out.set_item("scheme", "analytic")?;
@@ -824,11 +908,9 @@ fn nao_ae_crystal_refusals(
     pbc: [bool; 3],
     moments: Vec<f64>,
 ) -> PyResult<()> {
-    const REFUSED: [&str; 24] = [
+    const REFUSED: [&str; 22] = [
         "load_crystal",
         "save_crystal",
-        "save_state",
-        "load_state",
         "checkpoint",
         "checkpoint_every",
         "resume",
@@ -935,6 +1017,7 @@ fn nao_ae_reference_functional(spec_json: &str, xc: &str) -> PyResult<String> {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyCrystalState>()?;
     m.add_function(wrap_pyfunction!(nao_ae_reference_functional, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_refusals, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal, m)?)?;

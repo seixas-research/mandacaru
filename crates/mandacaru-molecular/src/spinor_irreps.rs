@@ -174,6 +174,72 @@ fn double_subgroup(group: &PointGroup) -> Result<Option<Subgroup>> {
     Ok(None)
 }
 
+/// The lift of each generator on the spin-blocked Loewdin functions, `u_st x U`: the spin
+/// matrices and the operations are float64 tables, rounded once into `R`.
+fn generator_lifts<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    group: &PointGroup,
+    subgroup: &Subgroup,
+) -> Result<Vec<DMatrix<Complex<R>>>> {
+    let m = integrals.m();
+    let n = 2 * m;
+    let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
+    let sampler = ao_representations_of(integrals, lowdin)?;
+    let center = group.center.map(R::constant);
+    Ok(subgroup
+        .generators
+        .iter()
+        .map(|&g| {
+            let operation = &group.operations[g];
+            let spatial = sampler.representation(&center, &operation.map(R::constant));
+            let spin = su2(operation);
+            DMatrix::from_fn(n, n, |r, c| {
+                let s = spin[r / m][c / m];
+                Complex::new(R::constant(s.re), R::constant(s.im)) * spatial[(r % m, c % m)]
+            })
+        })
+        .collect())
+}
+
+/// The Abelian double subgroup a molecule's spinor excitations are labeled in, with the lifts of
+/// its generators on the `2m` spin-blocked orthonormal functions.
+pub(crate) struct DoubleGenerators<R: MolecularReal> {
+    /// The subgroup (`"C2h double group"`).
+    pub subgroup: String,
+    /// Whether a lift squares to the turn by `2 pi` (its characters are `+-i`), per generator.
+    pub double_valued: Vec<bool>,
+    /// The names of the irreps by the signs of the generators, bit `j` set for `-1` (`+-i` is the
+    /// sign of the imaginary part for a double-valued generator).
+    pub irrep_names: Vec<String>,
+    pub lifts: Vec<DMatrix<Complex<R>>>,
+}
+
+/// The generators of the molecule's double subgroup, or the reason there are none (a molecule
+/// whose symmetry operations are not a group, or with no half turn, mirror or inversion).
+pub(crate) fn double_generators<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<std::result::Result<DoubleGenerators<R>, String>> {
+    let group = match detect_group(integrals)? {
+        Ok(group) => group,
+        Err(reason) => return Ok(Err(reason)),
+    };
+    let Some(subgroup) = double_subgroup(&group)? else {
+        return Ok(Err(
+            "the point group of the molecule has no half turn, mirror or inversion".into(),
+        ));
+    };
+    let lifts = generator_lifts(integrals, &group, &subgroup)?;
+    let irrep_names = (0..1usize << subgroup.generators.len())
+        .map(|bits| irrep_name(&subgroup.kinds, bits))
+        .collect();
+    Ok(Ok(DoubleGenerators {
+        subgroup: format!("{} double group", subgroup.name),
+        double_valued: subgroup.kinds.iter().map(|k| k.double_valued()).collect(),
+        irrep_names,
+        lifts,
+    }))
+}
+
 /// The name of the irrep of the signature `bits` (bit `j` set: generator `j` has the sign `-1`).
 fn irrep_name(kinds: &[Kind], bits: usize) -> String {
     let parity = |j: usize| bits >> j & 1 == 1;
@@ -225,24 +291,7 @@ impl<R: MolecularReal> MeanField<R> {
             n,
             std::mem::size_of::<Complex<R>>(),
         ])?)?;
-        // The lift of each generator on the spin-blocked Loewdin functions, `u_st x U`: the spin
-        // matrices and the operations are float64 tables, rounded once into `R`.
-        let lowdin = integrals.lowdin.map(|v| Complex::new(v, R::ZERO));
-        let sampler = ao_representations_of(integrals, lowdin)?;
-        let center = group.center.map(R::constant);
-        let lifts: Vec<DMatrix<Complex<R>>> = subgroup
-            .generators
-            .iter()
-            .map(|&g| {
-                let operation = &group.operations[g];
-                let spatial = sampler.representation(&center, &operation.map(R::constant));
-                let spin = su2(operation);
-                DMatrix::from_fn(n, n, |r, c| {
-                    let s = spin[r / m][c / m];
-                    Complex::new(R::constant(s.re), R::constant(s.im)) * spatial[(r % m, c % m)]
-                })
-            })
-            .collect();
+        let lifts = generator_lifts(integrals, &group, &subgroup)?;
         let in_frame = |frame: &DMatrix<Complex<R>>| -> Vec<DMatrix<Complex<R>>> {
             lifts.iter().map(|u| frame.adjoint() * u * frame).collect()
         };

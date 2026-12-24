@@ -90,6 +90,8 @@ impl Utf8Column {
 #[derive(Debug)]
 pub enum Column {
     Double(Buffer<f64>),
+    /// Single-precision values (PLAIN FLOAT): a float32 state is stored without widening.
+    Float(Buffer<f32>),
     Utf8(Utf8Column),
 }
 
@@ -98,6 +100,7 @@ impl Column {
     pub fn len(&self) -> usize {
         match self {
             Self::Double(values) => values.as_slice().len(),
+            Self::Float(values) => values.as_slice().len(),
             Self::Utf8(values) => values.len(),
         }
     }
@@ -109,14 +112,21 @@ impl Column {
     pub fn as_f64(&self) -> Option<&[f64]> {
         match self {
             Self::Double(values) => Some(values.as_slice()),
-            Self::Utf8(_) => None,
+            Self::Float(_) | Self::Utf8(_) => None,
+        }
+    }
+
+    pub fn as_f32(&self) -> Option<&[f32]> {
+        match self {
+            Self::Float(values) => Some(values.as_slice()),
+            Self::Double(_) | Self::Utf8(_) => None,
         }
     }
 
     pub fn as_utf8(&self) -> Option<&Utf8Column> {
         match self {
             Self::Utf8(values) => Some(values),
-            Self::Double(_) => None,
+            Self::Double(_) | Self::Float(_) => None,
         }
     }
 }

@@ -58,6 +58,7 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
     basis: &Basis,
     functional: &str,
     densities: &SpinorDensities<R>,
+    given: Option<&XcFields<R>>,
 ) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     let definition = mandacaru_models::functional(functional)?.semilocal;
     let gradient = definition.gradient();
@@ -76,7 +77,13 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
     // The four channel densities and their gradients, and the exchange-correlation fields.
     // A state invariant under the point group of the grid sweeps the orbit representatives with
     // their orbit weights; the forces are then averaged over the group (below).
-    let wedge = engine.symmetric_wedge_gradient(ao, &densities.imaginary, &densities.weighted);
+    // Fields given by the caller (a point of a curve of the density, for an excited state) are
+    // swept on the whole grid.
+    let wedge = if given.is_some() {
+        None
+    } else {
+        engine.symmetric_wedge_gradient(ao, &densities.imaginary, &densities.weighted)
+    };
     let channels: Vec<DMatrix<R>> = if wedge.is_some() {
         vec![]
     } else {
@@ -110,32 +117,41 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
     } else {
         vec![]
     };
-    let xc = match wedge {
-        None => xc_point_fields(engine, functional, gradient, &rho, &slope, &tau)?,
-        Some(wedge) => {
-            // The fields at the representatives, placed at their grid indices (the other points
-            // are never read).
-            let on = engine.spinor_xc_fields_in(wedge, functional, ao)?;
-            let place = |values: &[R]| -> Vec<R> {
-                let mut full = vec![R::ZERO; n];
-                for (q, &p) in wedge.rep.iter().enumerate() {
-                    full[p] = values[q];
+    let computed = if given.is_some() {
+        None
+    } else {
+        Some(match wedge {
+            None => xc_point_fields(engine, functional, gradient, &rho, &slope, &tau)?,
+            Some(wedge) => {
+                // The fields at the representatives, placed at their grid indices (the other points
+                // are never read).
+                let on = engine.spinor_xc_fields_in(wedge, functional, ao)?;
+                let place = |values: &[R]| -> Vec<R> {
+                    let mut full = vec![R::ZERO; n];
+                    for (q, &p) in wedge.rep.iter().enumerate() {
+                        full[p] = values[q];
+                    }
+                    full
+                };
+                XcFields {
+                    energy: on.energy,
+                    density: place(&on.density),
+                    potential: on.potential.iter().map(|v| place(v)).collect(),
+                    flux: on
+                        .flux
+                        .iter()
+                        .map(|f| {
+                            std::array::from_fn(|i| if gradient { place(&f[i]) } else { vec![] })
+                        })
+                        .collect(),
+                    tau: on.tau.iter().map(|v| place(v)).collect(),
                 }
-                full
-            };
-            XcFields {
-                energy: on.energy,
-                density: place(&on.density),
-                potential: on.potential.iter().map(|v| place(v)).collect(),
-                flux: on
-                    .flux
-                    .iter()
-                    .map(|f| std::array::from_fn(|i| if gradient { place(&f[i]) } else { vec![] }))
-                    .collect(),
-                tau: on.tau.iter().map(|v| place(v)).collect(),
             }
-        }
+        })
     };
+    let xc = given
+        .or(computed.as_ref())
+        .ok_or_else(|| invalid("the exchange-correlation fields are missing"))?;
     let (pts, wt): (Vec<usize>, Vec<R>) = match wedge {
         None => ((0..n).collect(), engine.grid.weight.clone()),
         Some(wedge) => {
@@ -572,7 +588,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             imaginary,
             weighted,
         };
-        let (hf, mut pulay, mut grid_term) = spinor_terms(engine, &self.basis, name, &densities)?;
+        let (hf, mut pulay, mut grid_term) =
+            spinor_terms(engine, &self.basis, name, &densities, None)?;
         let (omega, fraction) = mandacaru_models::functional(name)?
             .screened_exchange
             .unwrap_or((0., 0.));
@@ -608,10 +625,25 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 fraction,
                 omega,
                 exchange_wedge,
+                0,
             )?;
             for i in 0..pulay.len() {
                 pulay[i] += exchange_pulay[i];
                 grid_term[i] += exchange_grid[i];
+            }
+        }
+        // The rVV10 nonlocal correlation of the charge density, on its coarse rule.
+        if let Some(b) = mandacaru_models::functional(name)?.nonlocal_b {
+            let half_charge = &densities.pauli[0] * half;
+            let (nonlocal_pulay, nonlocal_grid) = super::gradient::nonlocal_gradient(
+                &*super::kohn_sham::nonlocal_engine(self)?,
+                &self.basis,
+                b,
+                std::slice::from_ref(&half_charge),
+            )?;
+            for i in 0..pulay.len() {
+                pulay[i] += nonlocal_pulay[i];
+                grid_term[i] += nonlocal_grid[i];
             }
         }
         let atoms = self.geometry.numbers().len();

@@ -12,11 +12,11 @@
 use super::{
     exchange::{madelung, Terms},
     grid::Symmetric,
-    ri::Tables,
+    ri::{Tables, FIT_FLOOR},
     solid::{Solid, State},
 };
 use crate::atom_centered::engine::column_scaled;
-use crate::atom_centered::ri::fit_root;
+use crate::atom_centered::ri::inverse_root_above;
 use crate::{invalid, real::MolecularReal};
 use mandacaru_math::{gemm::real_product, Result};
 use nalgebra::DMatrix;
@@ -56,7 +56,10 @@ pub(super) fn local_blocks<R: MolecularReal>(
                 continue;
             }
             let sub = DMatrix::from_fn(idx.len(), idx.len(), |i, j| metric[(idx[i], idx[j])]);
-            let root = fit_root(sub)?;
+            // The map of a crystal is the mean of the Hartree map and its adjoint, so the blocks
+            // have the soft modes of the whole metric ([`super::ri::FIT_FLOOR`]): a Cholesky factor
+            // would keep them or not as the positions change.
+            let root = inverse_root_above(sub, R::constant(FIT_FLOOR))?;
             let inverse = real_product(&root, &root.transpose());
             blocks.push(Some(LocalBlock { idx, inverse }));
         }
@@ -67,11 +70,11 @@ pub(super) fn local_blocks<R: MolecularReal>(
 impl<R: MolecularReal> Solid<R> {
     /// Whether the fit of this solid is the localized one.
     pub(super) fn fit_is_local(&self) -> bool {
-        self.fit.as_ref().is_some_and(|f| f.local)
+        self.fit.as_ref().is_some_and(|f| f.local) && self.kpoints.len() == 1
     }
 
     /// The basis functions of every atom.
-    fn functions_by_atom(&self) -> Vec<Vec<usize>> {
+    pub(super) fn functions_by_atom(&self) -> Vec<Vec<usize>> {
         let mut by_atom = vec![vec![]; self.grid.rules.len()];
         for (o, &a) in self.function_atom.iter().enumerate() {
             by_atom[a].push(o);
@@ -135,7 +138,7 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// The density matrix of a block: `sum_j n_j c_j c_j^dagger` (`n_j = f_j / degeneracy`).
-    fn local_density(c: &Matrix<R>, occupation: &[R], used: &[usize], degeneracy: R) -> Matrix<R> {
+    pub(super) fn local_density(c: &Matrix<R>, occupation: &[R], used: &[usize], degeneracy: R) -> Matrix<R> {
         let m = c.nrows();
         let mut d = Matrix::<R>::zeros(m, m);
         for &j in used {
@@ -213,11 +216,47 @@ impl<R: MolecularReal> Solid<R> {
         sweep: Option<&Symmetric>,
         stress: bool,
     ) -> Result<Terms<R>> {
+        let degeneracy = R::constant(state.degeneracy);
+        let blocks: Vec<LocalInput<R>> = state
+            .coefficients
+            .iter()
+            .enumerate()
+            .map(|(b, cb)| {
+                let occ_all = &state.occupations[b];
+                let used = Self::used_bands(occ_all);
+                let cu = DMatrix::from_fn(cb.nrows(), used.len(), |a, i| cb[(a, used[i])]);
+                LocalInput {
+                    densities: vec![Self::local_density(cb, occ_all, &used, degeneracy)],
+                    bands: vec![self.bloch[0].value.bands(&cu)],
+                    occupations: used.iter().map(|&j| occ_all[j]).collect(),
+                }
+            })
+            .collect();
+        self.fit_local_terms_of(
+            &blocks,
+            (
+                state.exchange_fraction,
+                state.exchange_omega,
+                state.degeneracy,
+            ),
+            sweep,
+            stress,
+        )
+    }
+
+    /// The terms of the localized fit of the density blocks of `blocks` (see [`LocalInput`]);
+    /// `degeneracy` is the spin degeneracy of the occupations (1 for a spinor).
+    pub(super) fn fit_local_terms_of(
+        &self,
+        blocks: &[LocalInput<R>],
+        (fraction, omega, degeneracy): (f64, f64, f64),
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
         let n = self.grid.len();
         let m = self.m();
-        let frac = R::constant(state.exchange_fraction);
-        let degeneracy = R::constant(state.degeneracy);
-        let omega = state.exchange_omega;
+        let frac = R::constant(fraction);
+        let degeneracy = R::constant(degeneracy);
         let es = self.exchange_es(omega);
         let tables = self.fit_tables(omega)?;
         let naux = tables.chi.nrows();
@@ -235,19 +274,20 @@ impl<R: MolecularReal> Solid<R> {
         let mut r_sum = DMatrix::<R>::zeros(naux, n);
         let mut gamma_dual = DMatrix::<R>::zeros(naux, naux);
         let half = R::constant(0.5);
-        for (b, cb) in state.coefficients.iter().enumerate() {
-            let occ_all = &state.occupations[b];
-            let used = Self::used_bands(occ_all);
-            let nu = used.len();
-            let d = Self::local_density(cb, occ_all, &used, degeneracy);
-            let (dr, di) = (d.map(|z| z.re), d.map(|z| z.im));
-            // `u^P = -1/2 f g (Dr T^P Dr - Di T^P Di)`, and the part of `dE/dT` that the coefficient
-            // `c` carries: `-1/2 f g (Dr C^P Dr - Di C^P Di)`.
+        for block in blocks {
+            let nu = block.occupations.len();
+            // `u^P = -1/2 f g sum_{s s'} (X T^P X^T)` over the real and imaginary parts of the
+            // spin blocks `X` of the density matrix (`Dr T Dr - Di T Di` for one block), and the
+            // part of `dE/dT` that the coefficient `c` carries is the same of `C^P`.
             let scale = -half * frac * degeneracy;
             let conjugate = |x: &DMatrix<R>| -> DMatrix<R> {
-                (real_product(&dr, &real_product(x, &dr))
-                    - real_product(&di, &real_product(x, &di)))
-                    * scale
+                let mut sum = DMatrix::<R>::zeros(m, m);
+                for d in &block.densities {
+                    let (dr, di) = (d.map(|z| z.re), d.map(|z| z.im));
+                    sum += real_product(&dr, &real_product(x, &dr.transpose()))
+                        + real_product(&di, &real_product(x, &di.transpose()));
+                }
+                sum * scale
             };
             let u: Vec<DMatrix<R>> = t.iter().map(conjugate).collect();
             let dual = self.local_solve(&tables, &u)?;
@@ -271,29 +311,29 @@ impl<R: MolecularReal> Solid<R> {
             gamma_dual += real_product(&flat(&dual), &flat(&c).transpose());
             ao.push(x);
             // The isolated-hole constant: a potential v_M per unit overlap of band j.
-            let cu = DMatrix::from_fn(cb.nrows(), nu, |a, i| cb[(a, used[i])]);
-            let (pr, pi) = self.bloch[0].value.bands(&cu);
-            let mut ar = DMatrix::<R>::zeros(n, nu);
-            let mut ai = DMatrix::<R>::zeros(n, nu);
-            for (ji, &j) in used.iter().enumerate() {
-                let nj = occ_all[j] / degeneracy;
+            let mut ar: Vec<DMatrix<R>> = vec![DMatrix::<R>::zeros(n, nu); block.bands.len()];
+            let mut ai = ar.clone();
+            for (ji, &occupation) in block.occupations.iter().enumerate() {
+                let nj = occupation / degeneracy;
                 let weight = frac * R::constant(vm) * nj;
                 for g in 0..n {
-                    ar[(g, ji)] += weight * pr[(g, ji)];
-                    ai[(g, ji)] += weight * pi[(g, ji)];
-                    density[g] += occ_all[j]
-                        * weight
-                        * (pr[(g, ji)] * pr[(g, ji)] + pi[(g, ji)] * pi[(g, ji)]);
+                    let mut norm = R::ZERO;
+                    for (s, (pr, pi)) in block.bands.iter().enumerate() {
+                        ar[s][(g, ji)] += weight * pr[(g, ji)];
+                        ai[s][(g, ji)] += weight * pi[(g, ji)];
+                        norm += pr[(g, ji)] * pr[(g, ji)] + pi[(g, ji)] * pi[(g, ji)];
+                    }
+                    density[g] += occupation * weight * norm;
                 }
                 if stress {
                     for p in 0..3 {
                         for q in 0..3 {
-                            virial[p][q] += frac * occ_all[j] * nj * R::constant(vir1[p][q]);
+                            virial[p][q] += frac * occupation * nj * R::constant(vir1[p][q]);
                         }
                     }
                 }
             }
-            action.push((ar, ai));
+            action.extend(ar.into_iter().zip(ai));
         }
         let gamma_pq = &gamma_dual + gamma_dual.transpose();
         self.fit_finish(
@@ -306,4 +346,98 @@ impl<R: MolecularReal> Solid<R> {
             stress,
         )
     }
+
+    /// [`Self::spinor_exchange_matrices`] by the localized fit: the Hermitian `2m x 2m` operators on
+    /// the spinor basis and the exchange energy. The spin block `(s, s')` of the density matrix
+    /// carries the exchange block `(s, s')`.
+    pub(super) fn spinor_fit_local_matrices(
+        &self,
+        coefficients: &[Matrix<R>],
+        occupations: &[Vec<R>],
+        (fraction, omega): (f64, f64),
+    ) -> Result<(Vec<Matrix<R>>, R)> {
+        let tables = self.fit_tables(omega)?;
+        let (t, c) = self.local_integrals(&tables)?;
+        let vm = if omega > 0. {
+            0.
+        } else {
+            madelung(&self.grid.cell, &self.es.gvectors).0
+        };
+        let frac = R::constant(fraction);
+        let m = self.m();
+        let mut matrices = vec![];
+        let mut energy = R::ZERO;
+        for (b, cb) in coefficients.iter().enumerate() {
+            let used = Self::used_bands(&occupations[b]);
+            let d = Self::local_density(cb, &occupations[b], &used, R::ONE);
+            let mut op = Matrix::<R>::zeros(2 * m, 2 * m);
+            for (s, sp) in SPIN_BLOCKS {
+                let block = d.view((s * m, sp * m), (m, m)).into_owned();
+                op.view_mut((s * m, sp * m), (m, m))
+                    .copy_from(&self.fit_local_block((&t, &c), &block, frac));
+            }
+            // The potential of an isolated hole: `v_M S D S` on both components.
+            let one = self.one_body(b % self.kpoints.len()).0;
+            let mut s2 = Matrix::<R>::zeros(2 * m, 2 * m);
+            s2.view_mut((0, 0), (m, m)).copy_from(one);
+            s2.view_mut((m, m), (m, m)).copy_from(one);
+            op += (&s2 * &d * &s2) * Complex::new(frac * R::constant(vm), R::ZERO);
+            let hermitian =
+                (&op + op.adjoint()).map(|z| z * Complex::new(R::constant(0.5), R::ZERO));
+            for &i in &used {
+                let ci = cb.column(i);
+                energy += R::constant(0.5)
+                    * occupations[b][i]
+                    * (ci.adjoint() * &hermitian * ci)[(0, 0)].re;
+            }
+            matrices.push(hermitian);
+        }
+        Ok((matrices, energy))
+    }
+
+    /// [`Self::spinor_exchange_terms`] by the localized fit.
+    pub(super) fn spinor_fit_local_terms(
+        &self,
+        coefficients: &[Matrix<R>],
+        occupations: &[Vec<R>],
+        (fraction, omega): (f64, f64),
+        sweep: Option<&Symmetric>,
+        stress: bool,
+    ) -> Result<Terms<R>> {
+        let m = self.m();
+        let blocks: Vec<LocalInput<R>> = coefficients
+            .iter()
+            .enumerate()
+            .map(|(b, c)| {
+                let used = Self::used_bands(&occupations[b]);
+                let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
+                let part = |s: usize| {
+                    let half = DMatrix::from_fn(m, used.len(), |a, i| cu[(s * m + a, i)]);
+                    self.bloch[b].value.bands(&half)
+                };
+                let d = Self::local_density(c, &occupations[b], &used, R::ONE);
+                LocalInput {
+                    densities: SPIN_BLOCKS
+                        .iter()
+                        .map(|&(s, sp)| d.view((s * m, sp * m), (m, m)).into_owned())
+                        .collect(),
+                    bands: vec![part(0), part(1)],
+                    occupations: used.iter().map(|&j| occupations[b][j]).collect(),
+                }
+            })
+            .collect();
+        self.fit_local_terms_of(&blocks, (fraction, omega, 1.), sweep, stress)
+    }
+}
+
+/// The spin blocks `(s, s')` of a `2m x 2m` spinor matrix.
+pub(super) const SPIN_BLOCKS: [(usize, usize); 4] = [(0, 0), (0, 1), (1, 0), (1, 1)];
+
+/// One block of the localized fit's terms: the `m x m` spin blocks of its density matrix (one for
+/// a collinear block, the four of a spinor one), the values of its used bands at the points per
+/// spin component, and their occupations.
+pub(super) struct LocalInput<R> {
+    pub densities: Vec<Matrix<R>>,
+    pub bands: Vec<(DMatrix<R>, DMatrix<R>)>,
+    pub occupations: Vec<R>,
 }

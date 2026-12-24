@@ -15,7 +15,7 @@ use num_complex::Complex;
 impl<R: MolecularReal> Solid<R> {
     /// The pseudo-state of the symmetric matrix `x` (real, atomic-orbital basis): its eigenvectors
     /// are the bands, its eigenvalues the occupations and every field of the state is zero.
-    fn pseudo_state(&self, x: &DMatrix<R>) -> State<R> {
+    pub(super) fn pseudo_state(&self, x: &DMatrix<R>) -> State<R> {
         let (m, n) = (self.m(), self.grid.len());
         let eigen = ((x + x.transpose()) * R::constant(0.5)).symmetric_eigen();
         let coefficients: Matrix<R> = eigen.eigenvectors.map(|v| Complex::new(v, R::ZERO));
@@ -44,14 +44,19 @@ impl<R: MolecularReal> Solid<R> {
     /// `weighted` its energy-weighted density `W` (the weight of `-tr[W dS]`) and `forms` the
     /// Coulomb forms of the two-body density, `(lambda_k, X_k)` with the symmetric atomic-orbital
     /// matrix `X_k` of the density `rho_k = sum X_k phi phi` and the energy `lambda_k/2 (rho_k|rho_k)`.
-    /// The Ewald repulsion of the nuclei is included.
+    /// The Ewald repulsion of the nuclei is included. With `madelung_electrons` (the electron count
+    /// of the exchange-corrected reference energy `E_nn + v_M N / 2`) the stress `(1/V) dE/d eps`
+    /// (Hartree/Bohr^3) is returned too: the sweeps of the passes, the strain derivative of the
+    /// Ewald structure terms of the Coulomb forms and of the nuclear attraction, the nuclear
+    /// repulsion and the Madelung constant.
     pub fn variational_forces(
         &self,
         basis: &Basis,
         one: &DMatrix<R>,
         weighted: &DMatrix<R>,
         forms: &[(R, DMatrix<R>)],
-    ) -> Result<Vec<[f64; 3]>> {
+        madelung_electrons: Option<f64>,
+    ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
         if self.kpoints.len() != 1 {
             return Err(invalid(
                 "the variational force of a NAO-AE crystal is built at Gamma (fold the mesh into a supercell)",
@@ -59,19 +64,12 @@ impl<R: MolecularReal> Solid<R> {
         }
         let atoms = self.grid.rules.len();
         let mut total = gradient::nuclear_repulsion_forces(self, &self.grid);
-        // One sweep of the grid for all the passes (see `derivatives_core`).
-        let mut states: Vec<(State<R>, gradient::Part)> =
-            vec![(self.pseudo_state(one), gradient::Part::OneBody)];
-        // The overlap pass: the bands of `W` with unit occupations and `W`'s eigenvalues.
-        let mut overlap = self.pseudo_state(weighted);
-        overlap.eigenvalues = vec![overlap.occupations[0].clone()];
-        overlap.occupations = vec![vec![R::ONE; self.m()]];
-        states.push((overlap, gradient::Part::Overlap));
-        for (lambda, x) in forms {
-            let mut state = self.pseudo_state(x);
+        let mut explicit = [[0.; 3]; 3];
+        let stress = madelung_electrons.is_some();
+        let density = |state: &State<R>| -> Vec<R> {
             let c = &state.coefficients[0];
             let (re, im) = self.bloch[0].value.bands(c);
-            let rho: Vec<R> = (0..self.grid.len())
+            (0..self.grid.len())
                 .map(|g| {
                     (0..self.m())
                         .map(|j| {
@@ -80,7 +78,45 @@ impl<R: MolecularReal> Solid<R> {
                         })
                         .sum()
                 })
-                .collect();
+                .collect()
+        };
+        let add = |explicit: &mut [[f64; 3]; 3], v: [[R; 3]; 3], scale: f64| {
+            for i in 0..3 {
+                for j in 0..3 {
+                    explicit[i][j] += scale * v[i][j].report();
+                }
+            }
+        };
+        let no_charges = vec![0.; self.charges.len()];
+        // One sweep of the grid for all the passes (see `derivatives_core`).
+        let mut states: Vec<(State<R>, gradient::Part)> =
+            vec![(self.pseudo_state(one), gradient::Part::OneBody)];
+        if stress {
+            // The nuclear attraction of the density of `gamma`: the Ewald structure terms that
+            // couple the electrons to the nuclei (the whole-functional virial less its
+            // electron-electron part).
+            let rho = density(&states[0].0);
+            let with = self.es.virial_at(&self.grid, &rho, &self.charges, None);
+            let without = self.es.virial_at(&self.grid, &rho, &no_charges, None);
+            add(&mut explicit, with, 1.);
+            add(&mut explicit, without, -1.);
+        }
+        // The overlap pass: the bands of `W` with unit occupations and `W`'s eigenvalues.
+        let mut overlap = self.pseudo_state(weighted);
+        overlap.eigenvalues = vec![overlap.occupations[0].clone()];
+        overlap.occupations = vec![vec![R::ONE; self.m()]];
+        states.push((overlap, gradient::Part::Overlap));
+        for (lambda, x) in forms {
+            let mut state = self.pseudo_state(x);
+            let rho: Vec<R> = density(&state);
+            if stress {
+                // `lambda/2 (rho|rho)`: the electron-electron Ewald terms of the form.
+                add(
+                    &mut explicit,
+                    self.es.virial_at(&self.grid, &rho, &no_charges, None),
+                    lambda.report(),
+                );
+            }
             let half = R::constant(0.5);
             let v = self.es.hartree(&self.grid, &rho)?;
             let u = self.es.hartree_adjoint(&self.grid, &rho)?;
@@ -94,14 +130,28 @@ impl<R: MolecularReal> Solid<R> {
         }
         let passes: Vec<(&State<R>, gradient::Part)> =
             states.iter().map(|(s, p)| (s, *p)).collect();
-        let (forces, _) = gradient::derivatives_core(self, &passes, basis, false)?;
+        let (forces, sigma) = gradient::derivatives_core(
+            self,
+            &passes,
+            basis,
+            stress,
+            stress.then(|| {
+                // The nuclear repulsion and the Madelung constant of the reference energy.
+                let enn = gradient::nuclear_repulsion_virial(self, &self.grid);
+                let (_, vm) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
+                let n = madelung_electrons.unwrap_or(0.);
+                std::array::from_fn(|i| {
+                    std::array::from_fn(|j| explicit[i][j] + enn[i][j] + n * vm[i][j])
+                })
+            }),
+        )?;
         debug_assert_eq!(total.len(), atoms);
         for (t, f) in total.iter_mut().zip(forces) {
             for k in 0..3 {
                 t[k] += f[k];
             }
         }
-        Ok(total)
+        Ok((total, sigma))
     }
 
     /// The force on the atoms of a variational state at Gamma from its density matrices
@@ -119,7 +169,8 @@ impl<R: MolecularReal> Solid<R> {
         state: &State<R>,
         orbitals: (&[usize], &[usize]),
         densities: (&[R], &[R]),
-    ) -> Result<(Vec<[f64; 3]>, R, R)> {
+        stress: bool,
+    ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R)> {
         if self.kpoints.len() != 1 || state.channels != 1 {
             return Err(invalid(
                 "the variational force of a NAO-AE crystal is built at Gamma, spin-restricted",
@@ -187,7 +238,13 @@ impl<R: MolecularReal> Solid<R> {
             .iter()
             .map(|f| (f.lambda, &c * f.dense() * c.transpose()))
             .collect();
-        let forces = self.variational_forces(basis, &one_ao, &weighted, &forms)?;
-        Ok((forces, relaxed.energy, relaxed.stationarity))
+        let (forces, sigma) = self.variational_forces(
+            basis,
+            &one_ao,
+            &weighted,
+            &forms,
+            stress.then_some(count as f64),
+        )?;
+        Ok((forces, sigma, relaxed.energy, relaxed.stationarity))
     }
 }

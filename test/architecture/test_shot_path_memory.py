@@ -343,16 +343,19 @@ def test_a_fifty_qubit_crystal_shot_run_keeps_polynomial_memory(no_exponential_n
 class LeafLandscape(Landscape):
     """The Landscape that also records how many circuits (measurement bases) each call carried."""
 
-    def __init__(self):
+    def __init__(self, stop_after=None):
         super().__init__()
         self.requests = []
+        self.stop_after = stop_after
 
     def __call__(self, n_qubits, occupied, requests, max_bases_per_job=None):
+        if self.stop_after is not None and self.calls >= self.stop_after:
+            raise RuntimeError("enough energies measured")
         self.requests.append(len(requests))
         return super().__call__(n_qubits, occupied, requests, max_bases_per_job)
 
 
-def methane_fit_calculator(method, route, orbitals=ORBITALS, **options):
+def methane_fit_calculator(method, route, orbitals=ORBITALS, max_iterations=1, measurement_budget=MEASUREMENT_BUDGET, **options):
     """Methane (all-electron NAO-AE, DZP) with the four lowest orbitals frozen and ``orbitals`` active
     ones (50 qubits for 25, one alpha and one beta electron), the leaves of a density fit, measured
     in the double-factorized bases."""
@@ -364,8 +367,8 @@ def methane_fit_calculator(method, route, orbitals=ORBITALS, **options):
         method=method, pool="fermionic", basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0, "points": 600},
         grid_spacing=0.5, trace=False, active_space={"frozen": 4, "orbitals": orbitals},
         two_body={"method": route, "representation": "double-factorized", "truncation": 1e-2},
-        measurement_scheme="double-factorized", shots=64, backend_provider="qiskit", max_iterations=1,
-        optimizer={"method": "COBYLA", "maxiter": 2, "maxfev": 4}, measurement_budget=MEASUREMENT_BUDGET,
+        measurement_scheme="double-factorized", shots=64, backend_provider="qiskit", max_iterations=max_iterations,
+        optimizer={"method": "COBYLA", "maxiter": 2, "maxfev": 4}, measurement_budget=measurement_budget,
         parallelization={"threads": 1}, **options)
     return atoms
 
@@ -416,16 +419,51 @@ def test_a_fifty_qubit_shot_run_of_fit_leaves_measures_one_basis_per_leaf_in_pol
     assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before
 
 
-def test_the_pool_gradients_of_a_fifty_qubit_fit_run_are_refused_by_the_budget_before_any_memory_is_spent(
-        no_exponential_numpy):
-    """The pool gradients of ``adapt-vqe`` stay on the commuting groups of the Pauli expansion
-    (the leaf bases measure the energy only): at 50 qubits that expansion is past the observable
-    ceiling, and the run says so by name instead of allocating."""
+def test_the_pool_gradients_of_a_fifty_qubit_fit_run_ride_on_the_shift_rule_of_the_leaf_energy(
+        no_exponential_numpy, monkeypatch):
+    """The commutators of the pool of ``adapt-vqe`` at 50 qubits are past the observable ceiling
+    (a Pauli expansion of the fit-leaf Hamiltonian), so the gradients are not measured on them: the
+    run is no longer refused, its executor plans the shift rule of the leaf-basis energy (two
+    energies per Pauli rotation of a generator) and its memory stays polynomial. The run stops at
+    the executor: the first growth step reads the reference determinant's exact gradients off the
+    Pauli terms, which takes about 70 s at 50 qubits and is not a test."""
+    from mandacaru.integrations import circuits
+
+    class Stop(Exception):
+        pass
+
+    original = circuits.CircuitExecutor.__init__
+
+    def stop_after_planning(self, driver):
+        original(self, driver)
+        raise Stop(self)
+
+    monkeypatch.setattr(circuits.CircuitExecutor, "__init__", stop_after_planning)
     resident_before = rss_bytes()
-    atoms = methane_fit_calculator("adapt-vqe", "ri-v")
+    atoms = methane_fit_calculator("adapt-vqe", "ri-v", max_iterations=2)
     calc = atoms.calc
     calc.provider.expectation_batch = LeafLandscape()
-    with pytest.raises(ValueError, match="budget exceeded"):
+    with pytest.raises(Stop) as stopped:
         calc.run()
+    executor = stopped.value.args[0]
+    plan = calc._gradient_measurement
+    assert executor.shifted_pool_gradients
+    assert plan["scheme"].startswith("parameter shift") and plan["pool_size"] > 100
+    assert plan["bases_per_energy"] == calc._energy_measurement["bases_per_energy"]
     assert calc.context.memory_peak_bytes < FIT_NATIVE_PEAK, calc.context.memory_peak_bytes
     assert rss_bytes() - resident_before < PROCESS_GROWTH, rss_bytes() - resident_before
+
+
+def test_a_measured_adapt_step_on_fit_leaves_takes_the_shift_rule_gradients_one_basis_per_leaf():
+    """A measured growth step (two rounds, a small active space whose commutators pass the
+    observable ceiling of this test) reads every pool gradient through the leaf bases: every circuit
+    batch is one energy of ``leaves + 1`` bases, and the run ends with a finite energy."""
+    atoms = methane_fit_calculator("adapt-vqe", "ri-v", orbitals=6, max_iterations=2,
+                                   measurement_budget={"observables": 20_000, "bases": 100_000})
+    calc = atoms.calc
+    landscape = calc.provider.expectation_batch = LeafLandscape()
+    calc.run()
+    leaves = calc.result.hamiltonian.two_body_report["leaves"]
+    assert calc._gradient_measurement["scheme"].startswith("parameter shift")
+    assert landscape.calls > 2 and set(landscape.requests) == {leaves + 1}
+    assert np.isfinite(calc.result.in_units("Ha"))

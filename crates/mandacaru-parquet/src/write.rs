@@ -195,6 +195,7 @@ fn validate(table: &Table, options: &WriteOptions) -> Result<usize> {
 fn column_len(column: &Column) -> usize {
     match column {
         Column::Double(values) => values.as_slice().len(),
+        Column::Float(values) => values.as_slice().len(),
         Column::Utf8(strings) => strings.len(),
     }
 }
@@ -202,6 +203,7 @@ fn column_len(column: &Column) -> usize {
 fn column_kind(column: &Column) -> ColumnKind {
     match column {
         Column::Double(_) => ColumnKind::Double,
+        Column::Float(_) => ColumnKind::Float,
         Column::Utf8(_) => ColumnKind::Utf8,
     }
 }
@@ -212,6 +214,7 @@ fn file_metadata(table: &Table, rows: usize, row_groups: Vec<RowGroup>) -> Resul
     for (name, column) in &table.columns {
         schema.push(match column_kind(column) {
             ColumnKind::Double => SchemaElement::leaf(name, physical::DOUBLE, false),
+            ColumnKind::Float => SchemaElement::leaf(name, physical::FLOAT, false),
             ColumnKind::Utf8 => SchemaElement::leaf(name, physical::BYTE_ARRAY, true),
         });
     }
@@ -260,6 +263,7 @@ fn write_group(
 fn body_len(column: &Column, start: usize, end: usize) -> usize {
     match column {
         Column::Double(_) => (end - start) * 8,
+        Column::Float(_) => (end - start) * 4,
         Column::Utf8(strings) => (start..end).map(|i| 4 + strings.bytes(i).len()).sum(),
     }
 }
@@ -277,6 +281,11 @@ fn encode_page(
     body.try_reserve_exact(len).map_err(|_| Error::Allocation)?;
     match column {
         Column::Double(values) => {
+            for value in &values.as_slice()[start..end] {
+                body.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        Column::Float(values) => {
             for value in &values.as_slice()[start..end] {
                 body.extend_from_slice(&value.to_le_bytes());
             }
@@ -397,6 +406,7 @@ fn write_chunk(
         meta_data: ColumnMetaData {
             physical_type: match column_kind(column) {
                 ColumnKind::Double => physical::DOUBLE,
+                ColumnKind::Float => physical::FLOAT,
                 ColumnKind::Utf8 => physical::BYTE_ARRAY,
             },
             encodings: vec![encoding::PLAIN],

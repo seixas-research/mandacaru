@@ -256,8 +256,12 @@ formed.
   network is `problem.factorized_measurement["rotations"]` (6 for LiH in the three-orbital
   `HAO` basis, so at most 24 more entanglers). On a processor this is the third wall, the fidelity wall,
   not the second.
-* **The pool gradients of `adapt-vqe` stay on the commuting groups.** The commutator
-  $[H, A_k]$ is not diagonal in any leaf basis; only the energies are factorized.
+* **The pool gradients of `adapt-vqe` stay on the commuting groups** while the Pauli strings of
+  the commutators $[H, A_k]$ fit the `observables` budget (the commutator is not diagonal in any
+  leaf basis; only the energies are factorized). When they do not, the gradients are measured by
+  the shift rule of the leaf-basis energy: two energies per Pauli rotation of each generator,
+  $L + 1$ circuits each, with no commutator expansion in memory (the run log reports the scheme
+  and the pool size in its gradient measurement block).
 * **What it refuses.** A circuit device is required (the state-vector solver measures
   nothing). The integrals must be available: a supplied or loaded Hamiltonian
   (`hamiltonian=`, `load_hamiltonian=`) raises `ValueError`, as do mappings other than

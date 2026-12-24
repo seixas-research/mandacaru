@@ -280,8 +280,7 @@ fn magnetic_derivatives_on_the_group_equal_the_plain_ones(functional: &str, heav
     let (e0, f0, s0, t0, _) = magnetic_derivatives(functional, heavy, false);
     let (e1, f1, s1, t1, (unitary, anti)) = magnetic_derivatives(functional, heavy, true);
     println!(
-        "{functional} magnetized {} crystal ({unitary} unitary + {anti} antiunitary operations): plain {t0:.2} s, group {t1:.2} s, dE {:.2e}, dF {:.2e}",
-        format!("{heavy}H+"),
+        "{functional} magnetized {heavy}H+ crystal ({unitary} unitary + {anti} antiunitary operations): plain {t0:.2} s, group {t1:.2} s, dE {:.2e}, dF {:.2e}",
         (e0 - e1).abs(),
         f0.iter()
             .zip(&f1)

@@ -26,10 +26,12 @@ fn h2_cell(z: f64) -> Problem {
 fn the_relaxed_hartree_fock_determinant_has_the_force_of_the_hartree_fock_crystal() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let problem = h2_cell(1.2);
-    let (scf, hf) = run::<f64>(&ctx, &problem, true, false).unwrap();
-    let hf = hf.unwrap().forces;
-    let (forces, energy, stationarity) =
-        quantum_forces::<f64>(&ctx, &problem, (&[0], &[1]), (&[0.], &[0.])).unwrap();
+    let (scf, hf) = run::<f64>(&ctx, &problem, true, true).unwrap();
+    let hf = hf.unwrap();
+    let (hf, hf_stress) = (hf.forces, hf.stress);
+    let (forces, stress, energy, stationarity) =
+        quantum_forces::<f64>(&ctx, &problem, (&[0], &[1]), (&[0.], &[0.]), true).unwrap();
+    let stress = stress.unwrap();
     println!(
         "hf {hf:?} variational {forces:?} energy {energy} scf {} s {stationarity}",
         scf.energy
@@ -38,6 +40,15 @@ fn the_relaxed_hartree_fock_determinant_has_the_force_of_the_hartree_fock_crysta
     for a in 0..2 {
         for k in 0..3 {
             assert!((forces[a][k] - hf[a][k]).abs() < 1e-5, "{a} {k}");
+        }
+    }
+    // The stress of the relaxed determinant is the stress of the Hartree-Fock crystal: the
+    // sweeps of the passes, the Ewald structure terms of the forms, the nuclear repulsion and the
+    // strain derivative of the Madelung constant of the reference energy.
+    println!("hf stress {hf_stress:?} variational {stress:?}");
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((stress[i][j] - hf_stress[i][j]).abs() < 1e-6, "{i} {j}");
         }
     }
     // The compressed bond is pushed apart: the upper atom feels a positive force along z.

@@ -503,7 +503,7 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
                 "excited-state forces of a fully polarized spinor reference (no minority spin) \
                  with a gradient functional are not implemented: PBE's phi(zeta) is not \
                  differentiable at full polarization (H2+ misses reconverged energies by 4e-2 to \
-                 1.2e-1 Ha/Bohr); use xc='lda'"
+                 1.2e-1 Ha/Bohr); use xc='lda', or xc='reg-pbe', the functional with its spin scaling smoothed at |zeta| = 1"
                     .into(),
             ));
             }

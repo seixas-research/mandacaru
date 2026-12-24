@@ -210,6 +210,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(measurement::budget_check, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::run_cost, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::budget_refusal, m)?)?;
+    m.add_function(wrap_pyfunction!(measurement::pool_refusal, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::pool_gradients_measured, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::estimator_precision, m)?)?;
     m.add_function(wrap_pyfunction!(measurement::mps_job_gigabytes, m)?)?;

@@ -41,6 +41,26 @@ pub fn decode_f64(data: &[u8], out: &mut [f64]) -> Result<usize> {
     Ok(needed)
 }
 
+/// Decode `out.len()` PLAIN floats (explicit little-endian). Returns the number of bytes used;
+/// trailing bytes are ignored.
+pub fn decode_f32(data: &[u8], out: &mut [f32]) -> Result<usize> {
+    let needed = out
+        .len()
+        .checked_mul(4)
+        .ok_or_else(|| invalid("PLAIN float count overflows"))?;
+    let Some(body) = data.get(..needed) else {
+        return Err(invalid(format!(
+            "PLAIN float page holds {} bytes but {} values need {needed}",
+            data.len(),
+            out.len()
+        )));
+    };
+    for (value, bytes) in out.iter_mut().zip(body.chunks_exact(4)) {
+        *value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
+    Ok(needed)
+}
+
 /// Result of walking the length prefixes of a PLAIN BYTE_ARRAY page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ByteArrayScan {

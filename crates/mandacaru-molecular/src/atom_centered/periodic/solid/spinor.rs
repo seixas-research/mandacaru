@@ -11,7 +11,7 @@ use crate::atom_centered::double_group::Solver;
 use crate::atom_centered::spinor::xc_point_fields_weighted;
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
-use mandacaru_math::{smearing::fermi, Result};
+use mandacaru_math::{smearing::fermi_gapped as fermi, Result};
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 
@@ -140,7 +140,7 @@ pub struct SpinorState<R: MolecularReal> {
 impl<R: MolecularReal> Solid<R> {
     /// The spin-orbit channels `-i A_c(k)` (Hermitian) of every k-point, `A_c` the antisymmetric
     /// part of `int chi^* (grad K x grad chi)_c`.
-    fn spin_orbit_channels(&self, basis: &Basis) -> Vec<[Matrix<R>; 3]> {
+    pub(super) fn spin_orbit_channels(&self, basis: &Basis) -> Vec<[Matrix<R>; 3]> {
         let slope = bloch::zora_gradient(basis, &self.grid);
         if slope.is_empty() {
             let zero = Matrix::<R>::zeros(self.m(), self.m());
@@ -182,7 +182,7 @@ impl<R: MolecularReal> Solid<R> {
 
     /// The four-component density and its gradients at the points of the spinors `coefficients`
     /// (`2m x bands` per k-point) filled as `occupations` say.
-    pub(super) fn spinor_density(
+    pub(in crate::atom_centered::periodic) fn spinor_density(
         &self,
         coefficients: &[Matrix<R>],
         occupations: &[Vec<R>],
@@ -221,7 +221,7 @@ impl<R: MolecularReal> Solid<R> {
         let two = R::constant(2.);
         let half = R::constant(0.5);
         let used: Vec<usize> = (0..c.ncols())
-            .filter(|&i| occupation[i] > R::constant(1e-14))
+            .filter(|&i| occupation[i].mag() > R::constant(1e-14))
             .collect();
         if used.is_empty() {
             return;
@@ -346,9 +346,9 @@ impl<R: MolecularReal> Solid<R> {
                     kernel.gygi_baldereschi = options.gygi_baldereschi;
                     let _ = self.screened.set(kernel);
                 }
-                if self.kpoints.len() != 1 {
+                if self.kpoints.len() != 1 && !self.fit_on_mesh() {
                     return Err(invalid(
-                        "the periodic NAO-AE engine builds the exact exchange of one k-point (the mesh 1x1x1) only",
+                        "the periodic NAO-AE engine builds the exact exchange of one k-point (the mesh 1x1x1) only, or of a mesh by the Coulomb-metric density fit",
                     ));
                 }
                 fraction
@@ -415,7 +415,11 @@ impl<R: MolecularReal> Solid<R> {
             .flat_map(|v| v.iter())
             .fold(0., |a: f64, v| a.max(v.abs()))
             .max(1e-12);
-        let mut fock = core.clone();
+        let mut fock = if options.guess.is_empty() {
+            core.clone()
+        } else {
+            super::blocks_of::<R>(&options.guess, nk, m2)?
+        };
         let mut previous: Option<Vec<Matrix<R>>> = None;
         let mut history: Vec<(Vec<R>, Vec<R>)> = vec![];
         let mut energy_old = R::ZERO;
@@ -456,6 +460,7 @@ impl<R: MolecularReal> Solid<R> {
             scaled_zora: None,
             spin_orbit: 0.,
             eigensolve: Default::default(),
+            fock: super::StateBlocks::Empty,
         };
         let mut levels: Vec<Vec<R>> = vec![];
         let mut captured: Option<SpinorState<R>> = None;
@@ -550,16 +555,6 @@ impl<R: MolecularReal> Solid<R> {
             } else {
                 (0..nk).map(|_| None).collect()
             };
-            eprintln!(
-                "DBG spinor kgroups active {}/{} available {} (ops {:?})",
-                active.iter().filter(|a| a.is_some()).count(),
-                nk,
-                self.k_groups().iter().filter(|k| k.is_some()).count(),
-                self.k_groups()
-                    .iter()
-                    .map(|k| k.as_ref().map_or(1, |g| g.ops.len()))
-                    .collect::<Vec<_>>()
-            );
             let (mut rho_c, mut slope_c, mut tau_c) = if active.iter().any(|a| a.is_some()) {
                 self.spinor_density_groups(
                     &coefficients,
@@ -656,7 +651,7 @@ impl<R: MolecularReal> Solid<R> {
             let (mut e_kin, mut e_en, mut e_so) = (R::ZERO, R::ZERO, R::ZERO);
             for k in 0..nk {
                 for (i, f) in occupations[k].iter().enumerate() {
-                    if *f <= R::constant(1e-14) {
+                    if f.mag() <= R::constant(1e-14) {
                         continue;
                     }
                     let c = coefficients[k].column(i);
@@ -928,10 +923,19 @@ impl<R: MolecularReal> Solid<R> {
             let size = size.root();
             let change = (total - energy_old).mag();
             energy_old = total;
-            if size.report() < options.tolerance.sqrt() * 1e-1
-                && change.report() < options.tolerance
-            {
+            // The energy of a float32 solve is known to a few units of its precision: a tolerance
+            // below that is unreachable and is met at the precision the type has (float64 keeps
+            // the tolerance it is given).
+            let reach = if std::mem::size_of::<R>() == 4 {
+                options
+                    .tolerance
+                    .max(4. * f64::from(f32::EPSILON) * (1. + total.report().abs()))
+            } else {
+                options.tolerance
+            };
+            if size.report() < reach.sqrt() * 1e-1 && change.report() < reach {
                 out.converged = true;
+                out.fock = super::numbers_of(&next);
                 // The levels of the Fock matrix of the converged density. The orbitals and levels
                 // the forces read are its eigenvectors too (the loop's own come from the Fock
                 // matrix of the step before, which a symmetric dimer's start already diagonalizes
@@ -998,6 +1002,9 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 _ => next,
             };
+        }
+        if out.fock.is_empty() {
+            out.fock = super::numbers_of(&fock);
         }
         let reported: Vec<Vec<f64>> = levels
             .iter()

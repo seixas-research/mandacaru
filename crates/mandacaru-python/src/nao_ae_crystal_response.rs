@@ -11,13 +11,54 @@ use mandacaru_molecular::atom_centered::periodic::{
 use numpy::Complex64;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 
-fn direction_of(direction: Option<Vec<f64>>) -> PyResult<Option<[f64; 3]>> {
-    match direction {
-        None => Ok(None),
-        Some(d) if d.len() == 3 && d.iter().any(|v| *v != 0.) => Ok(Some([d[0], d[1], d[2]])),
-        Some(_) => Err(PyValueError::new_err(
-            "direction is three components, not all zero",
+fn direction_of(direction: Option<&Bound<'_, PyAny>>) -> PyResult<Option<[f64; 3]>> {
+    let Some(d) = direction else {
+        return Ok(None);
+    };
+    if let Ok(name) = d.extract::<String>() {
+        return match name.as_str() {
+            "x" => Ok(Some([1., 0., 0.])),
+            "y" => Ok(Some([0., 1., 0.])),
+            "z" => Ok(Some([0., 0., 1.])),
+            _ => Err(PyValueError::new_err(format!(
+                "direction must be 'x', 'y', 'z' or a 3-vector, not {name:?}"
+            ))),
+        };
+    }
+    match d.extract::<[f64; 3]>() {
+        Ok(v) if v.iter().any(|c| *c != 0.) => Ok(Some(v)),
+        _ => Err(PyValueError::new_err(
+            "direction is 'x', 'y', 'z' or three components, not all zero",
         )),
+    }
+}
+
+/// The options of the PAW-LCAO response that this solver does not take: refused by name.
+fn refuse_unsupported(
+    scissor: f64,
+    cutoff: Option<f64>,
+    alpha: Option<f64>,
+    drude_damping: Option<f64>,
+    solvent_optical_mode: Option<&str>,
+    kpts: Option<[usize; 3]>,
+    mesh: [usize; 3],
+) -> PyResult<()> {
+    let named = [
+        (scissor != 0., "scissor"),
+        (cutoff.is_some(), "cutoff"),
+        (alpha.is_some(), "alpha"),
+        (drude_damping.is_some(), "drude_damping"),
+        (solvent_optical_mode.is_some(), "solvent_optical_mode"),
+        (
+            kpts.is_some_and(|k| k != mesh),
+            "kpts other than the SCF's mesh",
+        ),
+    ];
+    match named.iter().find(|(set, _)| *set) {
+        Some((_, name)) => Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            "the response of a NAO-AE crystal takes no {name}"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -25,7 +66,7 @@ fn direction_of(direction: Option<Vec<f64>>) -> PyResult<Option<[f64; 3]>> {
 /// insulator at `q = 0`. Energies come back in `unit` (`energy_scale` per Hartree). The state
 /// options are those of `nao_ae_crystal`.
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, num_states = 5, approximation = "tda", spin = None, kernel = "adiabatic", bands = 0, dielectric = false, energies = None, damping = 0.1, direction = None, energy_scale = 1.0, unit = "Ha"))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, num_states = 5, approximation = "tda", spin = None, kernel = "adiabatic", bands = None, dielectric = false, energies = None, damping = 0.1, direction = None, energy_scale = 1.0, unit = "Ha", scissor = 0.0, cutoff = None, kpts = None, alpha = None, solvent_optical_mode = None, drude_damping = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_excitations<'py>(
     context: PyRef<'_, PyContext>,
@@ -58,15 +99,32 @@ fn nao_ae_crystal_excitations<'py>(
     approximation: &str,
     spin: Option<&str>,
     kernel: &str,
-    bands: usize,
+    bands: Option<(usize, usize)>,
     dielectric: bool,
     energies: Option<Vec<f64>>,
     damping: f64,
-    direction: Option<Vec<f64>>,
+    direction: Option<&Bound<'py, PyAny>>,
     energy_scale: f64,
     unit: &str,
+    scissor: f64,
+    cutoff: Option<f64>,
+    kpts: Option<[usize; 3]>,
+    alpha: Option<f64>,
+    solvent_optical_mode: Option<&str>,
+    drude_damping: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let _ = project_translation;
+    refuse_unsupported(
+        scissor,
+        cutoff,
+        alpha,
+        drude_damping,
+        solvent_optical_mode,
+        kpts,
+        mesh,
+    )?;
+    // The window keeps that many empty bands per spin channel above the gap.
+    let bands = bands.map_or(0, |(_, conduction)| conduction);
     let ctx = &context.inner;
     let tda = match approximation {
         "tda" => true,
@@ -111,6 +169,11 @@ fn nao_ae_crystal_excitations<'py>(
         hubbard_u,
         ghf,
     )?;
+    if problem.options.spinor && spin.is_some() {
+        return Err(PyValueError::new_err(
+            "a spinor crystal has no spin-adapted singlet or triplet classes: its roots are those of the two-component response (spin=None)",
+        ));
+    }
     let triplet = match (spin, spins) {
         (None | Some("singlet"), _) => false,
         (Some("triplet"), 1) => true,
@@ -174,8 +237,10 @@ fn nao_ae_crystal_excitations<'py>(
         .iter()
         .flat_map(|r| {
             (0..3).map(move |a| {
-                user(4. * std::f64::consts::PI.powi(2) * r.moment[a].norm_sqr()
-                    / (response.volume * r.energy * r.energy))
+                user(
+                    4. * std::f64::consts::PI.powi(2) * r.moment[a].norm_sqr()
+                        / (response.volume * r.energy * r.energy),
+                )
             })
         })
         .collect();
@@ -200,7 +265,14 @@ fn nao_ae_crystal_excitations<'py>(
         "dominant",
         roots
             .iter()
-            .map(|r| (r.dominant.0 % response.blocks, r.dominant.1, r.dominant.2, r.dominant.3))
+            .map(|r| {
+                (
+                    r.dominant.0 % response.blocks,
+                    r.dominant.1,
+                    r.dominant.2,
+                    r.dominant.3,
+                )
+            })
             .collect::<Vec<_>>(),
     )?;
     view.set_item(
@@ -220,10 +292,7 @@ fn nao_ae_crystal_excitations<'py>(
     )?;
     view.set_item("mesh", (mesh[0], mesh[1], mesh[2]))?;
     view.set_item("kpoints", response.kpoints)?;
-    view.set_item(
-        "bands",
-        response.bands.iter().copied().collect::<Vec<_>>(),
-    )?;
+    view.set_item("bands", response.bands.to_vec())?;
     view.set_item("transitions", response.transitions)?;
     view.set_item("hermiticity", response.hermiticity)?;
     view.set_item("residuals", vec![0.0f64; n])?;
@@ -243,14 +312,20 @@ fn nao_ae_crystal_excitations<'py>(
             ),
             ("transitions".to_string(), response.transitions.to_string()),
             ("kpoints".to_string(), response.kpoints.to_string()),
-            (format!("onset_{unit}"), format!("{:.6}", user(response.onset))),
+            (
+                format!("onset_{unit}"),
+                format!("{:.6}", user(response.onset)),
+            ),
             (
                 format!("first_root_{unit}"),
                 roots
                     .first()
                     .map_or("none".to_string(), |r| format!("{:.6}", user(r.energy))),
             ),
-            ("hermiticity".to_string(), format!("{:.3e}", response.hermiticity)),
+            (
+                "hermiticity".to_string(),
+                format!("{:.3e}", response.hermiticity),
+            ),
         ],
     )?;
     out.set_item("excitations", view)?;
@@ -303,6 +378,25 @@ fn nao_ae_crystal_excitations<'py>(
                     .collect(),
             )?,
         )?;
+        // `2 omega Im sqrt(epsilon) / c`: 1/Bohr in Hartree, 1/Angstrom otherwise.
+        let epsilon: Vec<mandacaru_math::C64> = along
+            .iter()
+            .map(|v| mandacaru_math::C64::new(v.re, v.im))
+            .collect();
+        dict.set_item(
+            "absorption",
+            array(
+                py,
+                &[m],
+                mandacaru_math::units::to_user(
+                    &mandacaru_periodic::optics::dielectric::absorption(&frequencies, &epsilon),
+                    mandacaru_math::units::Quantity::Wavenumber,
+                    unit == "Ha",
+                    1,
+                )
+                .map_err(error)?,
+            )?,
+        )?;
         dict.set_item(
             "static_tensor",
             array(
@@ -319,7 +413,11 @@ fn nao_ae_crystal_excitations<'py>(
         dict.set_item("direction", direction.map(|d| d.to_vec()))?;
         dict.set_item("mesh", (mesh[0], mesh[1], mesh[2]))?;
         dict.set_item("kpoints", response.kpoints)?;
-        dict.set_item("bands", response.bands.iter().copied().collect::<Vec<_>>())?;
+        dict.set_item("kpoints_diagonalized", response.kpoints)?;
+        dict.set_item("momentum_residual", response.hermiticity)?;
+        dict.set_item("scissor", 0.0)?;
+        dict.set_item("cutoff", py.None())?;
+        dict.set_item("bands", response.bands.to_vec())?;
         dict.set_item("transitions", response.transitions)?;
         dict.set_item("electrons", response.electrons)?;
         dict.set_item("functional", functional)?;
@@ -330,17 +428,20 @@ fn nao_ae_crystal_excitations<'py>(
                 ("kernel".to_string(), kernel.to_string()),
                 ("approximation".to_string(), approximation.to_string()),
                 (format!("damping_{unit}"), format!("{damping:.6}")),
-                (format!("onset_{unit}"), format!("{:.6}", user(response.onset))),
+                (
+                    format!("onset_{unit}"),
+                    format!("{:.6}", user(response.onset)),
+                ),
                 ("frequencies".to_string(), m.to_string()),
                 ("transitions".to_string(), response.transitions.to_string()),
-                ("electrons".to_string(), format!("{:.6}", response.electrons)),
                 (
-                    "static_dielectric_diagonal".to_string(),
-                    {
-                        let t = response.static_tensor();
-                        format!("{:.6} {:.6} {:.6}", t[0][0], t[1][1], t[2][2])
-                    },
+                    "electrons".to_string(),
+                    format!("{:.6}", response.electrons),
                 ),
+                ("static_dielectric_diagonal".to_string(), {
+                    let t = response.static_tensor();
+                    format!("{:.6} {:.6} {:.6}", t[0][0], t[1][1], t[2][2])
+                }),
             ],
         )?;
         out.set_item("dielectric", dict)?;
@@ -498,7 +599,11 @@ fn nao_ae_crystal_real_time<'py>(
     out.set_item("times_au", array(py, &[nt], run.times.clone())?)?;
     out.set_item(
         "current_au",
-        array(py, &[nt, 3], run.current.iter().flatten().copied().collect())?,
+        array(
+            py,
+            &[nt, 3],
+            run.current.iter().flatten().copied().collect(),
+        )?,
     )?;
     let along: Vec<f64> = run
         .current

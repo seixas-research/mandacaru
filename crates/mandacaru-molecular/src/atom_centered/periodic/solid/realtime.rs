@@ -9,6 +9,8 @@
 //! under time reversal), each full step with the exponential of the Fock matrix at the beginning
 //! and at the end of the step (enforced time-reversal symmetry), the end matrix from a predictor
 //! step.
+mod spinor;
+
 use super::{hermitian, Matrix, Options, Solid, State};
 use crate::atom_centered::periodic::bloch::Cx;
 use crate::{invalid, real::MolecularReal};
@@ -83,11 +85,16 @@ impl RealTime {
                     1.
                 };
                 let phase = Complex::from_polar((-damping * t).exp(), energy * t);
-                let value = if self.direction[a].abs() > 0.5 { corrected[n] * self.direction[a] } else { j[a] };
+                let value = if self.direction[a].abs() > 0.5 {
+                    corrected[n] * self.direction[a]
+                } else {
+                    j[a]
+                };
                 sum += phase * (value * w * dt);
             }
             // epsilon = delta - 4 pi i j(w) / (w A0)
-            out[a] = Complex::new(self.direction[a], 0.) -Complex::new(0., 4. * PI) * sum / (energy * self.strength);
+            out[a] = Complex::new(self.direction[a], 0.)
+                - Complex::new(0., 4. * PI) * sum / (energy * self.strength);
         }
         out
     }
@@ -97,35 +104,46 @@ impl<R: MolecularReal> Solid<R> {
     /// The momentum matrix `P_a(k) = <chi| -i d_a |chi>` of the basis at k-point `k` on the grid.
     fn momentum_matrices(&self, k: usize) -> [Matrix<R>; 3] {
         std::array::from_fn(|a| {
-            let cross = Cx::cross(&self.bloch[k].value, &self.bloch[k].gradient[a], &self.weight);
+            let cross = Cx::cross(
+                &self.bloch[k].value,
+                &self.bloch[k].gradient[a],
+                &self.weight,
+            );
             hermitian(&cross.map(|z| Complex::new(z.im, -z.re)))
         })
     }
 
-    /// The exponential `exp(-i dt F)` acting on `orbitals` in the non-orthogonal basis of overlap
-    /// factors `x = S^{-1/2}` and `xinv = S^{1/2}`.
+    /// The exponentials `exp(-i dt F)` for each of the steps `dts` acting on `orbitals` in the
+    /// non-orthogonal basis of overlap factors `x = S^{-1/2}` and `xinv = S^{1/2}`: the
+    /// eigenproblem of the matrix is solved once for all of them.
     fn evolve(
         fock: &Matrix<R>,
         (x, xinv): (&Matrix<R>, &Matrix<R>),
         orbitals: &Matrix<R>,
-        dt: R,
-    ) -> Result<Matrix<R>> {
+        dts: &[R],
+    ) -> Result<Vec<Matrix<R>>> {
         let transformed = hermitian(&(x.adjoint() * fock * x));
         let (values, vectors) = eigen(transformed)?;
         let m = values.len();
-        let phases = DMatrix::from_fn(m, m, |i, j| {
-            if i == j {
-                let angle = -dt * values[i];
-                Complex::new(
-                    <R as nalgebra::ComplexField>::cos(angle),
-                    <R as nalgebra::ComplexField>::sin(angle),
-                )
-            } else {
-                Complex::new(R::ZERO, R::ZERO)
-            }
-        });
-        let u = &vectors * phases * vectors.adjoint();
-        Ok(x * (u * (xinv * orbitals)))
+        let start = xinv * orbitals;
+        Ok(dts
+            .iter()
+            .map(|&dt| {
+                let phases = DMatrix::from_fn(m, m, |i, j| {
+                    if i == j {
+                        let angle = -dt * values[i];
+                        Complex::new(
+                            <R as nalgebra::ComplexField>::cos(angle),
+                            <R as nalgebra::ComplexField>::sin(angle),
+                        )
+                    } else {
+                        Complex::new(R::ZERO, R::ZERO)
+                    }
+                });
+                let u = &vectors * phases * vectors.adjoint();
+                x * (u * &start)
+            })
+            .collect())
     }
 
     /// Propagate the converged state under the kick.
@@ -149,9 +167,9 @@ impl<R: MolecularReal> Solid<R> {
                 "the exact exchange of a NAO-AE crystal is built for the Gamma point: fold the mesh into a supercell",
             ));
         }
-        if self.has_hubbard() {
-            return Err(invalid("the real-time propagation of a +U crystal is not built"));
-        }
+        // Two Fock builds per step at one geometry: the map of the Hartree potential keeps the
+        // geometry-only tables of its image sums (the SCF's own arithmetic is not changed).
+        self.es.cache_images();
         let channels = state.channels;
         let degeneracy = state.degeneracy;
         let nk = self.kpoints.len();
@@ -159,7 +177,9 @@ impl<R: MolecularReal> Solid<R> {
         let blocks = channels * nk;
         let norm = request.direction.iter().map(|v| v * v).sum::<f64>().sqrt();
         if !(norm > 0.) || !(request.strength != 0.) || !(request.time_step > 0.) {
-            return Err(invalid("the kick needs a direction, a nonzero strength and a positive time step"));
+            return Err(invalid(
+                "the kick needs a direction, a nonzero strength and a positive time step",
+            ));
         }
         let e: [R; 3] = std::array::from_fn(|a| R::constant(request.direction[a] / norm));
         let a0 = R::constant(request.strength);
@@ -169,7 +189,9 @@ impl<R: MolecularReal> Solid<R> {
             for f in occ {
                 let f = f.report();
                 if f > 1e-7 && f < degeneracy - 1e-7 {
-                    return Err(invalid("the propagation needs whole occupied bands (an insulator)"));
+                    return Err(invalid(
+                        "the propagation needs whole occupied bands (an insulator)",
+                    ));
                 }
             }
         }
@@ -181,7 +203,11 @@ impl<R: MolecularReal> Solid<R> {
             let scale = |p: i32| -> Matrix<R> {
                 let diagonal = DMatrix::from_fn(m, m, |i, j| {
                     if i == j {
-                        let v = if p == -1 { R::ONE / values[i].root() } else { values[i].root() };
+                        let v = if p == -1 {
+                            R::ONE / values[i].root()
+                        } else {
+                            values[i].root()
+                        };
                         Complex::new(v, R::ZERO)
                     } else {
                         Complex::new(R::ZERO, R::ZERO)
@@ -221,14 +247,14 @@ impl<R: MolecularReal> Solid<R> {
         let mut diamagnetic = R::ZERO;
         for (b, occ) in occupations.iter().enumerate() {
             let (cb, levels, k) = (&state.coefficients[b], &state.eigenvalues[b], b % nk);
-            let o = occ.iter().filter(|f| **f > R::constant(0.5 * degeneracy)).count();
+            let o = occ
+                .iter()
+                .filter(|f| **f > R::constant(0.5 * degeneracy))
+                .count();
             let pk = cb.adjoint() * &kick[k] * cb;
             for i in 0..o {
                 for a in o..m {
-                    diamagnetic += weight_of(b)
-                        * occ[i]
-                        * R::constant(2.)
-                        * pk[(i, a)].norm_sqr()
+                    diamagnetic += weight_of(b) * occ[i] * R::constant(2.) * pk[(i, a)].norm_sqr()
                         / (levels[a] - levels[i]);
                 }
             }
@@ -242,11 +268,21 @@ impl<R: MolecularReal> Solid<R> {
                 (channels, degeneracy),
                 None,
             )?;
+            // The fock pass applied the real shell potentials: a propagated density adds the
+            // potentials of the imaginary part of its shell occupations.
+            let imaginary = self.hubbard_imaginary_potentials(c, &occupations, channels)?;
             Ok(pass
                 .next
                 .iter()
                 .zip(&field)
-                .map(|(f, v)| hermitian(&(f + v)))
+                .enumerate()
+                .map(|(b, (f, v))| {
+                    let mut matrix = f + v;
+                    if !imaginary.is_empty() {
+                        matrix += self.hubbard_fock_complex(b % nk, &imaginary[b / nk]);
+                    }
+                    hermitian(&matrix)
+                })
                 .collect())
         };
         let volume = self.grid.cell.volume;
@@ -266,9 +302,7 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
-            std::array::from_fn(|a| {
-                (-(j[a] + a0 * e[a] * electrons) * inverse_volume).report()
-            })
+            std::array::from_fn(|a| (-(j[a] + a0 * e[a] * electrons) * inverse_volume).report())
         };
         let norm_error = |c: &[Matrix<R>]| -> f64 {
             let mut worst = R::ZERO;
@@ -294,22 +328,31 @@ impl<R: MolecularReal> Solid<R> {
         let mut passes = 0;
         let mut f_now = pass(&coefficients)?;
         passes += 1;
-        let step = |f: &[Matrix<R>], c: &[Matrix<R>], dt: R| -> Result<Vec<Matrix<R>>> {
-            (0..blocks)
-                .map(|b| {
-                    let k = b % nk;
-                    Self::evolve(&f[b], (&factors[k].0, &factors[k].1), &c[b], dt)
-                })
-                .collect()
+        // `result[s][b]` is block `b` advanced by `dts[s]` with its matrix `f[b]`.
+        let step = |f: &[Matrix<R>], c: &[Matrix<R>], dts: &[R]| -> Result<Vec<Vec<Matrix<R>>>> {
+            let mut out: Vec<Vec<Matrix<R>>> =
+                dts.iter().map(|_| Vec::with_capacity(blocks)).collect();
+            for b in 0..blocks {
+                let k = b % nk;
+                let done = Self::evolve(&f[b], (&factors[k].0, &factors[k].1), &c[b], dts)?;
+                for (target, matrix) in out.iter_mut().zip(done) {
+                    target.push(matrix);
+                }
+            }
+            Ok(out)
         };
         for n in 0..request.steps {
             // Predictor: a whole step with the matrix at the beginning.
-            let predicted = step(&f_now, &coefficients, dt)?;
+            // The same matrix serves the predictor and the first half step: one eigenproblem.
+            let mut first = step(&f_now, &coefficients, &[dt, half * dt])?.into_iter();
+            let predicted = first.next().unwrap_or_default();
+            let middle = first.next().unwrap_or_default();
             let f_next = pass(&predicted)?;
             passes += 1;
             // Enforced time-reversal symmetry: half a step with each matrix.
-            let middle = step(&f_now, &coefficients, half * dt)?;
-            coefficients = step(&f_next, &middle, half * dt)?;
+            coefficients = step(&f_next, &middle, &[half * dt])?
+                .pop()
+                .unwrap_or_default();
             f_now = pass(&coefficients)?;
             passes += 1;
             times.push((n + 1) as f64 * request.time_step);

@@ -1174,8 +1174,20 @@ impl PyQuantumProblem {
             .map_err(error)?);
         let out = PyDict::new(py);
         out.set_item("pool_size", pool_size)?;
+        // The first fields of the run log's "GRADIENT MEASUREMENT" block, in the order the log
+        // prints them: the commutator route when the walk finished, else the shift rule of the
+        // factorized energy (the caller adds what only the device knows: bases, jobs, shots).
+        let measurement = PyDict::new(py);
+        let first_step = "classical (exact at the reference determinant)";
         match walk {
             PoolWalk::Planned(paulis) => {
+                measurement.set_item(
+                    "scheme",
+                    "native commutators [H, A_k], merged QWC measurement bases",
+                )?;
+                measurement.set_item("first_step", first_step)?;
+                measurement.set_item("measured_operators", paulis.measured)?;
+                measurement.set_item("strings_per_step", paulis.set.len())?;
                 out.set_item("labels", paulis.set.labels())?;
                 out.set_item("measured_operators", paulis.measured)?;
                 out.set_item("over", py.None())?;
@@ -1184,6 +1196,12 @@ impl PyQuantumProblem {
                 distinct,
                 generators,
             } => {
+                measurement.set_item(
+                    "scheme",
+                    "parameter shift of the leaf-basis energy (two energies per Pauli rotation)",
+                )?;
+                measurement.set_item("first_step", first_step)?;
+                measurement.set_item("pool_size", pool_size)?;
                 out.set_item("labels", Vec::<String>::new())?;
                 out.set_item("measured_operators", 0)?;
                 let over = PyDict::new(py);
@@ -1192,6 +1210,7 @@ impl PyQuantumProblem {
                 out.set_item("over", over)?;
             }
         }
+        out.set_item("measurement", measurement)?;
         Ok(out)
     }
     #[getter]

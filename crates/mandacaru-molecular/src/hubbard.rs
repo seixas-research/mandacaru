@@ -253,6 +253,26 @@ impl MolecularHubbard {
         let (_, origin) = self.evaluate_real_harmonics(ctx, shell, spin, &zeros)?;
         Ok(moved.iter().zip(&origin).map(|(a, b)| a - b).collect())
     }
+    /// The potentials `V^s = dE / dn^s` of one shell's complex Hermitian occupation matrices in
+    /// the shell's real harmonics (one matrix per spin channel; the crystal's real-time step
+    /// forms the occupations of its Loewdin shells and needs the potentials of their imaginary,
+    /// antisymmetric part too), through the real-harmonics bridge of the SCF.
+    pub(crate) fn shell_potentials<R: MolecularReal>(
+        &self,
+        ctx: &Context,
+        shell: &MolecularHubbardShell,
+        occupations: &[MatrixIn<R>],
+    ) -> Result<Vec<MatrixIn<R>>> {
+        let spin = if occupations.len() == 1 {
+            Spin::Restricted
+        } else {
+            Spin::Unrestricted
+        };
+        Ok(self
+            .evaluate_real_harmonics(ctx, shell, spin, occupations)?
+            .1)
+    }
+
     /// The Hubbard energy `E_U` and the per-spin Fock additions `Delta F_s = Q V^s Q^T` at
     /// orthonormal densities `d` that may be complex (real-time propagation). The occupations
     /// `n^s = Q^T D_s Q` keep their imaginary (antisymmetric) part, which a current through the

@@ -80,6 +80,37 @@ fn the_commutator_is_the_difference_of_the_products() {
     assert!(a_register_mismatch_is_refused(&ctx));
 }
 
+#[test]
+fn the_commutator_expectation_is_the_expectation_of_the_formed_commutator_bit_for_bit() {
+    let ctx = context();
+    for (n, hamiltonian_terms, generator_terms, seed) in [
+        (3, 40, 4, 1),
+        (5, 120, 8, 2),
+        (6, 300, 6, 3),
+        (4, 60, 12, 4),
+    ] {
+        let h = random_operator(&ctx, n, hamiltonian_terms, seed);
+        let g = random_operator(&ctx, n, generator_terms, seed + 50);
+        for ket in [0, 1, 5, (1u64 << n) - 1] {
+            let formed = h.commutator(&ctx, &g).unwrap().expectation_at(ket);
+            let direct = h.commutator_expectation_at(&g, ket).unwrap();
+            assert_eq!(formed.re.to_bits(), direct.re.to_bits());
+            assert_eq!(formed.im.to_bits(), direct.im.to_bits());
+            // The same in single precision.
+            let h32 = h.rounded::<f32>(&ctx).unwrap();
+            let g32 = g.rounded::<f32>(&ctx).unwrap();
+            let formed = h32.commutator(&ctx, &g32).unwrap().expectation_at(ket);
+            let direct = h32.commutator_expectation_at(&g32, ket).unwrap();
+            assert_eq!(formed.re.to_bits(), direct.re.to_bits());
+            assert_eq!(formed.im.to_bits(), direct.im.to_bits());
+        }
+    }
+    let other = random_operator(&ctx, 2, 3, 1);
+    assert!(random_operator(&ctx, 3, 3, 2)
+        .commutator_expectation_at(&other, 0)
+        .is_err());
+}
+
 fn a_register_mismatch_is_refused(ctx: &Context) -> bool {
     let a = random_operator(ctx, 2, 3, 1);
     let b = random_operator(ctx, 3, 3, 2);

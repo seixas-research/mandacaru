@@ -18,20 +18,6 @@ from . import measurement_scheme
 #: Largest number of measurement bases one MPS-simulator job may hold (about 0.7 GB).
 MPS_BASES_PER_JOB = 1000
 
-def pool_refusal(pool, size, over, limit):
-    """The ``ValueError`` of an ADAPT pool whose gradient step cannot fit the observable budget,
-    raised after the native walk found the budget crossed (a lower bound: the pool was not
-    walked to its end), with the three ways out."""
-    return ValueError(
-        f"the {pool!r} pool has {size:,} generators and measuring its gradients needs more than "
-        f"{limit:,} Pauli observables (the first {over['generators']:,} commutators already hold "
-        f"{over['strings']:,} distinct strings): measurement observables budget exceeded; the "
-        f"default ceilings are sized for small molecules, so choose a smaller pool, "
-        f"pool=\"fermionic\" or \"qeb\", or pass measurement_budget={{\"observables\": N}} "
-        f"sized for this run (N above {over['strings']:,}; the full count is known only once "
-        f"the whole pool is planned)")
-
-
 def configure(driver, *, provider, device, shots, options, measurement_budget):
     selected = get_device(device)
     name = normalize_provider(provider or selected.provider or "qiskit")
@@ -259,34 +245,25 @@ class CircuitExecutor:
             # refused after one batch of commutators, before the gradient plan is built.
             limit = driver._measurement_budget.get("observables")
             paulis = self.problem.pool_paulis(limit)
-            if paulis["over"] is not None and plan is not None:
-                # The leaf bases measure the energy, so the pool gradients are its shift rule:
-                # two energies (one circuit per leaf basis each) per Pauli rotation of a
-                # generator, on the run budget, with no commutator expansion in memory.
+            if paulis["over"] is not None and plan is None:
+                raise ValueError(_native.pool_refusal(
+                    driver._pool, paulis["pool_size"], paulis["over"]["generators"],
+                    paulis["over"]["strings"], limit))
+            if paulis["over"] is not None:
+                # The leaf bases measure the energy, so the pool gradients are its shift rule: two energies
+                # (one circuit per leaf basis each) per Pauli rotation of a generator, on the run budget.
                 self.shifted_pool_gradients = True
                 driver._gradient_measurement = {
-                    "scheme": "parameter shift of the leaf-basis energy (two energies per Pauli rotation)",
-                    "first_step": "classical (exact at the reference determinant)",
-                    "pool_size": paulis["pool_size"],
-                    "bases_per_energy": plan["bases"],
-                }
+                    **paulis["measurement"], "bases_per_energy": plan["bases"]}
                 return
-            if paulis["over"] is not None:
-                raise pool_refusal(driver._pool, paulis["pool_size"], paulis["over"], limit)
             labels = paulis["labels"]
             groups = driver.context.qwc_groups(labels)
             self._check_budget(len(labels), len(groups))
             self._check_mps_job(len(groups))
             jobs, shots = qwc_measurement_cost(driver, len(groups))
             driver._gradient_measurement = {
-                "scheme": "native commutators [H, A_k], merged QWC measurement bases",
-                "first_step": "classical (exact at the reference determinant)",
-                "measured_operators": paulis["measured_operators"],
-                "strings_per_step": len(labels),
-                "bases_per_step": len(groups),
-                "jobs_per_step": jobs,
-                "shots_per_step": shots,
-            }
+                **paulis["measurement"], "bases_per_step": len(groups),
+                "jobs_per_step": jobs, "shots_per_step": shots}
 
     def _check_mps_job(self, bases):
         """Refuse an MPS simulation whose one job would hold more bases than this machine can.

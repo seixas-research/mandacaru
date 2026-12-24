@@ -8,7 +8,7 @@
 
 """The analytic force of ``vqe`` and ``adapt-vqe`` on a ``NAO-AE`` crystal: a compressed hydrogen
 molecule in a cell is pushed apart with no net force, at float64 and float32; the stress of a
-quantum method on the crystal is refused by name."""
+quantum method on the crystal is the strain derivative of the same variational energy (a compressed bond opens the cell along it)."""
 
 from __future__ import annotations
 
@@ -38,7 +38,10 @@ def test_a_compressed_hydrogen_crystal_is_pushed_apart_with_no_net_force(method,
     assert np.abs(forces[:, :2]).max() < tolerance
 
 
-def test_the_stress_of_a_quantum_method_on_a_crystal_raises_by_name():
-    atoms = cell_of_h2("vqe")
-    with pytest.raises(NotImplementedError, match="stress of a quantum method on a NAO-AE crystal"):
-        atoms.get_stress()
+@pytest.mark.parametrize(("method", "precision"), [("vqe", "float64"), ("adapt-vqe", "float32")])
+def test_the_stress_of_a_compressed_hydrogen_crystal_pulls_the_cell_open_along_the_bond(method, precision):
+    stress = cell_of_h2(method, precision).get_stress()
+    # The bond pushes its atoms apart: the energy falls when the cell lengthens along the bond
+    # (dE/d eps_zz < 0), the molecule is axial, and no shear appears.
+    assert stress[2] < -0.2 and stress[0] > 0.1
+    assert abs(stress[0] - stress[1]) < 1e-6 and np.abs(stress[3:]).max() < 1e-6

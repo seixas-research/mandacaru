@@ -51,7 +51,7 @@ zero_sloc = 2961
 "basis/filtering.py" = { cmp = 3, nloops = 1, sloc = 108, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 108, category = "hand-off" }
-"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 2, sloc = 885 }
+"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 2, sloc = 884 }
 "circuits/profiling.py" = { imp = 5, sloc = 87 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 123 }
 "core/__init__.py" = { bi = 1, sloc = 41 }
@@ -76,7 +76,7 @@ zero_sloc = 2961
 "integrations/basis_report.py" = { bi = 7, sloc = 157 }
 "integrations/berry.py" = { arith = 1, arithmax = 1, addsub = 2, cmp = 7, tern = 1, nloops = 1, sloc = 191 }
 "integrations/bloch.py" = { cmp = 4, sloc = 176 }
-"integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 252 }
+"integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 247 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
 "integrations/embedding.py" = { sloc = 35 }
 "integrations/excitations.py" = { sloc = 41 }
@@ -87,7 +87,7 @@ zero_sloc = 2961
 "integrations/nao_ae_bands.py" = { sloc = 16 }
 "integrations/nao_ae_crystal.py" = { sloc = 72 }
 "integrations/nao_ae_field.py" = { np = 5, meth = 3, dcomp = 2, bi = 2, arith = 4, arithmax = 4, sloc = 13 }
-"integrations/nao_ae_forces.py" = { sloc = 18 }
+"integrations/nao_ae_forces.py" = { sloc = 17 }
 "integrations/nao_ae_spectrum.py" = { sloc = 15 }
 "integrations/orbital_fields.py" = { sloc = 42 }
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }

@@ -36,19 +36,158 @@ pub fn solve<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<Outpu
 /// The analytic forces (Hartree/Bohr) and the stress (Hartree/Bohr^3) when asked.
 type Analytic = (Vec<[f64; 3]>, Option<[[f64; 3]; 3]>);
 
-/// The solution and, when asked, the analytic derivatives.
+/// The text the identity of a state file is the digest of: everything that fixes the SCF's
+/// fixed point (the geometry bit by bit, the basis, the functional and every physical option, the
+/// float type), and nothing that only steers the iteration.
+fn description<R: MolecularReal>(problem: &Problem) -> String {
+    let mut options = problem.options.clone();
+    options.guess = super::solid::StateBlocks::default();
+    options.save_state = None;
+    options.load_state = None;
+    options.tolerance = 0.;
+    options.max_iterations = 0;
+    format!(
+        "{} {:?} {:?} {:?} {:?} {} {:?}",
+        std::any::type_name::<R>(),
+        problem.numbers,
+        problem.ghosts,
+        problem.positions,
+        problem.cell,
+        problem.spec,
+        options
+    )
+}
+
+/// The solution and, when asked, the analytic derivatives. A problem with `load_state` starts its
+/// SCF from the Fock matrices of that file (a state of the same problem), one with `save_state`
+/// writes its last Fock matrices there (a hybrid on a k mesh is solved as its supercell, which is
+/// the problem the file belongs to).
 pub fn solve_with_forces<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
     forces: bool,
     stress: bool,
 ) -> Result<(Output, Option<Analytic>)> {
+    let (output, held) = solve_filed::<R>(ctx, problem, forces || stress)?;
+    let analytic = if forces || stress {
+        Some(held.analytic(stress)?)
+    } else {
+        None
+    };
+    Ok((output, analytic))
+}
+
+/// [`solve_core`] with the state files of the problem: a problem with `load_state` starts from
+/// the Fock matrices of that file, one with `save_state` writes its last ones. A hybrid that is
+/// folded into its supercell reads and writes them at the supercell, the problem the file
+/// belongs to.
+fn solve_filed<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    derivatives: bool,
+) -> Result<(Output, Held<R>)> {
+    let options = &problem.options;
+    let folds = options.mesh != [1, 1, 1]
+        && mandacaru_models::functional(&options.functional)?
+            .screened_exchange
+            .is_some()
+        && !fit_samples_mesh(problem, derivatives)?;
+    if folds || (options.load_state.is_none() && options.save_state.is_none()) {
+        return solve_core::<R>(ctx, problem, derivatives);
+    }
+    let identity = super::state_file::identity(&description::<R>(problem));
+    let mut started;
+    let problem = match &options.load_state {
+        Some(path) => {
+            started = problem.clone();
+            started.options.guess = super::state_file::load(ctx, path, &identity)?;
+            &started
+        }
+        None => problem,
+    };
+    let (output, held) = solve_core::<R>(ctx, problem, derivatives)?;
+    if let Some(path) = &problem.options.save_state {
+        super::state_file::save(ctx, path, &identity, &output.fock)?;
+    }
+    Ok((output, held))
+}
+
+/// A converged crystal state kept after its SCF, so the forces and stress asked for later are one
+/// gradient sweep of that state and not another SCF (the numbers are those of the solve that asks
+/// for them at once).
+pub enum Held<R: MolecularReal> {
+    Collinear {
+        basis: Basis,
+        solid: Solid<R>,
+        state: super::solid::State<R>,
+    },
+    Spinor {
+        basis: Basis,
+        solid: Solid<R>,
+        state: super::solid::SpinorState<R>,
+    },
+    /// A hybrid on a k mesh solved as its Gamma supercell: the forces of the first copy of the
+    /// `atoms` atoms of the cell.
+    Folded { held: Box<Held<R>>, atoms: usize },
+    /// A hybrid on a k mesh solved for its energy on the mesh itself (the exact exchange per pair
+    /// of mesh points): its gradient is the folded supercell's, which is solved when the forces
+    /// or stress are asked for.
+    Refold { ctx: Context, problem: Box<Problem> },
+}
+
+impl<R: MolecularReal> Held<R> {
+    /// The forces (Hartree/Bohr) and, when asked, the stress (Hartree/Bohr^3) of the kept state.
+    pub fn derivatives(&self, stress: bool) -> Result<Derivatives> {
+        let (forces, sigma) = self.analytic(stress)?;
+        Ok(Derivatives {
+            forces,
+            stress: sigma.unwrap_or([[0.; 3]; 3]),
+        })
+    }
+
+    fn analytic(&self, stress: bool) -> Result<Analytic> {
+        match self {
+            Held::Collinear {
+                basis,
+                solid,
+                state,
+            } => super::gradient::derivatives(solid, state, basis, stress),
+            Held::Spinor {
+                basis,
+                solid,
+                state,
+            } => super::spinor_gradient::derivatives(solid, state, basis, stress),
+            Held::Folded { held, atoms } => {
+                let (forces, sigma) = held.analytic(stress)?;
+                Ok((forces[..*atoms].to_vec(), sigma))
+            }
+            Held::Refold { ctx, problem } => {
+                solve_filed::<R>(ctx, problem, true)?.1.analytic(stress)
+            }
+        }
+    }
+}
+
+/// The energy-only solution of `problem` (the state files read and written as
+/// [`solve_with_forces`] does) with its converged state kept for [`Held::derivatives`].
+pub fn solve_kept<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(Output, Held<R>)> {
+    solve_filed::<R>(ctx, problem, false)
+}
+
+/// The SCF of `problem` and its converged state (`derivatives`: the forces or stress will be
+/// asked, which a double hybrid refuses before the SCF).
+fn solve_core<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    derivatives: bool,
+) -> Result<(Output, Held<R>)> {
     let shifted = problem.options.shifted;
     if shifted.iter().any(|&s| s)
         && (problem.options.mesh != [1, 1, 1]
             && mandacaru_models::functional(&problem.options.functional)?
                 .screened_exchange
                 .is_some())
+        && !fit_samples_mesh(problem, derivatives)?
     {
         return Err(invalid(
             "a hybrid functional on a k mesh folds into a Gamma-centered supercell: use kpts={'size': ..., 'gamma': True}",
@@ -58,29 +197,28 @@ pub fn solve_with_forces<R: MolecularReal>(
         && mandacaru_models::functional(&problem.options.functional)?
             .screened_exchange
             .is_some()
+        && !fit_samples_mesh(problem, derivatives)?
     {
-        return folded::<R>(ctx, problem, forces, stress);
+        return folded::<R>(ctx, problem, derivatives);
     }
-    let t_dbg = std::time::Instant::now();
     let (basis, solid) = crystal_solid::<R>(ctx, problem)?;
-    eprintln!("DBG build {:.2}", t_dbg.elapsed().as_secs_f64());
     if problem.options.spinor {
         let (output, state) =
             solid.solve_spinor_state(&basis, &problem.options, &problem.options.spinor_starts)?;
-        let forces = if forces || stress {
-            Some(super::spinor_gradient::derivatives(
-                &solid, &state, &basis, stress,
-            )?)
-        } else {
-            None
-        };
-        return Ok((output, forces));
+        return Ok((
+            output,
+            Held::Spinor {
+                basis,
+                solid,
+                state,
+            },
+        ));
     }
     let definition = mandacaru_models::functional(&problem.options.functional)?;
     let double_hybrid = definition
         .double_hybrid
         .zip(definition.screened_exchange.map(|(_, fraction)| fraction));
-    if double_hybrid.is_some() && (forces || stress) {
+    if double_hybrid.is_some() && derivatives {
         return Err(mandacaru_math::Error::Unsupported(
             "the forces and stress of a double-hybrid NAO-AE crystal need the analytic second-order gradient, which is not built: use a hybrid or a semilocal functional, or the energy"
                 .into(),
@@ -89,21 +227,64 @@ pub fn solve_with_forces<R: MolecularReal>(
     let mut options = problem.options.clone();
     options.second_order = double_hybrid.is_some();
     let (mut output, state) = solid.solve_state(&options)?;
-    eprintln!("DBG solved {:.2}", t_dbg.elapsed().as_secs_f64());
     if let Some((scale, fraction)) = double_hybrid {
         let (opposite, same) = solid.second_order(ctx, &state, fraction)?;
         output.second_order = (R::constant(scale) * (opposite + same)).report();
         output.energy += output.second_order;
     }
-    let forces = if forces || stress {
-        Some(super::gradient::derivatives(
-            &solid, &state, &basis, stress,
-        )?)
-    } else {
-        None
-    };
-    eprintln!("DBG derivatives {:.2}", t_dbg.elapsed().as_secs_f64());
-    Ok((output, forces))
+    // The gradient of the exact exchange on a k mesh is that of the folded supercell, not of the
+    // state on the mesh: keep the problem, not the state.
+    if !derivatives && definition.screened_exchange.is_some() && solid.exact_on_mesh() {
+        return Ok((
+            output,
+            Held::Refold {
+                ctx: ctx.clone(),
+                problem: Box::new(problem.clone()),
+            },
+        ));
+    }
+    Ok((
+        output,
+        Held::Collinear {
+            basis,
+            solid,
+            state,
+        },
+    ))
+}
+
+/// Whether a hybrid functional on a k mesh takes its exact exchange from the Coulomb-metric
+/// density fit sampled on the mesh itself (every mesh point kept, Bloch auxiliary functions per
+/// wave vector), not folded into a supercell: the symmetry-free case of the fit `"ri-v"`,
+/// collinear or spinor, on a Gamma-centered or a shifted mesh, with or without forces and stress
+/// (the localized fit folds the mesh). The exact exchange of the pair route takes the mesh itself
+/// for the energy of a collinear mesh only (`derivatives`: forces or stress fold it).
+fn fit_samples_mesh(problem: &Problem, derivatives: bool) -> Result<bool> {
+    let options = &problem.options;
+    if options.mesh == [1, 1, 1] || options.fold_mesh || options.symmetry {
+        return Ok(false);
+    }
+    if mandacaru_models::functional(&options.functional)?
+        .screened_exchange
+        .is_none()
+    {
+        return Ok(false);
+    }
+    let spec: serde_json::Value = serde_json::from_str(&problem.spec)
+        .map_err(|e| invalid(format!("the basis specification is not JSON: {e}")))?;
+    Ok(match mandacaru_basis::auxiliary::Fit::from_spec(&spec)? {
+        Some(_) => true,
+        // The exact exchange on the mesh: the pair densities of every pair of mesh points. The
+        // second-order correlation of a double hybrid and the `+U` shells fold the mesh.
+        None => {
+            !derivatives
+                && !options.spinor
+                && options.hubbard.is_none()
+                && mandacaru_models::functional(&options.functional)?
+                    .double_hybrid
+                    .is_none()
+        }
+    })
 }
 
 /// The basis and the solid of a problem on its own k mesh (the space group of the symmetry option,
@@ -142,7 +323,7 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
     // Time reversal pairs k and -k only for a state without a noncollinear magnetization (with
     // spin-orbit coupling a magnetized crystal has E(k) != E(-k)): a magnetic spinor state keeps
     // the whole mesh and the antiunitary operations of its group reduce it.
-    let kpoints = if magnetic {
+    let kpoints = if magnetic || fit_samples_mesh(problem, false)? {
         super::lattice::mesh_unreduced(problem.options.mesh, shifted)?
     } else {
         super::lattice::mesh_with(problem.options.mesh, shifted)?
@@ -357,7 +538,18 @@ fn supercell(problem: &Problem) -> Problem {
     let mut big = problem.clone();
     big.options.mesh = [1, 1, 1];
     // The charge of the problem is per cell: the supercell holds one per copy.
-    big.options.charge *= (n[0] * n[1] * n[2]) as f64;
+    let copies = n[0] * n[1] * n[2];
+    big.options.charge *= copies as f64;
+    // The moment of the problem is per cell, like the charge, and the start moments of the atoms
+    // repeat in every copy (atoms are pushed copy by copy below), so the magnetic group of the
+    // supercell is that of the magnetized crystal.
+    big.options.moment = big.options.moment.map(|m| m * copies as f64);
+    big.options.starts = (0..copies)
+        .flat_map(|_| problem.options.starts.iter().copied())
+        .collect();
+    big.options.spinor_starts = (0..copies)
+        .flat_map(|_| problem.options.spinor_starts.iter().copied())
+        .collect();
     big.numbers.clear();
     big.positions.clear();
     big.ghosts.clear();
@@ -395,14 +587,13 @@ fn supercell(problem: &Problem) -> Problem {
 fn folded<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
-    forces: bool,
-    stress: bool,
-) -> Result<(Output, Option<Analytic>)> {
+    derivatives: bool,
+) -> Result<(Output, Held<R>)> {
     let n = problem.options.mesh;
     let copies = (n[0] * n[1] * n[2]) as f64;
     let atoms = problem.numbers.len();
     let big = supercell(problem);
-    let (mut output, analytic) = solve_with_forces::<R>(ctx, &big, forces, stress)?;
+    let (mut output, held) = solve_filed::<R>(ctx, &big, derivatives)?;
     for v in [
         &mut output.energy,
         &mut output.kinetic,
@@ -420,9 +611,23 @@ fn folded<R: MolecularReal>(
     }
     // The `+U` shells of the first copy of the cell.
     output.hubbard.retain(|shell| shell.atom < atoms);
+    // The moment and the per-atom reports are those of one cell.
+    output.magnetic_moment /= copies;
+    for list in [
+        &mut output.atomic_charges,
+        &mut output.mulliken_charges,
+        &mut output.mulliken_spin,
+    ] {
+        list.truncate(atoms);
+    }
     output.kpoints = vec![([0.; 3], 1.)];
-    let analytic = analytic.map(|(f, s)| (f[..atoms].to_vec(), s));
-    Ok((output, analytic))
+    Ok((
+        output,
+        Held::Folded {
+            held: Box::new(held),
+            atoms,
+        },
+    ))
 }
 
 fn strained(problem: &Problem, e: [[f64; 3]; 3]) -> Problem {
@@ -604,13 +809,14 @@ pub fn quantum_forces<R: MolecularReal>(
     problem: &Problem,
     orbitals: (&[usize], &[usize]),
     densities: (&[R], &[R]),
-) -> Result<(Vec<[f64; 3]>, R, R)> {
+    stress: bool,
+) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R)> {
     let mut hf = problem.clone();
     hf.options.functional = "hf".into();
     let f = fold_and_solve::<R>(ctx, &hf)?;
-    let (forces, energy, stationarity) = f
+    let (forces, sigma, energy, stationarity) = f
         .solid
-        .relaxed_variational_forces(ctx, &f.basis, &f.state, orbitals, densities)?;
+        .relaxed_variational_forces(ctx, &f.basis, &f.state, orbitals, densities, stress)?;
     let per_cell = (0..f.atoms)
         .map(|a| {
             std::array::from_fn(|k| {
@@ -621,7 +827,8 @@ pub fn quantum_forces<R: MolecularReal>(
             })
         })
         .collect();
-    Ok((per_cell, energy, stationarity))
+    // The stress is intensive: the supercell's equals the cell's.
+    Ok((per_cell, sigma, energy, stationarity))
 }
 
 fn model_of<R: MolecularReal>(
@@ -870,16 +1077,6 @@ pub fn excitations<R: MolecularReal>(
     problem: &Problem,
     request: &super::response::Request,
 ) -> Result<(Output, super::response::Response)> {
-    if problem.options.spinor {
-        return Err(invalid(
-            "the response of a spinor (spin-orbit or noncollinear) NAO-AE crystal is not built",
-        ));
-    }
-    if problem.options.hubbard.is_some() {
-        return Err(invalid(
-            "the response of a NAO-AE crystal with a +U shell is not built",
-        ));
-    }
     let mesh = problem.options.mesh;
     let hybrid = mandacaru_models::functional(&problem.options.functional)?
         .screened_exchange
@@ -889,12 +1086,38 @@ pub fn excitations<R: MolecularReal>(
     } else {
         (problem.clone(), mesh[0] * mesh[1] * mesh[2])
     };
-    let Built { solid, .. } = built::<R>(ctx, &problem, false)?;
-    let (output, state) = solid.solve_state(&problem.options)?;
     let mut request = request.clone();
     request.mesh_points = points;
+    if problem.options.spinor {
+        // A magnetized spinor state has no time reversal: the whole mesh, no merged partners.
+        let magnetic = problem
+            .options
+            .spinor_starts
+            .iter()
+            .any(|v| v.iter().any(|c| c.abs() > 1e-12));
+        let Built { solid, basis, .. } = built_on::<R>(ctx, &problem, false, !magnetic)?;
+        let (output, state) =
+            solid.solve_spinor_state(&basis, &problem.options, &problem.options.spinor_starts)?;
+        let response = solid.response_spinor(&state, &problem.options.functional, &request)?;
+        return Ok((output, response));
+    }
+    let Built { solid, .. } = built::<R>(ctx, &problem, false)?;
+    let (output, state) = solid.solve_state(&problem.options)?;
     let response = solid.response(&state, &problem.options.functional, &request)?;
     Ok((output, response))
+}
+
+/// The solution and the analytic forces of one Tamm-Dancoff excited state of the closed-shell
+/// local-density crystal at Gamma ([`Solid::excited_forces`]).
+pub fn excited_forces<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    request: &super::solid::excited::Request,
+) -> Result<(Output, super::solid::excited::Forces)> {
+    let Built { solid, basis, .. } = built::<R>(ctx, problem, false)?;
+    let (output, state) = solid.solve_state(&problem.options)?;
+    let forces = solid.excited_forces(&basis, &state, &problem.options.functional, request)?;
+    Ok((output, forces))
 }
 
 /// The solution and the real-time propagation of the crystal under a step of the vector
@@ -905,11 +1128,6 @@ pub fn real_time<R: MolecularReal>(
     problem: &Problem,
     request: &super::solid::realtime::Request,
 ) -> Result<(Output, super::solid::realtime::RealTime)> {
-    if problem.options.spinor || problem.options.hubbard.is_some() {
-        return Err(invalid(
-            "the real-time propagation of a spinor or +U NAO-AE crystal is not built",
-        ));
-    }
     let mesh = problem.options.mesh;
     let hybrid = mandacaru_models::functional(&problem.options.functional)?
         .screened_exchange
@@ -919,6 +1137,14 @@ pub fn real_time<R: MolecularReal>(
     } else {
         problem.clone()
     };
+    if problem.options.spinor {
+        // The kick is odd under time reversal: the whole mesh, both k and -k.
+        let Built { solid, basis, .. } = built_on::<R>(ctx, &problem, false, false)?;
+        let (output, state) =
+            solid.solve_spinor_state(&basis, &problem.options, &problem.options.spinor_starts)?;
+        let run = solid.real_time_spinor(&state, &basis, &problem.options, request)?;
+        return Ok((output, run));
+    }
     let Built { solid, .. } = built_on::<R>(ctx, &problem, false, false)?;
     let (output, state) = solid.solve_state(&problem.options)?;
     let run = solid.real_time(&state, &problem.options, request)?;

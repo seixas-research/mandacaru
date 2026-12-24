@@ -172,6 +172,21 @@ pub(super) fn place<R: Real>(r: &[R], radii: &[f64], d: f64) -> Place<R> {
     Place::Between(lo, w)
 }
 
+/// [`place`] with the distance and the node radii in `R` itself (a float32 run keeps its image
+/// geometry in float32); for `f64` it is the same arithmetic as [`place`].
+pub(super) fn place_in<R: Real>(r: &[R], d: R) -> Place<R> {
+    let n = r.len();
+    if d < r[0] {
+        return Place::Inside(d / r[0]);
+    }
+    if d > r[n - 1] {
+        return Place::Outside(r[n - 1] / d);
+    }
+    let k = r.partition_point(|&v| v <= d).saturating_sub(1).min(n - 2);
+    let (lo, w, _) = hermite(r, k, d, false);
+    Place::Between(lo, w)
+}
+
 /// The radial potentials of every atom for `nb` densities (`v[atom][(b * nlm + lm) * nr + k]`)
 /// and the radial nodes. With `screened` the kernel is the Coulomb one minus the long-range
 /// error-function one: the short-range `erfc(w r) / r`.

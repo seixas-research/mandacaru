@@ -132,7 +132,7 @@ impl<R: MolecularReal> Solid<R> {
             .collect();
         for (k, c) in coefficients.iter().enumerate() {
             let used: Vec<usize> = (0..c.ncols())
-                .filter(|&i| occupations[k][i] > R::constant(1e-14))
+                .filter(|&i| occupations[k][i].mag() > R::constant(1e-14))
                 .collect();
             if used.is_empty() {
                 continue;
@@ -324,7 +324,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut out = Vec::with_capacity(coefficients.len());
         for (k, c) in coefficients.iter().enumerate() {
             let used: Vec<usize> = (0..c.ncols())
-                .filter(|&i| occupations[k][i] > R::constant(1e-14))
+                .filter(|&i| occupations[k][i].mag() > R::constant(1e-14))
                 .collect();
             let cu = DMatrix::from_fn(2 * m, used.len(), |a, i| c[(a, used[i])]);
             let scaled = DMatrix::from_fn(2 * m, used.len(), |a, i| {

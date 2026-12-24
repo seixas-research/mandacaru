@@ -12,7 +12,10 @@ use std::f64::consts::PI;
 const POINT_TASK: usize = 2048;
 
 mod ad;
+mod hole_channel;
+mod hole_series;
 mod hybrid;
+mod series;
 mod wide;
 
 pub use ad::Scalar;
@@ -26,6 +29,7 @@ pub use hybrid::{
 };
 use hybrid::{
     hole_kink_gradient_as, hse_partials, hybrid_eval, hybrid_eval_scaled, hybrid_partials,
+    Quadrature,
 };
 use wide::Wide;
 
@@ -401,6 +405,7 @@ pub fn point_hessian_as<T: Scalar>(
             relativistic,
             super::HSE06_OMEGA,
             super::HSE06_EXACT_FRACTION,
+            Quadrature::Direct,
         )?,
         Semilocal::Hse06Dh => hybrid_eval_scaled(
             variables,
@@ -408,6 +413,7 @@ pub fn point_hessian_as<T: Scalar>(
             super::HSE06_OMEGA,
             super::HSE06_DH_EXACT_FRACTION,
             1. - super::HSE06_DH_MP2_FRACTION,
+            Quadrature::Direct,
         )?,
         Semilocal::R2scan | Semilocal::Hf => {
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))
@@ -461,6 +467,7 @@ pub(crate) fn curve_function<T: Scalar>(
             relativistic,
             super::HSE06_OMEGA,
             super::HSE06_EXACT_FRACTION,
+            Quadrature::Series(3),
         )?,
         Semilocal::Hse06Dh => hybrid_eval_scaled(
             variables,
@@ -468,6 +475,7 @@ pub(crate) fn curve_function<T: Scalar>(
             super::HSE06_OMEGA,
             super::HSE06_DH_EXACT_FRACTION,
             1. - super::HSE06_DH_MP2_FRACTION,
+            Quadrature::Series(3),
         )?,
         Semilocal::R2scan | Semilocal::Hf => {
             return Err(invalid(
@@ -518,6 +526,7 @@ pub(crate) fn curve_hessian<T: Scalar>(
             relativistic,
             super::HSE06_OMEGA,
             super::HSE06_EXACT_FRACTION,
+            Quadrature::Series(4),
         )?,
         Semilocal::Hse06Dh => hybrid_eval_scaled(
             variables,
@@ -525,6 +534,7 @@ pub(crate) fn curve_hessian<T: Scalar>(
             super::HSE06_OMEGA,
             super::HSE06_DH_EXACT_FRACTION,
             1. - super::HSE06_DH_MP2_FRACTION,
+            Quadrature::Series(4),
         )?,
         Semilocal::R2scan | Semilocal::Hf => {
             return Err(invalid("the XC kernel is defined for lda, pbe and hse06"))

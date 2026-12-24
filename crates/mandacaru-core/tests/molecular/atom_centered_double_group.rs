@@ -636,3 +636,48 @@ fn the_maximum_overlap_hold_of_the_blocked_run_follows_the_plain_run_at_a_compre
         2.4
     ));
 }
+
+/// The roots of a spinor reference carry the irreps of the double group (NA-4): on LiH with the
+/// spin-orbit term every root is labeled by a pure irrep of the molecule's double subgroup
+/// (impurity below the label gate) and the subgroup is named as a double group.
+#[test]
+fn the_spinor_roots_of_a_closed_shell_carry_double_group_labels() {
+    use mandacaru_molecular::excitations::{excitations, Approximation, Request};
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let integrals = molecule(
+        &ctx,
+        &[3, 1],
+        vec![[7., 7., 7.], [7., 7., 10.]],
+        "scalar",
+        (1, 1, 0),
+    );
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        max_iterations: 150,
+        ..Default::default()
+    };
+    let state = integrals.spinor_kohn_sham("lda", 4, &options).unwrap();
+    assert!(state.converged);
+    let mut request = Request::new(6);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-9;
+    let found = excitations(&integrals, &state, &request).unwrap();
+    let symmetry = &found.symmetry;
+    eprintln!("{}", symmetry.summary());
+    assert!(symmetry.labeled(), "{}", symmetry.summary());
+    assert!(
+        symmetry.subgroup.contains("double"),
+        "{}",
+        symmetry.subgroup
+    );
+    assert_eq!(symmetry.labels.len(), found.energies.len());
+    for (j, label) in symmetry.labels.iter().enumerate() {
+        assert!(
+            label.contains("E1/2") && symmetry.impurity[j] < 1e-6,
+            "root {j}: {label} impurity {:e}",
+            symmetry.impurity[j]
+        );
+    }
+    let counted: usize = symmetry.transitions.iter().map(|(_, n)| n).sum();
+    assert!(counted > 0, "{counted}");
+}

@@ -124,6 +124,11 @@ pub(crate) fn read_parquet_with_ctx<'py>(
                 guards.push(guard);
                 out_columns.set_item(&name, array(py, &[values.len()], values)?)?;
             }
+            Column::Float(values) => {
+                let (values, guard) = values.into_parts();
+                guards.push(guard);
+                out_columns.set_item(&name, array(py, &[values.len()], values)?)?;
+            }
             Column::Utf8(values) => {
                 let bytes = values
                     .iter()

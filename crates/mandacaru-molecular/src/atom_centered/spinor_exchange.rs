@@ -23,7 +23,8 @@ use nalgebra::DMatrix;
 /// the up and down blocks of the occupied spinors; `omega` is zero for the Coulomb kernel. With
 /// the `wedge` of a state invariant under the group (its four channel densities and their
 /// imaginary parts), the points swept are one of each orbit and the per-atom sums are completed
-/// by the group average.
+/// by the group average. With `split > 0` only the pairs of one spinor from the first `split`
+/// and one from the rest are summed: the cross term `2 Q(A, B)` of the two sets joined as columns.
 pub fn spinor_exchange_gradient<R: GridReal>(
     engine: &Engine<R>,
     basis: &Basis,
@@ -31,6 +32,7 @@ pub fn spinor_exchange_gradient<R: GridReal>(
     fraction: f64,
     omega: f64,
     wedge: Option<&Wedge<R>>,
+    split: usize,
 ) -> Result<(Vec<R>, Vec<R>)> {
     let n = engine.grid.len();
     let atoms = engine.grid.centers.len();
@@ -76,6 +78,9 @@ pub fn spinor_exchange_gradient<R: GridReal>(
     let mut rho = vec![R::ZERO; n];
     for i in 0..k {
         for j in 0..=i {
+            if split > 0 && !(i >= split && j < split) {
+                continue;
+            }
             for (imaginary, form) in [(false, &real_form), (true, &imaginary_form)] {
                 if imaginary && i == j {
                     continue;

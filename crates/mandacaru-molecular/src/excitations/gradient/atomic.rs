@@ -32,6 +32,8 @@ use super::*;
 use crate::atom_centered::exchange::{exchange_gradient, exchange_gradient_cross};
 use crate::atom_centered::gradient as engine_gradient;
 use crate::atom_centered::kernel::XcFieldSet;
+use crate::atom_centered::nonlocal_curve::nonlocal_curve;
+use crate::atom_centered::nonlocal_kernel::NonlocalResponse;
 use crate::excitations::response::{each_factor_in, Factor};
 use std::ops::{AddAssign, SubAssign};
 
@@ -81,14 +83,12 @@ pub(crate) fn check_atomic<R: MolecularReal>(
         return Ok(Kind::Hf);
     };
     let definition = mandacaru_models::functional(name)?;
-    if definition.nonlocal_b.is_some()
-        || !matches!(
-            definition.semilocal,
-            Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::Pbe0 | Kind::Hse06 | Kind::R2scan
-        )
-    {
+    if !matches!(
+        definition.semilocal,
+        Kind::Lda | Kind::Pbe | Kind::RegPbe | Kind::Pbe0 | Kind::Hse06 | Kind::R2scan
+    ) {
         return unsupported(
-            "excited-state forces on the all-electron NAO basis are implemented for Hartree-Fock and the functionals xc='lda', 'pbe' and 'pbe0' (no range-separated exact exchange, meta-GGA or nonlocal correlation yet)",
+            "excited-state forces on the all-electron NAO basis are implemented for Hartree-Fock and the functionals xc='lda', 'pbe', 'pbe0', 'hse06' and 'r2scan' (with or without +U or the rVV10 nonlocal correlation); spinor references are not implemented yet",
         );
     }
     Ok(definition.semilocal)
@@ -275,6 +275,24 @@ pub(super) fn state_gradient<R: MolecularReal>(
     let kernel = name.map(|n| engine.xc_kernel(n, &ground)).transpose()?;
     let exchange = ExactExchange::new(integrals, reference)?;
     let hubbard = AtomicHubbard::new(integrals)?;
+    // The rVV10 nonlocal correlation: the engine of its coarse rule, the response of its pair sum
+    // and its curve along the transition density.
+    let nonlocal = match name {
+        Some(n) => match mandacaru_models::functional(n)?.nonlocal_b {
+            Some(b) => Some((
+                b,
+                crate::atom_centered::kohn_sham::nonlocal_engine(integrals)?,
+            )),
+            None => None,
+        },
+        None => None,
+    };
+    let nonlocal_response = nonlocal
+        .as_ref()
+        .map(|(b, coarse)| NonlocalResponse::new(coarse.clone(), *b, &ground));
+    let nonlocal_x = nonlocal
+        .as_ref()
+        .map(|(b, coarse)| nonlocal_curve(coarse, *b, &ground, &(&transition[0] + &transition[1])));
     let fock1 = |c: [&DMatrix<R>; 2]| -> Result<[DMatrix<R>; 2]> {
         let hartree = engine.hartree_matrix(&(c[0] + c[1]))?;
         let mut out = [hartree.clone(), hartree];
@@ -293,13 +311,25 @@ pub(super) fn state_gradient<R: MolecularReal>(
             out[0] += a;
             out[1] += b;
         }
+        if let Some(response) = &nonlocal_response {
+            let both = response.apply(&(c[0] + c[1]));
+            out[0] += &both;
+            out[1] += both;
+        }
         Ok(out)
     };
+    // The third-order Fock along the transition density.
     let fock2 = |c: [&DMatrix<R>; 2]| -> Result<[DMatrix<R>; 2]> {
-        match &kernel {
-            Some(kernel) => Ok(engine.matrices_of_fields(&kernel.second_fields(engine, c)?)),
-            None => Ok([DMatrix::zeros(m, m), DMatrix::zeros(m, m)]),
+        let mut out = match &kernel {
+            Some(kernel) => engine.matrices_of_fields(&kernel.second_fields(engine, c)?),
+            None => [DMatrix::zeros(m, m), DMatrix::zeros(m, m)],
+        };
+        if let (Some((_, coarse)), Some(curve)) = (&nonlocal, &nonlocal_x) {
+            let [a, b] = coarse.matrices_of_fields(&curve.second);
+            out[0] += a;
+            out[1] += b;
         }
+        Ok(out)
     };
     // omega rebuilt from the amplitudes against the root.
     let f1_x = fock1([&transition[0], &transition[1]])?;
@@ -458,7 +488,8 @@ pub(super) fn state_gradient<R: MolecularReal>(
             [zeros.clone(), d.clone()]
         }
     };
-    let mut field_pass = |fields: &XcFieldSet<R>,
+    let mut field_pass = |engine: &crate::atom_centered::Engine<R>,
+                          fields: &XcFieldSet<R>,
                           densities: [&DMatrix<R>; 2],
                           weight_energy: Option<&[R]>,
                           factor: R|
@@ -488,21 +519,63 @@ pub(super) fn state_gradient<R: MolecularReal>(
         let ground_fields = kernel.ground_fields(engine)?;
         let along_p = kernel.first_fields(engine, [&p_r[0], &p_r[1]])?;
         field_pass(
+            engine,
             &ground_fields,
             [&p_r[0], &p_r[1]],
             Some(&along_p.energy),
             one,
         )?;
-        field_pass(&along_p, [&ground[0], &ground[1]], None, one)?;
+        field_pass(engine, &along_p, [&ground[0], &ground[1]], None, one)?;
         let along_x = kernel.first_fields(engine, [&transition[0], &transition[1]])?;
         let second_x = kernel.second_fields(engine, [&transition[0], &transition[1]])?;
-        field_pass(&along_x, [&transition[0], &transition[1]], None, half)?;
         field_pass(
+            engine,
+            &along_x,
+            [&transition[0], &transition[1]],
+            None,
+            half,
+        )?;
+        field_pass(
+            engine,
             &second_x,
             [&ground[0], &ground[1]],
             Some(&second_x.energy),
             quarter,
         )?;
+    }
+    // The nonlocal correlation: its gradient at the ground density, its first derivative along
+    // the relaxed difference density and `1/4` of its second along the transition density, with
+    // the pair-distance force (the points move with their atoms) of the same curves.
+    if let (Some((b, coarse)), Some(x_curve)) = (&nonlocal, &nonlocal_x) {
+        let coarse = &**coarse;
+        let p_curve = nonlocal_curve(coarse, *b, &ground, &(&p_r[0] + &p_r[1]));
+        field_pass(
+            coarse,
+            &p_curve.ground,
+            [&p_r[0], &p_r[1]],
+            Some(&p_curve.first.energy),
+            one,
+        )?;
+        field_pass(coarse, &p_curve.first, [&ground[0], &ground[1]], None, one)?;
+        field_pass(
+            coarse,
+            &x_curve.first,
+            [&transition[0], &transition[1]],
+            None,
+            half,
+        )?;
+        field_pass(
+            coarse,
+            &x_curve.second,
+            [&ground[0], &ground[1]],
+            Some(&x_curve.second.energy),
+            quarter,
+        )?;
+        add_into(&mut grid, &p_curve.force_first, one);
+        add_into(&mut grid, &x_curve.force_second, quarter);
+        let (p, g) = engine_gradient::nonlocal_gradient(coarse, basis, *b, &ground)?;
+        add_into(&mut pulay, &p, one);
+        add_into(&mut grid, &g, one);
     }
     // The exact exchange is quadratic in the density, `E_x[D] = Q(D, D)`: its explicit derivative
     // is the ground state's, `2 Q(D, P)` along the relaxed difference density and `1/2 E_x[X]` for

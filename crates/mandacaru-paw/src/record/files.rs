@@ -108,7 +108,7 @@ fn read_parquet(ctx: &Context, path: &Path) -> Result<PawDataset> {
             Column::Double(values) => {
                 tables.insert(name, values);
             }
-            Column::Utf8(_) => {
+            Column::Float(_) | Column::Utf8(_) => {
                 return Err(fail(
                     "radial_tables",
                     format!("the column {name:?} is not a float64 column"),

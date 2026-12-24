@@ -654,8 +654,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             active_space=self._active_spec, two_body=(self._two_body_representation, self._two_body_truncation_ha),
             model=None if reference is None else reference.hamiltonian, raw=raw, mapping=self._mapping, atomic_units=self._atomic_units,
         )
-        if executor is not None:
-            result._device = weakref.ref(self)
+        result._device = weakref.ref(self)
         if result.optimizer_failures:
             warnings.warn(
                 f"the inner optimizer did not converge in {len(result.optimizer_failures)} inner minimizations; "

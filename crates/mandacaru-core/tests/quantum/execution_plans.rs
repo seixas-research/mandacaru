@@ -115,3 +115,33 @@ fn a_qubit_sits_on_the_wire_counted_from_the_other_end_and_chunks_are_equal_and_
     assert_eq!(equal_chunks(5, 0), Vec::<(usize, usize)>::new());
     assert_eq!(equal_chunks(0, 2), vec![(0, 0), (0, 0)]);
 }
+
+#[test]
+fn circuits_share_their_common_leading_steps_and_a_readout_rotates_x_and_y_qubits() {
+    use mandacaru_quantum::measurement::{budget_overrun, readout_rotation, shared_prefix};
+    let batch = vec![vec![1, 2, 3, 4, 5], vec![1, 2, 3, 9], vec![1, 2, 3]];
+    assert_eq!(shared_prefix(&batch), 3);
+    assert_eq!(
+        shared_prefix(&batch[..1]),
+        0,
+        "a single circuit shares with nothing"
+    );
+    assert_eq!(
+        shared_prefix(&[vec![1, 2], vec![1, 3]]),
+        0,
+        "one step saves nothing"
+    );
+    assert_eq!(shared_prefix(&[vec![1, 2], vec![1, 2]]), 2);
+    assert_eq!(shared_prefix::<u8>(&[]), 0);
+    assert_eq!(
+        readout_rotation("XYZI"),
+        vec![("h", 0), ("sdg", 1), ("h", 1)]
+    );
+    let over = [("jobs".to_string(), 2000, 1500)];
+    let message = budget_overrun("Provider(x)", (1234, 5), &over);
+    assert!(
+        message.contains("(jobs 2,000 > 1,500) after 1,234 jobs and 5 shots")
+            && message.contains("backend_options={\"run_budget\": {'jobs': 2000}}"),
+        "{message}"
+    );
+}

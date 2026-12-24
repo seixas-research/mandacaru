@@ -234,6 +234,7 @@ pub(crate) mod alloc_harness {
 mod archive_tile_memory;
 mod basis_filter;
 mod excited_gradient_memory;
+mod nao_ae_crystal_state_memory;
 mod parquet_errors;
 mod parquet_memory;
 mod paw_onecenter_memory;

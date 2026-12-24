@@ -6,7 +6,7 @@
 
 <div align="center">
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-red?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green?style=for-the-badge&logo=opensourceinitiative&logoColor=white)](LICENSE)
 [![Rust 1.85+](https://img.shields.io/badge/Rust-1.85+-b7410e.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Python 3.14+](https://img.shields.io/badge/Python-3.14+-fcbc2c.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![PyPI version](https://img.shields.io/pypi/v/mandacaru.svg?style=for-the-badge&logo=pypi&logoColor=white)](https://pypi.org/project/mandacaru/)
@@ -20,7 +20,7 @@ Mandacaru is a framework for electronic structure and fermionic quantum
 simulation with variational quantum algorithms, aimed at NISQ-era hardware
 (IBM Quantum through Qiskit, Amazon Braket). One ASE calculator, `Mandacaru`,
 runs the whole pipeline: geometry, basis, real-space integrals, a
-second-quantized Hamiltonian, the fermion-to-qubit mapping, the ansatz and the
+second-quantized Hamiltonian, the fermion-to-qubit mapping, the *ansatz* and the
 variational solver, on an exact state vector, a simulator or a quantum
 processor. The same calculator also runs Hartree-Fock and Kohn-Sham density
 functional theory for molecules and crystals.
@@ -230,6 +230,4 @@ make -C docs html SPHINXOPTS="-W"             # the manual; warnings are errors
 
 ## Documentation and license
 
-The [manual](https://mandacaru.readthedocs.io/en/latest/) covers installation
-and the guides for each method and option.
 Mandacaru is released under the [MIT License](LICENSE).

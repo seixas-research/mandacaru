@@ -14,7 +14,7 @@
 //! over the irreducible k-points are completed by the average over the group.
 use super::bloch::{self, Cx};
 use super::gradient::{
-    nuclear_repulsion_forces, nuclear_repulsion_virial, weight_derivatives, SweepSet,
+    k_mesh_sets, nuclear_repulsion_forces, nuclear_repulsion_virial, weight_derivatives, SweepSet,
 };
 use super::grid::PeriodicGrid;
 use super::solid::{Solid, SpinorState};
@@ -121,7 +121,6 @@ pub fn derivatives<R: MolecularReal>(
     } else {
         sweep
     };
-    let np = gsym.map_or(n, |s| s.irr.len());
     let sets: Vec<SweepSet<'_>> = match &split {
         None => vec![SweepSet {
             sym: sweep,
@@ -129,29 +128,15 @@ pub fn derivatives<R: MolecularReal>(
             global: true,
         }],
         Some(active) => {
-            let mut sets = vec![SweepSet {
-                sym: gsym,
-                blocks: vec![],
-                global: true,
-            }];
-            let plain: Vec<usize> = (0..nk).filter(|&k| active[k].is_none()).collect();
-            if !plain.is_empty() {
-                sets.push(SweepSet {
-                    sym: None,
-                    blocks: plain,
-                    global: false,
-                });
-            }
-            for (k, entry) in active.iter().enumerate() {
-                if let Some((kg, _)) = entry {
-                    sets.push(SweepSet {
-                        sym: Some(&kg.sub),
-                        blocks: vec![k],
-                        global: false,
-                    });
-                }
-            }
-            sets
+            let little: Vec<_> = active
+                .iter()
+                .map(|entry| entry.as_ref().map(|(kg, _)| *kg))
+                .collect();
+            k_mesh_sets(
+                solid.symmetry_table().expect("a split sweep has a group"),
+                &little,
+                1,
+            )
         }
     };
     let gradient = state
@@ -191,7 +176,7 @@ pub fn derivatives<R: MolecularReal>(
     let used: Vec<Vec<usize>> = (0..nk)
         .map(|k| {
             (0..state.coefficients[k].ncols())
-                .filter(|&i| state.occupations[k][i] > R::constant(1e-14))
+                .filter(|&i| state.occupations[k][i].mag() > R::constant(1e-14))
                 .collect()
         })
         .collect();
@@ -462,6 +447,20 @@ pub fn derivatives<R: MolecularReal>(
                                 }
                                 ys[b][a][mu] += scaled(t, f);
                             }
+                        }
+                    }
+                }
+                if let Some(ao) = exact.as_ref().and_then(|ex| ex.ao.as_ref()) {
+                    // A localized fit's action on the basis functions (both components share
+                    // the spatial function).
+                    for b in 0..nk {
+                        if !in_set[b] {
+                            continue;
+                        }
+                        let im = exact.as_ref().and_then(|ex| ex.ao_im.as_ref());
+                        for mu in 0..m {
+                            let y = im.map_or(R::ZERO, |v| v[b][(point, mu)]);
+                            xs[b][mu] += C::new(ao[b][(point, mu)], y);
                         }
                     }
                 }

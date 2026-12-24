@@ -1105,6 +1105,8 @@ pub fn gradient<R: MolecularReal>(
 pub struct CrystalGradient {
     /// The force (Hartree per Bohr) on each atom of the cell, minus the gradient of the energy.
     pub forces: Vec<[f64; 3]>,
+    /// The stress `(1/V) dE/d eps` (Hartree/Bohr^3, tensile positive) when asked.
+    pub stress: Option<[[f64; 3]; 3]>,
     pub stationarity: Stationarity,
     /// The energy of the state.
     pub energy: f64,
@@ -1123,6 +1125,7 @@ pub fn crystal_gradient<R: MolecularReal>(
     problem: &QuantumProblem<R>,
     state: &[Complex<R>],
     options: &Options<'_, R>,
+    stress: bool,
 ) -> Result<CrystalGradient> {
     if model.spinor
         || model.orbital_rotation.is_some()
@@ -1165,11 +1168,12 @@ pub fn crystal_gradient<R: MolecularReal>(
                 .collect::<Vec<_>>(),
             "two-body density matrices",
         )?;
-        let (forces, relaxed, reference) = mandacaru_molecular::atom_centered::periodic::driver::quantum_forces::<R>(
+        let (forces, sigma, relaxed, reference) = mandacaru_molecular::atom_centered::periodic::driver::quantum_forces::<R>(
             ctx,
             crystal,
             (&model.frozen_indices, &model.orbital_indices),
             (&one, &two),
+            stress,
         )?;
         let tolerance = match R::precision() {
             mandacaru_math::storage::Precision::Float64 => R::constant(1e-7),
@@ -1185,6 +1189,7 @@ pub fn crystal_gradient<R: MolecularReal>(
         }
         Ok(CrystalGradient {
             forces,
+            stress: sigma,
             stationarity: prep.stationarity,
             energy: prep.energy.report(),
             reference_stationarity: reference.report(),

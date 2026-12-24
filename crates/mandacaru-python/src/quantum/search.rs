@@ -978,6 +978,15 @@ impl PyQuantumProblem {
             Some(executor) => crate::verification::of_executor(py, executor, shots)?,
             None => None,
         };
+        // Whether the executor measures the pool gradients by the shift rule of the energy (a
+        // fit-leaf Hamiltonian whose commutators pass the observable budget).
+        let shifted_pool = match executor.as_ref() {
+            Some(executor) => match executor.bind(py).getattr("shifted_pool_gradients") {
+                Ok(flag) => flag.extract::<bool>()?,
+                Err(_) => false,
+            },
+            None => false,
+        };
         let mut verification: Option<String> = None;
         if executor.is_some() && (resume.is_some() || (!adapt && !trotter)) {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1018,7 +1027,9 @@ impl PyQuantumProblem {
                         mandacaru_math::Error::Kernel("circuit execution failed".into())
                     })
                 };
-                let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
+                let mut execution = CircuitExecution::new(&mut invoke)
+                    .with_shots(shots)
+                    .with_shifted_pool_gradients(shifted_pool);
                 if let Some(verifier) = &verifier {
                     execution = execution.with_verifier(verifier.clone());
                 }

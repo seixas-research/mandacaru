@@ -32,7 +32,10 @@ pub(crate) fn hole_kink_gradient_as<T: Scalar>(n: T) -> Option<[T; 3]> {
 /// difference of the HSE06 potential needs steps that keep tail points on one side (steps of 1e-5
 /// relative; 1e-3 can miss by tens of percent at a crossing point). The bend is kept as it is:
 /// smoothing it would move every HSE06 energy.
-fn hole_parameters<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> (Jet<S>, Jet<S>, Jet<S>, Jet<S>) {
+fn hole_parameters<S: Scalar, const N: usize>(
+    rho: Jet<S, N>,
+    sigma: Jet<S, N>,
+) -> (Jet<S, N>, Jet<S, N>, Jet<S, N>, Jet<S, N>) {
     let kf = (3. * PI * PI * rho).pow(1. / 3.);
     let mut t = sigma / (4. * kf * kf * rho * rho);
     if t.re() > 1. {
@@ -69,7 +72,7 @@ fn hole_parameters<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> (Jet<S>, Jet<S>, Je
     };
     (t, hs, f, eg)
 }
-fn positive_erfcx<S: Scalar>(x: Jet<S>) -> Jet<S> {
+fn positive_erfcx<S: Scalar, const N: usize>(x: Jet<S, N>) -> Jet<S, N> {
     if x.re() < 8. {
         let value = x.v.erfcx();
         x.unary(
@@ -84,7 +87,7 @@ fn positive_erfcx<S: Scalar>(x: Jet<S>) -> Jet<S> {
         1. / (PI.sqrt() * fraction)
     }
 }
-fn e1_plus_log<S: Scalar>(x: Jet<S>) -> Jet<S> {
+fn e1_plus_log<S: Scalar, const N: usize>(x: Jet<S, N>) -> Jet<S, N> {
     const EULER: f64 = 0.577_215_664_901_532_9;
     if x.re() == 0. {
         return Jet::c(-EULER);
@@ -105,7 +108,42 @@ fn e1_plus_log<S: Scalar>(x: Jet<S>) -> Jet<S> {
         1. / f + x.ln()
     }
 }
-fn hole_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>, omega: f64) -> Result<Jet<S>> {
+/// The hole model of a point's channel carried on the seven tangent slots of the semilocal
+/// functions: the hole depends on `(rho, sigma)` only, so it is evaluated on two slots and its two
+/// partials are chained into the caller's (the scalings by two and four the callers apply are
+/// exact in binary arithmetic, so the slots are the ones a seven-slot evaluation gives).
+fn hole_exchange<S: Scalar>(
+    rho: Jet<S>,
+    sigma: Jet<S>,
+    omega: f64,
+    quad: Quadrature,
+) -> Result<Jet<S>> {
+    let e = hole_exchange_in(
+        Jet::<S, 2>::variable(rho.v, 0),
+        Jet::<S, 2>::variable(sigma.v, 1),
+        omega,
+        quad,
+    )?;
+    Ok(Jet {
+        v: e.v,
+        d: std::array::from_fn(|k| e.d[0] * rho.d[k] + e.d[1] * sigma.d[k]),
+    })
+}
+/// How the screened hole's quadrature is carried through the tangent arithmetic: node by node
+/// (`Direct`, the potential and the kernels) or as the Taylor polynomial of its tensor in `nu`
+/// and `hs` to the order the arithmetic holds (`Series`, the excited-state gradient's curves;
+/// [`super::hole_series`]).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) enum Quadrature {
+    Direct,
+    Series(usize),
+}
+pub(super) fn hole_exchange_in<S: Scalar, const N: usize>(
+    rho: Jet<S, N>,
+    sigma: Jet<S, N>,
+    omega: f64,
+    quad: Quadrature,
+) -> Result<Jet<S, N>> {
     let (t, hs, f, eg) = hole_parameters(rho, sigma);
     let p = 0.57786348 + hs;
     let enhancement = if omega == 0. {
@@ -117,6 +155,16 @@ fn hole_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>, omega: f64) -> Result<Je
         -8. / 9. * long + gaussian
     } else {
         let nu = omega / (3. * PI * PI * rho).pow(1. / 3.);
+        if let Quadrature::Series(order) = quad {
+            let sum = super::hole_series::screened_integral(
+                nu,
+                hs,
+                1. + f * t,
+                -0.051955731 + eg * t,
+                order,
+            )?;
+            return Ok(-0.75 * (3. / PI).cbrt() * rho.pow(4. / 3.) * (-8. / 9. * sum));
+        }
         let integrand = |y: f64| {
             let y2 = y * y;
             let c = 9. / (4. * 1.0161144);
@@ -147,7 +195,7 @@ fn hole_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>, omega: f64) -> Result<Je
 }
 /// PBE's exchange energy per volume of an unpolarized `(rho, sigma)`: the semilocal part the hybrid's
 /// hole model replaces.
-fn pbe_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> Jet<S> {
+fn pbe_exchange<S: Scalar, const N: usize>(rho: Jet<S, N>, sigma: Jet<S, N>) -> Jet<S, N> {
     let kf = (3. * PI * PI * rho).pow(1. / 3.);
     let s2 = sigma / (4. * kf * kf * rho * rho);
     let beta = 0.06672455060314922;
@@ -159,20 +207,21 @@ fn pbe_exchange<S: Scalar>(rho: Jet<S>, sigma: Jet<S>) -> Jet<S> {
 /// The hole model at screening `omega` less `replacement` times what the hybrid's grid puts in
 /// place of PBE's exchange, `hole(0) - PBE_x`: `hole(omega) - replacement (hole(0) - PBE_x)`. With
 /// `replacement = 0` it is the hole model alone, the same expression.
-fn replaced_hole<S: Scalar>(
-    rho: Jet<S>,
-    sigma: Jet<S>,
+fn replaced_hole<S: Scalar, const N: usize>(
+    rho: Jet<S, N>,
+    sigma: Jet<S, N>,
     omega: f64,
     replacement: f64,
-) -> Result<Jet<S>> {
-    let screened = hole_exchange(rho, sigma, omega)?;
+    quad: Quadrature,
+) -> Result<Jet<S, N>> {
+    let screened = hole_exchange_in(rho, sigma, omega, quad)?;
     if replacement == 0. {
         return Ok(screened);
     }
-    let replaced = hole_exchange(rho, sigma, 0.)? - pbe_exchange(rho, sigma);
+    let replaced = hole_exchange_in(rho, sigma, 0., quad)? - pbe_exchange(rho, sigma);
     Ok(screened - replacement * replaced)
 }
-fn gauss_nodes<const N: usize>() -> [(f64, f64); N] {
+pub(super) fn gauss_nodes<const N: usize>() -> [(f64, f64); N] {
     std::array::from_fn(|i| {
         let mut z = (PI * (i as f64 + 0.75) / (N as f64 + 0.5)).cos();
         let mut derivative = 0.;
@@ -194,13 +243,13 @@ fn gauss_nodes<const N: usize>() -> [(f64, f64); N] {
         (z, 2. / ((1. - z * z) * derivative * derivative))
     })
 }
-fn integrate_hole<S: Scalar>(
-    f: &impl Fn(f64) -> Jet<S>,
+fn integrate_hole<S: Scalar, const N: usize>(
+    f: &impl Fn(f64) -> Jet<S, N>,
     lo: f64,
     hi: f64,
     depth: usize,
     budget: &mut usize,
-) -> Result<Jet<S>> {
+) -> Result<Jet<S, N>> {
     static LOW: std::sync::OnceLock<[(f64, f64); 16]> = std::sync::OnceLock::new();
     static HIGH: std::sync::OnceLock<[(f64, f64); 32]> = std::sync::OnceLock::new();
     if *budget == 0 {
@@ -260,7 +309,14 @@ pub(super) fn hybrid_partials<S: Scalar>(
     }
     check_semilocal(std::array::from_fn(|i| plain[i]))?;
     let variables = std::array::from_fn(|i| Jet::variable(values[i], i));
-    let result = hybrid_eval_scaled(variables, relativistic, omega, fraction, corr_scale)?;
+    let result = hybrid_eval_scaled(
+        variables,
+        relativistic,
+        omega,
+        fraction,
+        corr_scale,
+        Quadrature::Direct,
+    )?;
     if !result.v.re().is_finite() || result.d.iter().any(|v| !v.re().is_finite()) {
         return Err(invalid("nonfinite screened hybrid evaluation"));
     }
@@ -274,8 +330,9 @@ pub(super) fn hybrid_eval<S: Scalar>(
     relativistic: bool,
     omega: f64,
     fraction: f64,
+    quad: Quadrature,
 ) -> Result<Jet<S>> {
-    hybrid_eval_scaled(variables, relativistic, omega, fraction, 1.)
+    hybrid_eval_scaled(variables, relativistic, omega, fraction, 1., quad)
 }
 pub(super) fn hybrid_eval_scaled<S: Scalar>(
     variables: [Jet<S>; 5],
@@ -283,6 +340,7 @@ pub(super) fn hybrid_eval_scaled<S: Scalar>(
     omega: f64,
     fraction: f64,
     corr_scale: f64,
+    quad: Quadrature,
 ) -> Result<Jet<S>> {
     let mut result = semilocal_with_corr_scale(Semilocal::Pbe, variables, relativistic, corr_scale);
     for (rho, sigma) in [
@@ -293,17 +351,28 @@ pub(super) fn hybrid_eval_scaled<S: Scalar>(
             continue;
         }
         let pbe = pbe_exchange(rho, sigma);
+        if let Quadrature::Series(order) = quad {
+            // The channel's hole as the polynomial of its memoized Taylor tensor.
+            let hole = super::hole_channel::hole_difference(rho, sigma, omega, fraction, order)?;
+            if relativistic {
+                let phi = super::relativistic_exchange_factor(rho);
+                result = result + 0.5 * (hole - pbe) * phi;
+            } else {
+                result = result + 0.5 * (hole - pbe);
+            }
+            continue;
+        }
         if relativistic {
             let phi = super::relativistic_exchange_factor(rho);
-            let mut hole_corr = hole_exchange(rho, sigma, 0.)? - pbe;
+            let mut hole_corr = hole_exchange(rho, sigma, 0., quad)? - pbe;
             if fraction != 0. {
-                hole_corr = hole_corr - fraction * hole_exchange(rho, sigma, omega)?;
+                hole_corr = hole_corr - fraction * hole_exchange(rho, sigma, omega, quad)?;
             }
             result = result + 0.5 * hole_corr * phi;
         } else {
-            result = result + 0.5 * (hole_exchange(rho, sigma, 0.)? - pbe);
+            result = result + 0.5 * (hole_exchange(rho, sigma, 0., quad)? - pbe);
             if fraction != 0. {
-                result = result - 0.5 * fraction * hole_exchange(rho, sigma, omega)?;
+                result = result - 0.5 * fraction * hole_exchange(rho, sigma, omega, quad)?;
             }
         }
     }
@@ -349,9 +418,9 @@ pub fn exchange_hole_hessian_replaced_batch<S: Real + Scalar>(
             if Scalar::re(x[0]) > 1e-12 {
                 // The seeds of the semilocal kernels ([`super::tangent_seeds`]): unit in float64.
                 let c = super::tangent_seeds::<S, 2>(Scalar::re(x[0]), [0.25, 4. / 3.]);
-                let rho = Jet::seeded(Jet::<S>::seeded(x[0], 0, c[0]), 0, c[0]);
-                let sigma = Jet::seeded(Jet::<S>::seeded(x[1], 1, c[1]), 1, c[1]);
-                let e = replaced_hole(rho, sigma, omega, replacement)?;
+                let rho = Jet::<_, 2>::seeded(Jet::<S, 2>::seeded(x[0], 0, c[0]), 0, c[0]);
+                let sigma = Jet::<_, 2>::seeded(Jet::<S, 2>::seeded(x[1], 1, c[1]), 1, c[1]);
+                let e = replaced_hole(rho, sigma, omega, replacement, Quadrature::Direct)?;
                 let mixed = <S as Scalar>::constant(0.5) * (e.d[0].d[1] + e.d[1].d[0]);
                 y.copy_from_slice(&[
                     e.v.v,
@@ -411,10 +480,11 @@ pub fn exchange_hole_replaced_curve_in<S: Real + Scalar>(
         return Ok(([S::ZERO; 3], [S::ZERO; 3]));
     }
     let e = replaced_hole(
-        Jet::variable(Taylor2::new(rho), 0),
-        Jet::variable(Taylor2::new(sigma), 1),
+        Jet::<_, 2>::variable(Taylor2::new(rho), 0),
+        Jet::<_, 2>::variable(Taylor2::new(sigma), 1),
         omega,
         replacement,
+        Quadrature::Direct,
     )?;
     let (a, b) = (e.d[0].c, e.d[1].c);
     if a.iter().chain(&b).any(|v| !Real::is_finite_value(*v)) {
@@ -460,10 +530,11 @@ pub fn exchange_hole_replaced_batch<S: Real + Scalar>(
         {
             if Scalar::re(x[0]) > 1e-12 {
                 let result = replaced_hole(
-                    Jet::variable(x[0], 0),
-                    Jet::variable(x[1], 1),
+                    Jet::<_, 2>::variable(x[0], 0),
+                    Jet::<_, 2>::variable(x[1], 1),
                     omega,
                     replacement,
+                    Quadrature::Direct,
                 )?;
                 y.copy_from_slice(&[result.v, result.d[0], result.d[1]]);
                 if y.iter().any(|v| !Real::is_finite_value(*v)) {

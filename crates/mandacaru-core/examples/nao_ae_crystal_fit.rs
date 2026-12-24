@@ -1,6 +1,6 @@
 //! The density fit of the exact exchange of a NAO-AE crystal against the pair route: energy,
 //! forces and stress of a hybrid functional with the time of each.
-//! `nao_ae_crystal_fit SYSTEM SIZE XC ROUTE [grad] [stress] [f32] [spin] [spinor] [shift=ATOM:AXIS:DELTA] [scale=X]`
+//! `nao_ae_crystal_fit SYSTEM SIZE XC ROUTE [grad] [stress] [f32] [spin] [spinor] [symmetry] [fold] [shift=ATOM:AXIS:DELTA] [scale=X] [scalex=X] [mesh=N1:N2:N3] [shifted=X:Y:Z] [level=N] [tol=X] [iter=N]`
 //! with SYSTEM `h2`, `lih` (rock salt primitive cell) or `si` (diamond primitive cell), SIZE 0
 //! (SZ), 1 (DZP) or 2 (TZ2P), ROUTE `pair`, `ri-v[:THRESHOLD[:LMAX[:none|l/zeta;l/zeta]]]` or `ri-lvl[...]` and a level 0 grid.
 use mandacaru_math::Context;
@@ -41,9 +41,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 [[0., h, h], [h, 0., h], [h, h, 0.]],
             )
         }
+        "c" => {
+            // Diamond, `a = 6.741` Bohr.
+            let h = 3.3705;
+            (
+                vec![6, 6],
+                vec![[0.; 3], [h / 2., h / 2., h / 2.]],
+                [[0., h, h], [h, 0., h], [h, h, 0.]],
+            )
+        }
         other => return Err(format!("unknown system {other}").into()),
     };
-    if let Some(s) = a.iter().find_map(|f| f.strip_prefix("shift=")) {
+    // Every `shift=` moves an atom (they add up, for a displaced geometry with a difference step).
+    for s in a.iter().filter_map(|f| f.strip_prefix("shift=")) {
         let p: Vec<&str> = s.split(':').collect();
         positions[p[0].parse::<usize>()?][p[1].parse::<usize>()?] += p[2].parse::<f64>()?;
     }
@@ -56,11 +66,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for p in positions.iter_mut() {
         *p = p.map(|v| v * scale);
     }
+    // `scalex=X` strains the x axis only (the xx component of the stress by differences).
+    let scale_x = a
+        .iter()
+        .find_map(|f| f.strip_prefix("scalex="))
+        .map_or(Ok(1.), str::parse::<f64>)?;
+    let cell = cell.map(|row| [row[0] * scale_x, row[1], row[2]]);
+    for p in positions.iter_mut() {
+        p[0] *= scale_x;
+    }
+    // `level=N` sets the integration level of the grid (default 0).
+    let level: u32 = a
+        .iter()
+        .find_map(|f| f.strip_prefix("level="))
+        .map_or(Ok(0), str::parse)?;
     let (zeta, pol) = (size + 1, size);
     let mut spec: serde_json::Value = serde_json::from_str(&format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}}"#
+        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"none"}}"#
     ))?;
-    if route != "pair" {
+    if route.starts_with('{') {
+        // A fit entry as JSON, like the specification of a test.
+        spec["fit"] = serde_json::from_str(route)?;
+    } else if route != "pair" {
         // `METHOD[:THRESHOLD[:LMAX[:none]]]`; `none` drops the extra functions.
         let parts: Vec<&str> = route.split(':').collect();
         let mut fit = serde_json::json!({ "method": parts[0] });
@@ -81,6 +108,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         spec["fit"] = fit;
     }
+    // `mesh=N1:N2:N3` runs the hybrid on that Gamma-centered k mesh. A density fit (`ri-v`,
+    // `ri-lvl`; energy, forces and stress, collinear or spinor) samples the mesh itself (true-k);
+    // with `fold` (or `symmetry`) it is folded into its supercell, a second discretization of the
+    // same fit: the two energies of one mesh differ by about 3e-6 Ha (H2, default set), so a
+    // comparison of energies uses one route.
+    let mesh: [usize; 3] = match a.iter().find_map(|f| f.strip_prefix("mesh=")) {
+        Some(m) => {
+            let v: Vec<usize> = m.split(':').map(str::parse).collect::<Result<_, _>>()?;
+            [v[0], v[1], v[2]]
+        }
+        None => [1, 1, 1],
+    };
     let problem = Problem {
         numbers,
         ghosts: vec![],
@@ -89,11 +128,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         spec: spec.to_string(),
         options: Options {
             functional: xc.into(),
-            mesh: [1, 1, 1],
+            mesh,
             spinor: flag("spinor"),
             moment: flag("spin").then_some(0.),
-            tolerance: if flag("f32") { 1e-5 } else { 1e-10 },
-            max_iterations: 100,
+            symmetry: flag("symmetry"),
+            fold_mesh: flag("fold"),
+            // `shifted=X:Y:Z` (0 or 1 per axis) shifts the mesh by half a step on those axes.
+            shifted: match a.iter().find_map(|f| f.strip_prefix("shifted=")) {
+                Some(s) => {
+                    let v: Vec<bool> = s.split(':').map(|c| c == "1").collect();
+                    [v[0], v[1], v[2]]
+                }
+                None => [false; 3],
+            },
+            tolerance: a.iter().find_map(|f| f.strip_prefix("tol=")).map_or(
+                Ok(if flag("f32") { 1e-5 } else { 1e-10 }),
+                str::parse::<f64>,
+            )?,
+            max_iterations: a
+                .iter()
+                .find_map(|f| f.strip_prefix("iter="))
+                .map_or(Ok(100), str::parse::<usize>)?,
             ..Default::default()
         },
     };
@@ -113,6 +168,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         out.converged,
         started.elapsed().as_secs_f64()
     );
+    for (name, seconds) in ctx.stage_seconds() {
+        println!("stage {name}: {seconds:.2} s");
+    }
     if let Some((f, s)) = d {
         println!("forces {:?}", f);
         if let Some(s) = s {

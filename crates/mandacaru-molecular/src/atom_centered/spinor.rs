@@ -15,7 +15,7 @@
 //! `tau_c = 1/2 sum_ab Re(D_c)_ab grad phi_a . grad phi_b`, the paramagnetic current neglected), the
 //! global and screened hybrids and Hartree-Fock (the exact exchange `-f/2 tr[D K]` of the full
 //! `2m x 2m` density from the Cholesky factors of the pair matrix) and DFT+U (the spinor shells of
-//! [`crate::hubbard`]) run here; the nonlocal correlation raises by name.
+//! [`crate::hubbard`]) run here, and the rVV10 nonlocal correlation of the charge density (summed on the coarse rule of [`super::kohn_sham::nonlocal_engine`]).
 use crate::{real::MolecularReal, spinor_dft::SpinorEvaluation, MolecularIntegrals};
 use mandacaru_math::{gemm::real_product, Error, Result};
 use mandacaru_models::{
@@ -62,9 +62,6 @@ pub(crate) fn spin_orbit_term<R: MolecularReal>(
 /// What the atom-centered spinor evaluation can run for `name`; raises by name otherwise.
 pub(crate) fn check(name: &str) -> Result<()> {
     let definition = mandacaru_models::functional(name)?;
-    if definition.nonlocal_b.is_some() {
-        return Err(unsupported("the nonlocal correlation"));
-    }
     if !definition.semilocal.meta() && !definition.semilocal.noncollinear() {
         return Err(unsupported(&format!("the functional {name}")));
     }
@@ -118,13 +115,28 @@ pub(crate) fn evaluate<R: MolecularReal>(
             l * ((&real + real.transpose()) * R::constant(0.5)) * l.transpose()
         })
         .collect();
-    let (e_xc, xc_channels) = engine.spinor_exchange_correlation(name, &ao)?;
+    let (mut e_xc, xc_channels) = engine.spinor_exchange_correlation(name, &ao)?;
+    // The rVV10 nonlocal correlation sees the charge alone: its energy and its potential matrix
+    // (the same for either spin) on the coarse rule it is summed on.
+    let nonlocal = match definition.nonlocal_b {
+        Some(b) => {
+            let half_charge = &ao[0] * R::constant(0.5);
+            let (energy, mut matrices) = super::kohn_sham::nonlocal_engine(integrals)?
+                .nonlocal_correlation(b, std::slice::from_ref(&half_charge))?;
+            e_xc += energy;
+            matrices.pop()
+        }
+        None => None,
+    };
     let (e_hartree, coulomb) = engine.coulomb(&ao[0])?;
     let mut channels = Vec::with_capacity(4);
     for (c, xc) in xc_channels.into_iter().enumerate() {
         let mut v = xc;
         if c == 0 {
             v += &coulomb;
+            if let Some(nl) = &nonlocal {
+                v += nl;
+            }
         }
         let g = l.transpose() * v * l;
         let half = R::constant(0.5);

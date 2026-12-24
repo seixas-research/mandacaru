@@ -99,35 +99,33 @@ impl<R: GridReal> Engine<R> {
         let (m, n) = (basis.orbitals.len(), grid.len());
         let _stage = ctx.stage("atom-centered basis values");
         let _memory = ctx.reserve(4 * m * n * std::mem::size_of::<R>())?;
-        let columns: Vec<[Vec<R>; 4]> = (0..n)
-            .into_par_iter()
-            .map(|g| {
-                let point = grid.points[g].map(R::constant);
-                let mut memo = RadialMemo::<R>::default();
-                let mut value = Vec::with_capacity(m);
-                let mut gradient = [vec![], vec![], vec![]];
-                for orbital in &basis.orbitals {
-                    value.push(orbital.evaluate_with_in(point, &mut memo));
-                    let d = orbital.gradient_with_in(point, &mut memo);
-                    for a in 0..3 {
-                        gradient[a].push(d[a]);
-                    }
-                }
-                let [gx, gy, gz] = gradient;
-                [value, gx, gy, gz]
-            })
-            .collect();
+        // Every column (one grid point) is written in place: the four tables are the only copy,
+        // so the peak of the setup is the reservation above and not twice of it.
         let mut phi = DMatrix::<R>::zeros(m, n);
         let mut dphi = [
             DMatrix::<R>::zeros(m, n),
             DMatrix::<R>::zeros(m, n),
             DMatrix::<R>::zeros(m, n),
         ];
-        for (g, column) in columns.iter().enumerate() {
-            phi.column_mut(g).copy_from_slice(&column[0]);
-            for a in 0..3 {
-                dphi[a].column_mut(g).copy_from_slice(&column[a + 1]);
-            }
+        if m > 0 {
+            let [dx, dy, dz] = &mut dphi;
+            phi.as_mut_slice()
+                .par_chunks_mut(m)
+                .zip(dx.as_mut_slice().par_chunks_mut(m))
+                .zip(dy.as_mut_slice().par_chunks_mut(m))
+                .zip(dz.as_mut_slice().par_chunks_mut(m))
+                .enumerate()
+                .for_each(|(g, (((value, gx), gy), gz))| {
+                    let point = grid.points[g].map(R::constant);
+                    let mut memo = RadialMemo::<R>::default();
+                    for (k, orbital) in basis.orbitals.iter().enumerate() {
+                        value[k] = orbital.evaluate_with_in(point, &mut memo);
+                        let d = orbital.gradient_with_in(point, &mut memo);
+                        gx[k] = d[0];
+                        gy[k] = d[1];
+                        gz[k] = d[2];
+                    }
+                });
         }
         let zora = basis.zora.clone();
         let kernel = if zora.is_empty() {

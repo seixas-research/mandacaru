@@ -508,7 +508,11 @@ impl<T: Scalar> QuantumProblem<T> {
         self.prepare_state(indices, parameters, trotter)
     }
     /// `<r| [H, G_k] |r>` for every pool generator at the reference determinant `r`: the first
-    /// ADAPT screening of a register-free problem, exact and `O(pool * terms^2)`, with no state.
+    /// ADAPT screening of a register-free problem, exact, with no state. Each commutator is
+    /// never formed: only its `x == 0` strings are summed, from the terms of the Hamiltonian that
+    /// share an `x` mask with the generator (the same bits as the formed commutator's
+    /// expectation), so a generator costs its own terms times the Hamiltonian terms of equal `x`,
+    /// not the whole Hamiltonian.
     pub(crate) fn reference_gradients(&self) -> Result<Vec<T>> {
         let reference = self.register_reference();
         let _stage = self.context.stage("pool commutators");
@@ -517,8 +521,7 @@ impl<T: Scalar> QuantumProblem<T> {
             .map(|g| {
                 Ok(self
                     .hamiltonian
-                    .commutator(&self.context, &g.operator)?
-                    .expectation_at(reference)
+                    .commutator_expectation_at(&g.operator, reference)?
                     .re)
             })
             .collect()

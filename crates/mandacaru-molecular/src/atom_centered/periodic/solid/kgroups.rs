@@ -14,9 +14,9 @@ use super::blocks::rotation;
 use super::fock::{add_density, average_scalar, expand_scalar, expand_vector};
 use super::spinor::spinor_arrays;
 use super::{Matrix, Solid, State};
-use nalgebra::DMatrix;
 use crate::atom_centered::double_group::spinor_lift;
 use crate::real::MolecularReal;
+use nalgebra::DMatrix;
 use num_complex::Complex;
 
 /// The little group of one k-point with its irreducible points and the tables there.
@@ -233,7 +233,7 @@ impl<R: MolecularReal> Solid<R> {
         for b in 0..state.channels * nk {
             let k = b % nk;
             let used: Vec<usize> = (0..m)
-                .filter(|&i| state.occupations[b][i] > R::constant(1e-14))
+                .filter(|&i| state.occupations[b][i].mag() > R::constant(1e-14))
                 .collect();
             if used.is_empty() {
                 continue;
@@ -273,12 +273,8 @@ impl<R: MolecularReal> Solid<R> {
         occupations: &[Vec<R>],
         active: &[Option<(&KGroup<R>, Vec<(Matrix<R>, bool)>)>],
     ) -> Vec<R> {
-        let (mut rho, _, _) = self.spinor_density_groups(
-            coefficients,
-            occupations,
-            active,
-            (false, false, false),
-        );
+        let (mut rho, _, _) =
+            self.spinor_density_groups(coefficients, occupations, active, (false, false, false));
         let mut charge = rho.swap_remove(0);
         if let Some(sym) = self.sym.as_ref() {
             average_scalar(sym, &mut charge);

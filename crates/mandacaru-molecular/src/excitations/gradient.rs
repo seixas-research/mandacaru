@@ -349,6 +349,10 @@ pub(crate) fn check<R: MolecularReal>(
                 "excited-state forces follow the adiabatic kernel of the functional (kernel='adiabatic')",
             ));
         }
+        if reference.method == SpinRep::Spinor {
+            return super::spinor::atomic_gradient::check(integrals, reference)
+                .map(|()| Model::Spinor);
+        }
         return atomic::check_atomic(integrals, reference).map(Model::Semilocal);
     }
     if integrals.paw_setup.is_none() {

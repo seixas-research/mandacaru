@@ -566,7 +566,7 @@ pub struct Leaf {
     pub name: String,
     pub kind: ColumnKind,
     pub optional: bool,
-    /// Physical type code (`physical::DOUBLE` or `physical::BYTE_ARRAY`).
+    /// Physical type code (`physical::DOUBLE`, `physical::FLOAT` or `physical::BYTE_ARRAY`).
     pub physical_type: i32,
 }
 
@@ -738,10 +738,11 @@ impl FileMetaData {
             })?;
             let kind = match physical_type {
                 physical::DOUBLE => ColumnKind::Double,
+                physical::FLOAT => ColumnKind::Float,
                 physical::BYTE_ARRAY => ColumnKind::Utf8,
                 other => {
                     return Err(invalid(format!(
-                        "column {:?} has type {}; only DOUBLE and BYTE_ARRAY (UTF-8) columns are supported",
+                        "column {:?} has type {}; only DOUBLE, FLOAT and BYTE_ARRAY (UTF-8) columns are supported",
                         element.name,
                         physical::name(other)
                     )))

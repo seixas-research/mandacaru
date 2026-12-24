@@ -54,6 +54,7 @@ use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::{product, raised_tolerance, Context, Error, Reservation, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -743,53 +744,130 @@ impl<R: MolecularReal> DoubleFactorized<R> {
 
 /// The mapped one-body operator of a matrix: `sum_pr matrix(p, r) E_pr` over the entries above
 /// the floor, as Pauli terms.
-pub(super) type OneBody<'a, R> = &'a dyn Fn(&dyn Fn(usize, usize) -> Complex<R>, R) -> Vec<Term<R>>;
+pub(super) type OneBody<'a, R> =
+    &'a (dyn Fn(&dyn Fn(usize, usize) -> Complex<R>, R) -> Vec<Term<R>> + Sync);
+
+/// A fast hasher of the `(x, z)` Pauli-string keys: the accumulation below makes hundreds of
+/// millions of updates, and the default hasher costs several times the update. A key's sum does
+/// not depend on the hash (each key is summed in the order the updates arrive), only the map's
+/// iteration order does, and the operator that is built from the sums merges them by string.
+#[derive(Default, Clone, Copy)]
+struct KeyHasher(u64);
+
+impl std::hash::Hasher for KeyHasher {
+    fn finish(&self) -> u64 {
+        (self.0 ^ (self.0 >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(23) ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+type KeyMap<V> = HashMap<(u64, u64), V, std::hash::BuildHasherDefault<KeyHasher>>;
+
+/// The shard of a Pauli string: the strings are split by this, each shard summed by one worker.
+fn shard_of(x: u64, z: u64, shards: usize) -> usize {
+    let mixed = (x.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ z.wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
+        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    ((mixed >> 32) % shards as u64) as usize
+}
+
+/// The leaves of one chunk, prepared: the strings of `O_l`, the factor `half = sign / 2`, and the
+/// strings of `Q_l`.
+struct Prepared<R: MolecularReal> {
+    strings: Vec<Term<R>>,
+    half: R,
+    twice: R,
+    correction: Vec<Term<R>>,
+}
+
+/// Leaves prepared (and then accumulated) together: a few thousand strings each.
+const LEAF_CHUNK: usize = 64;
 
 /// The two-body Pauli terms `(1/2) sum_l s_l (O_l^2 - Q_l)` of the leaves `(s_l, L_l)` (Hermitian
 /// matrices over the modes `one_body` maps): `O_l` is the mapped one-body operator of the leaf and
 /// `Q_l` that of its square. One entry per Pauli string `(x, z)`; the spin-free route passes real
 /// leaves over its spatial orbitals (one-body operator summed over both spins), the spinor route
 /// complex ones over its spinors.
+///
+/// The leaves are prepared in parallel and then summed by shards of the Pauli strings: every
+/// worker runs through all the leaves of the chunk in their order and updates only the strings of
+/// its shard, so each string's coefficient is the same floating-point sum, in the same order, as
+/// the sequential accumulation, whatever the number of workers.
 pub(super) fn accumulate_leaves<R: MolecularReal>(
-    leaves: impl Iterator<Item = (R, DMatrix<Complex<R>>)>,
+    mut leaves: impl Iterator<Item = (R, DMatrix<Complex<R>>)>,
     one_body: OneBody<R>,
-) -> HashMap<(u64, u64), Complex<R>> {
-    let mut two: HashMap<(u64, u64), Complex<R>> = HashMap::new();
+) -> Vec<((u64, u64), Complex<R>)> {
     let cancelled = raised_tolerance::<R>(1e-14, 16);
-    for (sign, l) in leaves {
-        let square = &l * &l;
-        let mut strings: HashMap<(u64, u64), Complex<R>> = HashMap::new();
-        for t in one_body(&|p, r| l[(p, r)], R::ZERO) {
-            *strings.entry((t.x, t.z)).or_default() += t.coefficient;
+    let shards = rayon::current_num_threads().max(1);
+    let mut sums: Vec<KeyMap<Complex<R>>> = (0..shards).map(|_| KeyMap::default()).collect();
+    loop {
+        let chunk: Vec<(R, DMatrix<Complex<R>>)> = leaves.by_ref().take(LEAF_CHUNK).collect();
+        if chunk.is_empty() {
+            break;
         }
-        let mut strings: Vec<Term<R>> = strings
-            .into_iter()
-            .filter(|(_, c)| c.re.hyp(c.im) > cancelled)
-            .map(|((x, z), coefficient)| Term { x, z, coefficient })
-            .collect();
-        strings.sort_unstable_by_key(|t| (t.x, t.z));
-        let half = R::constant(0.5) * sign;
-        let twice = R::constant(2.) * half;
-        // O^2 = sum_i c_i^2 + sum_{i<j} c_i c_j {S_i, S_j}; anticommuting pairs cancel.
-        for (i, a) in strings.iter().enumerate() {
-            *two.entry((0, 0)).or_default() += a.coefficient * half * a.coefficient;
-            for b in &strings[i + 1..] {
-                if ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1 {
-                    continue;
+        let prepared: Vec<Prepared<R>> = chunk
+            .into_par_iter()
+            .map(|(sign, l)| {
+                let square = &l * &l;
+                let mut strings: KeyMap<Complex<R>> = KeyMap::default();
+                for t in one_body(&|p, r| l[(p, r)], R::ZERO) {
+                    *strings.entry((t.x, t.z)).or_default() += t.coefficient;
                 }
-                let (x, z) = (a.x ^ b.x, a.z ^ b.z);
-                let exponent = (a.x & a.z).count_ones() as i32 + (b.x & b.z).count_ones() as i32
-                    - (x & z).count_ones() as i32
-                    + 2 * (a.z & b.x).count_ones() as i32;
-                *two.entry((x, z)).or_default() +=
-                    a.coefficient * twice * b.coefficient * phase(exponent);
+                let mut strings: Vec<Term<R>> = strings
+                    .into_iter()
+                    .filter(|(_, c)| c.re.hyp(c.im) > cancelled)
+                    .map(|((x, z), coefficient)| Term { x, z, coefficient })
+                    .collect();
+                strings.sort_unstable_by_key(|t| (t.x, t.z));
+                let half = R::constant(0.5) * sign;
+                Prepared {
+                    strings,
+                    half,
+                    twice: R::constant(2.) * half,
+                    correction: one_body(&|p, s| square[(p, s)], R::ZERO),
+                }
+            })
+            .collect();
+        sums.par_iter_mut().enumerate().for_each(|(shard, two)| {
+            for leaf in &prepared {
+                let (half, twice) = (leaf.half, leaf.twice);
+                let owns_identity = shard_of(0, 0, shards) == shard;
+                // O^2 = sum_i c_i^2 + sum_{i<j} c_i c_j {S_i, S_j}; anticommuting pairs cancel.
+                for (i, a) in leaf.strings.iter().enumerate() {
+                    if owns_identity {
+                        *two.entry((0, 0)).or_default() += a.coefficient * half * a.coefficient;
+                    }
+                    for b in &leaf.strings[i + 1..] {
+                        if ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 == 1 {
+                            continue;
+                        }
+                        let (x, z) = (a.x ^ b.x, a.z ^ b.z);
+                        if shard_of(x, z, shards) != shard {
+                            continue;
+                        }
+                        let exponent = (a.x & a.z).count_ones() as i32
+                            + (b.x & b.z).count_ones() as i32
+                            - (x & z).count_ones() as i32
+                            + 2 * (a.z & b.x).count_ones() as i32;
+                        *two.entry((x, z)).or_default() +=
+                            a.coefficient * twice * b.coefficient * phase(exponent);
+                    }
+                }
+                for t in &leaf.correction {
+                    if shard_of(t.x, t.z, shards) == shard {
+                        *two.entry((t.x, t.z)).or_default() -= t.coefficient * half;
+                    }
+                }
             }
-        }
-        for t in one_body(&|p, s| square[(p, s)], R::ZERO) {
-            *two.entry((t.x, t.z)).or_default() -= t.coefficient * half;
-        }
+        });
     }
-    two
+    sums.into_iter().flatten().collect()
 }
 
 /// Every rotated leaf's eigen decomposition `(sign, values, vectors, augmentation)` (`n^2 + n`

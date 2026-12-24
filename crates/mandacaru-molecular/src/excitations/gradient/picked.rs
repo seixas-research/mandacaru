@@ -155,18 +155,18 @@ impl<R: MolecularReal> Picked<R> {
         reference: &MeanField<R>,
     ) -> Result<ExcitedState<R>> {
         let found = &self.found;
-        let mut state = crate::excitations::spinor::gradient::state_gradient(
-            integrals,
-            reference,
-            found,
-            self.group[0],
-        )?
-        .0;
+        let state_of = |j: usize| {
+            if integrals.atomic.is_some() {
+                crate::excitations::spinor::atomic_gradient::state_gradient(
+                    integrals, reference, found, j,
+                )
+            } else {
+                crate::excitations::spinor::gradient::state_gradient(integrals, reference, found, j)
+            }
+        };
+        let mut state = state_of(self.group[0])?.0;
         for &j in &self.group[1..] {
-            let other = crate::excitations::spinor::gradient::state_gradient(
-                integrals, reference, found, j,
-            )?
-            .0;
+            let other = state_of(j)?.0;
             let total = state.gradient.total.as_mut_slice();
             total
                 .iter_mut()
@@ -232,8 +232,7 @@ impl<R: MolecularReal> Picked<R> {
         }
         if integrals.atomic.is_some() {
             return integrals.context.run(|| {
-                let state =
-                    super::atomic::state_gradient(integrals, reference, found, root, spin)?;
+                let state = super::atomic::state_gradient(integrals, reference, found, root, spin)?;
                 Ok(ExcitedState {
                     root,
                     spin,

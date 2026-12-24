@@ -15,9 +15,10 @@ use crate::atom_centered::grid::Level;
 use crate::{invalid, real::MolecularReal};
 use fock::Pass;
 use mandacaru_basis::Basis;
+use mandacaru_communications::{Payload, WireRef};
 use mandacaru_math::{
     linalg::eigen,
-    smearing::{fermi, Smearing},
+    smearing::{fermi_gapped as fermi, Smearing},
     Context, Result,
 };
 use nalgebra::{DMatrix, DVector};
@@ -62,6 +63,11 @@ pub struct Options {
     pub symmetry: bool,
     /// The distance (Bohr) within which an operation must map every atom onto an atom.
     pub symmetry_tolerance: f64,
+    /// A hybrid functional on a k mesh whose exact exchange is the Coulomb-metric density fit is
+    /// sampled on the mesh itself (Bloch auxiliary functions per wave vector `k - k'`). `true`
+    /// folds the mesh into its Gamma supercell instead, the route of the pair densities: the two
+    /// are the same sum of the same pair densities.
+    pub fold_mesh: bool,
     /// The initial magnetic moment of each atom: unequal starts bias the first iterations of the
     /// two spin channels toward them (an antiferromagnetic start); the populations stay those of
     /// `moment`.
@@ -85,6 +91,13 @@ pub struct Options {
     /// A uniform shift (Hartree) of every shell of an element (the symbol): the perturbation of
     /// the linear response of `U` (`driver::hubbard_response`). Empty: none.
     pub hubbard_shift: Vec<(String, f64)>,
+    /// The Fock matrices an SCF starts from, one per block (a previous run's `Output::fock`, the
+    /// real and imaginary parts interleaved column-major); empty: the core Hamiltonian.
+    pub guess: StateBlocks,
+    /// The file the converged state is written to (`driver::solve_with_forces`).
+    pub save_state: Option<std::path::PathBuf>,
+    /// The file the SCF starts from (the state a run of the same problem saved).
+    pub load_state: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -103,6 +116,7 @@ impl Default for Options {
             nonlocal_reach: nonlocal::REACH,
             symmetry: false,
             symmetry_tolerance: 1e-6,
+            fold_mesh: false,
             starts: vec![],
             free_moment: false,
             shifted: [false; 3],
@@ -110,6 +124,9 @@ impl Default for Options {
             spinor_starts: vec![],
             hubbard: None,
             hubbard_shift: vec![],
+            guess: StateBlocks::default(),
+            save_state: None,
+            load_state: None,
         }
     }
 }
@@ -162,6 +179,9 @@ pub struct Output {
     /// What the spinor eigensolves of a crystal did (blocks of the double group of each k-point,
     /// Kramers pairs, the seconds of the blocked and the whole solves; empty for other routes).
     pub eigensolve: crate::atom_centered::double_group::EigensolveReport,
+    /// The Fock matrices of the last iteration, one per block (interleaved real and imaginary
+    /// parts, column-major): the state a later run starts from.
+    pub fock: StateBlocks,
     pub converged: bool,
     /// The eigenvalues of every k-point of the list the solid was built on (Hartree), channel
     /// major; a point the space group relates to another takes that point's levels.
@@ -232,6 +252,9 @@ pub struct Solid<R: MolecularReal> {
     pub(super) es: Electrostatics<R>,
     /// The short-range electrostatics of a range-separated hybrid, built when one is solved.
     pub(super) screened: std::sync::OnceLock<Electrostatics<R>>,
+    /// The Hartree-map data of the wave vectors of the exact exchange on a k mesh, per kernel and
+    /// wave vector (built at first use, kept for every SCF iteration).
+    pub(super) waves: super::exact_k::Waves<R>,
     overlap: Vec<Matrix<R>>,
     kinetic: Vec<Matrix<R>>,
     nuclear: Vec<Matrix<R>>,
@@ -278,6 +301,7 @@ pub(in crate::atom_centered::periodic) mod blocks;
 mod spinor;
 pub use spinor::SpinorState;
 mod variational;
+pub mod excited;
 pub mod realtime;
 
 /// The start moments an operation of the space group is tested against.
@@ -350,8 +374,101 @@ fn real_phase<R: MolecularReal>(orbitals: &mut Matrix<R>) {
     }
 }
 
+/// The Fock blocks of a state, in the scalar type of the solve that made them (a float32 state is
+/// held, written and read as float32 numbers, never widened).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum StateBlocks {
+    #[default]
+    Empty,
+    F32(Vec<Vec<f32>>),
+    F64(Vec<Vec<f64>>),
+}
+
+impl StateBlocks {
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The number of blocks.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::F32(blocks) => blocks.len(),
+            Self::F64(blocks) => blocks.len(),
+        }
+    }
+
+    /// The length of block `index`.
+    pub fn block_len(&self, index: usize) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::F32(blocks) => blocks[index].len(),
+            Self::F64(blocks) => blocks[index].len(),
+        }
+    }
+}
+
 fn flatten<R: MolecularReal>(a: &Matrix<R>) -> Vec<R> {
     a.iter().flat_map(|z| [z.re, z.im]).collect()
+}
+
+/// The matrices of the blocks of a saved state (`size` x `size` each), or an error when the state
+/// belongs to another count of blocks or functions.
+pub(super) fn blocks_of<R: MolecularReal>(
+    guess: &StateBlocks,
+    count: usize,
+    size: usize,
+) -> Result<Vec<Matrix<R>>> {
+    if guess.len() != count || (0..count).any(|b| guess.block_len(b) != 2 * size * size) {
+        return Err(invalid(
+            "the saved state has another count of blocks or basis functions than this crystal",
+        ));
+    }
+    let numbers = |payload: Payload| {
+        R::wire_take(payload).map_err(|_| {
+            invalid("the saved state is of another float type than this solve (float32 or float64)")
+        })
+    };
+    let blocks: Vec<Vec<R>> = match guess {
+        StateBlocks::Empty => vec![],
+        StateBlocks::F32(blocks) => blocks
+            .iter()
+            .map(|b| numbers(Payload::F32(b.clone())))
+            .collect::<Result<_>>()?,
+        StateBlocks::F64(blocks) => blocks
+            .iter()
+            .map(|b| numbers(Payload::F64(b.clone())))
+            .collect::<Result<_>>()?,
+    };
+    Ok(blocks
+        .iter()
+        .map(|b| {
+            Matrix::<R>::from_fn(size, size, |i, j| {
+                let p = 2 * (j * size + i);
+                Complex::new(b[p], b[p + 1])
+            })
+        })
+        .collect())
+}
+
+/// The numbers of the blocks as a state file keeps them.
+pub(super) fn numbers_of<R: MolecularReal>(blocks: &[Matrix<R>]) -> StateBlocks {
+    let mut single: Vec<Vec<f32>> = vec![];
+    let mut double: Vec<Vec<f64>> = vec![];
+    for a in blocks {
+        let flat = flatten(a);
+        match R::wire_ref(&flat) {
+            WireRef::F32(values) => single.push(values.to_vec()),
+            WireRef::F64(values) => double.push(values.to_vec()),
+        }
+    }
+    if !single.is_empty() {
+        StateBlocks::F32(single)
+    } else if !double.is_empty() {
+        StateBlocks::F64(double)
+    } else {
+        StateBlocks::Empty
+    }
 }
 
 impl<R: MolecularReal> Solid<R> {
@@ -617,6 +734,7 @@ impl<R: MolecularReal> Solid<R> {
             kernel,
             es,
             screened: std::sync::OnceLock::new(),
+            waves: Default::default(),
             overlap,
             kinetic,
             nuclear,
@@ -764,9 +882,9 @@ impl<R: MolecularReal> Solid<R> {
                     kernel.gygi_baldereschi = options.gygi_baldereschi;
                     let _ = self.screened.set(kernel);
                 }
-                if nk != 1 {
+                if nk != 1 && !self.fit_on_mesh() && !self.exact_on_mesh() {
                     return Err(invalid(
-                        "the periodic NAO-AE engine builds the exact exchange of one k-point (the mesh 1x1x1) only",
+                        "the periodic NAO-AE engine builds the exact exchange of the whole k mesh (every mesh point kept, no symmetry reduction) or of a mesh by the Coulomb-metric density fit",
                     ));
                 }
                 fraction
@@ -831,9 +949,13 @@ impl<R: MolecularReal> Solid<R> {
         let mut mu;
         let mut mus = vec![R::ZERO; channels];
         // The core Hamiltonian is the first Fock matrix.
-        let mut fock: Vec<Matrix<R>> = (0..blocks)
-            .map(|b| hermitian(&(&self.kinetic[nk_of(b)] + &self.nuclear[nk_of(b)])))
-            .collect();
+        let mut fock: Vec<Matrix<R>> = if options.guess.is_empty() {
+            (0..blocks)
+                .map(|b| hermitian(&(&self.kinetic[nk_of(b)] + &self.nuclear[nk_of(b)])))
+                .collect()
+        } else {
+            blocks_of::<R>(&options.guess, blocks, m)?
+        };
         let mut captured: Option<State<R>> = None;
         let mut previous: Option<Vec<Matrix<R>>> = None;
         let mut history: Vec<(Vec<R>, Vec<R>)> = vec![];
@@ -875,6 +997,7 @@ impl<R: MolecularReal> Solid<R> {
                 .map(|k| (k.fraction, k.weight))
                 .collect(),
             scaled_zora: None,
+            fock: StateBlocks::Empty,
         };
         // A hybrid solves the full set of k-points, but its grid is invariant under the group and
         // the exchange derivatives sweep the irreducible points: the group's order is reported.
@@ -1140,10 +1263,19 @@ impl<R: MolecularReal> Solid<R> {
             let size = size.root();
             let change = (total - energy_old).mag();
             energy_old = total;
-            if size.report() < options.tolerance.sqrt() * 1e-1
-                && change.report() < options.tolerance
-            {
+            // The energy of a float32 solve is known to a few units of its precision: a tolerance
+            // below that is unreachable and is met at the precision the type has (float64 keeps
+            // the tolerance it is given).
+            let reach = if std::mem::size_of::<R>() == 4 {
+                options
+                    .tolerance
+                    .max(4. * f64::from(f32::EPSILON) * (1. + total.report().abs()))
+            } else {
+                options.tolerance
+            };
+            if size.report() < reach.sqrt() * 1e-1 && change.report() < reach {
                 out.converged = true;
+                out.fock = numbers_of(&next);
                 // The orbitals of the state the forces read are the eigenvectors of the Fock matrix
                 // of the converged density (the loop's own come from its damped or extrapolated
                 // Fock matrix, which the commutator cannot tell apart when every band is filled:
@@ -1219,6 +1351,9 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 _ => next,
             };
+        }
+        if out.fock.is_empty() {
+            out.fock = numbers_of(&fock);
         }
         let state = captured.ok_or_else(|| invalid("the SCF ran no iteration"))?;
         // The levels of a converged state are those of the Fock matrix of its density (the loop's

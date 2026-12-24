@@ -19,7 +19,7 @@ type Matrix<R> = DMatrix<Complex<R>>;
 type Components<R> = (DMatrix<R>, DMatrix<R>, DMatrix<R>, DMatrix<R>);
 
 /// `blockdiag(a, a)`.
-fn doubled<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
+pub(super) fn doubled<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
     let m = a.nrows();
     let mut out = Matrix::<R>::zeros(2 * m, 2 * m);
     out.view_mut((0, 0), (m, m)).copy_from(a);
@@ -75,9 +75,25 @@ impl<R: MolecularReal> Solid<R> {
         (fraction, omega): (f64, f64),
     ) -> Result<(Vec<Matrix<R>>, R)> {
         if self.fit_is_local() {
-            return Err(crate::invalid(
-                "the localized density fit (ri-lvl) of a spinor crystal is not built; use ri-v",
-            ));
+            return self.spinor_fit_local_matrices(coefficients, occupations, (fraction, omega));
+        }
+        if self.fit_on_mesh() {
+            // The fit on the k mesh itself: one block per k-point, every pair of k-points.
+            let all: Vec<Vec<(DMatrix<R>, DMatrix<R>)>> = coefficients
+                .iter()
+                .enumerate()
+                .map(|(b, c)| {
+                    let v = self.spinor_values(b, c);
+                    vec![(v.0, v.1), (v.2, v.3)]
+                })
+                .collect();
+            return self.fit_exchange_mesh_of(
+                &all,
+                coefficients,
+                occupations,
+                (fraction, omega),
+                1.,
+            );
         }
         let n = self.grid.len();
         let es = self.exchange_es(omega);
@@ -316,9 +332,35 @@ impl<R: MolecularReal> Solid<R> {
         stress: bool,
     ) -> Result<Terms<R>> {
         if self.fit_is_local() {
-            return Err(crate::invalid(
-                "the localized density fit (ri-lvl) of a spinor crystal is not built; use ri-v",
-            ));
+            return self.spinor_fit_local_terms(
+                coefficients,
+                occupations,
+                (fraction, omega),
+                sweep,
+                stress,
+            );
+        }
+        if self.fit_on_mesh() {
+            let mut values = vec![];
+            let mut used_occupations = vec![];
+            let local = self.fit.as_ref().is_some_and(|f| f.local);
+            let mut densities = vec![];
+            for (b, c) in coefficients.iter().enumerate() {
+                if local {
+                    densities.push(self.density_blocks(c, &occupations[b], R::ONE).0);
+                }
+                let used = Self::used_bands(&occupations[b]);
+                let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
+                let v = self.spinor_values(b, &cu);
+                values.push(vec![(v.0, v.1), (v.2, v.3)]);
+                used_occupations.push(used.iter().map(|&i| occupations[b][i]).collect());
+            }
+            return self.fit_terms_mesh_of(
+                (&values, &used_occupations),
+                &densities,
+                (fraction, omega, 1.),
+                stress,
+            );
         }
         if self.fit_active() {
             let blocks: Vec<(Bands<R>, Vec<R>)> = coefficients
@@ -457,6 +499,7 @@ impl<R: MolecularReal> Solid<R> {
             direct: vec![[R::ZERO; 3]; self.grid.rules.len()],
             direct_virial: [[R::ZERO; 3]; 3],
             ao: None,
+            ao_im: None,
         })
     }
 }

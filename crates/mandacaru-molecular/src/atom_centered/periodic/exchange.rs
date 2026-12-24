@@ -83,6 +83,9 @@ pub(super) struct Terms<R> {
     /// per block, real): `sum_nu M_{mu nu}(g) chi_nu(g)`, read by the gradient sweep where the
     /// pair route reads `action` of the bands. `None` for every other route.
     pub ao: Option<Vec<DMatrix<R>>>,
+    /// The imaginary parts of `ao` (a localized fit on a k mesh: the basis functions are Bloch
+    /// sums); `None` for a real `ao`.
+    pub ao_im: Option<Vec<DMatrix<R>>>,
 }
 
 impl<R: MolecularReal> Solid<R> {
@@ -175,6 +178,22 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<(Vec<Matrix<R>>, R)> {
         if self.fit_is_local() {
             return self.fit_local_matrices(coefficients, occupations, (fraction, omega), degeneracy);
+        }
+        if self.fit_on_mesh() {
+            return self.fit_exchange_mesh(
+                coefficients,
+                occupations,
+                (fraction, omega),
+                degeneracy,
+            );
+        }
+        if self.exact_on_mesh() {
+            return self.exact_exchange_mesh(
+                coefficients,
+                occupations,
+                (fraction, omega),
+                degeneracy,
+            );
         }
         let n = self.grid.len();
         let m = self.m();
@@ -516,6 +535,7 @@ impl<R: MolecularReal> Solid<R> {
             direct: vec![[R::ZERO; 3]; atoms],
             direct_virial: [[R::ZERO; 3]; 3],
             ao: None,
+            ao_im: None,
         })
     }
 }

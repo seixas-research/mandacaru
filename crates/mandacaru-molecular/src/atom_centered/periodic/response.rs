@@ -17,6 +17,8 @@
 //! a root is `(X, Y)` with `X^+ X - Y^+ Y = 1`, found from the Hermitian problem
 //! `L^+ Sigma L u = w u` of the Cholesky factor `M = L L^+` of `[[A, B], [B*, A*]]`. The optical
 //! matrix elements are the momentum ones of the grid, `p_ia = <i| -i grad |a>`.
+mod spinor;
+
 use super::{
     bloch::Cx,
     solid::{Solid, State},
@@ -167,7 +169,8 @@ impl<R: MolecularReal> PointKernel<R> {
                 continue;
             }
             live[g] = true;
-            let dot = |s: usize, t: usize| -> R { (0..3).map(|a| grad[s][a][g] * grad[t][a][g]).sum() };
+            let dot =
+                |s: usize, t: usize| -> R { (0..3).map(|a| grad[s][a][g] * grad[t][a][g]).sum() };
             let sigma = if gradient {
                 [dot(0, 0), dot(0, 1), dot(1, 1)]
             } else {
@@ -257,8 +260,10 @@ impl<R: MolecularReal> PointKernel<R> {
             for a in 0..3 {
                 let (u, dn) = (self.slopes[a][g], self.slopes[3 + a][g]);
                 let (du, dd) = (d.grad[0][a], d.grad[1][a]);
-                out.vector[0][a] = two * response[2] * u + two * f[0] * du + response[3] * dn + f[1] * dd;
-                out.vector[1][a] = two * response[4] * dn + two * f[2] * dd + response[3] * u + f[1] * du;
+                out.vector[0][a] =
+                    two * response[2] * u + two * f[0] * du + response[3] * dn + f[1] * dd;
+                out.vector[1][a] =
+                    two * response[4] * dn + two * f[2] * dd + response[3] * u + f[1] * du;
             }
         }
         out
@@ -275,7 +280,9 @@ fn cross_rect<R: MolecularReal>(
     let (pr, pi) = p;
     let re = real_product(pr, &sr.transpose()) + real_product(pi, &si.transpose());
     let im = real_product(pr, &si.transpose()) - real_product(pi, &sr.transpose());
-    DMatrix::from_fn(re.nrows(), re.ncols(), |i, j| Complex::new(re[(i, j)], im[(i, j)]))
+    DMatrix::from_fn(re.nrows(), re.ncols(), |i, j| {
+        Complex::new(re[(i, j)], im[(i, j)])
+    })
 }
 
 fn plane<R: MolecularReal>(flat: &[R], rows: usize, n: usize) -> DMatrix<R> {
@@ -337,7 +344,9 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
             if o >= m || (o == 0 && channels == 1) {
-                return Err(invalid("the crystal has no occupied or no empty bands to excite between"));
+                return Err(invalid(
+                    "the crystal has no occupied or no empty bands to excite between",
+                ));
             }
             occupied.push(o);
         }
@@ -348,14 +357,24 @@ impl<R: MolecularReal> Solid<R> {
                 let k = b % nk;
                 let doubled = (self.kpoints[k].weight * total - 2.).abs() < 1e-6;
                 let o = occupied[b];
-                let top = if request.bands == 0 { m } else { (o + request.bands).min(m) };
+                let top = if request.bands == 0 {
+                    m
+                } else {
+                    (o + request.bands).min(m)
+                };
                 for flip in [false, true] {
                     if flip && !doubled {
                         continue;
                     }
                     for i in 0..o {
                         for a in o..top {
-                            elements.push(Element { block: b, i, a, flip, channel });
+                            elements.push(Element {
+                                block: b,
+                                i,
+                                a,
+                                flip,
+                                channel,
+                            });
                         }
                     }
                 }
@@ -482,7 +501,11 @@ impl<R: MolecularReal> Solid<R> {
             if restricted {
                 (
                     rho_c[0][g] * half,
-                    [grho_c[0][0][g] * half, grho_c[0][1][g] * half, grho_c[0][2][g] * half],
+                    [
+                        grho_c[0][0][g] * half,
+                        grho_c[0][1][g] * half,
+                        grho_c[0][2][g] * half,
+                    ],
                     tau_c[0][g] * half,
                 )
             } else {
@@ -494,11 +517,13 @@ impl<R: MolecularReal> Solid<R> {
             }
         };
         let kernel = if semilocal_on {
-            let rho: [Vec<R>; 2] = std::array::from_fn(|c| (0..n).map(|g| spin_density(c, g).0).collect());
+            let rho: [Vec<R>; 2] =
+                std::array::from_fn(|c| (0..n).map(|g| spin_density(c, g).0).collect());
             let grad: [[Vec<R>; 3]; 2] = std::array::from_fn(|c| {
                 std::array::from_fn(|a| (0..n).map(|g| spin_density(c, g).1[a]).collect())
             });
-            let tau: [Vec<R>; 2] = std::array::from_fn(|c| (0..n).map(|g| spin_density(c, g).2).collect());
+            let tau: [Vec<R>; 2] =
+                std::array::from_fn(|c| (0..n).map(|g| spin_density(c, g).2).collect());
             Some(PointKernel::new(functional, &rho, &grad, &tau)?)
         } else {
             None
@@ -531,7 +556,10 @@ impl<R: MolecularReal> Solid<R> {
         let row_range: Vec<std::ops::Range<usize>> = (0..channels)
             .map(|c| {
                 let lo = elements.iter().position(|e| e.channel == c).unwrap_or(0);
-                let hi = elements.iter().rposition(|e| e.channel == c).map_or(0, |v| v + 1);
+                let hi = elements
+                    .iter()
+                    .rposition(|e| e.channel == c)
+                    .map_or(0, |v| v + 1);
                 lo..hi
             })
             .collect();
@@ -546,9 +574,15 @@ impl<R: MolecularReal> Solid<R> {
         if hartree_on || semilocal_on {
             // The test planes per channel and component.
             let tests: Vec<Vec<(DMatrix<R>, DMatrix<R>)>> = (0..channels)
-                .map(|c| (0..ncomp).map(|k| planes_of(k, row_range[c].clone())).collect())
+                .map(|c| {
+                    (0..ncomp)
+                        .map(|k| planes_of(k, row_range[c].clone()))
+                        .collect()
+                })
                 .collect();
-            let chunk = ((256usize << 20) / (n * std::mem::size_of::<R>() * 2 * (ncomp + 1) * channels).max(1)).clamp(1, 64);
+            let chunk = ((256usize << 20)
+                / (n * std::mem::size_of::<R>() * 2 * (ncomp + 1) * channels).max(1))
+            .clamp(1, 64);
             for conj in [false, true] {
                 if conj && request.tda {
                     continue;
@@ -558,7 +592,8 @@ impl<R: MolecularReal> Solid<R> {
                     let c1 = (c0 + chunk).min(nu);
                     let cols = c1 - c0;
                     // Responses [channel][component] real/imag flat `[g * cols + e]`.
-                    let mut resp_re: Vec<Vec<Vec<R>>> = vec![vec![vec![R::ZERO; cols * n]; ncomp]; channels];
+                    let mut resp_re: Vec<Vec<Vec<R>>> =
+                        vec![vec![vec![R::ZERO; cols * n]; ncomp]; channels];
                     let mut resp_im = resp_re.clone();
                     // Hartree: the potential of each column's total density change.
                     if hartree_on {
@@ -569,8 +604,12 @@ impl<R: MolecularReal> Solid<R> {
                                 continue;
                             }
                             let sign = if conj { -R::ONE } else { R::ONE };
-                            let re: Vec<R> = (0..n).map(|g| total_pat * pairs.re[0][e + g * nu]).collect();
-                            let im: Vec<R> = (0..n).map(|g| total_pat * sign * pairs.im[0][e + g * nu]).collect();
+                            let re: Vec<R> = (0..n)
+                                .map(|g| total_pat * pairs.re[0][e + g * nu])
+                                .collect();
+                            let im: Vec<R> = (0..n)
+                                .map(|g| total_pat * sign * pairs.im[0][e + g * nu])
+                                .collect();
                             let (vr, vi) = Self::pair_potential(&self.es, &self.grid, &re, &im)?;
                             for ch in 0..channels {
                                 for g in 0..n {
@@ -609,7 +648,11 @@ impl<R: MolecularReal> Solid<R> {
                                         d.tau = [pat[0] * at(comp), pat[1] * at(comp)];
                                     }
                                     let out = kernel.respond(g, &d);
-                                    let target = if part == 0 { &mut resp_re } else { &mut resp_im };
+                                    let target = if part == 0 {
+                                        &mut resp_re
+                                    } else {
+                                        &mut resp_im
+                                    };
                                     for ch in 0..channels {
                                         // The closed-shell rows test the up channel.
                                         let sp = ch;
@@ -617,7 +660,8 @@ impl<R: MolecularReal> Solid<R> {
                                         let mut comp = 1;
                                         if gradient_on {
                                             for a in 0..3 {
-                                                target[ch][comp + a][g * cols + (e - c0)] += out.vector[sp][a];
+                                                target[ch][comp + a][g * cols + (e - c0)] +=
+                                                    out.vector[sp][a];
                                             }
                                             comp += 3;
                                         }
@@ -641,17 +685,39 @@ impl<R: MolecularReal> Solid<R> {
                                 plane(&resp_re[ch][comp], cols, n),
                                 plane(&resp_im[ch][comp], cols, n),
                             );
-                            block += cross_rect((&tests[ch][comp].0, &tests[ch][comp].1), (&s.0, &s.1), weight);
+                            block += cross_rect(
+                                (&tests[ch][comp].0, &tests[ch][comp].1),
+                                (&s.0, &s.1),
+                                weight,
+                            );
                         }
                         let target = if conj { &mut b_matrix } else { &mut a_matrix };
                         for (r, row) in rows.clone().enumerate() {
                             for c in 0..cols {
-                                target[(row, c0 + c)] += block[(r, c)] * Complex::new(scale, R::ZERO);
+                                target[(row, c0 + c)] +=
+                                    block[(r, c)] * Complex::new(scale, R::ZERO);
                             }
                         }
                     }
                     c0 = c1;
                 }
+            }
+        }
+        if adiabatic {
+            // The `+U` shells: the constant linear map of the occupation change of each shell.
+            let transitions: Vec<_> = elements
+                .iter()
+                .map(|e| (e.block, e.i, e.a, e.flip, e.channel))
+                .collect();
+            if let Some((a_add, b_add)) = self.hubbard_pair_kernel(
+                state,
+                transitions.as_slice(),
+                request.triplet,
+                request.tda,
+                scale,
+            )? {
+                a_matrix += a_add;
+                b_matrix += b_add;
             }
         }
         if exchange_on {
@@ -669,10 +735,17 @@ impl<R: MolecularReal> Solid<R> {
         let largest = |m: &Matrix<R>| m.iter().fold(R::ZERO, |a, z| a.larger(z.re.hyp(z.im)));
         let size = largest(&a_matrix);
         let skew = largest(&(&a_matrix - a_matrix.adjoint()));
-        let hermiticity = if size > R::ZERO { (skew / size).report() } else { 0. };
+        let hermiticity = if size > R::ZERO {
+            (skew / size).report()
+        } else {
+            0.
+        };
         let a_matrix = hermitize(&a_matrix);
         let b_matrix = (&b_matrix + b_matrix.transpose()).map(|z| z * Complex::new(half, R::ZERO));
-        let onset = kinetic.iter().fold(kinetic[0], |a, v| if *v < a { *v } else { a }).report();
+        let onset = kinetic
+            .iter()
+            .fold(kinetic[0], |a, v| if *v < a { *v } else { a })
+            .report();
         let (energies, x_vec, y_vec) = solve(&a_matrix, &b_matrix, request.tda)?;
         let n_roots = energies.len();
         // The transition moments and the participation.
@@ -708,9 +781,20 @@ impl<R: MolecularReal> Solid<R> {
             roots.push(Root {
                 energy: energies[r].report(),
                 moment: moment.map(|z| Complex::new(z.re.report(), z.im.report())),
-                participation: if participation > R::ZERO { (R::ONE / participation).report() } else { 0. },
+                participation: if participation > R::ZERO {
+                    (R::ONE / participation).report()
+                } else {
+                    0.
+                },
                 dominant: (best.0, best.1, best.2, best.3.report()),
-                channel: if restricted { 0 } else { elements.iter().find(|e| e.block == best.0).map_or(0, |e| e.channel) },
+                channel: if restricted {
+                    0
+                } else {
+                    elements
+                        .iter()
+                        .find(|e| e.block == best.0)
+                        .map_or(0, |e| e.channel)
+                },
                 k_weights: k_weights.iter().map(|w| w.report()).collect(),
             });
         }
@@ -776,8 +860,12 @@ impl<R: MolecularReal> Solid<R> {
             let pair = |p: usize, q: usize| -> (Vec<R>, Vec<R>) {
                 // conj(psi_p) psi_q
                 (
-                    (0..n).map(|g| pr[(g, p)] * pr[(g, q)] + pi[(g, p)] * pi[(g, q)]).collect(),
-                    (0..n).map(|g| pr[(g, p)] * pi[(g, q)] - pi[(g, p)] * pr[(g, q)]).collect(),
+                    (0..n)
+                        .map(|g| pr[(g, p)] * pr[(g, q)] + pi[(g, p)] * pi[(g, q)])
+                        .collect(),
+                    (0..n)
+                        .map(|g| pr[(g, p)] * pi[(g, q)] - pi[(g, p)] * pr[(g, q)])
+                        .collect(),
                 )
             };
             // <psi_x| V |psi_y> over the grid for every x in `lo`, y in `hi` (the potential
@@ -785,7 +873,10 @@ impl<R: MolecularReal> Solid<R> {
             let element = |x: usize, y: usize, vr: &[R], vi: &[R]| -> Complex<R> {
                 let (mut re, mut im) = (R::ZERO, R::ZERO);
                 for g in 0..n {
-                    let (ar, ai) = (pr[(g, x)] * pr[(g, y)] + pi[(g, x)] * pi[(g, y)], pr[(g, x)] * pi[(g, y)] - pi[(g, x)] * pr[(g, y)]);
+                    let (ar, ai) = (
+                        pr[(g, x)] * pr[(g, y)] + pi[(g, x)] * pi[(g, y)],
+                        pr[(g, x)] * pi[(g, y)] - pi[(g, x)] * pr[(g, y)],
+                    );
                     re += w[g] * (ar * vr[g] - ai * vi[g]);
                     im += w[g] * (ar * vi[g] + ai * vr[g]);
                 }

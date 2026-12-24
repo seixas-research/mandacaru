@@ -101,13 +101,6 @@ impl<R: MolecularReal> Solid<R> {
         } else {
             vec![None; nk]
         };
-        eprintln!(
-            "DBG kgroups active {}/{} available {} wedge {}",
-            kgroups.iter().filter(|k| k.is_some()).count(),
-            nk,
-            self.k_groups().iter().filter(|k| k.is_some()).count(),
-            wedge.is_some()
-        );
         let pts: Vec<usize> = match &wedge {
             Some((s, _)) => s.irr.iter().map(|&p| p as usize).collect(),
             None => (0..n).collect(),
@@ -149,7 +142,7 @@ impl<R: MolecularReal> Solid<R> {
         for b in 0..summed {
             let (k, ch) = (nk_of(b), b / nk);
             let used: Vec<usize> = (0..m)
-                .filter(|&i| occupations[b][i] > R::constant(1e-14))
+                .filter(|&i| occupations[b][i].mag() > R::constant(1e-14))
                 .collect();
             if used.is_empty() {
                 continue;
@@ -375,7 +368,7 @@ impl<R: MolecularReal> Solid<R> {
             let k = nk_of(b);
             let wk = R::constant(self.kpoints[k].weight);
             for (i, f) in occupations[b].iter().enumerate() {
-                if *f <= R::constant(1e-14) {
+                if f.mag() <= R::constant(1e-14) {
                     continue;
                 }
                 let c = coefficients[b].column(i);

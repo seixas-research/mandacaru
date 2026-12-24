@@ -315,6 +315,53 @@ impl<T: Scalar> Operator<T> {
         }
         Self::from_masks(ctx, self.n, terms)
     }
+    /// `<ket| [self, other] |ket>`, the same bits as `self.commutator(ctx, other)?.expectation_at(ket)`
+    /// without forming the commutator. Only the strings of `x == 0` of the commutator count, and
+    /// those come from the pairs whose `x` masks are equal, so the sorted terms of `self` are
+    /// searched by `x` (one run per `x` of `other`) instead of paired with every term. The pairs
+    /// are visited in the order the commutator visits them (terms of `self` ascending, then the
+    /// terms of `other` of the same `x` ascending, both lists being sorted by `(x, z)`), the
+    /// coefficient of each string is summed in that order and the sums that cancel are dropped,
+    /// then the survivors are summed in ascending `z`: the order of `expectation_at`.
+    pub fn commutator_expectation_at(&self, other: &Self, ket: u64) -> Result<Complex<T>> {
+        if self.n != other.n {
+            return Err(invalid("operator register mismatch"));
+        }
+        let mut sums = BTreeMap::<u64, Complex<T>>::new();
+        let mut rest = other.terms.as_slice();
+        while let Some(first) = rest.first() {
+            let run = rest.partition_point(|t| t.x == first.x);
+            let (partners, after) = rest.split_at(run);
+            rest = after;
+            let start = self.terms.partition_point(|t| t.x < first.x);
+            let end = start + self.terms[start..].partition_point(|t| t.x == first.x);
+            for a in &self.terms[start..end] {
+                for b in partners {
+                    if ((a.x & b.z).count_ones() + (a.z & b.x).count_ones()) % 2 != 1 {
+                        continue;
+                    }
+                    let paired = a.times(b);
+                    let value = sums.entry(paired.z).or_default();
+                    *value += paired.coefficient * T::constant(2.);
+                    if !value.re.is_finite_value() || !value.im.is_finite_value() {
+                        return Err(invalid("operator coefficient overflow"));
+                    }
+                }
+            }
+        }
+        Ok(sums
+            .into_iter()
+            .filter(|(_, c)| abs(*c) > T::CANCELLED)
+            .map(|(z, coefficient)| {
+                Term {
+                    x: 0,
+                    z,
+                    coefficient,
+                }
+                .amplitude(ket)
+            })
+            .fold(Complex::default(), |sum, term| sum + term))
+    }
     /// `(A + A^dagger) / 2`. Every Pauli string is Hermitian, so this keeps the real part of each
     /// coefficient and drops the imaginary one; no matrix is formed.
     pub fn hermitian_part(&self, ctx: &Context) -> Result<Self> {

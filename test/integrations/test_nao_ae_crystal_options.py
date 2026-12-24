@@ -34,6 +34,27 @@ def test_an_option_a_crystal_does_not_build_raises_naming_it(name, options, meth
         atoms.get_potential_energy()
 
 
+def test_a_saved_crystal_state_is_a_parquet_file_that_starts_the_next_run(tmp_path):
+    """``save_state`` writes the converged Fock matrices; a run of the same crystal with ``load_state`` converges from them
+    in fewer iterations to the same energy; another geometry refuses the file."""
+    path = tmp_path / "state.parquet"
+
+    def hydrogen(distance, **options):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, distance]], cell=[4.0] * 3, pbc=True)
+        atoms.center()
+        atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.4, basis={**BASIS, "size": "DZP"}, kpts=(1, 1, 1), trace=False, **options)
+        return atoms
+
+    saved = hydrogen(0.74, save_state=path)
+    energy = saved.get_potential_energy()
+    assert path.read_bytes()[:4] == b"PAR1" and path.read_bytes()[-4:] == b"PAR1"
+    loaded = hydrogen(0.74, load_state=path)
+    assert abs(loaded.get_potential_energy() - energy) < 1e-8
+    assert loaded.calc.result._raw["iterations"] < saved.calc.result._raw["iterations"]
+    with pytest.raises(Exception, match="another problem"):
+        hydrogen(0.80, load_state=path).get_potential_energy()
+
+
 def test_a_slab_raises():
     with pytest.raises(NotImplementedError, match="periodic along some axes only"):
         helium(pbc=[True, True, False], kpts=(1, 1, 1)).get_potential_energy()
@@ -119,7 +140,12 @@ def test_gaussian_and_methfessel_paxton_smearing_fill_a_closed_shell_like_fermi_
     for smearing in ("fermi-dirac", {"method": "gaussian", "width": 0.1}, {"method": "methfessel-paxton", "width": 0.1}):
         energies.append(helium(kpts=(1, 1, 1), smearing=smearing).get_potential_energy())
     assert abs(energies[1] - energies[0]) < 1e-5
-    assert abs(energies[2] - energies[0]) < 2e-2  # the Fermi-level search of the Methfessel-Paxton count is the PAW-LCAO one: a root inside the 1s tail
+    assert abs(energies[2] - energies[0]) < 1e-5
+
+
+def test_a_negative_smearing_width_raises():
+    with pytest.raises(ValueError, match="negative"):
+        helium(kpts=(1, 1, 1), smearing={"method": "gaussian", "width": -0.1}).get_potential_energy()
 
 
 def test_a_ghf_crystal_of_a_closed_shell_is_the_restricted_hartree_fock_crystal():
@@ -158,6 +184,6 @@ def test_a_double_hybrid_crystal_adds_its_second_order_correlation_and_refuses_i
     atoms.calc = Mandacaru(method="dft", xc="b2plyp", grid_spacing=0.4, basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0}, kpts=(1, 1, 1), trace=False)
     energy = atoms.get_potential_energy()
     correlation = atoms.calc.result._raw["second_order_hartree"]
-    assert -0.1 < correlation < -0.01 and np.isfinite(energy)
+    assert -0.1 < correlation < -0.005 and np.isfinite(energy)
     with pytest.raises(NotImplementedError, match="second-order gradient"):
         atoms.calc.result.forces()

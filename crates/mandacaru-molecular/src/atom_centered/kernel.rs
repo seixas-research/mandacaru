@@ -574,10 +574,10 @@ impl<R: GridReal> Engine<R> {
 /// so that [`SpinorXcKernel::apply`] is the exact derivative of the potential matrices of
 /// [`Engine::spinor_exchange_correlation`] (LDA and GGA reductions).
 pub struct SpinorXcKernel<R: GridReal> {
-    point: noncollinear_gga::Semilocal,
-    gradient: bool,
+    pub(super) point: noncollinear_gga::Semilocal,
+    pub(super) gradient: bool,
     /// The fields and the Hessian tape at each point (`None` below the weight threshold).
-    points: Vec<Option<(noncollinear_gga::Fields<R>, Vec<R>)>>,
+    pub(super) points: Vec<Option<(noncollinear_gga::Fields<R>, Vec<R>)>>,
 }
 
 impl<R: GridReal> Engine<R> {
@@ -617,7 +617,11 @@ impl<R: GridReal> Engine<R> {
 
     /// The densities and (for a gradient functional) density gradients of AO matrices.
     #[allow(clippy::type_complexity)]
-    fn channel_fields(&self, ao: &[DMatrix<R>], gradient: bool) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>) {
+    pub(super) fn channel_fields(
+        &self,
+        ao: &[DMatrix<R>],
+        gradient: bool,
+    ) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>) {
         let n = self.grid.len();
         let c: Vec<DMatrix<R>> = ao.iter().map(|d| real_product(d, &self.phi)).collect();
         let rho: Vec<Vec<R>> = c
@@ -645,7 +649,7 @@ impl<R: GridReal> Engine<R> {
     }
 }
 
-fn fields_at<R: GridReal>(
+pub(super) fn fields_at<R: GridReal>(
     rho: &[Vec<R>],
     slope: &[[Vec<R>; 3]],
     gradient: bool,

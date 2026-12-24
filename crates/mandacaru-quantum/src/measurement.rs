@@ -584,6 +584,38 @@ pub fn budget_refusal(key: &str, count: u64, limit: u64) -> String {
     )
 }
 
+/// A count with a comma between its groups of three digits (`4,704`).
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::new();
+    for (place, digit) in digits.chars().enumerate() {
+        if place > 0 && (digits.len() - place) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// What the refusal of an ADAPT pool whose gradient step cannot fit the observable budget says,
+/// raised after the walk of the commutators found the budget crossed (so the counts are a lower
+/// bound: the pool was not walked to its end), with the three ways out. `generators` and
+/// `strings` are what the walk had seen when it stopped.
+pub fn pool_refusal(pool: &str, size: u64, generators: u64, strings: u64, limit: u64) -> String {
+    format!(
+        "the '{pool}' pool has {size} generators and measuring its gradients needs more than \
+         {limit} Pauli observables (the first {generators} commutators already hold {strings} \
+         distinct strings): measurement observables budget exceeded; the default ceilings are \
+         sized for small molecules, so choose a smaller pool, pool=\"fermionic\" or \"qeb\", or \
+         pass measurement_budget={{\"observables\": N}} sized for this run (N above {strings}; \
+         the full count is known only once the whole pool is planned)",
+        size = grouped(size),
+        limit = grouped(limit),
+        generators = grouped(generators),
+        strings = grouped(strings),
+    )
+}
+
 /// The standard error an Estimator targets at `shots` per circuit, `1 / sqrt(shots)`, and zero
 /// (exact) without shots.
 pub fn estimator_precision(shots: u64) -> f64 {
@@ -844,6 +876,69 @@ pub fn reversed_wire(n_qubits: usize, k: usize) -> Result<usize> {
         return Err(invalid("a qubit index must be below the register width"));
     }
     Ok(n_qubits - 1 - k)
+}
+
+/// The gate stream that rotates each qubit into the eigenbasis of its letter in `basis`, applied
+/// after the ansatz and before a `Z` readout: `X` needs `h`, `Y` needs `sdg` then `h`, `Z` and
+/// `I` nothing. Entries are `(gate, qubit)`.
+pub fn readout_rotation(basis: &str) -> Vec<(&'static str, usize)> {
+    let mut stream = Vec::new();
+    for (qubit, letter) in basis.chars().enumerate() {
+        match letter {
+            'X' => stream.push(("h", qubit)),
+            'Y' => stream.extend([("sdg", qubit), ("h", qubit)]),
+            _ => {}
+        }
+    }
+    stream
+}
+
+/// What the refusal of a submission past the run budget says: `owner` (the provider), the
+/// totals already charged, the limits it passes as `(name, total, limit)`, and the
+/// `backend_options` entry, sized for the run, that lifts them.
+pub fn budget_overrun(owner: &str, used: (u64, u64), over: &[(String, u64, u64)]) -> String {
+    let detail: Vec<String> = over
+        .iter()
+        .map(|(name, total, limit)| format!("{name} {} > {}", grouped(*total), grouped(*limit)))
+        .collect();
+    let sized: Vec<String> = over
+        .iter()
+        .map(|(name, total, _)| format!("'{name}': {total}"))
+        .collect();
+    format!(
+        "{owner}: this submission would exceed the run budget ({}) after {} jobs and {} shots.  \
+         Pass backend_options={{\"run_budget\": {{{}}}}} sized for this run if you mean it, or \
+         rehearse on a fake backend first.",
+        detail.join("; "),
+        grouped(used.0),
+        grouped(used.1),
+        sized.join(", "),
+    )
+}
+
+/// How many leading steps every circuit of a batch has in common, for a simulator that prepares
+/// that state once and runs only the rest of each circuit: no sharing (zero) for a single circuit
+/// or a prefix of fewer than two steps, which saves nothing.
+pub fn shared_prefix<K: PartialEq>(circuits: &[Vec<K>]) -> usize {
+    let Some((first, rest)) = circuits.split_first() else {
+        return 0;
+    };
+    if rest.is_empty() {
+        return 0;
+    }
+    let shared = rest.iter().fold(first.len(), |kept, other| {
+        first
+            .iter()
+            .zip(other)
+            .take(kept)
+            .take_while(|(a, b)| a == b)
+            .count()
+    });
+    if shared < 2 {
+        0
+    } else {
+        shared
+    }
 }
 
 /// The `[start, end)` bounds of each of `parts` consecutive chunks of `total / parts` items (whole

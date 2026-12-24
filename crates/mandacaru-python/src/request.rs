@@ -112,6 +112,9 @@ pub fn method_table(py: Python<'_>) -> PyResult<Vec<Bound<'_, PyDict>>> {
 pub struct PySession {
     capability: Capability,
     symmetry_verification: bool,
+    /// Every property `calculate()` was asked for so far: a crystal solve carries the
+    /// derivatives asked now or at an earlier geometry, so one SCF serves all of them.
+    requested: std::sync::Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// `two_body=` (`None`, a method name or a mapping) parsed and validated.
@@ -248,6 +251,7 @@ impl PySession {
         Ok(Self {
             capability,
             symmetry_verification,
+            requested: std::sync::Mutex::default(),
         })
     }
 
@@ -891,6 +895,10 @@ impl PySession {
         is_paw_basis: bool,
         xc: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
+        self.requested
+            .lock()
+            .map_err(|_| PyValueError::new_err("the requested-property record is poisoned"))?
+            .extend(properties.iter().cloned());
         let plan = lifecycle::validate_calculate(lifecycle::CalculateSpec {
             capability: self.capability,
             properties: &properties,
@@ -911,6 +919,19 @@ impl PySession {
         out.set_item("need_force_grid", plan.need_force_grid)?;
         out.set_item("project_translation", plan.project_translation)?;
         out.set_item("internal_forces", plan.internal_forces)?;
+        Ok(out)
+    }
+
+    /// The derivatives (`forces`, `stress`) among every property asked of this session so far, as
+    /// the keyword flags of a solve that computes them on its own SCF.
+    fn requested_derivatives<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let asked = self
+            .requested
+            .lock()
+            .map_err(|_| PyValueError::new_err("the requested-property record is poisoned"))?;
+        let out = PyDict::new(py);
+        out.set_item("forces", asked.contains("forces"))?;
+        out.set_item("stress", asked.contains("stress"))?;
         Ok(out)
     }
 

@@ -22,9 +22,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let triplet = a[5] == "triplet";
     let flag = |name: &str| a.iter().skip(6).any(|f| f == name);
     let value = |key: &str| -> Option<f64> {
-        a.iter()
-            .skip(6)
-            .find_map(|f| f.strip_prefix(&format!("{key}=")).map(|v| v.parse().unwrap()))
+        a.iter().skip(6).find_map(|f| {
+            f.strip_prefix(&format!("{key}="))
+                .map(|v| v.parse().unwrap())
+        })
     };
     let size = value("size").map_or(1, |v| v as u8);
     let mesh = value("mesh").map_or(1, |v| v as usize);
@@ -109,18 +110,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             LengthUnit::Bohr,
         )?;
         let grid = SpatialGrid::from_geometry(&geometry, [0.5; 3], false, false)?;
-        let integrals = MolecularIntegrals::new(&ctx, geometry, grid, &problem.spec, "spectral", None)?;
+        let integrals =
+            MolecularIntegrals::new(&ctx, geometry, grid, &problem.spec, "spectral", None)?;
         let options = ScfOptions {
             tolerance: 1e-10,
             ..Default::default()
         };
         let ks = integrals.kohn_sham(xc, [1, 1], false, &options)?;
         let mut request = MolRequest::new(6);
-        request.approximation = if tda { Approximation::TammDancoff } else { Approximation::Casida };
-        request.spin = Some(if triplet { Spin::Triplet } else { Spin::Singlet });
+        request.approximation = if tda {
+            Approximation::TammDancoff
+        } else {
+            Approximation::Casida
+        };
+        request.spin = Some(if triplet {
+            Spin::Triplet
+        } else {
+            Spin::Singlet
+        });
         request.tolerance = 1e-8;
         let found = excitations(&integrals, &ks, &request)?;
-        println!("molecule energy {:.8} roots {:?}", ks.reference_energy, found.energies);
+        println!(
+            "molecule energy {:.8} roots {:?}",
+            ks.reference_energy, found.energies
+        );
         return Ok(());
     }
     if let Some(steps) = value("rt") {
@@ -135,9 +148,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             steps: steps as usize,
         };
         let (output, run) = if flag("f32") {
-            mandacaru_molecular::atom_centered::periodic::driver::real_time::<f32>(&ctx, &problem, &rt)?
+            mandacaru_molecular::atom_centered::periodic::driver::real_time::<f32>(
+                &ctx, &problem, &rt,
+            )?
         } else {
-            mandacaru_molecular::atom_centered::periodic::driver::real_time::<f64>(&ctx, &problem, &rt)?
+            mandacaru_molecular::atom_centered::periodic::driver::real_time::<f64>(
+                &ctx, &problem, &rt,
+            )?
         };
         println!(
             "energy {:.8} norm_error {:.2e} passes {} seconds {:.1}",
@@ -152,16 +169,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let e = 0.002 * i as f64;
             let eps = run.epsilon(e, damping);
             let im = eps[axis].im;
-            if i % 25 == 0 || im > best.1 {
-                if im > best.1 {
-                    best = (e, im);
-                }
+            if im > best.1 {
+                best = (e, im);
             }
             if flag("spectrum") {
                 println!("{e:.4} {:.5} {:.5}", eps[axis].re, im);
             }
         }
-        println!("peak {:.5} Ha ({:.4} eV) Im eps {:.4}", best.0, best.0 * 27.211386, best.1);
+        println!(
+            "peak {:.5} Ha ({:.4} eV) Im eps {:.4}",
+            best.0,
+            best.0 * 27.211386,
+            best.1
+        );
         return Ok(());
     }
     let (output, response) = if flag("f32") {
@@ -179,8 +199,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         started.elapsed().as_secs_f64()
     );
     for (i, root) in response.roots.iter().take(8).enumerate() {
-        let strength: f64 = (0..3).map(|c| root.moment[c].norm_sqr()).sum::<f64>() * 2.
-            / (3. * root.energy);
+        let strength: f64 =
+            (0..3).map(|c| root.moment[c].norm_sqr()).sum::<f64>() * 2. / (3. * root.energy);
         println!(
             "root {i} {:.6} Ha {:.4} eV f {:.5} dominant {:?} part {:.2}",
             root.energy,

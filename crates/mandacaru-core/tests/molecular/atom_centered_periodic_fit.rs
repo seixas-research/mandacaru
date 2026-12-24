@@ -90,6 +90,40 @@ fn the_fitted_stress_of_a_pbe0_h2_crystal_follows_the_pair_route() {
 }
 
 #[test]
+fn the_fit_on_the_symmetry_wedge_gives_the_energy_forces_and_stress_of_the_whole_grid() {
+    // The field contractions, the strain sums and the Hartree map of the fit run on the points
+    // irreducible under the space group, with the orbit weights; the group average of the
+    // forces and the stress completes them: the same numbers as the sweep of every point.
+    let whole = problem("pbe0", Some(FEWER), false);
+    let mut wedge = whole.clone();
+    wedge.options.symmetry = true;
+    let (e0, x0, d0) = run::<f64>(&whole, true, true);
+    let (e1, x1, d1) = run::<f64>(&wedge, true, true);
+    println!("wedge dE {:.2e} dEx {:.2e}", e1 - e0, x1 - x0);
+    assert!(
+        (e1 - e0).abs() < 1e-9 && (x1 - x0).abs() < 1e-9,
+        "{e0} {e1}"
+    );
+    let (d0, d1) = (d0.unwrap(), d1.unwrap());
+    for a in 0..2 {
+        for k in 0..3 {
+            assert!(
+                (d0.0[a][k] - d1.0[a][k]).abs() < 1e-8,
+                "{:?} {:?}",
+                d0.0,
+                d1.0
+            );
+        }
+    }
+    let (s0, s1) = (d0.1.unwrap(), d1.1.unwrap());
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((s0[i][j] - s1[i][j]).abs() < 1e-8, "{i}{j} {s0:?} {s1:?}");
+        }
+    }
+}
+
+#[test]
 fn the_fitted_hse06_energy_of_an_h2_crystal_follows_the_pair_route() {
     let (e0, x0, _) = run::<f64>(&problem("hse06", None, false), false, false);
     let (e1, x1, _) = run::<f64>(&problem("hse06", Some(SHORT), false), false, false);
@@ -111,8 +145,8 @@ fn the_float32_fitted_pbe0_energy_of_an_h2_crystal_follows_the_float64_one() {
 
 #[test]
 fn the_fitted_spinor_pbe0_energy_and_forces_of_an_h2_crystal_are_the_collinear_ones() {
-    let (e0, x0, d0) = run::<f64>(&problem("pbe0", Some(FEW), false), true, false);
-    let (e1, x1, d1) = run::<f64>(&problem("pbe0", Some(FEW), true), true, false);
+    let (e0, x0, d0) = run::<f64>(&problem("pbe0", Some(FEWER), false), true, false);
+    let (e1, x1, d1) = run::<f64>(&problem("pbe0", Some(FEWER), true), true, false);
     assert!((e0 - e1).abs() < 1e-7, "{e0} {e1}");
     assert!((x0 - x1).abs() < 1e-7, "{x0} {x1}");
     let (f0, f1) = (d0.unwrap().0, d1.unwrap().0);
@@ -137,13 +171,220 @@ fn the_localized_fit_of_an_h2_crystal_follows_the_pair_route_and_its_forces_rest
 }
 
 #[test]
-fn a_localized_fit_of_a_spinor_crystal_is_refused_not_wrong() {
-    let ctx = Context::new(Some(2), 4 << 30).unwrap();
+fn the_localized_fit_of_a_spinor_crystal_is_the_collinear_one() {
     let lvl = r#"{"method":"ri-lvl","extra":[[0,1.5]]}"#;
-    let error = solve_with_forces::<f64>(&ctx, &problem("pbe0", Some(lvl), true), false, false)
+    let (e0, x0, d0) = run::<f64>(&problem("pbe0", Some(lvl), false), true, false);
+    let (e1, x1, d1) = run::<f64>(&problem("pbe0", Some(lvl), true), true, false);
+    println!("spinor - collinear: dE {:.2e} dEx {:.2e}", e1 - e0, x1 - x0);
+    assert!((e0 - e1).abs() < 1e-7, "{e0} {e1}");
+    assert!((x0 - x1).abs() < 1e-7, "{x0} {x1}");
+    let (f0, f1) = (d0.unwrap().0, d1.unwrap().0);
+    for a in 0..2 {
+        for k in 0..3 {
+            assert!((f0[a][k] - f1[a][k]).abs() < 1e-7, "{f0:?} {f1:?}");
+        }
+    }
+}
+
+#[test]
+fn the_fit_on_a_k_mesh_follows_the_pair_route() {
+    // The 2x1x1 mesh is sampled by Bloch auxiliary functions per wave vector `k - k'` (no
+    // supercell): the fitted energy follows the pair route on the mesh (energy only).
+    const MESH: &str = r#"{"method":"ri-v","extra":[[0,1.5],[1,1.5]]}"#;
+    let mut pair = problem("pbe0", None, false);
+    let mut fitted = problem("pbe0", Some(MESH), false);
+    pair.options.mesh = [2, 1, 1];
+    fitted.options.mesh = [2, 1, 1];
+    let (e0, x0, _) = run::<f64>(&pair, false, false);
+    let (e1, x1, _) = run::<f64>(&fitted, false, false);
+    println!("mesh 2x1x1 dE {:.2e} dEx {:.2e}", e1 - e0, x1 - x0);
+    assert!((e1 - e0).abs() < 1e-3, "{e0} {e1}");
+    assert!((x1 - x0).abs() < 1e-3, "{x0} {x1}");
+}
+
+#[test]
+fn the_fit_on_a_k_mesh_equals_the_fit_of_its_supercell() {
+    // The 3x1x1 mesh has complex wave vectors (a third of a reciprocal vector): the Bloch fit on
+    // the mesh and the fit of the folded Gamma supercell are the same sum of the same pair
+    // densities, to the error of the fit (here the same auxiliary set per atom).
+    const MESH: &str = r#"{"method":"ri-v","extra":[[0,1.5],[1,1.5]]}"#;
+    let mut bloch = problem("pbe0", Some(MESH), false);
+    bloch.options.mesh = [3, 1, 1];
+    let mut folded = bloch.clone();
+    folded.options.fold_mesh = true;
+    let (e0, x0, _) = run::<f64>(&bloch, false, false);
+    let (e1, x1, _) = run::<f64>(&folded, false, false);
+    println!(
+        "mesh 3x1x1 bloch vs folded dE {:.2e} dEx {:.2e}",
+        e0 - e1,
+        x0 - x1
+    );
+    assert!((e0 - e1).abs() < 2e-5, "{e0} {e1}");
+    assert!((x0 - x1).abs() < 2e-5, "{x0} {x1}");
+}
+
+/// The H2 crystal in a 4 Bohr cube (a smaller cell keeps the mesh tests short).
+fn small_cell(mut problem: Problem) -> Problem {
+    for p in problem.positions.iter_mut() {
+        *p = p.map(|v| v * 0.8);
+    }
+    problem.cell = problem.cell.map(|row| row.map(|v| v * 0.8));
+    problem
+}
+
+#[test]
+fn the_fit_on_a_k_mesh_has_the_forces_and_stress_of_its_supercell() {
+    // The forces and the stress of the Bloch fit on the 2x1x1 mesh (one fit for the energy, the
+    // forces and the stress) are those of the same fit of the folded Gamma supercell, on its
+    // symmetry wedge, to the error of the fit.
+    const MESH: &str = r#"{"method":"ri-v","extra":[[0,1.5]]}"#;
+    let mut bloch = small_cell(problem("pbe0", Some(MESH), false));
+    bloch.options.mesh = [2, 1, 1];
+    let mut folded = bloch.clone();
+    folded.options.fold_mesh = true;
+    folded.options.symmetry = true;
+    let (e0, _, d0) = run::<f64>(&bloch, true, true);
+    let (e1, _, d1) = run::<f64>(&folded, true, true);
+    let (f0, s0) = d0.map(|d| (d.0, d.1.unwrap())).unwrap();
+    let (f1, s1) = d1.map(|d| (d.0, d.1.unwrap())).unwrap();
+    println!(
+        "mesh 2x1x1 bloch vs folded dE {:.2e} dFz {:.2e}",
+        e0 - e1,
+        f0[1][2] - f1[1][2]
+    );
+    assert!((e0 - e1).abs() < 2e-5, "{e0} {e1}");
+    // The bond is along z: equal and opposite forces along z only.
+    for f in &f0 {
+        assert!(f[0].abs() < 1e-9 && f[1].abs() < 1e-9, "{f0:?}");
+    }
+    assert!((f0[0][2] + f0[1][2]).abs() < 1e-9, "{f0:?}");
+    assert!((f0[1][2] - f1[1][2]).abs() < 5e-6, "{f0:?} {f1:?}");
+    for i in 0..3 {
+        for j in 0..3 {
+            assert!((s0[i][j] - s1[i][j]).abs() < 2e-6, "{i}{j} {s0:?} {s1:?}");
+        }
+    }
+    assert!((s0[0][1] - s0[1][0]).abs() < 1e-12);
+}
+
+#[test]
+fn the_spinor_fit_on_a_k_mesh_is_the_collinear_one_for_a_closed_shell() {
+    // Without spin-orbit coupling a closed-shell spinor state is the collinear one: the Bloch
+    // fit on the mesh gives the same energy and forces for both solves.
+    const MESH: &str = r#"{"method":"ri-v","extra":[[0,1.5]]}"#;
+    let mut collinear = small_cell(problem("pbe0", Some(MESH), false));
+    collinear.options.mesh = [2, 1, 1];
+    let mut spinor = collinear.clone();
+    spinor.options.spinor = true;
+    let (e0, _, d0) = run::<f64>(&collinear, true, false);
+    let (e1, _, d1) = run::<f64>(&spinor, true, false);
+    let (f0, f1) = (d0.unwrap().0, d1.unwrap().0);
+    println!(
+        "mesh 2x1x1 spinor vs collinear dE {:.2e} dFz {:.2e}",
+        e1 - e0,
+        f1[1][2] - f0[1][2]
+    );
+    assert!((e1 - e0).abs() < 1e-7, "{e0} {e1}");
+    assert!((f1[1][2] - f0[1][2]).abs() < 1e-7, "{f0:?} {f1:?}");
+    assert!((f1[0][2] + f1[1][2]).abs() < 1e-9, "{f1:?}");
+}
+
+#[test]
+fn the_fit_on_a_shifted_k_mesh_follows_the_pair_route() {
+    // A mesh shifted by half a step has no Gamma point: its wave vectors `k - k'` are the
+    // Gamma-centered ones, sampled by the same Bloch fit, and the energy follows the pair route
+    // on the same mesh.
+    const MESH: &str = r#"{"method":"ri-v","extra":[[0,1.5],[1,1.5]]}"#;
+    let mut pair = problem("pbe0", None, false);
+    let mut fitted = problem("pbe0", Some(MESH), false);
+    for p in [&mut pair, &mut fitted] {
+        p.options.mesh = [2, 1, 1];
+        p.options.shifted = [true, false, false];
+    }
+    let (e0, x0, _) = run::<f64>(&pair, false, false);
+    let (e1, x1, d1) = run::<f64>(&fitted, true, false);
+    println!("shifted mesh 2x1x1 dE {:.2e} dEx {:.2e}", e1 - e0, x1 - x0);
+    assert!((e1 - e0).abs() < 1e-3, "{e0} {e1}");
+    assert!((x1 - x0).abs() < 1e-3, "{x0} {x1}");
+    let f = d1.unwrap().0;
+    assert!((f[0][2] + f[1][2]).abs() < 1e-9, "{f:?}");
+    // The force of the shifted mesh is that of the same crystal on the Gamma-centered one to the
+    // sampling of the cell: the atoms push apart with about 0.07 Ha/Bohr.
+    assert!(f[1][2] > 0.05 && f[1][2] < 0.1, "{f:?}");
+}
+
+#[test]
+fn the_pair_route_forces_on_a_shifted_k_mesh_are_refused() {
+    // The pair route cannot fold a shifted mesh into a Gamma-centered supercell and does not
+    // sample it for forces: it raises, it does not return the force of a folded cell.
+    let mut pair = problem("pbe0", None, false);
+    pair.options.mesh = [2, 1, 1];
+    pair.options.shifted = [true, false, false];
+    let ctx = Context::new(Some(2), 4 << 30).unwrap();
+    let error = solve_with_forces::<f64>(&ctx, &pair, true, false)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("spinor"), "{error}");
+    assert!(error.contains("Gamma-centered supercell"), "{error}");
+}
+
+const LVL_MESH: &str = r#"{"method":"ri-lvl","extra":[[0,1.5],[1,1.5]]}"#;
+
+#[test]
+fn the_localized_fit_on_a_k_mesh_follows_the_pair_route_and_its_forces_restore_the_bond() {
+    // The 2x1x1 mesh sampled by the localized fit (Bloch auxiliary functions per wave vector, the
+    // fit of every pair of atoms local): the energy follows the pair route on the mesh and the
+    // forces of the same fit push the stretched bond back.
+    let mut pair = problem("pbe0", None, false);
+    let mut fitted = problem("pbe0", Some(LVL_MESH), false);
+    pair.options.mesh = [2, 1, 1];
+    fitted.options.mesh = [2, 1, 1];
+    let (e0, x0, _) = run::<f64>(&pair, false, false);
+    let (e1, x1, d1) = run::<f64>(&fitted, true, false);
+    let f = d1.unwrap().0;
+    println!(
+        "localized mesh 2x1x1 dE {:.2e} dEx {:.2e} F {:.7}",
+        e1 - e0,
+        x1 - x0,
+        f[1][2]
+    );
+    assert!((e1 - e0).abs() < 1e-3, "{e0} {e1}");
+    assert!((x1 - x0).abs() < 1e-3, "{x0} {x1}");
+    assert!(f[1][2] > 0.05 && f[1][2] < 0.1, "{f:?}");
+    assert!((f[0][2] + f[1][2]).abs() < 1e-9, "{f:?}");
+}
+
+#[test]
+fn the_spinor_localized_fit_on_a_k_mesh_is_the_collinear_one_for_a_closed_shell() {
+    let mut collinear = small_cell(problem("pbe0", Some(LVL_MESH), false));
+    collinear.options.mesh = [2, 1, 1];
+    let mut spinor = collinear.clone();
+    spinor.options.spinor = true;
+    let (e0, _, d0) = run::<f64>(&collinear, true, false);
+    let (e1, _, d1) = run::<f64>(&spinor, true, false);
+    let (f0, f1) = (d0.unwrap().0, d1.unwrap().0);
+    println!(
+        "localized mesh 2x1x1 spinor vs collinear dE {:.2e} dFz {:.2e}",
+        e1 - e0,
+        f1[1][2] - f0[1][2]
+    );
+    assert!((e1 - e0).abs() < 1e-7, "{e0} {e1}");
+    assert!((f1[1][2] - f0[1][2]).abs() < 1e-7, "{f0:?} {f1:?}");
+}
+
+#[test]
+fn the_localized_fit_on_a_shifted_k_mesh_follows_the_pair_route() {
+    let mut pair = problem("pbe0", None, false);
+    let mut fitted = problem("pbe0", Some(LVL_MESH), false);
+    for p in [&mut pair, &mut fitted] {
+        p.options.mesh = [2, 1, 1];
+        p.options.shifted = [true, false, false];
+    }
+    let (e0, _, _) = run::<f64>(&pair, false, false);
+    let (e1, _, d1) = run::<f64>(&fitted, true, false);
+    let f = d1.unwrap().0;
+    println!("localized shifted mesh dE {:.2e} F {:.7}", e1 - e0, f[1][2]);
+    assert!((e1 - e0).abs() < 1e-3, "{e0} {e1}");
+    assert!(f[1][2] > 0.05 && f[1][2] < 0.1, "{f:?}");
 }
 
 #[test]
