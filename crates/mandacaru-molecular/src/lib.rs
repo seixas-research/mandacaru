@@ -1,6 +1,7 @@
 //! All-electron molecular engine. Atomic units and physicists' ERI notation.
 pub mod active;
 pub mod atom_centered;
+pub mod born_charges;
 mod active_spinor;
 pub mod bloch_path;
 pub mod cholesky_force;
@@ -18,9 +19,11 @@ pub mod hubbard_response;
 pub mod integrals;
 pub mod irreps;
 pub mod kramers_frame;
+pub mod ldos;
 pub mod local_correlation;
 pub mod multipoles;
 pub mod nlo;
+pub mod normal_modes;
 pub mod observables;
 pub mod occupation;
 pub mod paw;
@@ -32,10 +35,13 @@ pub mod realtime;
 pub mod roks;
 pub mod scf;
 mod shared_cholesky;
+pub mod solvation;
 pub mod spectral;
+pub mod spectroscopy;
 pub mod sphere_terms;
 pub mod spinor_dft;
 pub mod spinor_factorized;
+pub mod superconductivity;
 mod spinor_irreps;
 mod spinor_terms;
 pub mod symmetry;
@@ -43,11 +49,13 @@ mod terms;
 pub mod transform;
 pub mod two_body;
 pub mod variational_gradient;
+pub mod vibrations;
+pub mod xas;
 pub use exchange_pieces::ExchangePieces;
 pub use integrals::MolecularIntegrals;
 use mandacaru_math::Error;
 use mandacaru_math::SpatialGrid;
-pub use scf::{FockBlocking, MeanField, ProjectionGroup, ScfOptions};
+pub use scf::{FockBlocking, MeanField, MultigridScf, ProjectionGroup, ScfOptions};
 pub use shared_cholesky::SharedCholesky;
 pub fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())

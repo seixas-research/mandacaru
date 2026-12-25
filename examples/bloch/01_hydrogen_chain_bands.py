@@ -7,10 +7,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-try:
-    os.makedirs(DATA, exist_ok=True)
-except OSError:
-    pass
+os.makedirs(DATA, exist_ok=True)
 
 chain = Atoms("H", positions=[[0.0, 0.0, 0.0]],
               cell=[1.0, 10.0, 10.0], pbc=[True, False, False])
@@ -36,10 +33,6 @@ ax.grid(True, linestyle="--", alpha=0.5)
 ax.legend()
 plt.tight_layout()
 png_path = os.path.join(DATA, "hydrogen_chain_bands.png")
-try:
-    fig.savefig(png_path, dpi=150)
-    print(f"Saved band structure figure to {png_path}")
-except OSError:
-    tmp_path = os.path.join("/tmp", os.path.basename(png_path))
-    fig.savefig(tmp_path, dpi=150)
-    print(f"Saved band structure figure to {tmp_path} (workspace write restricted)")
+fig.savefig(png_path, dpi=150)
+plt.close(fig)
+print(f"Saved band structure figure to {png_path}")

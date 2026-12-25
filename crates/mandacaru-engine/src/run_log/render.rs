@@ -1029,7 +1029,12 @@ pub fn render_performance(
         out.extend(indent_lines([format!("step: {s}")], 1));
     }
     if !stages.is_empty() {
-        let width = stages.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+        let width = stages
+            .iter()
+            .map(|(n, _)| n.len())
+            .max()
+            .unwrap_or(0)
+            .max("sum of timed stages".len());
         let printed: Vec<(&str, f64)> = stages
             .iter()
             .map(|(n, s)| (n.as_str(), printed_seconds(*s)))

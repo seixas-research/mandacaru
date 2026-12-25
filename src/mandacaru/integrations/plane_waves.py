@@ -82,15 +82,17 @@ def refuse_analysis(calculation):
 def refuse_properties(driver, properties):
     """Charges and moments of a plane-wave calculation raise ``ValueError``. The forces and the
     stress are asked of the solve: once wanted they are formed with every later solve, and a result
-    kept without them is solved again."""
+    kept without them is solved again — never discarding derivatives already computed on the kept state."""
     if driver._plane_waves is None:
         return
     if "charges" in properties or "magmoms" in properties:
         raise ValueError(ANALYSIS)
+    pw_raw = getattr(driver.result, "_raw", {}).get("plane_wave_basis", {}) if driver.result is not None else {}
+    raw_keys = {"forces": "forces_hartree_bohr", "stress": "stress_hartree_bohr3"}
     for name in ("forces", "stress"):
         if name in properties:
             driver._plane_waves[name] = True
-            if name not in driver.results:
+            if name not in driver.results and raw_keys[name] not in pw_raw:
                 driver.results.clear()
 
 
@@ -109,8 +111,14 @@ class PlaneWaveResult(CalculationResult):
         which vanishes as the cutoff grows."""
         import numpy as np
 
-        full = _native.to_user_units(np.ascontiguousarray(self._raw["plane_wave_basis"]["stress_hartree_bohr3"]), "stress")
-        return np.array([full[0, 0], full[1, 1], full[2, 2], full[1, 2], full[0, 2], full[0, 1]]) if voigt else np.array(full, copy=True)
+        return np.array(
+            _native.to_user_units(
+                np.ascontiguousarray(self._raw["plane_wave_basis"]["stress_hartree_bohr3"]),
+                "stress",
+                voigt=bool(voigt),
+            ),
+            copy=True,
+        )
 
     def forces(self, *, internal=False, project_translation=False, root=0):
         """The force on every atom (eV/Angstrom): the derivative of the free energy at the converged
@@ -123,7 +131,7 @@ class PlaneWaveResult(CalculationResult):
         gradient = np.ascontiguousarray(self._raw["plane_wave_basis"]["forces_hartree_bohr"])
         if project_translation:
             gradient = self.context.remove_force_translation(gradient)
-        return _native.to_user_units(gradient, "force", atomic_units=self.energy_unit == "Ha")
+        return _native.to_user_units(gradient, "force", atomic_units=False)
 
 
 def solve(driver, geometry):
@@ -147,13 +155,14 @@ def solve(driver, geometry):
     spinor = bool(spin_orbit_symbols(atoms, options, family.name))
     driver._drop_crystal()
     request, paths = setup_request(driver, atoms, family, options, initial_moments(atoms, spinor=spinor, unrestricted=driver._unrestricted), spinor)
-    solved = _native.plane_wave_ground_state(
-        driver.context, json.dumps(request), paths, _native.plane_wave_cutoff(driver._plane_waves["cutoff_energy"]),
-        fit_grid=not driver._plane_waves["grid_given"], **{name: True for name in ("forces", "stress") if driver._plane_waves.get(name)},
-        **{key: driver._periodic_options[key] for key in SCF_KEYS if key in driver._periodic_options},
-        **driver._plane_waves.get("wanted", {}), isolated=isolated, exxdiv_treatment=driver._periodic_options.get("exxdiv_treatment", "none"), save_state=None if driver._save_state is None else str(driver._save_state),
-        load_state=None if driver._load_state is None else str(driver._load_state),
-    )
+    with driver._stage("self-consistent field (SCF)"):
+        solved = _native.plane_wave_ground_state(
+            driver.context, json.dumps(request), paths, _native.plane_wave_cutoff(driver._plane_waves["cutoff_energy"]),
+            fit_grid=not driver._plane_waves["grid_given"], **{name: True for name in ("forces", "stress") if driver._plane_waves.get(name)},
+            **{key: driver._periodic_options[key] for key in SCF_KEYS if key in driver._periodic_options},
+            **driver._plane_waves.get("wanted", {}), isolated=isolated, exxdiv_treatment=driver._periodic_options.get("exxdiv_treatment", "none"), save_state=None if driver._save_state is None else str(driver._save_state),
+            load_state=None if driver._load_state is None else str(driver._load_state),
+        )
     raw = dict(
         converged=solved["converged"], extrapolated_energy=solved["extrapolated_energy_hartree"],
         free_energy=solved["free_energy_hartree"], energy=solved["energy_hartree"], plane_wave_basis=solved,
@@ -195,19 +204,32 @@ def basis_report(driver, geometry, result):
     return fields, {"datasets": [("element", "Z", "valence_e", "l_max", "r_cut_bohr", "file", "sha256"), *rows]}
 
 
-def write_log(targets, driver, result, geometry):
-    """The blocks of a plane-wave run in ``targets``: ``[SYSTEM]``, ``[BASIS]`` and ``[SCF SUMMARY]``."""
+def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), header_written=False, scf_clock_times=()):
+    """The blocks of a plane-wave run in ``targets``: ``[SYSTEM]``, ``[BASIS]``, ``[SCF SETUP]``, ``[SCF ITERATIONS]`` and ``[SCF SUMMARY]``."""
     from ase.data import chemical_symbols
 
     from ..utils.logging import Logger
 
-    with Logger(targets, n_qubits=None) as log:
-        log.write_system(
-            symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions,
-            units=geometry.units, cell=geometry.cell, pbc=geometry.pbc, magmoms=geometry.magnetic_moments,
-        )
+    solved = result._raw["plane_wave_basis"]
+    with Logger(targets, n_qubits=None, append=True if header_written else None, banner=not header_written, advance_step=not header_written) as log:
+        if not header_written:
+            log.write_system(
+                symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions,
+                units=geometry.units, cell=geometry.cell, pbc=geometry.pbc,
+                magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
+            )
         log.write_basis(*basis_report(driver, geometry, result))
+        log.write_block("SCF SETUP", {
+            "functional": driver.xc,
+            "cutoff_energy_eV": driver._plane_waves["cutoff_energy"],
+            "kpoints": len(solved["plane_waves"]),
+            "spin_polarized": bool(driver._unrestricted),
+            "precision": driver._precision,
+            "compute_device": driver.context.compute_device(),
+        })
+        if "SCF ITERATIONS" not in live_emitted and solved.get("scf_iterations"):
+            log.write_scf_iterations(solved["scf_iterations"], result.energy_unit, clock_times=scf_clock_times)
         log.write_block("SCF SUMMARY", {
-            "converged": result.success, "iterations": result._raw["plane_wave_basis"]["iterations"],
+            "converged": result.success, "iterations": solved["iterations"],
             f"energy_{result.energy_unit}": result.optimal_energy,
         }, framed=True)

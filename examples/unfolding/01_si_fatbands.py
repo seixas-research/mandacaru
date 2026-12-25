@@ -1,8 +1,8 @@
 """Bulk Silicon: Fatbands (s/p orbital-projected band structure).
 
-Computes Löwdin-projected fatbands along the L-Gamma-X-U|K-Gamma high-symmetry
-path of bulk Si, checks the orbital weight sum rule, and plots the 3s and 3p
-projected bands.
+Computes Löwdin-projected fatbands along the L-Gamma-X high-symmetry path of
+bulk Si, checks the orbital weight sum rule, and plots the 3s and 3p projected
+bands.
 """
 
 import os
@@ -69,4 +69,5 @@ ax.legend(loc="upper right")
 plt.tight_layout()
 out_png = os.path.join(DATA, "si_fatbands.png")
 plt.savefig(out_png, dpi=150)
+plt.close(fig)
 print(f"Saved fatbands plot to {out_png}")

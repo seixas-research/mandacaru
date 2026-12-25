@@ -53,6 +53,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 basis.atomic_grid = self.basis.atomic_grid;
                 basis.oriented_grid = self.basis.oriented_grid;
                 basis.zora = self.basis.zora.clone();
+                basis.fit = self.basis.fit.clone();
                 basis
             },
             samples: samples_in::<S>(ctx, &self.samples)?,
@@ -82,6 +83,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             atomic: self.atomic_in::<S>()?,
             atomic_hubbard: self.atomic_hubbard.clone(),
             spin_orbit: Default::default(),
+            electric_field: self.electric_field,
+            solvent: self.solvent.clone(),
             _matrices: ctx.reserve(product(&[m, m, 8, 12])?)?,
         })
     }

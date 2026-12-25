@@ -100,6 +100,19 @@ pub fn gradient<R: GridReal>(
     spins: &[DMatrix<R>],
     energy_weighted: &[DMatrix<R>],
 ) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
+    gradient_with_field(engine, basis, functional, spins, energy_weighted, None)
+}
+
+/// Like [`gradient`], with an optional uniform external electric field `(field_ha_bohr, origin_bohr)`
+/// adding `E . (r - origin)` to the external potential and `E` to its spatial gradient.
+pub fn gradient_with_field<R: GridReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    functional: Option<&str>,
+    spins: &[DMatrix<R>],
+    energy_weighted: &[DMatrix<R>],
+    electric_field: Option<([f64; 3], [f64; 3])>,
+) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     gradient_of_terms(
         engine,
         basis,
@@ -109,6 +122,7 @@ pub fn gradient<R: GridReal>(
         None,
         Part::All,
         None,
+        electric_field,
     )
 }
 
@@ -132,6 +146,18 @@ pub fn one_body_gradient<R: GridReal>(
     spins: &[DMatrix<R>],
     energy_weighted: &[DMatrix<R>],
 ) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
+    one_body_gradient_with_field(engine, basis, spins, energy_weighted, None)
+}
+
+/// Like [`one_body_gradient`], with an optional uniform external electric field
+/// `(field_ha_bohr, origin_bohr)`.
+pub fn one_body_gradient_with_field<R: GridReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    spins: &[DMatrix<R>],
+    energy_weighted: &[DMatrix<R>],
+    electric_field: Option<([f64; 3], [f64; 3])>,
+) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     gradient_of_terms(
         engine,
         basis,
@@ -141,6 +167,7 @@ pub fn one_body_gradient<R: GridReal>(
         None,
         Part::OneBody,
         None,
+        electric_field,
     )
 }
 
@@ -160,6 +187,7 @@ pub fn hartree_gradient<R: GridReal>(
         &[],
         None,
         Part::Hartree,
+        None,
         None,
     )?;
     Ok((pulay, grid))
@@ -183,6 +211,7 @@ pub fn screened_hartree_gradient<R: GridReal>(
         None,
         Part::Hartree,
         kernel.as_deref(),
+        None,
     )?;
     Ok((pulay, grid))
 }
@@ -217,6 +246,7 @@ pub fn field_gradient<R: GridReal>(
         Some(&terms),
         Part::All,
         None,
+        None,
     )?;
     Ok((pulay, grid))
 }
@@ -240,6 +270,7 @@ fn gradient_of_terms<R: GridReal>(
     only: Option<&Terms<R>>,
     part: Part,
     screened: Option<&super::screened::Screened<R>>,
+    electric_field: Option<([f64; 3], [f64; 3])>,
 ) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     // A pass over a field-only term has no kinetic energy, nuclear attraction or Hartree term.
     let kinetic = if only.is_some() || part == Part::Hartree {
@@ -278,17 +309,32 @@ fn gradient_of_terms<R: GridReal>(
         } else {
             engine.hartree_symmetric_with(&rho_total, screened)?.1
         };
-        let external = if part == Part::Hartree {
+        let mut external = if part == Part::Hartree {
             vec![R::ZERO; n]
         } else {
             engine.nuclear_potential()
         };
+        if part != Part::Hartree {
+            if let Some((ef, origin)) = electric_field {
+                for (g, v) in external.iter_mut().enumerate() {
+                    let p = engine.grid.points[g];
+                    let shift = ef[0] * (p[0] - origin[0])
+                        + ef[1] * (p[1] - origin[1])
+                        + ef[2] * (p[2] - origin[2]);
+                    *v += R::constant(shift);
+                }
+            }
+        }
         (rho_total, hartree, external)
     };
     let weights = &engine.grid.weight;
     // A state invariant under the point group of the grid sweeps the orbit representatives with
     // their orbit weights; the per-atom sums are then averaged over the group (below).
-    let wedge = if only.is_none() && part == Part::All && functional.is_some() {
+    let wedge = if only.is_none()
+        && part == Part::All
+        && functional.is_some()
+        && electric_field.is_none()
+    {
         engine.symmetric_wedge_force(spins, energy_weighted)
     } else {
         None
@@ -560,6 +606,11 @@ fn gradient_of_terms<R: GridReal>(
                         let r3 = dv.iter().map(|x| x * x).sum::<f64>().powf(1.5);
                         for k in 0..3 {
                             gvn[k] += z * dv[k] / r3;
+                        }
+                    }
+                    if let Some((ef, _)) = electric_field {
+                        for k in 0..3 {
+                            gvn[k] += ef[k];
                         }
                     }
                     f_value[g] += multiplicity * (kg * tau_s + vn * rho_s);
@@ -954,6 +1005,7 @@ pub fn nonlocal_gradient<R: GridReal>(
         &zero,
         Some(&only),
         Part::All,
+        None,
         None,
     )?;
     let pair = super::nonlocal::pair_forces(

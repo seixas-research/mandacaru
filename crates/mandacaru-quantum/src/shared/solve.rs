@@ -158,6 +158,7 @@ impl<T: Scalar> SharedProblem<'_, '_, T> {
                 ctx.report(|| {
                     mandacaru_math::progress::Progress::new("growth")
                         .count("iteration", iterations.len())
+                        .energy("reference", reference.report())
                         .energy("energy", outcome.energy.report())
                         .number("gradient_ha", largest.report())
                         .count("optimizer_steps", outcome.steps)

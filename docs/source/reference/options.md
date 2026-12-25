@@ -526,10 +526,12 @@ for any explicit mapping. The classical methods ignore it.
 
 *dict, optional*
 
-Projection-based embedding (Manby-Miller, Huzinaga projector) of an active subsystem, solved by
+Projection-based embedding (Manby-Miller and Huzinaga projectors) of an active subsystem, solved by
 the quantum method, in its Kohn-Sham environment. Quantum methods only; a classical method raises
 `ValueError`. Keys: exactly one of `active_atoms` and `active_basis_functions` (lists of
-indices), `xc` (default `"lda"`), `reference` (`"auto"`, `"rks"`, `"uks"` or `"roks"`),
+indices), `xc` (default `"lda"`; double-hybrid functionals are refused), `reference` (`"auto"`, `"rks"`, `"uks"` or `"roks"`),
+`projector` (`"huzinaga"`, default, or `"manby-miller"` / `"level-shift"`), `level_shift` (positive
+level-shift `mu` in Hartree for `"manby-miller"`, default `1e6`; refused for `"huzinaga"`),
 `localization` (`"pipek-mezey"`, `"spade"` or `"mlwf"`; `"foster-boys"` and `"ibo"` raise
 `NotImplementedError`), `wannier` (`"mlwf"` only, required: `{"centers": [[x, y, z], ...]}` in Angstrom, one starting s
 function per occupied band, or `{"alpha": {"centers": ...}, "beta": {"centers": ...}}` for an
@@ -544,7 +546,7 @@ raise `ValueError`. It builds the Hamiltonian
 itself, so it cannot be combined with `active_space`, `hamiltonian`, `load_hamiltonian`,
 `native_model`, `n_spatial_orbitals` or `num_particles`. The diagnostics are
 `result.embedding`; a periodic calculation with `kpts` is embedded in the Born-von Karman supercell of
-its mesh (the HAO or the PAW-LCAO basis; `"mlwf"` is PAW-LCAO, at either precision)
+its mesh (`NAO-AE`, `HAO`, or `PAW-LCAO`; `"mlwf"` is `PAW-LCAO`, at either precision)
 ([embedding](../guide/embedding.md)).
 
 ### `active_space`

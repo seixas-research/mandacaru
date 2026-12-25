@@ -68,6 +68,36 @@ pub(super) struct Tables<R> {
 }
 
 impl<R: MolecularReal> Fit<R> {
+    /// Build an on-demand whole-cell RI-V auxiliary basis tuned for periodic `NAO-AE` $G_0W_0$
+    /// and BSE (`l_max = 4`, `threshold = 1e-3`, or the user's explicit `basis.fit` options when
+    /// specified), balancing sub-0.05 eV QP accuracy with high efficiency.
+    pub(super) fn build_default(ctx: &Context, basis: &Basis, numbers: &[u8]) -> Result<Self> {
+        let atoms = basis.orbitals.iter().map(|o| o.atom + 1).max().unwrap_or(0);
+        let mut centers = vec![[0.; 3]; atoms];
+        for o in basis.orbitals.iter().rev() {
+            centers[o.atom] = o.center;
+        }
+        let valence: Vec<usize> = numbers.iter().map(|&z| valence_l(z)).collect();
+        let options = match basis.fit.as_ref() {
+            Some(spec) => spec.options.clone(),
+            None => mandacaru_basis::auxiliary::AuxiliaryOptions {
+                threshold: 1e-3,
+                l_max: 4,
+                extra: None,
+            },
+        };
+        let aux = AuxiliaryBasis::new(ctx, basis, &valence, &options)?;
+        let (orbitals, _) = aux.orbitals(&centers)?;
+        let atom = orbitals.iter().map(|o| o.atom).collect();
+        Ok(Self {
+            orbitals,
+            local: false,
+            atom,
+            tables: Mutex::new(vec![]),
+            waves: Mutex::new(vec![]),
+        })
+    }
+
     /// The auxiliary basis a basis with a `"fit"` entry asks for (`None` without one).
     pub(super) fn new(ctx: &Context, basis: &Basis, numbers: &[u8]) -> Result<Option<Self>> {
         let Some(spec) = basis.fit.as_ref() else {
@@ -552,7 +582,7 @@ impl<R: MolecularReal> Solid<R> {
     /// The mean of the Hartree map and its adjoint (the potentials of the exact route) of every
     /// row of `rho`, the two maps timed apart; with `sweep` at its irreducible points only (the
     /// other columns are zero).
-    fn mean_many(
+    pub(super) fn mean_many(
         &self,
         es: &Electrostatics<R>,
         rho: &DMatrix<R>,

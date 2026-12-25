@@ -77,6 +77,20 @@ pub(crate) fn evaluate<R: MolecularReal>(
         .atomic
         .as_ref()
         .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+    evaluate_on_engine(integrals, engine, h, d, name, frozen)
+}
+
+/// Like [`evaluate`], evaluating the Coulomb and exchange-correlation potentials on an explicit
+/// `engine` (e.g. a coarse level-0 grid sharing the same `Basis` and `lowdin` frame for
+/// multi-level Cascadic / FAS V-cycle SCF).
+pub(crate) fn evaluate_on_engine<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    engine: &crate::atom_centered::Engine<R>,
+    h: &Matrix<R>,
+    d: &[Matrix<R>],
+    name: &str,
+    frozen: Option<&AtomicFrozen<R>>,
+) -> mandacaru_math::Result<(Vec<Matrix<R>>, Energies<R>)> {
     let definition = mandacaru_models::functional(name)?;
     let exact = definition.screened_exchange;
     if exact.is_none() && integrals.basis.fit.is_some() {
@@ -111,7 +125,12 @@ pub(crate) fn evaluate<R: MolecularReal>(
     } else {
         &spins[0] + &spins[1]
     };
-    let (e_hartree, coulomb) = engine.coulomb(&total)?;
+    let (mut e_hartree, mut coulomb) = engine.coulomb(&total)?;
+    if let Some(solv) = &integrals.solvent {
+        let (e_solv, v_solv) = solv.evaluate(&integrals.context, engine, &total)?;
+        e_hartree += e_solv;
+        coulomb += v_solv;
+    }
     let (e_xc, v, current) = match frozen {
         // The reference's potential matrices, to first order in the density change.
         Some(frozen) => {
@@ -264,5 +283,37 @@ pub(crate) fn nonlocal_engine<R: MolecularReal>(
     )?
     .with_charges(engine.charges.clone()));
     held.push((KEY, coarse.clone()));
+    Ok(coarse)
+}
+
+/// Build an uncached coarse (`integration_level = 0`) [`crate::atom_centered::Engine`] sharing
+/// `integrals.basis` and geometry, optionally enabling the point-group wedge, for multi-level
+/// Cascadic / FAS V-cycle SCF. Dropping the returned `Engine` immediately frees its memory.
+pub(crate) fn build_coarse_engine<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    wedge_on: bool,
+) -> mandacaru_math::Result<crate::atom_centered::Engine<R>> {
+    use crate::atom_centered::{groups::GROUP_TOLERANCE, Engine, Level};
+    let engine = integrals
+        .atomic
+        .as_ref()
+        .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+    let levels = engine
+        .numbers
+        .iter()
+        .map(|&z| Level::preset(0, z))
+        .collect::<mandacaru_math::Result<Vec<_>>>()?;
+    let coarse = Engine::<R>::new_oriented(
+        &integrals.context,
+        &integrals.basis,
+        &engine.numbers,
+        &engine.grid.centers,
+        &levels,
+        wedge_on,
+    )?
+    .with_charges(engine.charges.clone());
+    if wedge_on {
+        coarse.enable_group(GROUP_TOLERANCE);
+    }
     Ok(coarse)
 }

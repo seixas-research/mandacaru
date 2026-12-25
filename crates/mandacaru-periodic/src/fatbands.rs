@@ -330,3 +330,38 @@ where
         spin_texture,
     })
 }
+
+/// Sum fatband weights over the selected orbital mask (`weights` has trailing dimension `n_orb`).
+pub fn project_fatbands(weights: &[f64], n_orb: usize, mask: &[bool]) -> Result<Vec<f64>> {
+    if n_orb == 0 || mask.len() != n_orb {
+        return Err(invalid(format!(
+            "fatband mask length {} does not match orbital count {n_orb}",
+            mask.len()
+        )));
+    }
+    if weights.len() % n_orb != 0 {
+        return Err(invalid(format!(
+            "fatband weights length {} is not divisible by orbital count {n_orb}",
+            weights.len()
+        )));
+    }
+    let selected: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &keep)| keep.then_some(i))
+        .collect();
+    let rows = weights.len() / n_orb;
+    let mut out = vec![0.0f64; rows];
+    if selected.is_empty() {
+        return Ok(out);
+    }
+    for (row, dst) in out.iter_mut().enumerate() {
+        let base = row * n_orb;
+        let mut s = 0.0f64;
+        for &o in &selected {
+            s += weights[base + o];
+        }
+        *dst = s;
+    }
+    Ok(out)
+}

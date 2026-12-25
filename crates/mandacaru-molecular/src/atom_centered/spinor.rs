@@ -128,7 +128,12 @@ pub(crate) fn evaluate<R: MolecularReal>(
         }
         None => None,
     };
-    let (e_hartree, coulomb) = engine.coulomb(&ao[0])?;
+    let (mut e_hartree, mut coulomb) = engine.coulomb(&ao[0])?;
+    if let Some(solv) = &integrals.solvent {
+        let (e_solv, v_solv) = solv.evaluate(&integrals.context, engine, &ao[0])?;
+        e_hartree += e_solv;
+        coulomb += v_solv;
+    }
     let mut channels = Vec::with_capacity(4);
     for (c, xc) in xc_channels.into_iter().enumerate() {
         let mut v = xc;

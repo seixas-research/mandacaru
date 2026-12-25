@@ -73,18 +73,151 @@ impl DeviceUse {
     }
 }
 
-/// Points of a float32 transform from which it runs on the device (`64^3`): the measured
-/// break-even (`crossover_timings_of_products_and_transforms`, Apple M3, best of three,
-/// 2026-12-14). 32^3 takes 0.00015 s on the host against 0.00044 s on the device, 64^3 0.0011 s
-/// against 0.0008 s (1.4 times faster on the device), 128^3 0.0084 against 0.0063 s, 160^3 2.5
-/// times, 256^3 1.8 times. The floor is the first measured size the device wins. A table taken
-/// at another machine load (`dev_plan/LOG/PARALLEL_LOG.md`, 2026-12-08) had the host ahead at
-/// 64^3 and 128^3, so a transform near the floor is a tie within the noise of the machine; below
-/// it the host is faster by a factor of three.
+/// Points of a 3D transform from which it runs on the device.
+///
+/// - **Linux (CUDA):** `128^3` (2,097,152 points). Grids smaller than `128^3` run on CPU;
+///   grids of `128^3` points or more run on CUDA by default when a GPU is available.
+/// - **macOS (Metal, unified memory):** `64^3` (262,144 points).
+#[cfg(target_os = "linux")]
+pub const TRANSFORM_POINTS: usize = 128 * 128 * 128;
+#[cfg(not(target_os = "linux"))]
 pub const TRANSFORM_POINTS: usize = 64 * 64 * 64;
+
+/// Float64 Gram tile on CUDA when the device supports float64 (`cublasDgemm_v2`).
+pub(crate) fn float64_gram_tile(
+    ctx: &Context,
+    planes: [&[f64]; 2],
+    count: usize,
+    n: usize,
+    real: &mut [f64],
+    imag: &mut [f64],
+) -> Result<bool> {
+    let Some(device) = ctx.device() else {
+        return Ok(false);
+    };
+    if !device.supports_f64() {
+        return Ok(false);
+    }
+    if count == 0 || n == 0 {
+        return Ok(false);
+    }
+    if count.saturating_mul(n).saturating_mul(n).saturating_mul(8) < crate::gemm::DEVICE_GRAM_FLOPS
+    {
+        return Ok(false);
+    }
+    let staged = mandacaru_gpu::staging_bytes(crate::product(&[count, n, 8])?)
+        .saturating_mul(2)
+        .saturating_add(mandacaru_gpu::staging_bytes(crate::product(&[n, n, 8])?));
+    let Ok(_held) = ctx.reserve(staged) else {
+        ctx.note_host_or_refused(Kernel::Product, false);
+        return Ok(false);
+    };
+    let mut tmp = vec![0.0f64; n * n];
+    let ops = [
+        (planes[0], planes[0], 1.0f64, true),
+        (planes[1], planes[1], 1.0f64, true),
+        (planes[0], planes[1], 1.0f64, false),
+        (planes[1], planes[0], -1.0f64, false),
+    ];
+    for (left, right, sign, is_real) in ops {
+        if device
+            .gemm_f64(true, n, n, count, 1.0, left, count, right, count, 0.0, &mut tmp, n)
+            .is_err()
+        {
+            ctx.note_host_or_refused(Kernel::Product, false);
+            return Ok(false);
+        }
+        ctx.note_device(Kernel::Product);
+        let dst = if is_real { &mut *real } else { &mut *imag };
+        for (d, &t) in dst.iter_mut().zip(&tmp) {
+            *d += sign * t;
+        }
+    }
+    Ok(true)
+}
+
+/// Float64 3D FFT on CUDA when `points >= TRANSFORM_POINTS` (`128^3`).
+pub(crate) fn float64_transform(
+    ctx: &Context,
+    shape: [usize; 3],
+    values: &mut [Complex<f64>],
+    inverse: bool,
+) -> Result<bool> {
+    let Some(device) = ctx.device() else {
+        return Ok(false);
+    };
+    if !device.supports_f64() {
+        return Ok(false);
+    }
+    let points = shape.iter().fold(1usize, |p, &n| p.saturating_mul(n));
+    if points < TRANSFORM_POINTS || values.len() != points {
+        ctx.note_host_or_refused(Kernel::Transform, values.len() < TRANSFORM_POINTS);
+        return Ok(false);
+    }
+    let Ok(Some(plan)) = device.fft3_plan_f64(shape) else {
+        ctx.note_host_or_refused(Kernel::Transform, false);
+        return Ok(false);
+    };
+    let Ok(_staging) =
+        ctx.reserve(mandacaru_gpu::staging_bytes(values.len().saturating_mul(16)))
+    else {
+        ctx.note_host_or_refused(Kernel::Transform, false);
+        return Ok(false);
+    };
+    if device.fft3_f64(&plan, values, inverse).is_err() {
+        ctx.note_host_or_refused(Kernel::Transform, false);
+        return Ok(false);
+    }
+    ctx.note_device(Kernel::Transform);
+    Ok(true)
+}
+
+/// Float64 fused Poisson solve on CUDA when `points >= TRANSFORM_POINTS` (`128^3`).
+pub(crate) fn float64_solve(
+    ctx: &Context,
+    shape: [usize; 3],
+    workspace: &mut Plane<f64>,
+    kernel: &Plane<f64>,
+) -> Result<bool> {
+    let Some(device) = ctx.device() else {
+        return Ok(false);
+    };
+    if !device.supports_f64() {
+        return Ok(false);
+    }
+    let len = workspace.as_slice().len();
+    if kernel.as_slice().len() != len {
+        return Ok(false);
+    }
+    let points = shape.iter().fold(1usize, |p, &n| p.saturating_mul(n));
+    if points < TRANSFORM_POINTS || len != points {
+        ctx.note_host_or_refused(Kernel::Solve, len < TRANSFORM_POINTS);
+        return Ok(false);
+    }
+    let Ok(Some(plan)) = device.fft3_plan_f64(shape) else {
+        ctx.note_host_or_refused(Kernel::Solve, false);
+        return Ok(false);
+    };
+    let Ok(_staging) =
+        ctx.reserve(mandacaru_gpu::staging_bytes(len.saturating_mul(16)).saturating_mul(2))
+    else {
+        ctx.note_host_or_refused(Kernel::Solve, false);
+        return Ok(false);
+    };
+    if device
+        .poisson_f64(&plan, workspace.as_mut_slice(), kernel.as_slice())
+        .is_err()
+    {
+        ctx.note_host_or_refused(Kernel::Solve, false);
+        return Ok(false);
+    }
+    ctx.note_device(Kernel::Solve);
+    Ok(true)
+}
 
 /// The precisions with no device (float64: the device computes in float32 at best) form the
 /// products of a Gram tile on the host, one by one.
+#[allow(dead_code)]
 pub(crate) fn no_gram_tile<T: Real>(
     _ctx: &Context,
     _planes: [&[T]; 2],
@@ -216,6 +349,7 @@ fn gram_tile_on_device(
 
 /// The precisions with no device (float64: the device computes in float32 at best) transform on
 /// the host.
+#[allow(dead_code)]
 pub(crate) fn no_transform<T: Real>(
     _ctx: &Context,
     _shape: [usize; 3],
@@ -226,6 +360,7 @@ pub(crate) fn no_transform<T: Real>(
 }
 
 /// See [`no_transform`].
+#[allow(dead_code)]
 pub(crate) fn no_solve<T: Real>(
     _ctx: &Context,
     _shape: [usize; 3],

@@ -313,11 +313,15 @@ pub(crate) fn wannier_flow<'py>(
     result: &PyPeriodicResult,
     py: Python<'py>,
     normal: usize,
-    direction: usize,
+    direction: Option<usize>,
     size: [usize; 3],
     offset: f64,
     range: Option<(usize, usize)>,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let direction = match direction {
+        Some(d) => d,
+        None => mandacaru_periodic::berry::plane_axes(normal).map_err(error)?[0],
+    };
     let setup = result.resolve_setup(py)?;
     let plane = py
         .detach(|| {

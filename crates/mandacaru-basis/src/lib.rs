@@ -399,6 +399,7 @@ impl Basis {
             .zip(geometry.positions())
             .enumerate()
         {
+            ctx.check_cancelled()?;
             let atom_spec = if name == "per_element" {
                 spec["elements"]
                     .get(z.to_string())

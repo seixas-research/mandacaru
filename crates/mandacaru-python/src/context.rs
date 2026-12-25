@@ -1222,6 +1222,14 @@ impl PyContext {
     /// `trace=True`). On a clean exit the rows are cut from `path`, for the step's record; on an
     /// exception they stay, ended by `[STOPPED]` and the reason. A rank that writes no output
     /// writes nothing.
+    /// Concise compute-device label (`GPU (...)` or `CPU (...)`) for upfront run logs.
+    fn compute_device(&self) -> String {
+        match self.inner.device() {
+            Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
+            None => self.inner.device_report(),
+        }
+    }
+
     #[pyo3(signature = (path, append, echo, unit="eV"))]
     fn live_progress(
         &self,
@@ -1247,6 +1255,7 @@ impl PyContext {
                 log: mandacaru_engine::run_log::live::LiveLog::new(unit).map_err(error)?,
                 file: None,
                 echo: echo.filter(|_| !quiet),
+                cancel_guard: None,
             })),
         })
     }
@@ -1537,6 +1546,7 @@ struct LiveState {
     log: mandacaru_engine::run_log::live::LiveLog,
     file: Option<mandacaru_engine::run_log::live::LiveFile>,
     echo: Option<Py<PyAny>>,
+    cancel_guard: Option<crate::cancel::SignalCancelGuard>,
 }
 
 impl LiveState {
@@ -1570,9 +1580,35 @@ fn lock(state: &std::sync::Mutex<LiveState>) -> std::sync::MutexGuard<'_, LiveSt
     state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Format local wall-clock time as `HH:MM:SS` in pure Rust without acquiring the Python GIL.
+fn local_clock_hms() -> String {
+    #[cfg(unix)]
+    {
+        // SAFETY: standard POSIX `time` + thread-safe `localtime_r` with stack-allocated `tm`.
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if !libc::localtime_r(&now, &mut tm).is_null() {
+                return format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+            }
+        }
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() % 86400)
+        .unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
 #[pymethods]
 impl PyLiveProgress {
     fn __enter__(slf: PyRef<'_, Self>) -> PyResult<PyRef<'_, Self>> {
+        lock(&slf.state).cancel_guard = Some(crate::cancel::SignalCancelGuard::enter(&slf.context));
         if let Some(path) = &slf.path {
             let file =
                 mandacaru_engine::run_log::live::LiveFile::open(path, slf.append).map_err(error)?;
@@ -1583,24 +1619,41 @@ impl PyLiveProgress {
         }
         let state = slf.state.clone();
         let sink = move |row: &mandacaru_math::progress::Progress| {
-            Python::attach(|py| {
-                let written = (|| -> PyResult<()> {
-                    let clock: String = py
-                        .import("time")?
-                        .call_method1("strftime", ("%H:%M:%S",))?
-                        .extract()?;
-                    let mut state = lock(&state);
-                    let lines = state.log.lines(row, &clock).map_err(error)?;
-                    state.write(py, &lines)
-                })();
-                // A row that cannot be written never stops the calculation.
-                if let Err(err) = written {
-                    err.write_unraisable(py, None);
-                }
-            });
+            let clock = local_clock_hms();
+            let mut state = lock(&state);
+            let lines = match state.log.lines(row, &clock) {
+                Ok(lines) => lines,
+                Err(_) => return,
+            };
+            if lines.is_empty() {
+                return;
+            }
+            // Write directly to file without acquiring the Python GIL when trace=False.
+            if let Some(file) = &mut state.file {
+                let _ = file.write(&lines);
+            }
+            if state.echo.is_some() {
+                Python::attach(|py| {
+                    if let Some(echo) = &state.echo {
+                        let text = lines.join("\n") + "\n";
+                        let _ = echo.bind(py).call_method1("write", (text,));
+                        let _ = echo.bind(py).call_method0("flush");
+                    }
+                });
+            }
         };
         slf.context.set_progress(Some(Arc::new(sink)));
         Ok(slf)
+    }
+
+    /// Canonical section names already written live during this step.
+    fn emitted(&self) -> Vec<String> {
+        lock(&self.state).log.emitted().to_vec()
+    }
+
+    /// Clock timestamps (`HH:MM:SS`) captured for each live SCF iteration row.
+    fn scf_clock_times(&self) -> Vec<String> {
+        lock(&self.state).log.scf_clock_times().to_vec()
     }
 
     #[pyo3(signature = (kind, value, _traceback))]
@@ -1613,18 +1666,27 @@ impl PyLiveProgress {
     ) -> PyResult<bool> {
         self.context.set_progress(None);
         let mut state = lock(&self.state);
+        state.cancel_guard = None;
         // Ending the rows never raises: it would fail a converged run or hide the error that
-        // ended the step. A failure to write or cut them is reported as unraisable.
+        // ended the step. Live rows are never truncated/discarded — they are the single
+        // authoritative log stream, followed directly by the summary block on clean exit or
+        // `[STOPPED]` on interruption/error.
         let ended = match (kind, value) {
             (Some(kind), Some(value)) => (|| -> PyResult<()> {
-                let reason = format!("{}: {}", kind.getattr("__name__")?, value.str()?);
+                let name: String = kind.getattr("__name__")?.extract()?;
+                let detail: String = value.str()?.extract()?;
+                let reason = if detail.trim().is_empty() {
+                    name
+                } else {
+                    format!("{name}: {detail}")
+                };
                 let lines = state.log.stopped(&reason);
                 state.write(py, &lines)
             })(),
-            _ => state
-                .file
-                .take()
-                .map_or(Ok(()), |file| file.discard().map_err(error)),
+            _ => {
+                let lines = state.log.finish();
+                state.write(py, &lines)
+            }
         };
         state.file = None;
         if let Err(err) = ended {

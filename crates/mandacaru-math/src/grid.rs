@@ -95,6 +95,44 @@ impl SpatialGrid {
         let origin = center - matrix * middle;
         Self::new(shape, origin.into(), step, periodic)
     }
+
+    /// Build a non-periodic Cartesian bounding box around `geometry.positions()` with `vacuum_bohr`
+    /// padding on each side when the geometry has a zero cell (e.g. `ase.build.molecule("H2O")`).
+    pub fn from_geometry_padded(
+        geometry: &Geometry,
+        spacing: [f64; 3],
+        vacuum_bohr: f64,
+    ) -> Result<Self> {
+        if spacing.iter().any(|h| !h.is_finite() || *h <= 0.) {
+            return Err(invalid("grid spacing must be positive and finite"));
+        }
+        if !vacuum_bohr.is_finite() || vacuum_bohr <= 0. {
+            return Err(invalid("vacuum padding must be positive and finite"));
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for p in geometry.positions() {
+            for axis in 0..3 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        let mut shape = [0usize; 3];
+        let mut step = [0.0f64; 9];
+        let mut center = [0.0f64; 3];
+        for axis in 0..3 {
+            let extent = (hi[axis] - lo[axis]).max(0.0) + 2.0 * vacuum_bohr;
+            let count = (extent / spacing[axis]).round_ties_even();
+            if count > i32::MAX as f64 - 1. {
+                return Err(crate::Error::Overflow);
+            }
+            shape[axis] = (count as usize + 1).max(2);
+            step[axis * 3 + axis] = spacing[axis];
+            center[axis] = 0.5 * (lo[axis] + hi[axis]);
+        }
+        let origin = std::array::from_fn(|i| center[i] - 0.5 * spacing[i] * (shape[i] - 1) as f64);
+        Self::new(shape, origin, step, false)
+    }
     pub fn point(&self, index: usize) -> [f64; 3] {
         let [_, ny, nz] = self.index.shape();
         let coordinate = Vector3::new(

@@ -253,7 +253,7 @@ def primitive_shells(calculation):
 
 def supercell_stress(result):
     """Return Voigt stress (Ha/Bohr^3) and populate ``result.stress_details``."""
-    if (getattr(driver := result._device(), "_basis_spec", None) or {}).get("name") == "NAO-AE" and result._reference is None: from .nao_ae_forces import quantum_forces; quantum_forces(driver, driver._geometry, result); return result._crystal_stress  # noqa: E702
+    if (getattr(driver := result._device(), "_basis_spec", None) or {}).get("name") == "NAO-AE" and result._reference is None: from .nao_ae_forces import quantum_forces; quantum_forces(driver, getattr(result, "_nao_ae_geometry", None) or driver._geometry, result); return result._crystal_stress  # noqa: E702
     if result._problem is not None:
         states = result._raw.get("states")
         if "execution" in result._raw:

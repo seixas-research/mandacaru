@@ -5,6 +5,7 @@ pub mod berry;
 pub mod bloch_mesh;
 mod derivative_terms;
 pub mod description;
+pub mod elastic;
 pub mod electric_field;
 pub mod electrochemistry;
 pub mod ewald;

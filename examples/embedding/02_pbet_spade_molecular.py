@@ -13,10 +13,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-try:
-    os.makedirs(DATA, exist_ok=True)
-except OSError:
-    pass
+os.makedirs(DATA, exist_ok=True)
 
 # O-H...O hydrogen bond, 3 Angstrom between the oxygens: the donor water is atoms 0, 1, 5.
 c1, s1 = 0.2406, 0.9293
@@ -30,8 +27,9 @@ embedding = {"active_atoms": [0, 1, 5], "localization": "spade", "frozen": 2, "a
 results = {}
 for method in ("vqe", "adapt-vqe"):
     atoms = dimer.copy()
+    extra = {"ansatz": "uccsd"} if method == "vqe" else {}
     atoms.calc = Mandacaru(method=method, basis=basis, grid_spacing=0.32, embedding=embedding,
-                           ansatz="uccsd", optimizer={"method": "BFGS", "maxiter": 100})
+                           optimizer={"method": "BFGS", "maxiter": 100}, **extra)
     energy = atoms.get_potential_energy()
     report = atoms.calc.result.embedding
     if method == "vqe":
@@ -48,8 +46,5 @@ for method in ("vqe", "adapt-vqe"):
                        "electrons_active": report["electrons_active"],
                        "electrons_environment": report["electrons_environment"]}
 
-try:
-    with open(os.path.join(DATA, "pbet_spade_water_dimer.json"), "w") as handle:
-        json.dump(results, handle, indent=2)
-except OSError:
-    pass
+with open(os.path.join(DATA, "pbet_spade_water_dimer.json"), "w") as handle:
+    json.dump(results, handle, indent=2)

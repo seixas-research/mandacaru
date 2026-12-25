@@ -306,6 +306,7 @@ fn paw_build<'py>(
                 row.set_item("r_cut", c.r_cut)?;
                 row.set_item("reference_energy", c.reference_energy)?;
                 row.set_item("lowest", c.lowest)?;
+                row.set_item("level_error", c.lowest - c.reference_energy)?;
                 row.set_item("ghost", c.ghost)?;
                 row.set_item("phase", c.phase.map(|p| p.to_vec()))?;
                 channels.append(row)?;

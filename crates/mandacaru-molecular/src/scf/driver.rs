@@ -395,17 +395,24 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         };
         let mut best: Option<Candidate<R>> = None;
         let mut restarts = Vec::new();
-        for start in &starts {
-            let candidate = iterate(
-                &source,
-                method,
-                &h,
-                particles,
-                start.clone(),
-                options,
-                projector,
-                0,
-            )?;
+        for (idx, start) in starts.iter().enumerate() {
+            let run_one = || {
+                iterate(
+                    &source,
+                    method,
+                    &h,
+                    particles,
+                    start.clone(),
+                    options,
+                    projector,
+                    0,
+                )
+            };
+            let candidate = if idx == 0 {
+                run_one()?
+            } else {
+                self.context.without_progress(run_one)?
+            };
             // A non-aufbau RHF stationary point is a saddle: restart once from it with the
             // offending pair mixed.
             if let Some((i, a)) = candidate.unstable_pair {
@@ -416,23 +423,27 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             }
         }
         for start in restarts {
-            let candidate = iterate(&source, method, &h, particles, start, options, projector, 0)?;
+            let candidate = self.context.without_progress(|| {
+                iterate(&source, method, &h, particles, start, options, projector, 0)
+            })?;
             if better(&candidate, best.as_ref()) {
                 best = Some(candidate);
             }
         }
         if !best.as_ref().is_some_and(|b| b.converged) {
             for start in starts.into_iter().rev() {
-                let candidate = iterate(
-                    &source,
-                    method,
-                    &h,
-                    particles,
-                    start,
-                    options,
-                    projector,
-                    SETTLE_ITERATIONS,
-                )?;
+                let candidate = self.context.without_progress(|| {
+                    iterate(
+                        &source,
+                        method,
+                        &h,
+                        particles,
+                        start,
+                        options,
+                        projector,
+                        SETTLE_ITERATIONS,
+                    )
+                })?;
                 if better(&candidate, best.as_ref()) {
                     best = Some(candidate);
                 }
@@ -561,6 +572,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             hubbard: None,
             projection: projector.map(|projector| projector.record()),
             periodic_reference: None,
+            solvation: self.solvent.as_ref().and_then(|s| s.last_state()),
             _memory: workspace,
         };
         state.fix_frame(self)?;

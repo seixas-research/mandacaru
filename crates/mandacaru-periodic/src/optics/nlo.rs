@@ -233,14 +233,14 @@ fn point_group_rotations<R: PeriodicReal>(sampler: &Sampler<'_, R>) -> Vec<Matri
 }
 
 /// True if the point group contains spatial inversion `-I`.
-fn has_inversion(rotations: &[Matrix3<f64>]) -> bool {
+pub fn has_inversion(rotations: &[Matrix3<f64>]) -> bool {
     let neg_id = -Matrix3::<f64>::identity();
     rotations.iter().any(|r| (r - neg_id).abs().max() < 1e-6)
 }
 
 /// Symmetrize a rank-3 SHG tensor over the point group and intrinsic permutation `b <-> c`. The
 /// rotations are geometry (float64) and are rounded once to the scalar of the tensor.
-fn symmetrize_rank3<R: Real>(
+pub fn symmetrize_rank3<R: Real>(
     rotations: &[Matrix3<f64>],
     raw: &[[[Complex<R>; 3]; 3]; 3],
 ) -> [[[Complex<R>; 3]; 3]; 3] {
@@ -279,7 +279,7 @@ fn symmetrize_rank3<R: Real>(
 }
 
 /// Identify independent symmetry-allowed SHG components `(a, b, c)` (`b <= c`).
-fn independent_shg_components(rotations: &[Matrix3<f64>]) -> Vec<IndependentComponent> {
+pub fn independent_shg_components(rotations: &[Matrix3<f64>]) -> Vec<IndependentComponent> {
     if has_inversion(rotations) {
         return Vec::new();
     }
@@ -514,6 +514,11 @@ where
         .collect();
     let static_sym = symmetrize_rank3(sym_rotations, &raw_static);
     let mut static_tensor = static_sym.map(|a| a.map(|b| b.map(|v| v.re)));
+    if request.solvent_optical_mode.is_some() && sampler.crystal.solvent.is_none() {
+        return Err(invalid(
+            "solvent_optical_mode requires an active solvent=... calculation",
+        ));
+    }
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
         if mode != crate::solvation::SolventOpticalMode::GsOnly {
@@ -578,7 +583,7 @@ fn reported<R: Real>(z: Complex<R>) -> C64 {
 
 /// Accumulate Sipe–Ghahramani interband and intraband SHG contributions at one k-point.
 #[allow(clippy::too_many_arguments)]
-fn accumulate_k_point<R: Real>(
+pub fn accumulate_k_point<R: Real>(
     energies: &[R],
     p_mats: &[nalgebra::DMatrix<Complex<R>>; 3],
     nv: usize,

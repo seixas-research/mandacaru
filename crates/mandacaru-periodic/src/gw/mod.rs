@@ -1034,6 +1034,11 @@ where
         request.cutoff,
         request.truncation,
     )?;
+    if request.solvent_optical_mode.is_some() && sampler.crystal.solvent.is_none() {
+        return Err(invalid(
+            "solvent_optical_mode requires an active solvent=... calculation",
+        ));
+    }
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
         if mode != crate::solvation::SolventOpticalMode::GsOnly {

@@ -58,3 +58,11 @@ pub struct Rotation<'a> {
     pub linear: f32,
     pub quadratic: f32,
 }
+
+/// Float64 counterpart of [`Rotation`] for double-precision CUDA state-vector evolution.
+pub struct RotationF64<'a> {
+    pub flip: u64,
+    pub strings: &'a [(u64, [f64; 2])],
+    pub linear: f64,
+    pub quadratic: f64,
+}

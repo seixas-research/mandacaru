@@ -83,11 +83,10 @@ def log_steps(path) -> int:
     return max((int(_LOG_STEPS.get(_key(t), 0)) for t in _targets(path)), default=0)
 
 
-def live_targets(path, trace: bool) -> tuple:
+def live_targets(path, trace: bool, *, append: bool | None = None) -> tuple:
     """``(path, append, echo)`` of ``Context.live_progress``: the log file a running step's rows
-    go to, whether the step appends to it (a first step's record replaces the file), and the
-    terminal of ``trace=True``."""
-    return path and os.fspath(path), bool(log_steps(path)), sys.stdout if trace else None
+    go to, whether the step appends to it, and the terminal of ``trace=True``."""
+    return path and os.fspath(path), bool(log_steps(path) if append is None else append), sys.stdout if trace else None
 
 
 def reset_log(path: str | None = None) -> None:
@@ -114,7 +113,7 @@ class Logger:
 
     def __init__(self, path: str = "output.txt", n_qubits: int | None = None,
                  log_pool: bool = False, append: bool | None = None,
-                 banner: bool = True):
+                 banner: bool = True, advance_step: bool = True):
         self.n_qubits = None if n_qubits is None else int(n_qubits)
         self.detailed = (self.n_qubits is None
                          or self.n_qubits <= DETAILED_LOG_MAX_QUBITS)
@@ -136,9 +135,20 @@ class Logger:
         self.path = targets[0]
 
         keys = [_key(target) for target in targets]
-        step = max(_LOG_STEPS.get(key, 0) for key in keys) + 1
+        for key in keys:
+            if not _is_stdout(key) and not os.path.exists(key):
+                _LOG_STEPS.pop(key, None)
+        file_keys = [key for key in keys if not _is_stdout(key)]
+        step_keys = file_keys or keys
+        current = max((_LOG_STEPS.get(key, 0) for key in step_keys), default=0)
+        if advance_step:
+            step = current + 1
+        elif current > 0:
+            step = current
+        else:
+            step = 1
         if append is None:
-            append = step > 1
+            append = (not advance_step) or step > 1
         for key in keys:
             parent = "" if _is_stdout(key) else os.path.dirname(key)
             if parent:
@@ -155,12 +165,13 @@ class Logger:
             if fh.tell() == 0:
                 fresh.append(fh)
         self.step = step
-        for key in keys:
-            _LOG_STEPS[key] = step
+        if advance_step:
+            for key in keys:
+                _LOG_STEPS[key] = step
         if bool(fresh) and banner:
             from . import banner as _banner
             self._write(fresh, _banner.lines())
-        elif step > 1:
+        elif advance_step and step > 1:
             self._emit("")
 
     @staticmethod
@@ -346,9 +357,13 @@ class Logger:
         self._emit("")
 
     def write_scf_iterations(self, rows, energy_unit: str, *,
-                             energy_name: str = "electronic_energy") -> None:
+                             energy_name: str = "electronic_energy",
+                             clock_times: Sequence[str] = ()) -> None:
         """Write saved SCF records using the same renderer as live rows."""
-        rows = list(rows)
+        rows = [dict(row) for row in rows]
+        if clock_times and len(clock_times) == len(rows):
+            for row, clock in zip(rows, clock_times):
+                row.setdefault("clock_time", clock)
         if rows:
             self.start_scf_iterations(
                 energy_unit,

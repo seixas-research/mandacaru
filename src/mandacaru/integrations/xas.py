@@ -20,13 +20,26 @@ from .real_time import reference
 
 
 def xas(calculation, energies, **options):
-    """The XAS / XANES spectrum of the converged crystal, with its ``[XAS / XANES]`` block."""
+    """The XAS / XANES spectrum of a converged molecule (`NAO-AE`) or crystal (`NAO-AE` / `PAW-LCAO`),
+    with its ``[XAS / XANES]`` block."""
     state, periodic = reference(calculation, "get_xas")
     if not periodic:
-        raise ValueError("get_xas needs a periodic PAW-LCAO run (a molecule in a periodic box is one): "
-                         "the core hole is a property of the periodic engine's PAW setup")
-    raw = _native.Session.crystal_xas(
-        state, energies=[float(e) for e in energies], atomic_units=calculation._atomic_units, **options)
+        # Molecular NAO-AE XAS / XANES (kpts is periodic-only)
+        mol_opts = {k: v for k, v in options.items() if k != "kpts"}
+        if options.get("kpts") is not None:
+            raise ValueError("kpts is only valid for periodic XAS calculations")
+        raw = _native.Session.molecular_xas(
+            state, energies=[float(e) for e in energies], atomic_units=calculation._atomic_units, **mol_opts)
+    elif state is calculation.result:
+        # Periodic NAO-AE crystal XAS / XANES
+        cstate = state._raw.get("crystal_state")
+        if cstate is None:
+            raise NotImplementedError("get_xas needs the retained NAO-AE crystal state")
+        raw = cstate.xas(
+            energies=[float(e) for e in energies], atomic_units=calculation._atomic_units, **options)
+    else:
+        raw = _native.Session.crystal_xas(
+            state, energies=[float(e) for e in energies], atomic_units=calculation._atomic_units, **options)
     for message in raw["warnings"]:
         warnings.warn(message, RuntimeWarning, stacklevel=4)
     view = XasSpectrum(raw)

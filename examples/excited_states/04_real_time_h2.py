@@ -28,6 +28,7 @@ print(f"Strongest line of the real-time spectrum: {peak:.2f} eV")
 print(f"Brightest Casida root along the bond:     {casida.energies[bright]:.2f} eV")
 
 out = Path(__file__).parent / "data" / "04_real_time_h2.csv"
+out.parent.mkdir(parents=True, exist_ok=True)
 np.savetxt(out, np.column_stack([energies, spectrum]), delimiter=",",
            header="energy_eV,strength_per_eV", comments="")
 print(f"Wrote {out}")

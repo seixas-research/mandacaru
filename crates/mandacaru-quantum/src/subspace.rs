@@ -488,6 +488,7 @@ impl<T: Scalar> QuantumProblem<T> {
                     &options.optimizer,
                     None,
                     |t| {
+                        ctx.check_cancelled()?;
                         let probe = objective(&indices, t, capture.as_ref().cloned())?;
                         rows.record(ctx, probe.energy);
                         Ok(probe)

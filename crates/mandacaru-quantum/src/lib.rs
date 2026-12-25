@@ -1,4 +1,5 @@
 //! Quantum problems, solvers, symmetries, and ansatz search. All energies are Hartree; qubit zero is the MSB.
+pub mod born_charges;
 pub mod deflation;
 pub mod dynamics;
 pub mod energy_error;

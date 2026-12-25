@@ -81,7 +81,15 @@ pub fn solve_with_forces<R: MolecularReal>(
 /// the Fock matrices of that file, one with `save_state` writes its last ones. A hybrid that is
 /// folded into its supercell reads and writes them at the supercell, the problem the file
 /// belongs to.
-fn solve_filed<R: MolecularReal>(
+pub fn solve_filed<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    derivatives: bool,
+) -> Result<(Output, Held<R>)> {
+    ctx.install_pool(|| solve_filed_inner::<R>(ctx, problem, derivatives))
+}
+
+fn solve_filed_inner<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
     derivatives: bool,
@@ -151,12 +159,16 @@ impl<R: MolecularReal> Held<R> {
                 basis,
                 solid,
                 state,
-            } => super::gradient::derivatives(solid, state, basis, stress),
+            } => solid
+                .ctx
+                .install_pool(|| super::gradient::derivatives(solid, state, basis, stress)),
             Held::Spinor {
                 basis,
                 solid,
                 state,
-            } => super::spinor_gradient::derivatives(solid, state, basis, stress),
+            } => solid
+                .ctx
+                .install_pool(|| super::spinor_gradient::derivatives(solid, state, basis, stress)),
             Held::Folded { held, atoms } => {
                 let (forces, sigma) = held.analytic(stress)?;
                 Ok((forces[..*atoms].to_vec(), sigma))
@@ -201,8 +213,19 @@ fn solve_core<R: MolecularReal>(
     {
         return folded::<R>(ctx, problem, derivatives);
     }
-    let (basis, solid) = crystal_solid::<R>(ctx, problem)?;
+    let definition = mandacaru_models::functional(&problem.options.functional)?;
+    let double_hybrid = definition
+        .double_hybrid
+        .zip(definition.screened_exchange.map(|(_, fraction)| fraction));
+    if double_hybrid.is_some() && derivatives {
+        return Err(mandacaru_math::Error::Unsupported(
+            "the forces and stress of a double-hybrid NAO-AE crystal need the analytic second-order gradient, which is not built: use a hybrid or a semilocal functional, or the energy"
+                .into(),
+        ));
+    }
+    let (basis, target_level) = build_crystal_basis(ctx, problem)?;
     if problem.options.spinor {
+        let solid = solid_from_basis::<R>(ctx, problem, &basis, target_level, true)?;
         let (output, state) =
             solid.solve_spinor_state(&basis, &problem.options, &problem.options.spinor_starts)?;
         return Ok((
@@ -214,19 +237,50 @@ fn solve_core<R: MolecularReal>(
             },
         ));
     }
-    let definition = mandacaru_models::functional(&problem.options.functional)?;
-    let double_hybrid = definition
-        .double_hybrid
-        .zip(definition.screened_exchange.map(|(_, fraction)| fraction));
-    if double_hybrid.is_some() && derivatives {
-        return Err(mandacaru_math::Error::Unsupported(
-            "the forces and stress of a double-hybrid NAO-AE crystal need the analytic second-order gradient, which is not built: use a hybrid or a semilocal functional, or the energy"
-                .into(),
-        ));
-    }
     let mut options = problem.options.clone();
     options.second_order = double_hybrid.is_some();
-    let (mut output, state) = solid.solve_state(&options)?;
+    let resolved_mg = options.multigrid_scf.resolve(target_level);
+    let mg_eligible = resolved_mg != crate::MultigridScf::Off
+        && target_level > 0
+        && options.guess.is_empty()
+        && options.solvent.is_none()
+        && definition.screened_exchange.is_none();
+
+    let (solid, mut output, state) = if mg_eligible {
+        match resolved_mg {
+            crate::MultigridScf::Cascadic => {
+                // 1. Pre-converge on coarse level-0 grid sharing the same Basis, then drop L0.
+                let solid_c = solid_from_basis::<R>(ctx, problem, &basis, 0, false)?;
+                let mut coarse_opts = options.clone();
+                coarse_opts.multigrid_scf = crate::MultigridScf::Off;
+                coarse_opts.tolerance = (options.tolerance * 1e3).clamp(1e-5, 1e-4);
+                coarse_opts.max_iterations = options.max_iterations.min(45);
+                let (coarse_out, _) = ctx.without_progress(|| solid_c.solve_state(&coarse_opts))?;
+                let coarse_fock = coarse_out.fock;
+                drop(solid_c);
+                // 2. Build fine target grid and finish tight SCF warm-started from L0.
+                let solid_f = solid_from_basis::<R>(ctx, problem, &basis, target_level, true)?;
+                let mut fine_opts = options.clone();
+                fine_opts.multigrid_scf = crate::MultigridScf::Off;
+                fine_opts.guess = coarse_fock;
+                let (out, st) = solid_f.solve_state(&fine_opts)?;
+                (solid_f, out, st)
+            }
+            crate::MultigridScf::VCycle => {
+                // Build coarse L0 and fine L_target sharing the same Basis; run 2-level FAS V-cycle.
+                let solid_c = solid_from_basis::<R>(ctx, problem, &basis, 0, false)?;
+                let solid_f = solid_from_basis::<R>(ctx, problem, &basis, target_level, true)?;
+                let (out, st) = solid_f.solve_state_vcycle(&solid_c, &options)?;
+                drop(solid_c);
+                (solid_f, out, st)
+            }
+            crate::MultigridScf::Off | crate::MultigridScf::Auto => unreachable!(),
+        }
+    } else {
+        let solid = solid_from_basis::<R>(ctx, problem, &basis, target_level, true)?;
+        let (out, st) = solid.solve_state(&options)?;
+        (solid, out, st)
+    };
     if let Some((scale, fraction)) = double_hybrid {
         let (opposite, same) = solid.second_order(ctx, &state, fraction)?;
         output.second_order = (R::constant(scale) * (opposite + same)).report();
@@ -273,7 +327,9 @@ fn fit_samples_mesh(problem: &Problem, derivatives: bool) -> Result<bool> {
     let spec: serde_json::Value = serde_json::from_str(&problem.spec)
         .map_err(|e| invalid(format!("the basis specification is not JSON: {e}")))?;
     Ok(match mandacaru_basis::auxiliary::Fit::from_spec(&spec)? {
-        Some(_) => true,
+        Some(_) => mandacaru_models::functional(&options.functional)?
+            .double_hybrid
+            .is_none(),
         // The exact exchange on the mesh: the pair densities of every pair of mesh points. The
         // second-order correlation of a double hybrid and the `+U` shells fold the mesh.
         None => {
@@ -287,9 +343,35 @@ fn fit_samples_mesh(problem: &Problem, derivatives: bool) -> Result<bool> {
     })
 }
 
-/// The basis and the solid of a problem on its own k mesh (the space group of the symmetry option,
-/// the magnetic space group of a magnetic spinor start, the `+U` shells of the request).
-fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(Basis, Solid<R>)> {
+/// Build the `NAO-AE` basis and return `(basis, integration_level)` once per problem.
+fn build_crystal_basis(ctx: &Context, problem: &Problem) -> Result<(Basis, u8)> {
+    let geometry = Geometry::new(
+        problem.numbers.clone(),
+        problem.positions.clone(),
+        problem.cell,
+        [false; 3],
+        LengthUnit::Bohr,
+    )?;
+    let geometry = if problem.ghosts.is_empty() {
+        geometry
+    } else {
+        geometry.with_ghosts(problem.ghosts.clone())?
+    };
+    let basis = Basis::build(ctx, &geometry, &problem.spec)?;
+    let level = basis
+        .atomic_grid
+        .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+    Ok((basis, level))
+}
+
+/// Build a [`Solid`] at integration level `level` sharing an already-built `basis`.
+fn solid_from_basis<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    basis: &Basis,
+    level: u8,
+    report: bool,
+) -> Result<Solid<R>> {
     let shifted = problem.options.shifted;
     let cell = Cell::new(problem.cell)?;
     let geometry = Geometry::new(
@@ -304,49 +386,6 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
     } else {
         geometry.with_ghosts(problem.ghosts.clone())?
     };
-    ctx.report(|| {
-        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        mandacaru_math::progress::Progress::new("setup")
-            .text("section", "SYSTEM")
-            .count("atoms", problem.numbers.len())
-            .text(
-                "cell_lengths_bohr",
-                format!(
-                    "{:.4}, {:.4}, {:.4}",
-                    len(problem.cell[0]),
-                    len(problem.cell[1]),
-                    len(problem.cell[2])
-                ),
-            )
-            .text(
-                "mesh",
-                format!(
-                    "{}x{}x{}",
-                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
-                ),
-            )
-            .text("functional", &problem.options.functional)
-    });
-    let basis = Basis::build(ctx, &geometry, &problem.spec)?;
-    let level = basis
-        .atomic_grid
-        .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
-    ctx.report(|| {
-        mandacaru_math::progress::Progress::new("setup")
-            .text("section", "BASIS")
-            .text("name", "NAO-AE")
-            .count("integration_level", usize::from(level))
-            .count("m_orbitals", basis.orbitals.len())
-            .count("atoms", problem.numbers.len())
-            .text("functional", &problem.options.functional)
-            .text(
-                "mesh",
-                format!(
-                    "{}x{}x{}",
-                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
-                ),
-            )
-    });
     let levels = problem
         .numbers
         .iter()
@@ -378,7 +417,7 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
     let solid = match request {
         Some((tolerance, _)) if magnetic => Solid::<R>::with_magnetic_symmetry(
             ctx,
-            &basis,
+            basis,
             &cell,
             (&problem.numbers, &charges),
             &problem.positions,
@@ -388,7 +427,7 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
         )?,
         request => Solid::<R>::with_symmetry(
             ctx,
-            &basis,
+            basis,
             &cell,
             (&problem.numbers, &charges),
             &problem.positions,
@@ -398,10 +437,76 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
         )?,
     };
     let solid = match &problem.options.hubbard {
-        Some(request) => solid.with_hubbard(&basis, request)?,
+        Some(request) => solid.with_hubbard(basis, request)?,
         None => solid,
     };
+    if report {
+        report_crystal_setup::<R>(ctx, problem, basis, level, &solid);
+    }
+    Ok(solid)
+}
+
+/// The basis and the solid of a problem on its own k mesh (the space group of the symmetry option,
+/// the magnetic space group of a magnetic spinor start, the `+U` shells of the request).
+fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(Basis, Solid<R>)> {
+    let (basis, level) = build_crystal_basis(ctx, problem)?;
+    let solid = solid_from_basis::<R>(ctx, problem, &basis, level, true)?;
     Ok((basis, solid))
+}
+
+/// Emit the canonical `[BASIS]` and `[SCF SETUP]` blocks once the NAO-AE basis and periodic
+/// quadrature grid are built, immediately before SCF iteration 1.
+fn report_crystal_setup<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    basis: &Basis,
+    level: u8,
+    solid: &Solid<R>,
+) {
+    let size = serde_json::from_str::<serde_json::Value>(&problem.spec)
+        .ok()
+        .and_then(|v| v.get("size").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "DZP".to_string());
+    let precision = if std::mem::size_of::<R>() == 4 {
+        "float32"
+    } else {
+        "float64"
+    };
+    let n_points = solid.grid.len();
+    let m_orbitals = basis.orbitals.len();
+    let m = problem.options.mesh;
+    let bloch_mib = solid.bloch.working_bytes() as f64 / (1024. * 1024.);
+    ctx.report(|| {
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "BASIS")
+            .text("name", "NAO-AE")
+            .text("size", &size)
+            .count("integration_level", usize::from(level))
+            .count("m_orbitals", m_orbitals)
+            .count("n_points", n_points)
+            .text("precision", precision)
+            .text(
+                "integration_grid",
+                "atom-centered (grid_spacing ignored for integration)",
+            )
+    });
+    let compute_device = match ctx.device() {
+        Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
+        None => ctx.device_report(),
+    };
+    ctx.report(|| {
+        mandacaru_math::progress::Progress::new("setup")
+            .text("section", "SCF SETUP")
+            .text("functional", &problem.options.functional)
+            .text("mesh", format!("({}, {}, {})", m[0], m[1], m[2]))
+            .count("nk_full", solid.full_kpoints.len())
+            .count("nk_ibz", solid.kpoints.len())
+            .count("symmetry_operations", solid.symmetry_operations())
+            .count("n_points", n_points)
+            .count("m_orbitals", m_orbitals)
+            .text("bloch_memory_mib", format!("{bloch_mib:.3}"))
+            .text("compute_device", &compute_device)
+    });
 }
 
 /// The tolerance (Bohr) of the space group the grid is made invariant under and the start moments
@@ -455,49 +560,10 @@ fn built_on<R: MolecularReal>(
     } else {
         geometry.with_ghosts(problem.ghosts.clone())?
     };
-    ctx.report(|| {
-        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        mandacaru_math::progress::Progress::new("setup")
-            .text("section", "SYSTEM")
-            .count("atoms", problem.numbers.len())
-            .text(
-                "cell_lengths_bohr",
-                format!(
-                    "{:.4}, {:.4}, {:.4}",
-                    len(problem.cell[0]),
-                    len(problem.cell[1]),
-                    len(problem.cell[2])
-                ),
-            )
-            .text(
-                "mesh",
-                format!(
-                    "{}x{}x{}",
-                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
-                ),
-            )
-            .text("functional", &problem.options.functional)
-    });
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
         .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
-    ctx.report(|| {
-        mandacaru_math::progress::Progress::new("setup")
-            .text("section", "BASIS")
-            .text("name", "NAO-AE")
-            .count("integration_level", usize::from(level))
-            .count("m_orbitals", basis.orbitals.len())
-            .count("atoms", problem.numbers.len())
-            .text("functional", &problem.options.functional)
-            .text(
-                "mesh",
-                format!(
-                    "{}x{}x{}",
-                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
-                ),
-            )
-    });
     let levels = problem
         .numbers
         .iter()
@@ -611,7 +677,13 @@ pub fn run<R: MolecularReal>(
 
 /// The `n1 x n2 x n3` supercell of `problem` at Gamma: the atoms of every copy and the long cell.
 fn supercell(problem: &Problem) -> Problem {
-    let n = problem.options.mesh;
+    supercell_with(problem, problem.options.mesh)
+}
+
+/// Build an explicit `size[0] x size[1] x size[2]` supercell of `problem` at Gamma (with cell
+/// vectors scaled by `size` and atoms laid out copy-by-copy in `(i, j, k)` row-major order).
+pub(super) fn supercell_with(problem: &Problem, size: [usize; 3]) -> Problem {
+    let n = size;
     let atoms = problem.numbers.len();
     let mut big = problem.clone();
     big.options.mesh = [1, 1, 1];
@@ -785,9 +857,11 @@ pub fn quantum_model<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
 ) -> Result<(crate::transform::Model<R>, f64)> {
-    let mut hf = problem.clone();
-    hf.options.functional = "hf".into();
-    Ok(model_of::<R>(ctx, &hf, None)?.0)
+    ctx.install_pool(|| {
+        let mut hf = problem.clone();
+        hf.options.functional = "hf".into();
+        Ok(model_of::<R>(ctx, &hf, None)?.0)
+    })
 }
 
 /// The active subsystem of a projection-based embedding in the Kohn-Sham crystal (the functional
@@ -803,8 +877,29 @@ pub fn embedded_model<R: MolecularReal>(
     (crate::transform::Model<R>, f64),
     super::solid::EmbeddingReport,
 )> {
-    let (model, report) = model_of::<R>(ctx, problem, Some((active, threshold)))?;
-    Ok((model, report.ok_or_else(|| invalid("no embedding report"))?))
+    let spec = crate::embedding::EmbeddingSpec::parse(&format!(
+        r#"{{"active_atoms": [0], "xc": {:?}, "threshold": {threshold}}}"#,
+        problem.options.functional
+    ))?;
+    embedded_model_with_spec(ctx, problem, active, &spec)
+}
+
+/// Full projection-based embedding of a `NAO-AE` crystal according to `spec` (supports
+/// Pipek-Mezey and SPADE, Lowdin and Mulliken populations, Huzinaga and Manby-Miller projectors,
+/// and `frozen`/`active_orbitals`).
+pub fn embedded_model_with_spec<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    active: &[usize],
+    spec: &crate::embedding::EmbeddingSpec,
+) -> Result<(
+    (crate::transform::Model<R>, f64),
+    super::solid::EmbeddingReport,
+)> {
+    ctx.install_pool(|| {
+        let (model, report) = model_of::<R>(ctx, problem, Some((active, spec)))?;
+        Ok((model, report.ok_or_else(|| invalid("no embedding report"))?))
+    })
 }
 
 /// The crystal of `problem` folded into its Gamma supercell and solved: the solid, its basis, the
@@ -842,49 +937,10 @@ fn fold_and_solve<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<
     } else {
         geometry.with_ghosts(problem.ghosts.clone())?
     };
-    ctx.report(|| {
-        let len = |v: [f64; 3]| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        mandacaru_math::progress::Progress::new("setup")
-            .text("section", "SYSTEM")
-            .count("atoms", problem.numbers.len())
-            .text(
-                "cell_lengths_bohr",
-                format!(
-                    "{:.4}, {:.4}, {:.4}",
-                    len(problem.cell[0]),
-                    len(problem.cell[1]),
-                    len(problem.cell[2])
-                ),
-            )
-            .text(
-                "mesh",
-                format!(
-                    "{}x{}x{}",
-                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
-                ),
-            )
-            .text("functional", &problem.options.functional)
-    });
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
         .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
-    ctx.report(|| {
-        mandacaru_math::progress::Progress::new("setup")
-            .text("section", "BASIS")
-            .text("name", "NAO-AE")
-            .count("integration_level", usize::from(level))
-            .count("m_orbitals", basis.orbitals.len())
-            .count("atoms", problem.numbers.len())
-            .text("functional", &problem.options.functional)
-            .text(
-                "mesh",
-                format!(
-                    "{}x{}x{}",
-                    problem.options.mesh[0], problem.options.mesh[1], problem.options.mesh[2]
-                ),
-            )
-    });
     let levels = problem
         .numbers
         .iter()
@@ -928,30 +984,32 @@ pub fn quantum_forces<R: MolecularReal>(
     densities: (&[R], &[R]),
     stress: bool,
 ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R)> {
-    let mut hf = problem.clone();
-    hf.options.functional = "hf".into();
-    let f = fold_and_solve::<R>(ctx, &hf)?;
-    let (forces, sigma, energy, stationarity) = f
-        .solid
-        .relaxed_variational_forces(ctx, &f.basis, &f.state, orbitals, densities, stress)?;
-    let per_cell = (0..f.atoms)
-        .map(|a| {
-            std::array::from_fn(|k| {
-                (0..f.copies)
-                    .map(|c| forces[c * f.atoms + a][k])
-                    .sum::<f64>()
-                    / f.copies as f64
+    ctx.install_pool(|| {
+        let mut hf = problem.clone();
+        hf.options.functional = "hf".into();
+        let f = fold_and_solve::<R>(ctx, &hf)?;
+        let (forces, sigma, energy, stationarity) = f
+            .solid
+            .relaxed_variational_forces(ctx, &f.basis, &f.state, orbitals, densities, stress)?;
+        let per_cell = (0..f.atoms)
+            .map(|a| {
+                std::array::from_fn(|k| {
+                    (0..f.copies)
+                        .map(|c| forces[c * f.atoms + a][k])
+                        .sum::<f64>()
+                        / f.copies as f64
+                })
             })
-        })
-        .collect();
-    // The stress is intensive: the supercell's equals the cell's.
-    Ok((per_cell, sigma, energy, stationarity))
+            .collect();
+        // The stress is intensive: the supercell's equals the cell's.
+        Ok((per_cell, sigma, energy, stationarity))
+    })
 }
 
 fn model_of<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
-    embedding: Option<(&[usize], f64)>,
+    embedding: Option<(&[usize], &crate::embedding::EmbeddingSpec)>,
 ) -> Result<(
     (crate::transform::Model<R>, f64),
     Option<super::solid::EmbeddingReport>,
@@ -965,7 +1023,7 @@ fn model_of<R: MolecularReal>(
         copies,
         ..
     } = fold_and_solve::<R>(ctx, problem)?;
-    if let Some((active, threshold)) = embedding {
+    if let Some((active, spec)) = embedding {
         if let Some(&bad) = active.iter().find(|&&a| a >= atoms) {
             return Err(invalid(format!(
                 "active atom {bad} is not an atom of the cell"
@@ -975,7 +1033,7 @@ fn model_of<R: MolecularReal>(
             .flat_map(|c| active.iter().map(move |&a| c * atoms + a))
             .collect();
         let (model, report) =
-            solid.embedded_model(ctx, &problem.options, &state, (&all, threshold))?;
+            solid.embedded_model_with_spec(ctx, &problem.options, &state, &all, spec)?;
         return Ok(((model, output.energy), Some(report)));
     }
     Ok(((solid.model(ctx, &state)?, output.energy), None))

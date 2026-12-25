@@ -1058,9 +1058,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let project = |d: Vec<Matrix<R>>| scf::DensityProjector::project_all(projector, d);
         // A caller that deferred the spheres' remainders (a cold start, `defer_sphere_terms`) has
         // them switched on here once the density has settled; a settled start has them from the
-        // first iteration.
+        // first iteration. Similarly, implicit continuum solvation is deferred until the bare
+        // HCore initial guess has relaxed to a physical neutral density (`residual < 1e-2`).
         let spheres = self.corrections.as_ref().and_then(|c| c.spheres.as_ref());
         let deferred = spheres.is_some_and(|s| !s.is_live());
+        let deferred_solv = self.solvent.is_some();
         let start_levels = filling.as_ref().map(|f| f.levels);
         let mut c = start.to_vec();
         let (mut filled, mut entropy) = fill(start_levels, &c)?;
@@ -1084,7 +1086,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             } else {
                 None
             };
+            let solv_deferral = if deferred_solv {
+                self.solvent.as_ref().map(|s| s.defer())
+            } else {
+                None
+            };
             let mut live = !deferred;
+            let mut solv_live = !deferred_solv;
             let mut just_switched = false;
             // The spinor Fock matrix solved in the blocks of a point group keeps every orbital in
             // its irrep, so the hole of an open shell cannot mix between them: where two irreps'
@@ -1101,6 +1109,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             let (resolved_residual, resolved_energy) = self.scf_resolution();
             let tolerance = R::constant(options.tolerance).larger(resolved_residual);
             for _ in 1..=options.max_iterations {
+                self.context.check_cancelled()?;
                 let (f, energy) = step(&d)?;
                 let free = energy + entropy;
                 let gradient = scf::stationarity_in(projector, &f, &d);
@@ -1202,8 +1211,19 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     previous_free = None;
                     continue;
                 }
+                if !solv_live && residual.report() < 1e-2 {
+                    if let Some(deferral) = &solv_deferral {
+                        deferral.release();
+                    }
+                    solv_live = true;
+                    mixer = Diis::<R>::new();
+                    previous = None;
+                    previous_free = None;
+                    continue;
+                }
                 let energy_tolerance = R::constant(options.tolerance).larger(unresolved);
                 if live
+                    && solv_live
                     && delta.is_some_and(|de: R| de.mag() < energy_tolerance)
                     && delta_free.is_some_and(|df: R| df.mag() < energy_tolerance)
                     && residual < tolerance
@@ -1293,6 +1313,36 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             options,
             (smearing, width),
             (None, None),
+            crate::MultigridScf::Off,
+        )
+    }
+
+    /// Kohn-Sham DFT with explicit multi-level `NAO-AE` integration-grid strategy
+    /// (`MultigridScf::Off`, `Cascadic`, or `VCycle`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kohn_sham_multigrid(
+        &self,
+        functional: &str,
+        particles: [usize; 2],
+        unrestricted: bool,
+        options: &ScfOptions,
+        smearing: &str,
+        width: f64,
+        multigrid_scf: crate::MultigridScf,
+    ) -> Result<MeanField<R>> {
+        if self.has_spin_orbit() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "a molecule with spin-orbit datasets uses spinor_kohn_sham".into(),
+            ));
+        }
+        self.collinear_kohn_sham_solve(
+            functional,
+            particles,
+            unrestricted,
+            options,
+            (smearing, width),
+            (None, None),
+            multigrid_scf,
         )
     }
 
@@ -1375,9 +1425,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 )),
                 shifts,
             ),
+            crate::MultigridScf::Off,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collinear_kohn_sham_solve(
         &self,
         functional: &str,
@@ -1386,6 +1438,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         options: &ScfOptions,
         (smearing, width): (&str, f64),
         (warm_start, shifts): (Option<(Vec<Matrix<R>>, Vec<Vec<R>>)>, Option<&[Matrix<R>]>),
+        multigrid_scf: crate::MultigridScf,
     ) -> Result<MeanField<R>> {
         let definition = mandacaru_models::functional(functional)?;
         // On the atom-centered engine `symmetrize` asks for the wedge of the grid's point group,
@@ -1596,7 +1649,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                          poisson: &mut Hartree<R>|
              -> Result<Best<R>> {
                 let mut best: Option<Best<R>> = None;
-                for (start, levels) in starts {
+                for (idx, (start, levels)) in starts.into_iter().enumerate() {
                     let n_pts = self.grid.index.points();
                     let mut total_scratch = ctx.allocate::<Complex<R>>(n_pts)?;
                     let mut hartree_scratch = ctx.allocate::<Complex<R>>(n_pts)?;
@@ -1605,41 +1658,48 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     } else {
                         None
                     };
-                    let run = self.iterate_start(
-                        &start,
-                        &occupations,
-                        Some(Filling {
-                            levels: &levels,
-                            width,
-                            degeneracy: if unrestricted { 1. } else { 2. },
-                            smearing: scheme,
-                        }),
-                        options,
-                        projector,
-                        |d: &[Matrix<R>]| {
-                            let mut value = evaluate_scratch(
-                                self,
-                                &h,
-                                d,
-                                functional,
-                                poisson,
-                                orbital_gradients.as_ref(),
-                                screened.as_ref(),
-                                Some((
-                                    total_scratch.as_mut_slice(),
-                                    hartree_scratch.as_mut_slice(),
-                                )),
-                            )?;
-                            if let Some(sh) = shifts {
-                                let degen = R::constant(if unrestricted { 1. } else { 2. });
-                                for (s, (f_s, d_s)) in value.f.iter_mut().zip(d).enumerate() {
-                                    *f_s += &sh[s];
-                                    value.energy += degen * (d_s * &sh[s]).trace().re;
+                    let mut run_one = || {
+                        self.iterate_start(
+                            &start,
+                            &occupations,
+                            Some(Filling {
+                                levels: &levels,
+                                width,
+                                degeneracy: if unrestricted { 1. } else { 2. },
+                                smearing: scheme,
+                            }),
+                            options,
+                            projector,
+                            |d: &[Matrix<R>]| {
+                                let mut value = evaluate_scratch(
+                                    self,
+                                    &h,
+                                    d,
+                                    functional,
+                                    poisson,
+                                    orbital_gradients.as_ref(),
+                                    screened.as_ref(),
+                                    Some((
+                                        total_scratch.as_mut_slice(),
+                                        hartree_scratch.as_mut_slice(),
+                                    )),
+                                )?;
+                                if let Some(sh) = shifts {
+                                    let degen = R::constant(if unrestricted { 1. } else { 2. });
+                                    for (s, (f_s, d_s)) in value.f.iter_mut().zip(d).enumerate() {
+                                        *f_s += &sh[s];
+                                        value.energy += degen * (d_s * &sh[s]).trace().re;
+                                    }
                                 }
-                            }
-                            Ok((value.f, value.energy))
-                        },
-                    )?;
+                                Ok((value.f, value.energy))
+                            },
+                        )
+                    };
+                    let run = if idx == 0 {
+                        run_one()?
+                    } else {
+                        self.context.without_progress(run_one)?
+                    };
                     let mut value = evaluate(
                         self,
                         &h,
@@ -1727,6 +1787,341 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 }
                 best.ok_or_else(|| invalid("DFT solver requires at least one start"))
             };
+            // Multi-level NAO-AE integration-grid SCF (Auto -> VCycle on L2; explicit Cascadic or VCycle).
+            let target_grid_level = self.basis.atomic_grid.unwrap_or(0);
+            let resolved_mg = multigrid_scf.resolve(target_grid_level);
+            let mg_eligible = resolved_mg != crate::MultigridScf::Off
+                && self.atomic.is_some()
+                && target_grid_level > 0
+                && cold
+                && shifts.is_none()
+                && self.solvent.is_none()
+                && definition.screened_exchange.is_none()
+                && self.hubbard().is_none();
+
+            if mg_eligible {
+                let coarse = crate::atom_centered::kohn_sham::build_coarse_engine(self, wedge_on)?;
+                let degen = R::constant(if unrestricted { 1. } else { 2. });
+                let mut coarse_opts = options.clone();
+                coarse_opts.tolerance = (options.tolerance * 1e4).clamp(1e-5, 1e-4);
+                coarse_opts.max_iterations = options.max_iterations.min(60);
+
+                // Run coarse-grid initial solve across candidate starts on L0 (silenced).
+                let mut best_coarse: Option<(Vec<Matrix<R>>, Vec<Vec<R>>, R)> = None;
+                for (start, levels) in &starts {
+                    let run = self.context.without_progress(|| {
+                        self.iterate_start(
+                            start,
+                            &occupations,
+                            Some(Filling {
+                                levels,
+                                width,
+                                degeneracy: if unrestricted { 1. } else { 2. },
+                                smearing: scheme,
+                            }),
+                            &coarse_opts,
+                            projector,
+                            |d: &[Matrix<R>]| {
+                                let (f, e) = crate::atom_centered::kohn_sham::evaluate_on_engine(
+                                    self,
+                                    &coarse,
+                                    &h,
+                                    d,
+                                    functional,
+                                    None,
+                                )?;
+                                Ok((f, e.total()))
+                            },
+                        )
+                    })?;
+                    let (f_c, e_c) = crate::atom_centered::kohn_sham::evaluate_on_engine(
+                        self,
+                        &coarse,
+                        &h,
+                        &run.densities,
+                        functional,
+                        None,
+                    )?;
+                    let c_levels: Vec<Vec<R>> = f_c
+                        .iter()
+                        .zip(&run.coefficients)
+                        .map(|(fm, cm)| {
+                            (0..cm.ncols())
+                                .map(|j| (cm.column(j).adjoint() * fm * cm.column(j))[(0, 0)].re)
+                                .collect()
+                        })
+                        .collect();
+                    let free_e = e_c.total() + run.entropy;
+                    if best_coarse.as_ref().is_none_or(|b| free_e < b.2) {
+                        best_coarse = Some((run.coefficients, c_levels, free_e));
+                    }
+                    if run.converged && !unrestricted {
+                        break;
+                    }
+                }
+
+                if let Some((mut cur_c, mut cur_levels, _)) = best_coarse {
+                    match resolved_mg {
+                        crate::MultigridScf::Cascadic => {
+                            // Drop L0 engine before fine SCF to keep peak memory unchanged.
+                            drop(coarse);
+                            starts = vec![(cur_c, cur_levels)];
+                        }
+                        crate::MultigridScf::VCycle => {
+                            // 2-level FAS Defect-Correction V-Cycle (L_target <-> L0).
+                            let (resolved_res, resolved_e) = self.scf_resolution();
+                            let tol_res = R::constant(options.tolerance).larger(resolved_res);
+                            let tol_e = R::constant(options.tolerance).larger(resolved_e);
+                            let mut v_history: Vec<Iteration<R>> = Vec::new();
+                            let mut e_old: Option<R> = None;
+                            let mut prev_res = f64::INFINITY;
+                            let mut v_converged = false;
+                            let mut last_fine: Option<(
+                                Vec<Matrix<R>>,
+                                R,
+                                R,
+                                R,
+                                Vec<Matrix<R>>,
+                                Vec<Vec<R>>,
+                                R,
+                            )> = None;
+                            let max_outer = options.max_iterations.clamp(2, 20);
+
+                            for outer in 0..max_outer {
+                                self.context.check_cancelled()?;
+                                let mut cur_d = Vec::with_capacity(cur_c.len());
+                                let mut cur_occ = Vec::with_capacity(cur_c.len());
+                                let mut entropy = R::ZERO;
+                                for ((cm, &n_el), lvls) in
+                                    cur_c.iter().zip(&occupations).zip(&cur_levels)
+                                {
+                                    let (occ, ent) = occupation::occupations_and_entropy(
+                                        lvls,
+                                        n_el,
+                                        scheme,
+                                        R::constant(width),
+                                    )?;
+                                    cur_d.push(occupation::density(cm, &occ));
+                                    cur_occ.push(occ);
+                                    entropy += ent * degen;
+                                }
+                                // 1 exact fine-grid evaluation on self.atomic
+                                let (f_fine, e_slots) =
+                                    crate::atom_centered::kohn_sham::evaluate(
+                                        self,
+                                        &h,
+                                        &cur_d,
+                                        functional,
+                                        None,
+                                    )?;
+                                let e_elec = e_slots.total();
+                                let e_free = e_elec + entropy;
+                                let eh = e_slots
+                                    .get(mandacaru_models::term::EnergySlot::Hartree)
+                                    .unwrap_or(R::ZERO);
+                                let exc = e_slots
+                                    .get(mandacaru_models::term::EnergySlot::Xc)
+                                    .unwrap_or(R::ZERO);
+                                let res_f = cur_d
+                                    .iter()
+                                    .zip(&f_fine)
+                                    .map(|(d_s, f_s)| {
+                                        let comm = f_s * d_s - d_s * f_s;
+                                        comm.iter()
+                                            .map(|z| z.re * z.re + z.im * z.im)
+                                            .sum::<R>()
+                                            .root()
+                                    })
+                                    .fold(R::ZERO, R::larger);
+                                let delta = e_old.map(|old| e_free - old);
+                                e_old = Some(e_free);
+                                v_history.push(Iteration {
+                                    iteration: outer + 1,
+                                    energy: e_free,
+                                    delta,
+                                    residual: res_f,
+                                });
+                                self.context.report(|| {
+                                    mandacaru_math::progress::Progress::new("scf")
+                                        .count("iteration", outer + 1)
+                                        .energy("energy", e_free.report())
+                                        .energy_if("delta", delta.map(|d| d.report()))
+                                        .number("residual", res_f.report())
+                                });
+
+                                let tol_comm = R::constant(options.tolerance.sqrt() * 1e-2)
+                                    .larger(tol_res);
+                                let e_ok = delta.is_some_and(|d| d.mag() < tol_e)
+                                    || res_f < tol_res;
+                                if res_f < tol_comm && e_ok {
+                                    v_converged = true;
+                                    // Final orbitals from the converged fine Fock matrix
+                                    let mut fin_c = Vec::with_capacity(f_fine.len());
+                                    let mut fin_e = Vec::with_capacity(f_fine.len());
+                                    for fm in &f_fine {
+                                        let (evals, evecs) = scf::DensityProjector::diagonalize(
+                                            projector,
+                                            self.fock_hermitian(fm.clone()),
+                                        )?;
+                                        fin_c.push(evecs);
+                                        fin_e.push(evals);
+                                    }
+                                    cur_c = fin_c;
+                                    cur_levels = fin_e;
+                                    last_fine = Some((f_fine, e_elec, eh, exc, cur_d, cur_occ, entropy));
+                                    break;
+                                }
+
+                                if outer >= 2 && res_f.report() > 0.5 * prev_res {
+                                    // Fallback to fine DIIS if V-cycle stalls
+                                    break;
+                                }
+                                prev_res = res_f.report();
+
+                                // 1 coarse-grid evaluation at the exact same cur_d -> FAS defect Delta_F = F_f - F_c
+                                let (f_coarse, _) =
+                                    crate::atom_centered::kohn_sham::evaluate_on_engine(
+                                        self,
+                                        &coarse,
+                                        &h,
+                                        &cur_d,
+                                        functional,
+                                        None,
+                                    )?;
+                                let defect: Vec<Matrix<R>> = f_fine
+                                    .iter()
+                                    .zip(&f_coarse)
+                                    .map(|(ff, fc)| ff - fc)
+                                    .collect();
+
+                                // Inner coarse FAS solve: (F_c[D] + Delta_F) C = C E
+                                let mut inner_opts = options.clone();
+                                inner_opts.tolerance = (0.05 * res_f.report())
+                                    .max(0.2 * options.tolerance);
+                                inner_opts.max_iterations = 20;
+                                // Start inner coarse solve from eigenvectors of current fine Fock matrix
+                                let mut start_in_c = Vec::with_capacity(f_fine.len());
+                                let mut start_in_l = Vec::with_capacity(f_fine.len());
+                                for fm in &f_fine {
+                                    let (ev, ec) = scf::DensityProjector::diagonalize(
+                                        projector,
+                                        self.fock_hermitian(fm.clone()),
+                                    )?;
+                                    start_in_c.push(ec);
+                                    start_in_l.push(ev);
+                                }
+                                let inner_run = self.context.without_progress(|| {
+                                    self.iterate_start(
+                                        &start_in_c,
+                                        &occupations,
+                                        Some(Filling {
+                                            levels: &start_in_l,
+                                            width,
+                                            degeneracy: if unrestricted { 1. } else { 2. },
+                                            smearing: scheme,
+                                        }),
+                                        &inner_opts,
+                                        projector,
+                                        |d: &[Matrix<R>]| {
+                                            let (mut fc, ec) =
+                                                crate::atom_centered::kohn_sham::evaluate_on_engine(
+                                                    self,
+                                                    &coarse,
+                                                    &h,
+                                                    d,
+                                                    functional,
+                                                    None,
+                                                )?;
+                                            let mut total_e = ec.total();
+                                            for (s, (f_s, d_s)) in fc.iter_mut().zip(d).enumerate()
+                                            {
+                                                *f_s += &defect[s];
+                                                total_e += degen * (d_s * &defect[s]).trace().re;
+                                            }
+                                            Ok((fc, total_e))
+                                        },
+                                    )
+                                })?;
+                                let (fc_end, _) =
+                                    crate::atom_centered::kohn_sham::evaluate_on_engine(
+                                        self,
+                                        &coarse,
+                                        &h,
+                                        &inner_run.densities,
+                                        functional,
+                                        None,
+                                    )?;
+                                cur_levels = fc_end
+                                    .iter()
+                                    .zip(&defect)
+                                    .zip(&inner_run.coefficients)
+                                    .map(|((fm, df), cm)| {
+                                        let fe = fm + df;
+                                        (0..cm.ncols())
+                                            .map(|j| {
+                                                (cm.column(j).adjoint() * &fe * cm.column(j))
+                                                    [(0, 0)]
+                                                .re
+                                            })
+                                            .collect()
+                                    })
+                                    .collect();
+                                cur_c = inner_run.coefficients;
+                            }
+                            drop(coarse);
+
+                            if v_converged {
+                                if let Some((
+                                    _f_fine,
+                                    e_elec,
+                                    eh,
+                                    exc,
+                                    fin_d,
+                                    fin_occ,
+                                    entropy,
+                                )) = last_fine
+                                {
+                                    let fractional =
+                                        !fin_occ.iter().all(|f| occupation::is_integer(f));
+                                    let candidate = Candidate {
+                                        energy: e_elec,
+                                        converged: true,
+                                        history: v_history,
+                                        coefficients: cur_c,
+                                        densities: fin_d,
+                                        energies: cur_levels,
+                                        unstable_pair: None,
+                                        occupations: fractional.then_some(fin_occ),
+                                        aufbau_inversion: None,
+                                        entropy,
+                                    };
+                                    let mut state = self.finish(
+                                        if unrestricted {
+                                            SpinRep::Unrestricted
+                                        } else {
+                                            SpinRep::Restricted
+                                        },
+                                        particles,
+                                        options,
+                                        candidate,
+                                        workspace,
+                                        Some((functional, eh, exc)),
+                                        None,
+                                        projector,
+                                        None,
+                                    )?;
+                                    state.smearing_width = Some(R::constant(width));
+                                    return Ok(state);
+                                }
+                            }
+                            // Fallback: warm-start standard fine SCF from latest V-cycle orbitals
+                            starts = vec![(cur_c, cur_levels)];
+                        }
+                        crate::MultigridScf::Off | crate::MultigridScf::Auto => unreachable!(),
+                    }
+                }
+            }
+
             // The occupations at the target width, from every start. A stiff frontier (a
             // degenerate or nearly degenerate shell: the occupations respond to its splitting
             // as 1 / width) can defeat DIIS there and end unconverged or held by the level shift

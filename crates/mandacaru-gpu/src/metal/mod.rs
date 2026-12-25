@@ -12,6 +12,9 @@ mod state;
 
 pub use fft::Fft3Plan;
 
+/// Placeholder float64 FFT plan (unsupported on Metal).
+pub enum Fft3PlanF64 {}
+
 use crate::{Error, Plain, Result, Shared, Source, Target};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -86,6 +89,71 @@ impl Device {
     /// The device's name, for example `Apple M3`.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The backend name (`"Metal"`).
+    pub fn backend(&self) -> &'static str {
+        "Metal"
+    }
+
+    /// Whether this device supports native float64 matrix products.
+    pub fn supports_f64(&self) -> bool {
+        false
+    }
+
+    /// Float64 matrix product (unsupported on Metal).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f64(
+        &self,
+        _transpose_a: bool,
+        _m: usize,
+        _n: usize,
+        _k: usize,
+        _alpha: f64,
+        _a: &[f64],
+        _lda: usize,
+        _b: &[f64],
+        _ldb: usize,
+        _beta: f64,
+        _c: &mut [f64],
+        _ldc: usize,
+    ) -> Result<()> {
+        Err(Error("float64 GEMM is not supported on Metal".into()))
+    }
+    pub fn fft3_plan_f64(&self, _shape: [usize; 3]) -> Result<Option<Arc<Fft3PlanF64>>> {
+        Ok(None)
+    }
+    pub fn fft3_f64(
+        &self,
+        plan: &Fft3PlanF64,
+        _data: &mut [num_complex::Complex64],
+        _inverse: bool,
+    ) -> Result<()> {
+        match *plan {}
+    }
+    pub fn poisson_f64(
+        &self,
+        plan: &Fft3PlanF64,
+        _data: &mut [num_complex::Complex64],
+        _kernel: &[num_complex::Complex64],
+    ) -> Result<()> {
+        match *plan {}
+    }
+    pub fn rotate_chain_f64(
+        &self,
+        _state: &mut [num_complex::Complex64],
+        _rotations: &[crate::RotationF64<'_>],
+    ) -> Result<()> {
+        Err(Error("float64 rotation is not supported on Metal".into()))
+    }
+    pub fn overlap_f64(
+        &self,
+        _bra: &[num_complex::Complex64],
+        _ket: &[num_complex::Complex64],
+        _flip: u64,
+        _strings: &[(u64, [f64; 2])],
+    ) -> Result<[f64; 2]> {
+        Err(Error("float64 overlap is not supported on Metal".into()))
     }
 
     /// The shader library, compiled once per process.

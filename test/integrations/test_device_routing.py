@@ -29,17 +29,17 @@ def test_a_device_switch_that_is_not_a_boolean_is_refused():
 def test_the_switched_off_device_is_reported_as_such():
     atoms = silicon(resources={"device": False})
     atoms.get_potential_energy()
-    assert atoms.calc.context.peaks()["device"] == "not used (switched off for this calculation)"
+    assert atoms.calc.context.peaks()["device"] == "CPU (GPU disabled for this calculation)"
 
 
 def test_work_below_the_break_even_is_counted_on_the_host():
     atoms = silicon()
     atoms.get_potential_energy()
     line = atoms.calc.context.peaks()["device"]
-    if line.startswith("not used (no Metal device"):
-        pytest.skip("no Metal device on this machine")
-    # The grid of this crystal is below the transform break-even: its transforms and products
-    # ran on the host, and the run log says so rather than leaving them out.
+    if "CUDA not found" in line or "no supported GPU device" in line:
+        pytest.skip("no supported GPU device on this machine")
+    # The grid of this crystal is below 128**3 points: its transforms ran on CPU, while on CUDA
+    # its matrix products ran on GPU by default; both are accounted for in the run log.
     assert "on the host, below the device's break-even" in line, line
 
 

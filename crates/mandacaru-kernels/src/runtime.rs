@@ -48,6 +48,10 @@ impl WorkerStats {
     pub fn total(&self) -> usize {
         self.total.load(Ordering::Relaxed)
     }
+    /// Record a peak worker count observed when running Rayon tasks inside a context's own pool.
+    pub fn record_peak(&self, workers: usize) {
+        self.peak.fetch_max(workers, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]

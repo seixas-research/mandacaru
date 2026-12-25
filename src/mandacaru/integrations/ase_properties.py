@@ -21,17 +21,26 @@ class ASEProperties(OrbitalFields):
         """
         if not kwargs:
             return {}
+        attached = self._attached_atoms
         merged = {**self._constructor_options, **kwargs}
         before = dict(self.__dict__)
-        try:
-            type(self).__init__(self, **merged)
-        except BaseException:
-            self.__dict__.clear()
-            self.__dict__.update(before)
-            raise
-        # A log-summary hook the old state armed names this object and now reads the new state.
-        self._exit_hook_armed = before.get("_exit_hook_armed", False)
-        before["resources"].close()
+        old_resources = before["resources"]
+        with old_resources.lock:
+            try:
+                self.__dict__.clear()
+                type(self).__init__(self, **merged)
+            except BaseException:
+                new_resources = self.__dict__.get("resources")
+                if new_resources is not None and new_resources is not old_resources:
+                    new_resources.close()
+                self.__dict__.clear()
+                self.__dict__.update(before)
+                raise
+            if "atoms" not in kwargs and attached is not None:
+                self._attached_atoms = attached
+            # A log-summary hook the old state armed names this object and now reads the new state.
+            self._exit_hook_armed = before.get("_exit_hook_armed", False)
+        old_resources.close()
         return dict(kwargs)
 
     def wannier(self, n_functions=None, *, guess="bonds", windows=None,
@@ -190,9 +199,9 @@ class ASEProperties(OrbitalFields):
         return anomalous_hall(self._calculation_owner(), kpts=kpts, stacklevel=3).sigma
 
     def get_born_effective_charges(self, displacement=0.01, kpts=None, richardson=False,
-                                   acoustic_sum_rule="report"):
+                                   acoustic_sum_rule="report", **options):
         """Born effective charges :math:`Z^*` of an insulating crystal
-        (:class:`~mandacaru.analysis.berry.BornCharges`).
+        (:class:`~mandacaru.analysis.berry.BornCharges`), a molecule, or a variational quantum state.
 
         Computed by central finite differences of ``displacement`` (Angstrom, or Bohr when
         ``atomic_units=True``) over perturbed self-consistent crystals using symmetry reduction
@@ -205,7 +214,7 @@ class ASEProperties(OrbitalFields):
 
         return born_effective_charges(
             self._calculation_owner(), displacement=displacement, kpts=kpts,
-            richardson=richardson, acoustic_sum_rule=acoustic_sum_rule)
+            richardson=richardson, acoustic_sum_rule=acoustic_sum_rule, **options)
 
     def get_piezoelectric_tensor(self, strain=0.005, kpts=None, ions="clamped", richardson=False,
                                  displacement=0.01):
@@ -375,7 +384,7 @@ class ASEProperties(OrbitalFields):
 
     def get_dielectric_function(self, energies=None, damping=0.1, *, kernel="hartree", bands=None,
                                 scissor=0.0, cutoff=None, direction=None, kpts=None, alpha=None,
-                                drude_damping=None, solvent_optical_mode=None):
+                                drude_damping=None, solvent_optical_mode=None, qp_eigenvalues=None):
         """The macroscopic dielectric function of a converged insulating crystal at ``q -> 0``
         (:class:`~mandacaru.analysis.real_time.DielectricFunction`), in the frequency domain.
 
@@ -430,9 +439,10 @@ class ASEProperties(OrbitalFields):
         """
         from .real_time import dielectric_function
 
+        extra = {} if qp_eigenvalues is None else {"qp_eigenvalues": qp_eigenvalues}
         return dielectric_function(self._calculation_owner(), energies, damping, kernel=kernel, bands=bands,
                                    scissor=scissor, cutoff=cutoff, direction=direction, kpts=kpts, alpha=alpha,
-                                   drude_damping=drude_damping, solvent_optical_mode=solvent_optical_mode)
+                                   drude_damping=drude_damping, solvent_optical_mode=solvent_optical_mode, **extra)
 
     def get_gw(self, *, cutoff=None, exchange_cutoff=None, bands=None, omega_p=None, damping=None,
                self_consistent_omega=False, symmetry=True, kpts=None, solvent_optical_mode=None):
@@ -945,3 +955,89 @@ class ASEProperties(OrbitalFields):
         keys, sums = calculation.context.group_columns(
             np.ascontiguousarray(values, dtype=float), [repr(shell) for shell in labels])
         return axis, {names[key]: total for key, total in zip(keys, sums)}
+
+    def get_elastic_constants(self, **options):
+        """Crystal elastic stiffness tensor C_ij (Voigt), VRH moduli, and Born stability."""
+        from .properties_ext import elastic_constants
+
+        return elastic_constants(self._calculation_owner(), **options)
+
+    def get_ir_raman_spectrum(self, **options):
+        """Vibrational modes, IR intensities, and Raman activities (with NAC option for polar crystals)."""
+        from .properties_ext import ir_raman_spectrum
+
+        return ir_raman_spectrum(self._calculation_owner(), **options)
+
+    def get_phonon_dispersion(self, q_points=None, **options):
+        """Finite-q supercell phonon dispersion for periodic NAO-AE DFT crystals."""
+        from .properties_ext import phonon_dispersion
+
+        return phonon_dispersion(self._calculation_owner(), q_points=q_points, **options)
+
+    def get_dfpt_phonons(self, **options):
+        """All-electron NAO-AE DFPT phonons, real-space IFCs, dispersion, VDOS, and mode export."""
+        from .properties_ext import dfpt_phonons
+
+        return dfpt_phonons(self._calculation_owner(), **options)
+
+    def get_vdos(self, **options):
+        """Vibrational Density of States (VDOS) and harmonic thermodynamics via DFPT or finite differences."""
+        from .properties_ext import vdos
+
+        return vdos(self._calculation_owner(), **options)
+
+    def get_superconductivity(self, **options):
+        """First-principles NAO-AE DFPT EPC, Migdal-Eliashberg, and BCS superconductivity."""
+        from .properties_ext import superconductivity
+
+        return superconductivity(self._calculation_owner(), **options)
+
+    def get_double_resonance_raman(self, **options):
+        """4th-order KHD Double-Resonance Raman spectrum (G, D, D', 2D/G' bands) for periodic
+        NAO-AE DFT crystals (e.g. graphene)."""
+        from .properties_ext import double_resonance_raman
+
+        return double_resonance_raman(self._calculation_owner(), **options)
+
+    def get_ldos(self, e_min, e_max, **options):
+        """Energy-windowed 3D real-space Local Density of States (LDOS)."""
+        from .properties_ext import ldos
+
+        return ldos(self._calculation_owner(), e_min, e_max, **options)
+
+    def get_stm(self, bias_v, **options):
+        """Tersoff-Hamann simulated STM image (constant-height or constant-current)."""
+        from .properties_ext import stm
+
+        return stm(self._calculation_owner(), bias_v, **options)
+
+    def get_shg(self, energies=None, damping=0.1, *, bands=None, scissor=0.0, symmetry=True, kpts=None):
+        """Second-harmonic generation tensor ``chi^(2)(-2w; w, w)`` of an insulating crystal
+        (:class:`~mandacaru.analysis.nlo.ShgSpectrum`), supported for both ``PAW-LCAO`` and ``NAO-AE``."""
+        from .nlo import shg
+
+        return shg(
+            self._calculation_owner(),
+            energies=energies,
+            damping=damping,
+            bands=bands,
+            scissor=scissor,
+            symmetry=symmetry,
+            kpts=kpts,
+        )
+
+    def get_hyperpolarizability(self, *, field_step=0.005, compute_gamma=False,
+                                origin=(0.0, 0.0, 0.0), tolerance=1e-10, max_iterations=400):
+        """Finite-field static molecular polarizability ``alpha``, first hyperpolarizability ``beta``,
+        and optional diagonal second hyperpolarizability ``gamma``
+        (:class:`~mandacaru.analysis.nlo.Hyperpolarizability`)."""
+        from .nlo import hyperpolarizability
+
+        return hyperpolarizability(
+            self._calculation_owner(),
+            field_step=field_step,
+            compute_gamma=compute_gamma,
+            origin=origin,
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+        )

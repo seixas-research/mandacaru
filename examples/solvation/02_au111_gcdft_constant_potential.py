@@ -19,17 +19,6 @@ from mandacaru import Mandacaru
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 os.makedirs(DATA, exist_ok=True)
 
-PAW_V3 = "/Users/leseixas/Dropbox/Repositories/seixas-research/mandacaru-paw-v3"
-paw_opt = PAW_V3 if os.path.isdir(PAW_V3) else os.environ.get("MANDACARU_PAW_PATH")
-if paw_opt is not None:
-    os.environ["MANDACARU_PAW_PATH"] = paw_opt
-basis = {"name": "PAW-LCAO", "size": "SZ"}
-paw_dir = None
-if paw_opt is not None:
-    pbe_sr = os.path.join(paw_opt, "pbe-sr")
-    paw_dir = pbe_sr if os.path.isdir(pbe_sr) else paw_opt
-    basis["paw_dataset"] = paw_dir
-
 # 2-layer Au(111) 1x1 slab in 18 Bohr (~9.525 A) c-axis with aqueous electrolyte gap
 a = 2.88
 c = 9.525
@@ -51,8 +40,7 @@ slab = Atoms(
 slab.calc = Mandacaru(
     method="dft",
     xc="pbe",
-    basis=basis,
-    paw_dataset=paw_dir,
+    basis={"name": "PAW-LCAO", "size": "SZ"},
     kpts={"size": (3, 3, 1), "gamma": True},
     grid_spacing=0.35,
     smearing={"method": "fermi-dirac", "width": 0.1},
@@ -64,8 +52,7 @@ slab.calc = Mandacaru(
 
 # 1. Neutral reference -> U_PZC
 slab.get_potential_energy()
-neutral_res = slab.calc.result.periodic
-print(neutral_res.solvation_txt)
+print(slab.calc.result.solvation.txt)
 
 problem = slab.calc.periodic_problem
 wf0_ev = -slab.calc.get_fermi_level()

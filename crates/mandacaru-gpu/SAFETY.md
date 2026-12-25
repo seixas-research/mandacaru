@@ -1,9 +1,10 @@
 # Device boundary contracts
 
-`mandacaru-gpu` holds every `unsafe` of the float32 device route (Apple's Metal, Metal
-Performance Shaders and MPSGraph, reached through the `objc2` crates, whose calls are `unsafe fn`).
-Nothing above this crate calls Objective-C. The crate depends on no other Mandacaru crate: the
-memory budget is the caller's, which reserves the bytes of a request before it calls a kernel.
+`mandacaru-gpu` holds every `unsafe` of the GPU device route:
+- **macOS (`src/metal/`):** Apple's Metal, Metal Performance Shaders, and MPSGraph via `objc2`.
+- **Linux (`src/cuda/`):** NVIDIA CUDA Driver (`libcuda.so.1`), cuBLAS (`libcublas.so.12`), cuFFT (`libcufft.so.11`), and NVRTC (`libnvrtc.so.12`) loaded dynamically at runtime via `libc::dlopen`/`dlsym`. No link-time CUDA dependency is required; if libraries or an NVIDIA GPU are absent, `Device::system()` returns `None`.
+
+Nothing above this crate calls Objective-C or CUDA directly. The crate depends on no other Mandacaru crate: the memory budget is the caller's, which reserves the bytes of a request before it calls a kernel.
 
 ## Common requirements
 

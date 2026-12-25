@@ -184,6 +184,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             atomic: Some(engine),
             atomic_hubbard: None,
             spin_orbit: Default::default(),
+            electric_field: None,
+            solvent: None,
             _matrices: matrices,
         })
     }

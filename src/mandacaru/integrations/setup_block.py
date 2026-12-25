@@ -70,18 +70,22 @@ def setup_request(driver, atoms, family, options, moments, spinor):
     _warn_functional_mismatch(datasets, "hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc)
 
     atoms_spec = []
+    ghost_flags = atoms.arrays.get("ghost")
     scaled = _native.fractional_coordinates(
         np.ascontiguousarray(cell, dtype=float), np.ascontiguousarray(atoms.positions, dtype=float),
         [bool(p) for p in atoms.pbc], True)
     for i, symbol in enumerate(symbols):
         species_idx = unique_species.index(symbol)
         m = moments[i].tolist() if hasattr(moments, "__getitem__") else 0.0
-        atoms_spec.append({
+        entry = {
             'species': species_idx,
             'symbol': symbol,
             'fractional': [float(x) for x in scaled[i]],
             'moment': m,
-        })
+        }
+        if ghost_flags is not None and bool(ghost_flags[i]):
+            entry['ghost'] = True
+        atoms_spec.append(entry)
 
     dataset_paths = [ds.source for ds in datasets]
     # The Rust setup holds the lattice vectors as COLUMNS (``periodic::setup::parse``); ASE's cell

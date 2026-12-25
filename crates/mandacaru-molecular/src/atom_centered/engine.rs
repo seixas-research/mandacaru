@@ -159,6 +159,15 @@ impl<R: GridReal> Engine<R> {
         self.charges = charges;
         self
     }
+
+    pub(crate) fn group_enabled(&self) -> bool {
+        self.group_on.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_group_enabled(&self, on: bool) {
+        self.group_on
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
     pub fn m(&self) -> usize {
         self.phi.nrows()
     }

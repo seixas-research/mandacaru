@@ -1,8 +1,8 @@
 """Density of states of H2O from its Kohn-Sham eigenvalues, saved as a PNG."""
 import os
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import numpy as np
-from ase import units
 from ase.build import molecule
 from mandacaru import Mandacaru
 
@@ -11,24 +11,22 @@ os.makedirs(DATA, exist_ok=True)
 
 atoms = molecule("H2O")
 atoms.center(vacuum=3.0)
-atoms.calc = Mandacaru(method="dft",
-                       xc="lda",
-                       basis={"name": "PAW-LCAO", "size": "DZP"},
-                       grid_spacing=0.2)
+atoms.calc = Mandacaru(
+    method="dft",
+    xc="lda",
+    basis={"name": "PAW-LCAO", "size": "DZP"},
+    grid_spacing=0.2,
+)
 atoms.get_potential_energy()
 
-scf = atoms.calc.result.scf
-levels = scf.mo_energies * units.Hartree
-homo, lumo = levels[scf.n_occupied - 1], levels[scf.n_occupied]
-print(f"HOMO {homo:.3f} eV, LUMO {lumo:.3f} eV, gap {lumo - homo:.3f} eV")
+energy, dos = atoms.calc.dos(width=0.3, npoints=2000)
+fermi = atoms.calc.get_fermi_level()
+print(f"Fermi/HOMO reference: {fermi:.3f} eV")
 
-sigma = 0.3
-energy = np.linspace(levels[0] - 2.0, homo + 20.0, 2000)
-dos = 2.0 * np.exp(-0.5 * ((energy[:, None] - levels) / sigma) ** 2).sum(axis=1) \
-    / (sigma * np.sqrt(2.0 * np.pi))
-
-plt.plot(energy, dos)
-plt.axvline(homo, color="gray", ls="--")
-plt.xlabel("Energy (eV)")
-plt.ylabel("DOS (states/eV)")
-plt.savefig(os.path.join(DATA, "h2o_dos.png"), dpi=150)
+fig, ax = plt.subplots()
+ax.plot(energy, dos)
+ax.axvline(fermi, color="gray", ls="--")
+ax.set_xlabel("Energy (eV)")
+ax.set_ylabel("DOS (states/eV)")
+fig.savefig(os.path.join(DATA, "h2o_dos.png"), dpi=150)
+plt.close(fig)

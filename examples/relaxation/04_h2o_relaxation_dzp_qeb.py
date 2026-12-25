@@ -1,10 +1,9 @@
-"""H2O relaxed with ADAPT-VQE forces from O-H = 1.0 Angstrom, H-O-H = 90 degrees.
+"""H2O relaxed with analytic ADAPT-VQE forces from O-H = 1.0 Angstrom, H-O-H = 90 degrees.
 
 PAW-LCAO-DZP gives water 23 spatial orbitals (46 qubits); an MP2 active space
-of four occupied and four virtual orbitals puts it on 16. With virtual
-orbitals deleted, the force is the central difference of the reduced
-Hamiltonian along water's three internal directions. The trajectory and the
-run log (with the forces at every step) are written to ``data/``.
+of four occupied and four virtual orbitals puts it on 16, relaxed with analytic
+active-space forces (CPHF + MP2 natural-orbital Lagrangian response). The
+trajectory and run log (with forces at every step) are written to ``data/``.
 
 It reaches about 1.00 Angstrom and 102 degrees in four BFGS steps (water:
 0.957 Angstrom, 104.5 degrees).  DZP is where the geometry stops moving with

@@ -6,11 +6,12 @@ use pyo3::{exceptions::PyValueError, prelude::*};
 #[pyclass(name = "Geometry", module = "mandacaru._native", frozen)]
 pub(crate) struct PyGeometry {
     pub(crate) inner: Geometry,
+    total_initial_charge: f64,
 }
 #[pymethods]
 impl PyGeometry {
     #[new]
-    #[pyo3(signature = (numbers, positions, cell, pbc=[false;3], units="angstrom", ghosts=Vec::new()))]
+    #[pyo3(signature = (numbers, positions, cell, pbc=[false;3], units="angstrom", ghosts=Vec::new(), initial_charges=None))]
     fn new(
         numbers: Vec<u8>,
         positions: PyReadonlyArray2<'_, f64>,
@@ -18,6 +19,7 @@ impl PyGeometry {
         pbc: [bool; 3],
         units: &str,
         ghosts: Vec<usize>,
+        initial_charges: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         layout(&positions)?;
         layout(&cell)?;
@@ -26,6 +28,17 @@ impl PyGeometry {
                 "positions must be (N,3) and cell must be (3,3)",
             ));
         }
+        let total_initial_charge = match initial_charges {
+            Some(ref q) => {
+                if q.len() != numbers.len() || !q.iter().all(|v| v.is_finite()) {
+                    return Err(PyValueError::new_err(
+                        "initial_charges must have one finite value per atom",
+                    ));
+                }
+                q.iter().copied().sum::<f64>()
+            }
+            None => 0.0,
+        };
         let positions = positions
             .as_slice()?
             .chunks_exact(3)
@@ -48,7 +61,13 @@ impl PyGeometry {
             )
             .and_then(|g| g.with_ghosts(flags))
             .map_err(error)?,
+            total_initial_charge,
         })
+    }
+    /// Sum of per-atom initial charges (from `atoms.get_initial_charges()`), or 0.0 when unset.
+    #[getter]
+    fn total_initial_charge(&self) -> f64 {
+        self.total_initial_charge
     }
     /// The indices of the ghost atoms.
     #[getter]

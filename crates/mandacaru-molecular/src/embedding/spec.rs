@@ -13,6 +13,7 @@
 //! ```
 use super::hamiltonian::{ActiveOptions, EmbeddedHamiltonian};
 use super::localize::{Population, LOCALIZERS, UNAVAILABLE};
+use super::operators::ProjectorKind;
 use super::partition::{Region, Selection};
 use super::{Embedding, EmbeddingOptions, Reference};
 use crate::real::MolecularReal;
@@ -83,6 +84,8 @@ const KEYS: &[&str] = &[
     "frozen",
     "active_orbitals",
     "buffer",
+    "projector",
+    "level_shift",
 ];
 
 /// The `wannier` option checked: `centers` (a restricted reference) or `alpha` and `beta` (each a
@@ -224,7 +227,14 @@ impl EmbeddingSpec {
             }
         };
         let xc = text_of("xc", "lda")?;
-        mandacaru_models::functional(&xc)?;
+        let definition = mandacaru_models::functional(&xc)?;
+        if definition.double_hybrid.is_some() {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "embedding with double-hybrid functional {xc:?} is not supported (requires \
+                 partitioned second-order correlation): use a semilocal, meta-GGA, or hybrid \
+                 functional"
+            )));
+        }
         let reference = match text_of("reference", "auto")?.as_str() {
             "auto" => ReferenceKind::Auto,
             "rks" => ReferenceKind::Rks,
@@ -323,6 +333,15 @@ impl EmbeddingSpec {
         if localizer != "mlwf" && wannier.is_some() {
             return Err(invalid("\"wannier\" needs \"localization\": \"mlwf\""));
         }
+        let projector_name = text_of("projector", "huzinaga")?;
+        let level_shift = match map.get("level_shift") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_f64()
+                    .ok_or_else(|| invalid("embedding level_shift must be a number (Hartree)"))?,
+            ),
+        };
+        let projector = ProjectorKind::parse(&projector_name, level_shift)?;
         Ok(Self {
             xc,
             reference,
@@ -333,6 +352,7 @@ impl EmbeddingSpec {
                 population,
                 threshold,
                 selection,
+                projector,
             },
             active: ActiveOptions {
                 frozen: count("frozen")?.unwrap_or(0),
@@ -379,6 +399,8 @@ impl EmbeddingSpec {
             "frozen": self.active.frozen,
             "active_orbitals": self.active.active_orbitals,
             "buffer": self.active.buffer.map(|r| r * mandacaru_math::units::BOHR_TO_ANGSTROM),
+            "projector": self.options.projector.name(),
+            "level_shift": self.options.projector.level_shift(),
         })
     }
 
@@ -386,7 +408,10 @@ impl EmbeddingSpec {
     /// localizer, the populations that partition the orbitals, and an open-shell reference's
     /// Fock operator.
     pub fn citations(&self) -> Vec<&'static str> {
-        let mut keys = vec!["ManbyStellaGoodpasterMiller2012", "Huzinaga1971"];
+        let mut keys = vec!["ManbyStellaGoodpasterMiller2012"];
+        if matches!(self.options.projector, ProjectorKind::Huzinaga) {
+            keys.push("Huzinaga1971");
+        }
         match self.options.localizer.as_str() {
             "pipek-mezey" => keys.push("Pipek1989"),
             "spade" => keys.push("ClaudinoMayhall2019"),
@@ -503,6 +528,8 @@ impl<R: MolecularReal> Embedding<R> {
                 }))
                 .collect::<Vec<_>>(),
             "orbitals": orbitals,
+            "projector": potential.projector.name(),
+            "level_shift": potential.projector.level_shift(),
             "projector_trace_active": potential.projector_trace(&self.partition.gamma_a).widen(),
             "projector_residual": h.projector_residual.widen(),
             "projector_hermiticity": hermiticity,

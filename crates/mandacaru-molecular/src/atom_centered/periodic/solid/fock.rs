@@ -16,7 +16,7 @@ use nalgebra::DMatrix;
 use rayon::prelude::*;
 
 /// The result of one Fock build.
-pub(super) struct Pass<R: MolecularReal> {
+pub(crate) struct Pass<R: MolecularReal> {
     pub next: Vec<Matrix<R>>,
     pub rho: Vec<R>,
     pub v_h: Vec<R>,
@@ -34,6 +34,8 @@ pub(super) struct Pass<R: MolecularReal> {
     pub e_hubbard: R,
     pub hubbard_n: Vec<Vec<DMatrix<R>>>,
     pub grid_electrons: f64,
+    pub e_solvation: R,
+    pub solvation_eval: Option<super::super::solvation::CrystalSolvationEval>,
 }
 
 impl<R: MolecularReal> Solid<R> {
@@ -48,6 +50,7 @@ impl<R: MolecularReal> Solid<R> {
         (channels, degeneracy): (usize, f64),
         flip: Option<&Flip<R>>,
     ) -> Result<Pass<R>> {
+        self.ctx.check_cancelled()?;
         let definition = mandacaru_models::functional(&options.functional)?;
         let nonlocal_b = definition.nonlocal_b;
         let kind = definition.semilocal;
@@ -87,6 +90,7 @@ impl<R: MolecularReal> Solid<R> {
         let wedge: Option<(&Symmetric, Vec<Matrix<R>>)> = if flip.is_none()
             && nonlocal_b.is_none()
             && !self.has_hubbard()
+            && options.solvent.is_none()
             && (exact == 0. || grouped)
         {
             self.wedge_lifts(coefficients, occupations)
@@ -100,6 +104,7 @@ impl<R: MolecularReal> Solid<R> {
             && flip.is_none()
             && nonlocal_b.is_none()
             && !self.has_hubbard()
+            && options.solvent.is_none()
             && (exact == 0. || grouped)
         {
             self.active_k_groups_collinear(coefficients, occupations, channels)
@@ -231,9 +236,10 @@ impl<R: MolecularReal> Solid<R> {
                 }
             } else {
                 type DensChunk<T> = (Vec<Vec<T>>, Vec<[Vec<T>; 3]>, Vec<Vec<T>>);
-                let chunks: Vec<DensChunk<R>> = (0..np.div_ceil(CHUNK))
+                let chunks: Result<Vec<DensChunk<R>>> = (0..np.div_ceil(CHUNK))
                     .into_par_iter()
-                    .map(|ci| {
+                    .map(|ci| -> Result<DensChunk<R>> {
+                        self.ctx.check_cancelled()?;
                         let first = ci * CHUNK;
                         let end = (first + CHUNK).min(np);
                         let slice = &pts[first..end];
@@ -264,10 +270,10 @@ impl<R: MolecularReal> Solid<R> {
                                 (&mut rc[*ch], &mut gc[*ch], &mut tc[*ch]),
                             );
                         }
-                        (rc, gc, tc)
+                        Ok((rc, gc, tc))
                     })
                     .collect();
-                for (ci, (rc, gc, tc)) in chunks.into_iter().enumerate() {
+                for (ci, (rc, gc, tc)) in chunks?.into_iter().enumerate() {
                     let first = ci * CHUNK;
                     let count = rc[0].len();
                     for ch in 0..channels {
@@ -448,6 +454,38 @@ impl<R: MolecularReal> Solid<R> {
             }
             total_gradient = total;
         }
+        let mut e_solvation = R::ZERO;
+        let mut solvation_eval = None;
+        if let Some(model) = &options.solvent {
+            let ws = if let Some(existing) = self.solvation.get() {
+                existing
+            } else {
+                let created =
+                    super::super::solvation::CrystalSolvation::new(&self.grid.cell, model.clone())?;
+                let _ = self.solvation.set(created);
+                self.solvation.get().unwrap()
+            };
+            // Build per-k spin-summed AO density matrices D(k) = sum_s f_s C_s(k) C_s(k)^+
+            let mut density_k: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+            for b in 0..blocks {
+                let k = nk_of(b);
+                let c = &coefficients[b];
+                for (i, &f) in occupations[b].iter().enumerate() {
+                    if f.mag() > R::constant(1e-14) {
+                        let col = c.column(i);
+                        density_k[k] += (col * col.adjoint()) * num_complex::Complex::new(f, R::ZERO);
+                    }
+                }
+            }
+            let eval = ws.evaluate(&self.ctx, self, &rho, &density_k)?;
+            e_solvation = R::constant(eval.state.e_total);
+            for c in 0..channels {
+                for g in 0..np {
+                    scalar[c][g] += R::constant(eval.v_solv_atom[pts[g]]);
+                }
+            }
+            solvation_eval = Some(eval);
+        }
         let v_eff: Vec<Vec<R>> = (0..channels)
             .map(|c| {
                 (0..np)
@@ -511,15 +549,20 @@ impl<R: MolecularReal> Solid<R> {
                 let ones = vec![R::ONE; np];
                 for (pos, &(_, k, ch)) in plain_fock_blks.iter().enumerate() {
                     let bl = self.bloch_k(k);
-                    let mut f = Cx::cross(&bl.value, &bl.value, &v_eff[ch]);
+                    let mut f = Cx::cross_in(&self.ctx, &bl.value, &bl.value, &v_eff[ch]);
                     if let Some(u) = &field[ch] {
                         let grad = Cx::combine(&bl.gradient, u);
-                        let cross = Cx::cross(&bl.value, &grad, &ones);
+                        let cross = Cx::cross_in(&self.ctx, &bl.value, &grad, &ones);
                         f += &cross + cross.adjoint();
                     }
                     if meta {
                         for ax in 0..3 {
-                            f += Cx::cross(&bl.gradient[ax], &bl.gradient[ax], &tau_w[ch]);
+                            f += Cx::cross_in(
+                                &self.ctx,
+                                &bl.gradient[ax],
+                                &bl.gradient[ax],
+                                &tau_w[ch],
+                            );
                         }
                     }
                     plain_acc[pos] = f;
@@ -527,6 +570,7 @@ impl<R: MolecularReal> Solid<R> {
             } else {
                 let n_chunks = np.div_ceil(CHUNK);
                 for base in (0..n_chunks).step_by(batch) {
+                    self.ctx.check_cancelled()?;
                     let stop = (base + batch).min(n_chunks);
                     let partials: Vec<Vec<Matrix<R>>> = (base..stop)
                         .into_par_iter()
@@ -586,6 +630,7 @@ impl<R: MolecularReal> Solid<R> {
                 let n_chunks = npk.div_ceil(CHUNK);
                 let mut f = Matrix::<R>::zeros(m, m);
                 for base in (0..n_chunks).step_by(batch) {
+                    self.ctx.check_cancelled()?;
                     let stop = (base + batch).min(n_chunks);
                     let partials: Vec<Matrix<R>> = (base..stop)
                         .into_par_iter()
@@ -691,6 +736,8 @@ impl<R: MolecularReal> Solid<R> {
             e_hubbard,
             hubbard_n,
             grid_electrons,
+            e_solvation,
+            solvation_eval,
         })
     }
 }

@@ -1,7 +1,22 @@
 use crate::{archive::ScratchDir, product, Error, Result, WorkerStats};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Process-wide interrupt flag flipped from an async-signal-safe SIGINT handler while native
+/// work runs detached from the Python GIL. Checked with a single relaxed atomic load in hot loops.
+static GLOBAL_CANCEL: AtomicBool = AtomicBool::new(false);
+
+/// Set or clear the process-wide interrupt flag (safe to call from a POSIX signal handler).
+pub fn set_global_cancel(cancelled: bool) {
+    GLOBAL_CANCEL.store(cancelled, Ordering::Relaxed);
+}
+
+/// Whether the process-wide interrupt flag is currently set.
+#[inline]
+pub fn is_globally_cancelled() -> bool {
+    GLOBAL_CANCEL.load(Ordering::Relaxed)
+}
 // Which contexts a thread runs for, with the width it runs at and whether it is a lane of a
 // parallel region, are the runtime's scopes (`mandacaru_kernels::runtime::enter_scope`): a
 // kernel's own scoped workers inherit them, so they see their parent's share, not the
@@ -134,6 +149,8 @@ pub struct Context {
     stages: Arc<crate::stages::StageClock>,
     /// Where the solvers' completed rows go ([`Context::report`]); shared by every clone.
     progress: crate::progress::ProgressSlot,
+    /// Per-context cancellation flag, checked alongside [`GLOBAL_CANCEL`] in hot loops.
+    cancel: Arc<AtomicBool>,
 }
 
 /// The pool of one worker per processor of a layout, with the threads named and sized as the
@@ -482,6 +499,7 @@ impl Context {
             pool,
             stages: Arc::default(),
             progress: crate::progress::ProgressSlot::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
         })
     }
     /// This context with the device off: every float32 kernel runs on the host. A calculation
@@ -538,36 +556,43 @@ impl Context {
     pub fn note_host_overlap(&self, below: bool) {
         self.note_host_or_refused(crate::device::Kernel::Overlap, below);
     }
-    /// The `device` line of the run log's `[PERFORMANCE]` block: the device the float32 kernels
-    /// ran on and what ran there, or why none did.
+    /// The `device` line of the run log's `[PERFORMANCE]` block: clearly states `GPU` or `CPU`
+    /// and reports which kernels ran on the GPU versus on the CPU.
     pub fn device_report(&self) -> String {
-        let Some(name) = self.device_name() else {
+        let Some(device) = self.device() else {
             return if self.device {
-                "not used (no Metal device on this machine)".to_string()
+                #[cfg(target_os = "linux")]
+                {
+                    "CPU (CUDA not found; running on CPU)".to_string()
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    "CPU (no supported GPU device found; running on CPU)".to_string()
+                }
             } else {
-                "not used (switched off for this calculation)".to_string()
+                "CPU (GPU disabled for this calculation)".to_string()
             };
         };
+        let name = device.name();
+        let backend = device.backend();
         let [products, transforms, solves, rotations, overlaps] = self.device_use.counts();
         let [h_products, h_transforms, h_solves, h_rotations, h_overlaps] =
             self.device_use.host_counts();
         let [r_products, r_transforms, r_solves, r_rotations, r_overlaps] =
             self.device_use.refused_counts();
-        let on_host = h_products
-            + h_transforms
-            + h_solves
-            + h_rotations
-            + h_overlaps
-            + r_products
-            + r_transforms
-            + r_solves
-            + r_rotations
-            + r_overlaps;
-        if products + transforms + solves + rotations + overlaps == 0 && on_host == 0 {
-            return format!("{name} (Metal), no float32 kernel ran");
+        let on_device = products + transforms + solves + rotations + overlaps;
+        let on_host_below = h_products + h_transforms + h_solves + h_rotations + h_overlaps;
+        let on_host_refused = r_products + r_transforms + r_solves + r_rotations + r_overlaps;
+        if on_device == 0 && on_host_below + on_host_refused == 0 {
+            return format!("CPU (GPU available: {name}, {backend}; no GPU kernels dispatched)");
         }
+        let prefix = if on_device > 0 {
+            format!("GPU ({name}, {backend})")
+        } else {
+            format!("CPU (GPU available: {name}, {backend})")
+        };
         format!(
-            "{name} (Metal): {products} matrix products, {transforms} transforms, {solves} \
+            "{prefix}: {products} matrix products, {transforms} transforms, {solves} \
              Poisson solves, {rotations} rotations, {overlaps} overlaps on the device; on the \
              host, below the device's break-even: {h_products} matrix products, {h_transforms} \
              transforms, {h_solves} Poisson solves, {h_rotations} rotations, {h_overlaps} \
@@ -742,6 +767,61 @@ impl Context {
             return crate::StageGuard::inert();
         }
         crate::StageGuard::start(&self.stages, name)
+    }
+    /// Runs `f` inside this context's Rayon thread pool so every nested `.par_iter()` /
+    /// `.into_par_iter()` obeys `parallelization` (never leaking onto Rayon's global pool) and
+    /// records the pool's width in [`Context::workers_peak`], while marking the driving thread
+    /// so [`Context::report`] and [`Context::stage`] remain active.
+    pub fn install_pool<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
+        let workers = self.layout.workers().max(1);
+        if let Some(pool) = self.pool() {
+            self.workers.record_peak(workers);
+            let id = self.id();
+            pool.install(|| {
+                let _scope = enter_scope(id, workers, false);
+                let _driver = crate::stages::DriverMark::enter(id);
+                f()
+            })
+        } else {
+            self.workers.record_peak(1);
+            f()
+        }
+    }
+    /// Temporarily suspends live progress reporting on this context while running `f` (for
+    /// example, backup SCF guesses that should not open duplicate iteration tables).
+    pub fn without_progress<R>(&self, f: impl FnOnce() -> R) -> R {
+        struct Restore<'a>(&'a Context, Option<crate::progress::ProgressSink>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.progress.set(self.1.take());
+            }
+        }
+        let saved = self.progress.get();
+        self.progress.set(None);
+        let _restore = Restore(self, saved);
+        f()
+    }
+    /// Marks this context as cancelled so running loops exit promptly with [`Error::Cancelled`].
+    pub fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+    /// Clears this context's cancellation flag before starting a new calculation.
+    pub fn clear_cancel(&self) {
+        self.cancel.store(false, Ordering::Release);
+    }
+    /// Whether this context or the process-wide SIGINT flag has requested cancellation.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || GLOBAL_CANCEL.load(Ordering::Relaxed)
+    }
+    /// Returns `Err(Error::Cancelled)` if cancellation has been requested; ~1 ns fast path.
+    #[inline]
+    pub fn check_cancelled(&self) -> Result<()> {
+        if self.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
     /// Installs `sink` to receive every row the solvers of this context (and of its clones)
     /// report, or removes it (`None`).

@@ -464,7 +464,7 @@ pub(crate) fn electrostatic_in<R: PeriodicReal>(
         );
         for k in 0..n {
             let sum_k = rho.as_slice()[k] + hats.as_slice()[k] + c.ion.as_slice()[k];
-            let sum_c = if k == 0 {
+            let sum_c = if k == 0 && excess_e.abs() > 0.0 {
                 C64::new(excess_e, 0.0)
             } else {
                 C64::new(sum_k.re.report(), sum_k.im.report())
@@ -476,6 +476,7 @@ pub(crate) fn electrostatic_in<R: PeriodicReal>(
         let rho_tot_real: Vec<f64> = rho_tot_work.iter().map(|z| z.re).collect();
         let rho_elec_f64: Vec<f64> = rho_real.iter().map(|v| (*v).report()).collect();
         let phi_vac_f64: Vec<f64> = potential.as_slice().iter().map(|v| (*v).report()).collect();
+        let fp = solvation_fingerprint(&rho_elec_f64, q, excess_e);
         let solv = solve_warm(
             c,
             &mut fft64,
@@ -483,6 +484,7 @@ pub(crate) fn electrostatic_in<R: PeriodicReal>(
             &rho_elec_f64,
             &rho_tot_real,
             &phi_vac_f64,
+            Some(fp),
         )?;
         let mut pol_work = vec![C64::default(); n];
         for k in 0..n {
@@ -540,6 +542,26 @@ pub(crate) fn electrostatic_in<R: PeriodicReal>(
     Ok(Electro { potential, moments })
 }
 
+/// Fast deterministic fingerprint of `(rho_elec, q, excess_e)` to reuse a cached GPE solve
+/// within the same SCF iteration (eliminating redundant GPE solves during energy/reporting).
+fn solvation_fingerprint<R: PeriodicReal>(rho_elec: &[f64], q: &[Complex<R>], excess_e: f64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bits: u64| {
+        *h ^= bits;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, excess_e.to_bits());
+    mix(&mut h, rho_elec.len() as u64);
+    for &v in rho_elec {
+        mix(&mut h, v.to_bits());
+    }
+    for &qi in q {
+        mix(&mut h, qi.re.report().to_bits());
+        mix(&mut h, qi.im.report().to_bits());
+    }
+    h
+}
+
 /// The solvent's generalized Poisson solve, started from the crystal's last solved potential.
 fn solve_warm<R: PeriodicReal>(
     c: &Crystal<R>,
@@ -548,18 +570,24 @@ fn solve_warm<R: PeriodicReal>(
     rho_elec: &[f64],
     rho_tot: &[f64],
     phi_vac: &[f64],
+    fingerprint: Option<u64>,
 ) -> Result<crate::solvation::SolvationPotentials> {
     let mut guess = c
         .solvation_guess
         .lock()
         .map_err(|_| crate::invalid("the solvent's starting potential is poisoned"))?;
-    let start: Option<&[f64]> = None;
-    let _ = guess.len();
+    let start: Option<&[f64]> = (!guess.is_empty()).then_some(guess.as_slice());
     let solv = crate::solvation::solve_solvation(
         &c.grid, fft64, model, rho_elec, rho_tot, phi_vac, start,
     )?;
     guess.clear();
     guess.extend_from_slice(&solv.phi_solv);
+    drop(guess);
+    if let Some(fp) = fingerprint {
+        if let Ok(mut cache) = c.solvation_cache.lock() {
+            *cache = Some((fp, solv.state.clone()));
+        }
+    }
     Ok(solv)
 }
 
@@ -571,11 +599,23 @@ pub(crate) fn crystal_solvation_state<R: PeriodicReal>(
     let Some(model) = &c.solvent else {
         return Ok(None);
     };
+    let rho_elec_f64: Vec<f64> = rho_total.iter().map(|v| (*v).report()).collect();
+    let excess_e = f64::from_bits(
+        c.solvation_excess_electrons
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let fp = solvation_fingerprint(&rho_elec_f64, q, excess_e);
+    if let Ok(cache) = c.solvation_cache.lock() {
+        if let Some((cached_fp, state)) = cache.as_ref() {
+            if *cached_fp == fp {
+                return Ok(Some(state.clone()));
+            }
+        }
+    }
     let n = c.grid.index.points();
     let h = c.channels;
     let dv = c.grid.index.dv();
     let mut fft64 = Fft3::new(&c.context, c.grid.index.shape())?;
-    let rho_elec_f64: Vec<f64> = rho_total.iter().map(|v| (*v).report()).collect();
     let mut rho_tot_hat: Vec<C64> = rho_elec_f64.iter().map(|&r| C64::new(r, 0.0)).collect();
     fft64.transform(&mut rho_tot_hat, false)?;
     for k in 0..n {
@@ -593,11 +633,9 @@ pub(crate) fn crystal_solvation_state<R: PeriodicReal>(
             rho_tot_hat[k] += q_c * C64::new(t.re.report(), t.im.report());
         }
     }
-    let excess_e = f64::from_bits(
-        c.solvation_excess_electrons
-            .load(std::sync::atomic::Ordering::Relaxed),
-    );
-    rho_tot_hat[0] = C64::new(excess_e, 0.0);
+    if excess_e.abs() > 0.0 {
+        rho_tot_hat[0] = C64::new(excess_e, 0.0);
+    }
     let mut rho_tot_work = rho_tot_hat.clone();
     let mut phi_vac_work = rho_tot_hat;
     for k in 0..n {
@@ -628,6 +666,7 @@ pub(crate) fn crystal_solvation_state<R: PeriodicReal>(
         &rho_elec_f64,
         &rho_tot_real,
         &phi_vac_real,
+        Some(fp),
     )?;
     Ok(Some(solv.state))
 }

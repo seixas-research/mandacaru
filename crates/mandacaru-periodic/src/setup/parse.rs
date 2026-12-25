@@ -1169,18 +1169,65 @@ pub fn parse_electric_field_json(
 
 /// Parse an optional `solvent` + `solvent_optical_mode` specification from request JSON.
 pub fn parse_solvent_json(v: &Value) -> Result<Option<crate::solvation::SolventModel>> {
+    const ALLOWED_SOLVENT_KEYS: &[&str] = &[
+        "name",
+        "eps_static",
+        "eps_optical",
+        "surface_tension",
+        "rho_min",
+        "rho_max",
+        "debye_length",
+        "optical_mode",
+        "electrolyte_conc",
+        "ionic_valence",
+        "temperature",
+        "electrolyte_temperature",
+        "pb_mode",
+        "ion_exclusion_scale",
+    ];
+    let orphan_keys = [
+        "solvent_optical_mode",
+        "electrolyte_conc",
+        "ionic_valence",
+        "electrolyte_temperature",
+        "pb_mode",
+        "ion_exclusion_scale",
+    ];
+    let check_orphans = || -> Result<()> {
+        for key in orphan_keys {
+            if !v[key].is_null() {
+                return Err(invalid(format!(
+                    "{key} requires an active solvent=... specification"
+                )));
+            }
+        }
+        Ok(())
+    };
     let raw = &v["solvent"];
     if raw.is_null() {
+        check_orphans()?;
         return Ok(None);
     }
     let mut model = if let Some(name) = raw.as_str() {
-        if name.trim().eq_ignore_ascii_case("vacuum") {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "vacuum" || lower == "none" {
+            check_orphans()?;
             return Ok(None);
         }
         crate::solvation::SolventModel::preset(name)?
     } else if let Some(obj) = raw.as_object() {
+        if let Some(bad) = obj
+            .keys()
+            .find(|k| !ALLOWED_SOLVENT_KEYS.contains(&k.as_str()))
+        {
+            return Err(invalid(format!(
+                "unknown solvent key {bad:?}; allowed keys are {ALLOWED_SOLVENT_KEYS:?}"
+            )));
+        }
         let name = obj.get("name").and_then(|s| s.as_str()).unwrap_or("water");
-        let mut base = if name.trim().eq_ignore_ascii_case("vacuum") {
+        let lower = name.trim().to_ascii_lowercase();
+        let mut base = if lower == "vacuum" || lower == "none" {
+            check_orphans()?;
             return Ok(None);
         } else {
             crate::solvation::SolventModel::preset(name)?
@@ -1222,24 +1269,30 @@ pub fn parse_solvent_json(v: &Value) -> Result<Option<crate::solvation::SolventM
         el.concentration_m = c0;
         if let Some(z) = v["ionic_valence"]
             .as_f64()
+            .or_else(|| raw.get("ionic_valence").and_then(|x| x.as_f64()))
             .or_else(|| v["electrolyte"]["valence"].as_f64())
         {
             el.valence = z;
         }
-        if let Some(t) = v["temperature"]
+        if let Some(t) = v["electrolyte_temperature"]
             .as_f64()
+            .or_else(|| v["temperature"].as_f64())
+            .or_else(|| raw.get("electrolyte_temperature").and_then(|x| x.as_f64()))
+            .or_else(|| raw.get("temperature").and_then(|x| x.as_f64()))
             .or_else(|| v["electrolyte"]["temperature_k"].as_f64())
         {
             el.temperature_k = t;
         }
         if let Some(m) = v["pb_mode"]
             .as_str()
+            .or_else(|| raw.get("pb_mode").and_then(|x| x.as_str()))
             .or_else(|| v["electrolyte"]["pb_mode"].as_str())
         {
             el.pb_mode = crate::solvation::PbMode::parse(m)?;
         }
         if let Some(sc) = v["ion_exclusion_scale"]
             .as_f64()
+            .or_else(|| raw.get("ion_exclusion_scale").and_then(|x| x.as_f64()))
             .or_else(|| v["electrolyte"]["ion_exclusion_scale"].as_f64())
         {
             el.ion_exclusion_scale = sc;

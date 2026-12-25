@@ -532,6 +532,11 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     /// on its first use: it depends on the geometry and the basis alone, which these integrals fix
     /// (a supercell's folded term is in `paw_supercell`).
     pub(crate) spin_orbit: std::sync::OnceLock<Option<nalgebra::DMatrix<num_complex::Complex<R>>>>,
+    /// Optional uniform external electric field `(field_ha_bohr, origin_bohr)` applied to `one`
+    /// and `nuclear` via [`crate::nlo::apply_electric_field`]; `None` at zero field.
+    pub electric_field: Option<([f64; 3], [f64; 3])>,
+    /// Optional implicit continuum solvent workspace (SCCS-GPE reaction field) for `NAO-AE` molecules.
+    pub solvent: Option<std::sync::Arc<crate::solvation::MolecularSolvation>>,
     _matrices: Reservation,
 }
 mod atomic;
@@ -585,6 +590,7 @@ impl MolecularIntegrals {
             basis.atomic_grid = self.basis.atomic_grid;
             basis.oriented_grid = self.basis.oriented_grid;
             basis.zora = self.basis.zora.clone();
+            basis.fit = self.basis.fit.clone();
             if let Some(supercell) = &self.supercell {
                 return super::periodic::build(
                     &self.context,
@@ -1154,6 +1160,8 @@ impl MolecularIntegrals {
             atomic: None,
             atomic_hubbard: None,
             spin_orbit: Default::default(),
+            electric_field: None,
+            solvent: None,
             _matrices: matrices,
         })
     }
@@ -1197,6 +1205,7 @@ impl MolecularIntegrals<f32> {
             basis.atomic_grid = self.basis.atomic_grid;
             basis.oriented_grid = self.basis.oriented_grid;
             basis.zora = self.basis.zora.clone();
+            basis.fit = self.basis.fit.clone();
             if let Some(supercell) = &self.supercell {
                 return super::periodic::build_in::<f32>(
                     &self.context,
@@ -1262,14 +1271,36 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             (None, None, None) => HamiltonianKind::AllElectronMolecule,
         }
     }
+    /// Attach an implicit continuum solvent model (`NAO-AE` molecules only).
+    pub fn with_solvent(
+        mut self,
+        model: mandacaru_periodic::solvation::SolventModel,
+    ) -> Result<Self> {
+        if self.atomic.is_none() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "molecular implicit solvation is implemented for the NAO-AE basis (use basis='NAO-AE', or a periodic box with PAW-LCAO)".into(),
+            ));
+        }
+        let centers = self.geometry.positions();
+        let solv = crate::solvation::MolecularSolvation::new(
+            &self.context,
+            &self.basis,
+            centers,
+            model,
+        )?;
+        self.solvent = Some(std::sync::Arc::new(solv));
+        Ok(self)
+    }
+
     /// Whether the Hamiltonian carries a spin-orbit term: a PAW-LCAO molecule or supercell of a
-    /// spin-orbit dataset. Collinear Hartree-Fock and Kohn-Sham cannot represent it.
+    /// spin-orbit dataset, or a molecular basis with a populated spin-orbit operator.
     pub fn has_spin_orbit(&self) -> bool {
         self.paw_setup.as_ref().is_some_and(|s| s.has_spin_orbit())
             || self
                 .paw_supercell
                 .as_ref()
                 .is_some_and(|s| s.spin_orbit.is_some())
+            || self.spin_orbit.get().is_some_and(Option::is_some)
     }
     /// Refuse a Hartree-Fock Hamiltonian when a PAW species' frozen core has no exchange
     /// operator with the valence (the guard sits at the Hartree-Fock
@@ -1867,6 +1898,8 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             atomic: None,
             atomic_hubbard: None,
             spin_orbit: Default::default(),
+            electric_field: None,
+            solvent: None,
             _matrices: matrices,
         })
     }

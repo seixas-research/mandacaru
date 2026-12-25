@@ -1,9 +1,8 @@
 """1H-MoS2 monolayer: G0W0 with Spin-Orbit Coupling (SOC).
 
-Uses fully relativistic PAW potentials (library='pbe-fr', relativistic='spin-orbit')
-on a 3x3x1 Gamma-centered mesh (which includes the K = (1/3, 2/3, 0) valley)
-and compares the KS and G0W0 direct gaps as well as the valence-band spin-orbit
-splitting Delta_SO at K.
+Uses fully relativistic PAW potentials (paw_dataset="pbe-fr") on a 3x3x1
+Gamma-centered mesh (which includes the K = (1/3, 2/3, 0) valley) and compares
+the Kohn-Sham and G0W0 direct gaps and quasiparticle spectrum.
 """
 
 import math

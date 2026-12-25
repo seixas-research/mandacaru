@@ -36,9 +36,11 @@ impl CoreHole {
                 xch: false,
                 label: "gs".into(),
             });
+        } else if let Some(r) = lower.strip_prefix("gs") {
+            (0.0, false, r)
         } else {
             return Err(invalid(format!(
-                "unknown core_hole_type {spec:?}; expected e.g. 'hch1s', 'fch1s', 'xch1s', 'hch2p'"
+                "unknown core_hole_type {spec:?}; expected e.g. 'hch1s', 'fch1s', 'xch1s', 'hch2p', 'gs', 'gs2p'"
             )));
         };
         let subshell = match rest {

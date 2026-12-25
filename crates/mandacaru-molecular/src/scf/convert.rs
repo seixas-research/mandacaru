@@ -56,6 +56,7 @@ impl<R: MolecularReal> MeanField<R> {
             // The crystal reference of a supercell is of the scalar of its setup: the
             // integrals of a supercell are not carried to another scalar, so no state is.
             periodic_reference: None,
+            solvation: self.solvation.clone(),
             _memory: context.reserve(product(&[2 * m, 2 * m, 16, 24])?)?,
         })
     }

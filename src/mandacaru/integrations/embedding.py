@@ -22,6 +22,10 @@ class EmbeddingMixin:
         """The Kohn-Sham environment, and the Hamiltonian of the active subsystem embedded in it, as the reference of a quantum run."""
         if geometry.moment_vectors is not None:
             raise ValueError("embedding runs on collinear Kohn-Sham states: noncollinear moments are not supported")
+        if self._has_spin_orbit_dataset(geometry):
+            raise NotImplementedError("embedding with spin-orbit datasets is not available: the partition is collinear")
+        if self._scf_options.get("smearing") is not None or self._scf_options.get("smearing_ha") is not None:
+            raise NotImplementedError("embedding requires integer orbital occupations (smearing is not supported)")
         spec = self._embedding
         with self._stage("mean-field SCF (builds the two-body integrals)"):
             self.native_reference = self.integrals.kohn_sham(spec["xc"], particles, unrestricted=particles[0] != particles[1] or self._unrestricted or spec["reference"] == "uks", **self._scf_options)

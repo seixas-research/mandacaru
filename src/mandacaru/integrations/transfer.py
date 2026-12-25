@@ -22,6 +22,8 @@ def configure(driver, *, transfer, transfer_threshold, transfer_steps, transfer_
     solver = driver.capabilities.solver
     if transfer and solver not in ("adapt", "search"):
         raise ValueError("molecular transfer requires ADAPT or an architecture search")
+    if transfer and solver == "adapt" and driver.capabilities.objective == "subspace":
+        raise NotImplementedError("molecular transfer is not built for subspace-adapt-vqe: use adapt-vqe or subspace-vasqa")
     if transfer and (resume is not None or driver._execute_circuits):
         raise ValueError("molecular transfer requires local native execution and a fresh geometry")
     if transfer_steps is not None and (not transfer or solver != "search"):

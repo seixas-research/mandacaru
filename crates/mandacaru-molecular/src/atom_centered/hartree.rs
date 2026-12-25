@@ -503,6 +503,117 @@ pub fn potentials_at<R: Real>(
     Ok(values)
 }
 
+/// Evaluate the molecular Hartree potential and its spatial gradient of `rho` at arbitrary
+/// Cartesian `points` where `mask[i]` is true (skipping masked-out points, e.g. nuclear interiors
+/// where the solvent dielectric is identically 1).
+pub fn potential_and_gradient_at_points<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    rho: &[R],
+    points: &[[f64; 3]],
+    mask: &[bool],
+) -> Result<(Vec<f64>, [Vec<f64>; 3])> {
+    let n = grid.len();
+    if rho.len() != n {
+        return Err(invalid("a Hartree solve needs one density value per point"));
+    }
+    let np = points.len();
+    if mask.len() != np {
+        return Err(invalid("mask length must match points length"));
+    }
+    let nlm_full = count(lmax);
+    let lmax_eff = lmax.min(4);
+    let nlm = count(lmax_eff);
+    let (radial_potential, nodes) = solve_radial(grid, lmax, rho, 1, None);
+    let results: Vec<(f64, [f64; 3])> = (0..np)
+        .into_par_iter()
+        .map_init(
+            || {
+                (
+                    vec![R::ZERO; nlm],
+                    [vec![R::ZERO; nlm], vec![R::ZERO; nlm], vec![R::ZERO; nlm]],
+                )
+            },
+            |(y, dy), idx| {
+                if !mask[idx] {
+                    return (0.0, [0.0; 3]);
+                }
+                let point = points[idx];
+                let mut val_sum = 0.0f64;
+                let mut grad_sum = [0.0f64; 3];
+                for (ia, atom) in grid.atoms.iter().enumerate() {
+                    let delta: [f64; 3] = std::array::from_fn(|k| point[k] - atom.center[k]);
+                    let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                        .sqrt();
+                    let d_safe = d.max(1e-30);
+                    let u = delta.map(|c| R::constant(c / d_safe));
+                    super::angular::harmonics_with_gradient(lmax_eff, u, y, dy);
+                    let nr = atom.radial.len();
+                    let dd = R::constant(d_safe);
+                    let site = place(&nodes[ia], &atom.radial.r, d);
+                    let hermite_s = if let Place::Between(_, _) = site {
+                        let interval = atom
+                            .radial
+                            .r
+                            .partition_point(|&v| v <= d)
+                            .saturating_sub(1)
+                            .min(nr - 2);
+                        Some(hermite(&nodes[ia], interval, dd, true).2)
+                    } else {
+                        None
+                    };
+                    let v = &radial_potential[ia];
+                    let _ = nlm_full;
+                    for lm in 0..nlm {
+                        let l = (lm as f64).sqrt().floor() as usize;
+                        let row = &v[lm * nr..(lm + 1) * nr];
+                        let (value, slope) = match site {
+                            Place::Inside(ratio) => {
+                                let f = row[0] * ratio.powi(l as i32);
+                                (
+                                    f,
+                                    if l == 0 {
+                                        R::ZERO
+                                    } else {
+                                        f * R::constant(l as f64) / dd
+                                    },
+                                )
+                            }
+                            Place::Outside(ratio) => {
+                                let f = row[nr - 1] * ratio.powi(l as i32 + 1);
+                                (f, -f * R::constant((l + 1) as f64) / dd)
+                            }
+                            Place::Between(first, c) => {
+                                let s = hermite_s.unwrap();
+                                let (mut f, mut df) = (R::ZERO, R::ZERO);
+                                for j in 0..6 {
+                                    f += c[j] * row[first + j];
+                                    df += s[j] * row[first + j];
+                                }
+                                (f, df)
+                            }
+                        };
+                        val_sum += (value * y[lm]).report();
+                        for k in 0..3 {
+                            grad_sum[k] += (slope * y[lm] * u[k] + value / dd * dy[k][lm]).report();
+                        }
+                    }
+                }
+                (val_sum, grad_sum)
+            },
+        )
+        .collect();
+    let mut phi = vec![0.0; np];
+    let mut grad = [vec![0.0; np], vec![0.0; np], vec![0.0; np]];
+    for (i, (v, g)) in results.into_iter().enumerate() {
+        phi[i] = v;
+        grad[0][i] = g[0];
+        grad[1][i] = g[1];
+        grad[2][i] = g[2];
+    }
+    Ok((phi, grad))
+}
+
 /// The potentials of `nb` densities (`rho`, density-major) at the grid points `subset` only,
 /// `out[b * subset.len() + i]` the potential of density `b` at `subset[i]` (the values of
 /// [`potentials_with`] at those points): the pair classes of a point group need each pair

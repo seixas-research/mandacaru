@@ -3,7 +3,7 @@
 Applies a perpendicular sawtooth electric field E_z (0.0, 0.2, 0.5, 1.0 V/A) with
 Bengtsson planar dipole correction to AB-stacked bilayer graphene, tracks the
 field-induced band gap opening near the Dirac K-point, and quantifies interlayer
-charge transfer using Hirshfeld/Voronoi/Bader partial charge analysis.
+charge transfer using Hirshfeld partial charge analysis.
 """
 
 import math
@@ -55,7 +55,7 @@ for ez in fields:
         smearing={"method": "fermi-dirac", "width": 0.02},
         electric_field=[0.0, 0.0, ez] if ez > 0.0 else None,
         dipole_correction=ez > 0.0,
-        sawtooth_center=[0.5, 0.5, 0.0],
+        sawtooth_center=[0.5, 0.5, 0.5],
         charge_analysis=["hirshfeld"],
         txt=txt_file,
     )
@@ -96,4 +96,5 @@ ax2.set_title("Field-Induced Gap & Charge Transfer")
 plt.tight_layout()
 out_png = os.path.join(DATA, "bilayer_graphene_efield.png")
 plt.savefig(out_png, dpi=150)
+plt.close(fig)
 print(f"Saved bilayer graphene E-field figure to {out_png}")

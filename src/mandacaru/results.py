@@ -62,14 +62,20 @@ class CalculationResult:
 
     @cached_property
     def solvation(self):
-        """The implicit-solvent terms of a crystal run with ``solvent=``
+        """The implicit-solvent terms of a run with ``solvent=``
         (:class:`~mandacaru.analysis.solvation.Solvation`), or ``None`` without a solvent."""
-        if self.periodic is None:
-            return None
         from .analysis.solvation import Solvation
 
-        raw = self.periodic.solvation(atomic_units=self.energy_unit == "Ha")
-        return None if raw is None else Solvation(raw)
+        au = self.energy_unit == "Ha"
+        if self.periodic is not None:
+            raw = self.periodic.solvation(atomic_units=au)
+            return None if raw is None else Solvation(raw)
+        if "solvation" in self._raw and self._raw["solvation"] is not None:
+            return Solvation(self._raw["solvation"])
+        if self._reference is not None and hasattr(self._reference, "solvation"):
+            raw = self._reference.solvation(atomic_units=au)
+            return None if raw is None else Solvation(raw)
+        return None
 
     @property
     def success(self):
@@ -116,6 +122,10 @@ class CalculationResult:
     def hubbard_energy(self):
         """The on-site DFT+U energy in the result's energy unit; ``None`` without DFT+U."""
         value = self._raw.get("hubbard_energy")
+        if value is None:
+            value = self._raw.get("hubbard_energy_hartree")
+        if value is None and isinstance(pw := self._raw.get("plane_wave_basis"), dict):
+            value = pw.get("hubbard_energy_hartree")
         return value if value is None else self._in_unit(value)
 
     #: The energies of a DFT+U shell: the key of the result view and of the native view.
@@ -137,18 +147,28 @@ class CalculationResult:
         shells = self._raw.get("hubbard")
         if shells is None:
             return None
-        return [
-            dict(
-                atom=s["atom"],
-                symbol=s["symbol"],
-                l=s["shell"],
-                **{name: self._in_unit(s[f"{key}_ha"]) for name, key in self._HUBBARD_ENERGIES},
-                trace=np.array(s["trace"]), n=s["n"].copy(),
-                sphere_fraction=s.get("sphere_fraction"), projector=s.get("projector", "raw"),
-                **({"U_source": s["U_source"]} if "U_source" in s else {}),
-            )
-            for s in shells
-        ]
+        out = []
+        for s in shells:
+            if "shell" in s:
+                out.append(dict(
+                    atom=s["atom"], symbol=s["symbol"], l=s["shell"],
+                    **{name: self._in_unit(s[f"{key}_ha"]) for name, key in self._HUBBARD_ENERGIES},
+                    trace=np.array(s["trace"]), n=s["n"].copy(),
+                    sphere_fraction=s.get("sphere_fraction"), projector=s.get("projector", "raw"),
+                    **({"U_source": s["U_source"]} if "U_source" in s else {}),
+                ))
+            else:
+                u_ha, j_ha = float(s.get("u_hartree", 0.0)), float(s.get("j_hartree", 0.0))
+                u_eff_ha = float(s.get("u_eff_hartree", u_ha))
+                occ = np.asarray(s.get("occupations", ()), dtype=float)
+                out.append(dict(
+                    atom=s["atom"], symbol=s["symbol"], l=s["l"],
+                    U=self._in_unit(u_ha), J=self._in_unit(j_ha), U_eff=self._in_unit(u_eff_ha),
+                    energy=self._in_unit(float(s.get("energy_hartree", 0.0))),
+                    trace=np.asarray(s.get("trace", ()), dtype=float), n=occ,
+                    sphere_fraction=None, projector=s.get("projector", "orthonormal"),
+                ))
+        return out
 
     @property
     def free_energy_hartree(self):
@@ -543,7 +563,8 @@ class CalculationResult:
         """Per-atom magnetic moments (in Bohr magnetons) from Hirshfeld spin-density partitioning and PAW spheres."""
         if self.periodic is not None:
             return np.asarray(self.periodic.magnetic_moments(), dtype=float)
-        return np.asarray(self._reference.magnetic_moments(grid=self._native_grid(grid)), dtype=float) if self._reference is not None else np.zeros(len(self._geometry.numbers) if self._geometry is not None else 0, dtype=float)
+        geom = getattr(self, "_geometry", None)
+        return np.asarray(self._reference.magnetic_moments(grid=self._native_grid(grid)), dtype=float) if self._reference is not None else np.zeros(len(geom.numbers) if geom is not None else 0, dtype=float)
 
     def natural_orbitals(self, *, state=0):
         """Spin-summed natural orbitals diagonalized in Rust, in occupation order."""
@@ -617,6 +638,10 @@ class CalculationResult:
         if type(root) is not int or root not in range(n_roots):
             raise ValueError(f"invalid root {root!r} (requires nonnegative index inside subspace range)")
         if self._problem is not None:
+            if self._raw.get("embedding") is not None:
+                raise NotImplementedError(
+                    "analytic forces of a projection-based embedded quantum state are not implemented"
+                )
             if "execution" in self._raw:
                 driver = getattr(self, "_device", lambda: None)()
                 if self._reference is None or self._model is None or driver is None:
@@ -660,12 +685,18 @@ class CalculationResult:
         elif self._reference is None:
             raise ValueError("stationary forces require a native mean-field state")
         else:
-            stationary = self._reference.gradient()
-            gradient = stationary["gradient"]
-            self.force_details = {
-                key: value for key, value in stationary.items()
-                if not isinstance(value, np.ndarray)
-            }
+            cached = getattr(self, "_molecular_forces_gradient", None)
+            if cached is None:
+                stationary = self._reference.gradient()
+                cached = (
+                    np.ascontiguousarray(stationary["gradient"], dtype=float),
+                    {
+                        key: value for key, value in stationary.items()
+                        if not isinstance(value, np.ndarray)
+                    },
+                )
+                self._molecular_forces_gradient = cached
+            gradient, self.force_details = cached
         if project_translation and not internal:
             gradient = self.context.remove_force_translation(np.ascontiguousarray(gradient))
         return _native.to_user_units(
@@ -704,15 +735,15 @@ class CalculationResult:
         if not hasattr(self, "_crystal_stress"):
             from .integrations.bloch import supercell_stress
             self._crystal_stress = self.periodic.stress()["sigma"] if self.periodic is not None else supercell_stress(self)
-        s = self._crystal_stress
-        if s.shape == (6,):
-            from ase.stress import voigt_6_to_full_3x3_stress
-            s = voigt_6_to_full_3x3_stress(s)
-        full = _native.to_user_units(np.ascontiguousarray(s, dtype=float), "stress",
-                                     plus=self._dispersion_stress())
-        if not voigt:
-            return np.array(full, copy=True)
-        return np.array([full[0, 0], full[1, 1], full[2, 2], full[1, 2], full[0, 2], full[0, 1]])
+        return np.array(
+            _native.to_user_units(
+                np.ascontiguousarray(self._crystal_stress, dtype=float),
+                "stress",
+                plus=self._dispersion_stress(),
+                voigt=bool(voigt),
+            ),
+            copy=True,
+        )
 
     def snapshot(self, *, include_hamiltonian=False):
         if self._reference is not None and self._problem is None:

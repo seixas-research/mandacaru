@@ -2,14 +2,13 @@
 //!
 //! The solvers report every completed SCF iteration, optimizer evaluation, ADAPT growth step and
 //! Markov-chain proposal through [`mandacaru_math::Context::report`]. [`LiveLog`] turns each
-//! [`Progress`] row into the lines of its table, with the renderers of the record, so a log can be
-//! read while the calculation runs; [`LiveFile`] appends them to a log file and flushes, and cuts
-//! the file back to where the step began when the step's record is about to replace them.
+//! [`Progress`] row directly into the canonical log blocks and tables — with timestamps, without
+//! a scratch-pad wrapper — so the live output on disk and stdout is the single authoritative log.
 use super::from_hartree;
 use super::render::{
     render_block, render_chain_heading, render_chain_row, render_evaluation_heading,
-    render_evaluation_row, render_iteration_heading, render_iteration_row, render_live_banner,
-    render_live_stop, render_scf_heading, render_scf_row, ChainStepInput, IterationRowInput,
+    render_evaluation_row, render_iteration_heading, render_iteration_row, render_live_stop,
+    render_scf_heading, render_scf_row, ChainStepInput, IterationRowInput,
 };
 use super::Fields;
 use mandacaru_math::progress::{Progress, Value};
@@ -18,15 +17,18 @@ use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 
-/// The table state of a running step's rows: which table is open, its column widths and the
-/// last growth energy (the `dE` of the next row).
+/// The table state of a running step's rows: which table is open, its column widths, the
+/// last growth energy (the `dE` of the next row), and the canonical section names already emitted.
 #[derive(Debug)]
 pub struct LiveLog {
     unit: String,
     table: Option<&'static str>,
+    last_was_block: bool,
     widths: Vec<usize>,
     previous: Option<f64>,
     started: bool,
+    emitted: Vec<String>,
+    scf_clock_times: Vec<String>,
 }
 
 impl LiveLog {
@@ -36,15 +38,35 @@ impl LiveLog {
         Ok(Self {
             unit: unit.to_string(),
             table: None,
+            last_was_block: false,
             widths: Vec::new(),
             previous: None,
             started: false,
+            emitted: Vec::new(),
+            scf_clock_times: Vec::new(),
         })
     }
 
     /// Whether a row has been rendered.
     pub fn started(&self) -> bool {
         self.started
+    }
+
+    /// Canonical section names already streamed live during this step (e.g. `"BASIS"`,
+    /// `"SCF SETUP"`, `"SCF ITERATIONS"`).
+    pub fn emitted(&self) -> &[String] {
+        &self.emitted
+    }
+
+    /// Clock timestamps (`HH:MM:SS`) recorded for live SCF iterations.
+    pub fn scf_clock_times(&self) -> &[String] {
+        &self.scf_clock_times
+    }
+
+    fn record_emitted(&mut self, section: &str) {
+        if !self.emitted.iter().any(|s| s == section) {
+            self.emitted.push(section.to_string());
+        }
     }
 
     fn energy(&self, row: &Progress, name: &str) -> Option<f64> {
@@ -69,9 +91,9 @@ impl LiveLog {
         }
     }
 
-    /// The lines of `row`, written at `clock` (HH:MM:SS): the banner before the first row, the
-    /// heading of its table when the table opens (or an SCF restarts at iteration 1), then the
-    /// row. A row of an unknown table renders nothing.
+    /// The lines of `row`, written at `clock` (HH:MM:SS): the heading of its table when the table
+    /// opens (or an SCF restarts at iteration 1), then the row. A row of an unknown table renders
+    /// nothing.
     pub fn lines(&mut self, row: &Progress, clock: &str) -> Result<Vec<String>> {
         let table = row.table;
         if !matches!(
@@ -80,14 +102,10 @@ impl LiveLog {
         ) {
             return Ok(Vec::new());
         }
-        let mut out = if self.started {
-            Vec::new()
-        } else {
-            render_live_banner()
-        };
+        let mut out = Vec::new();
         self.started = true;
         if table == "setup" {
-            if self.table.is_some() {
+            if self.table.is_some() && !self.last_was_block {
                 out.push(String::new());
             }
             let section = match row.value("section") {
@@ -111,39 +129,50 @@ impl LiveLog {
                 fields.push(((*name).to_string(), text));
             }
             out.extend(render_block(section, &fields, false));
+            self.record_emitted(section);
             self.table = Some("setup");
+            self.last_was_block = true;
             return Ok(out);
         }
         let restart = matches!(table, "scf" | "crystal_scf")
             && self.table == Some(table)
             && Self::count(row, "iteration") == 1;
         if self.table != Some(table) || restart {
-            if self.table.is_some() {
+            if self.table.is_some() && !self.last_was_block {
                 out.push(String::new());
             }
             out.extend(self.heading(row));
         }
         self.table = Some(table);
+        self.last_was_block = false;
         let nan = f64::NAN;
         let unit = self.unit.clone();
         match table {
-            "scf" | "crystal_scf" => out.extend(render_scf_row(
-                &self.widths,
-                Self::count(row, "iteration"),
-                Some(clock),
-                self.energy(row, "energy").unwrap_or(nan),
-                self.energy(row, "delta"),
-                self.energy(row, "residual").unwrap_or(nan),
-                self.energy(row, "moment"),
-            )),
-            "evaluation" => out.extend(render_evaluation_row(
-                Self::count(row, "evaluation"),
-                clock,
-                self.energy(row, "energy").unwrap_or(nan),
-                self.energy(row, "best").unwrap_or(nan),
-                &unit,
-            )),
+            "scf" | "crystal_scf" => {
+                self.record_emitted("SCF ITERATIONS");
+                self.scf_clock_times.push(clock.to_string());
+                out.extend(render_scf_row(
+                    &self.widths,
+                    Self::count(row, "iteration"),
+                    Some(clock),
+                    self.energy(row, "energy").unwrap_or(nan),
+                    self.energy(row, "delta"),
+                    self.energy(row, "residual").unwrap_or(nan),
+                    self.energy(row, "moment"),
+                ));
+            }
+            "evaluation" => {
+                self.record_emitted("OPTIMIZER EVALUATIONS");
+                out.extend(render_evaluation_row(
+                    Self::count(row, "evaluation"),
+                    clock,
+                    self.energy(row, "energy").unwrap_or(nan),
+                    self.energy(row, "best").unwrap_or(nan),
+                    &unit,
+                ));
+            }
             "growth" => {
+                self.record_emitted("ITERATIONS");
                 let energy = self.energy(row, "energy").unwrap_or(nan);
                 out.extend(render_iteration_row(&IterationRowInput {
                     iteration: Self::count(row, "iteration"),
@@ -172,18 +201,21 @@ impl LiveLog {
                 })?);
                 self.previous = Some(energy);
             }
-            _ => out.extend(render_chain_row(&ChainStepInput {
-                step: Self::count(row, "step"),
-                clock_time: clock,
-                length: Self::count(row, "length"),
-                energy: self.energy(row, "energy").unwrap_or(nan),
-                delta_energy: self.energy(row, "delta").unwrap_or(nan),
-                current_energy: self.energy(row, "current").unwrap_or(nan),
-                log_acceptance: self.energy(row, "log_acceptance").unwrap_or(nan),
-                accepted: matches!(row.value("accepted"), Some(Value::Flag(true))),
-                energy_unit: &unit,
-                action: Self::text(row, "action"),
-            })),
+            _ => {
+                self.record_emitted("MARKOV CHAIN");
+                out.extend(render_chain_row(&ChainStepInput {
+                    step: Self::count(row, "step"),
+                    clock_time: clock,
+                    length: Self::count(row, "length"),
+                    energy: self.energy(row, "energy").unwrap_or(nan),
+                    delta_energy: self.energy(row, "delta").unwrap_or(nan),
+                    current_energy: self.energy(row, "current").unwrap_or(nan),
+                    log_acceptance: self.energy(row, "log_acceptance").unwrap_or(nan),
+                    accepted: matches!(row.value("accepted"), Some(Value::Flag(true))),
+                    energy_unit: &unit,
+                    action: Self::text(row, "action"),
+                }));
+            }
         }
         Ok(out)
     }
@@ -210,13 +242,28 @@ impl LiveLog {
         }
     }
 
+    /// Trailing blank line after an open row table so the following summary/post-solve block
+    /// starts cleanly; nothing when no row table is open.
+    pub fn finish(&mut self) -> Vec<String> {
+        if self.table.is_some() && !self.last_was_block {
+            self.last_was_block = true;
+            vec![String::new()]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The lines that end the rows of a step that raised: a blank line, `[STOPPED]` and the
     /// reason; nothing when no row was written.
     pub fn stopped(&self, reason: &str) -> Vec<String> {
         if !self.started {
             return Vec::new();
         }
-        let mut out = vec![String::new()];
+        let mut out = if self.last_was_block {
+            Vec::new()
+        } else {
+            vec![String::new()]
+        };
         out.extend(render_live_stop(reason));
         out
     }

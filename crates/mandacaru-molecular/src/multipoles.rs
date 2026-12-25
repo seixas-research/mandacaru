@@ -278,3 +278,17 @@ pub fn dipole_moment<R: MolecularReal>(
         (ions - degeneracy * electrons).report()
     }))
 }
+
+/// Electric dipole moment (e*Bohr) from an active-space 1-RDM folded into the molecular reference
+/// (for VQE, ADAPT-VQE, VASQA, VALSQA, and active-space correlated states).
+pub fn dipole_moment_with_active<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    reference: &crate::MeanField<R>,
+    active: crate::observables::ActiveDensity<'_, R>,
+    origin: [f64; 3],
+) -> Result<[f64; 3]> {
+    let analysis = crate::observables::analyze(integrals, reference, Some(active))?;
+    let half = num_complex::Complex::new(R::constant(0.5), R::ZERO);
+    let half_total = analysis.total_density() * half;
+    dipole_moment(integrals, &[half_total], origin)
+}

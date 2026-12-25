@@ -136,6 +136,8 @@ pub struct SpinorState<R: MolecularReal> {
     pub nonlocal_b: Option<f64>,
     pub nonlocal_reach: f64,
     pub total_gradient: Vec<Vec<R>>,
+    /// Implicit continuum solvation fields at the converged spinor state.
+    pub solvation: Option<super::super::solvation::CrystalSolvationEval>,
 }
 
 impl<R: MolecularReal> Solid<R> {
@@ -476,7 +478,21 @@ impl<R: MolecularReal> Solid<R> {
             .fold(0., |a: f64, v| a.max(v.abs()))
             .max(1e-12);
         let mut fock = if options.guess.is_empty() {
-            core.clone()
+            if options.solvent.is_some() {
+                let mut pre_opts = options.clone();
+                pre_opts.solvent = None;
+                pre_opts.tolerance = 1e-2;
+                pre_opts.max_iterations = 20;
+                if let Ok(pre_out) = self.solve_spinor(basis, &pre_opts, starts) {
+                    super::blocks_of::<R>(&pre_out.fock, nk, m2).unwrap_or_else(|_| core.clone())
+                } else {
+                    core.clone()
+                }
+            } else {
+                core.clone()
+            }
+        } else if options.load_state.is_none() {
+            super::blocks_of::<R>(&options.guess, nk, m2).unwrap_or_else(|_| core.clone())
         } else {
             super::blocks_of::<R>(&options.guess, nk, m2)?
         };
@@ -525,10 +541,12 @@ impl<R: MolecularReal> Solid<R> {
             orbitals: m,
             bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
             scf_iterations: vec![],
+            solvation: None,
         };
         let mut levels: Vec<Vec<R>> = vec![];
         let mut captured: Option<SpinorState<R>> = None;
         for iteration in 0..options.max_iterations {
+            self.ctx.check_cancelled()?;
             let mut damped: Vec<Matrix<R>> = match (&previous, iteration) {
                 (Some(p), 1..=2) => fock
                     .iter()
@@ -707,6 +725,40 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
+            let mut e_solvation = R::ZERO;
+            let mut solvation_eval = None;
+            if let Some(model) = &options.solvent {
+                let ws = if let Some(existing) = self.solvation.get() {
+                    existing
+                } else {
+                    let created = super::super::solvation::CrystalSolvation::new(
+                        &self.grid.cell,
+                        model.clone(),
+                    )?;
+                    let _ = self.solvation.set(created);
+                    self.solvation.get().unwrap()
+                };
+                // Spin-summed AO density matrix D(k) = D_aa(k) + D_bb(k)
+                let mut density_k: Vec<Matrix<R>> =
+                    (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+                for k in 0..nk {
+                    let c = &coefficients[k];
+                    for (i, &f) in occupations[k].iter().enumerate() {
+                        if f.mag() > R::constant(1e-14) {
+                            let ca = c.view((0, i), (m, 1));
+                            let cb = c.view((m, i), (m, 1));
+                            density_k[k] += (ca * ca.adjoint() + cb * cb.adjoint())
+                                * Complex::new(f, R::ZERO);
+                        }
+                    }
+                }
+                let eval = ws.evaluate(&self.ctx, self, &rho, &density_k)?;
+                e_solvation = R::constant(eval.state.e_total);
+                for g in 0..n {
+                    xc.potential[0][g] += R::constant(eval.v_solv_atom[g]);
+                }
+                solvation_eval = Some(eval);
+            }
             let grid_electrons = (0..n).map(|g| self.weight[g] * rho[g]).sum::<R>();
             let moment: [R; 3] = std::array::from_fn(|c| {
                 (0..n).map(|g| self.weight[g] * rho_c[c + 1][g]).sum::<R>()
@@ -773,6 +825,7 @@ impl<R: MolecularReal> Solid<R> {
                 energy_density: xc.density.clone(),
                 adjoint_density: rho.clone(),
                 tau: xc.tau.clone(),
+                solvation: solvation_eval.clone(),
             });
             // The `+U` shells: occupations of the Loewdin shells (spin blocks), energy and the
             // potential each k-point receives.
@@ -1022,10 +1075,12 @@ impl<R: MolecularReal> Solid<R> {
                 + xc.energy
                 + e_exact
                 + e_hubbard
+                + e_solvation
                 + R::constant(self.es.nuclear_repulsion)
                 - entropy;
             out.exact_exchange = e_exact.report();
             out.energy = total.report();
+            out.solvation = solvation_eval.map(|s| s.state);
             out.kinetic = e_kin.report();
             out.electron_nuclear = e_en.report();
             out.spin_orbit = e_so.report();

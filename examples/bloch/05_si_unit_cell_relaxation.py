@@ -14,7 +14,6 @@ from mandacaru import Mandacaru
 # Initial lattice parameter a = 5.50 Angstrom (strained away from equilibrium)
 si = bulk("Si", "diamond", a=5.50)
 initial_volume = si.get_volume()
-initial_cell = np.array(si.get_cell())
 print(f"Initial lattice parameter: a = 5.5000 Angstrom | Volume = {initial_volume:.4f} Angstrom^3")
 
 # 2. Attach ADAPT-VQE calculator (a crystal: the Born-von Karman supercell) with PAW-LCAO and Cholesky
@@ -45,7 +44,6 @@ print("\nStarting unit cell optimization with BFGS + ExpCellFilter...")
 dyn.run(fmax=0.05, steps=3)
 
 final_volume = si.get_volume()
-final_cell = np.array(si.get_cell())
 final_forces = si.get_forces()
 final_stress = si.get_stress(voigt=True)
 

@@ -23,7 +23,8 @@
 //! in every cell is the real-space image of this one (the energies agree; the supercell's exchange
 //! image terms are those of the Born-von Karman cell, the kernel a mesh sums).
 use super::operators::{
-    hermitian_part, hermiticity_error, huzinaga, scaled, trace_product, Matrix,
+    build_projector, hermitian_part, hermiticity_error, huzinaga, scaled, trace_product, Matrix,
+    ProjectorKind,
 };
 use super::partition::Selection;
 use crate::invalid;
@@ -503,6 +504,7 @@ pub struct KEmbedding<R: PeriodicReal> {
     /// `v_emb^s(k)`, `P_B^s(k)` and `F^s(k)[gamma_A + gamma_B]`, `[channel][k]`.
     pub v_emb: Vec<Vec<Matrix<R>>>,
     pub p_b: Vec<Vec<Matrix<R>>>,
+    pub projector: ProjectorKind,
     pub fock_total: Vec<Vec<Matrix<R>>>,
     /// `E[gamma_A + gamma_B]` and `E[gamma_A]`: total energies per cell (Hartree).
     pub energy_total: R,
@@ -535,6 +537,15 @@ where
         crystal: &Crystal<R>,
         reference: &KReference<R>,
         partition: KPartition<R>,
+    ) -> Result<Self> {
+        Self::new_with_projector(crystal, reference, partition, ProjectorKind::Huzinaga)
+    }
+
+    pub fn new_with_projector(
+        crystal: &Crystal<R>,
+        reference: &KReference<R>,
+        partition: KPartition<R>,
+        projector: ProjectorKind,
     ) -> Result<Self> {
         let (channels, nk) = (reference.channels, reference.points);
         let weight = spin_weight::<R>(channels);
@@ -585,10 +596,15 @@ where
             let mut per_k = Vec::with_capacity(nk);
             for k in 0..nk {
                 let metric = &crystal.points[k].overlap;
-                let measured = &fock_total[s][k] - scaled(metric, level);
-                let projector = huzinaga(&measured, &partition.gamma_b[s][k], metric);
-                hermiticity = hermiticity.max(hermiticity_error(&projector).report());
-                per_k.push(hermitian_part(&projector));
+                let p = build_projector(
+                    projector,
+                    &fock_total[s][k],
+                    &partition.gamma_b[s][k],
+                    metric,
+                    level,
+                );
+                hermiticity = hermiticity.max(hermiticity_error(&p).report());
+                per_k.push(hermitian_part(&p));
             }
             p_b.push(per_k);
         }
@@ -596,6 +612,7 @@ where
             partition,
             v_emb,
             p_b,
+            projector,
             fock_total,
             energy_total: whole.energy,
             energy_a: alone.energy,
@@ -678,7 +695,11 @@ where
                         .collect();
                     self.mesh_trace(crystal, &self.v_emb, &delta)
                 };
-                energy = fock.energy + self.energy_total - self.energy_a + correction;
+                energy = fock.energy
+                    + self.energy_total
+                    - self.energy_a
+                    + correction
+                    + self.projector_trace(crystal, &density);
                 let residual = errors
                     .iter()
                     .flat_map(|e| e.iter())
@@ -1322,11 +1343,12 @@ where
         } else {
             &shell_candidates
         };
-        let embedding = self.embed_active(
+        let embedding = self.embed_active_with_projector(
             reference,
             super::Region::Atoms(atoms.clone()),
             active_orbitals,
             "mlwf",
+            spec.options.projector,
         )?;
         let spin_channels: Vec<Value> = (0..channels)
             .map(|s| {

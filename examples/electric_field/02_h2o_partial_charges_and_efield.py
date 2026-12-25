@@ -24,7 +24,8 @@ h2o.calc = Mandacaru(
     txt=os.path.join(DATA, "h2o_charges.txt"),
 )
 e0 = h2o.get_potential_energy()
-print(f"H2O (E = 0): total energy = {e0:.6f} eV")
+d0 = h2o.get_dipole_moment()
+print(f"H2O (E = 0): total energy = {e0:.6f} eV, dipole_z = {d0[2]:+.4f} e*A")
 for m in methods:
     pc = h2o.calc.results["partial_charges"][m]
     print(f"  {m:9s}: q(O)={pc['charges'][0]:+.4f}, q(H1)={pc['charges'][1]:+.4f}, "
@@ -40,7 +41,11 @@ h2o_ef.calc = Mandacaru(
     txt=os.path.join(DATA, "h2o_efield.txt"),
 )
 e_ef = h2o_ef.get_potential_energy()
-print(f"\nH2O (Ez = 0.5 V/A): total energy = {e_ef:.6f} eV (shift = {e_ef - e0:+.4f} eV)")
+d_ef = h2o_ef.get_dipole_moment()
+print(
+    f"\nH2O (Ez = 0.5 V/A): total energy = {e_ef:.6f} eV (shift = {e_ef - e0:+.4f} eV), "
+    f"induced dipole_z = {d_ef[2] - d0[2]:+.4f} e*A"
+)
 for m in methods:
     pc = h2o_ef.calc.results["partial_charges"][m]
     print(f"  {m:9s}: q(O)={pc['charges'][0]:+.4f}, q(H1)={pc['charges'][1]:+.4f}, "

@@ -165,7 +165,8 @@ fn validate_fit(options: &Bound<'_, PyDict>, method: &str) -> PyResult<()> {
             .get_item("xc")?
             .and_then(|x| x.extract::<String>().ok())
             .unwrap_or_else(|| "lda".to_string());
-        if mandacaru_models::functional(&xc).is_ok_and(|f| f.screened_exchange.is_none()) {
+        let base_xc = xc.split('+').next().unwrap_or(&xc).trim().to_ascii_lowercase();
+        if mandacaru_models::functional(&base_xc).is_ok_and(|f| f.screened_exchange.is_none()) {
             return Err(PyValueError::new_err(format!(
                 "two_body methods \"ri-v\" and \"ri-lvl\" fit the exact exchange, and the \
                  functional '{xc}' has none: use a hybrid (pbe0, hse06, b3lyp) or Hartree-Fock"
@@ -645,6 +646,23 @@ impl PySession {
         request::charge(&v).map_err(raise)
     }
 
+    /// Resolve effective total charge from calculator `charge` and ASE `atoms.get_initial_charges()`.
+    #[staticmethod]
+    fn resolve_charge(explicit: f64, initial_total: f64) -> PyResult<f64> {
+        if initial_total.abs() <= 1e-12 {
+            return Ok(explicit);
+        }
+        if explicit.abs() <= 1e-12 {
+            return Ok(initial_total);
+        }
+        if (explicit - initial_total).abs() <= 1e-6 {
+            return Ok(explicit);
+        }
+        Err(PyValueError::new_err(format!(
+            "calculator charge ({explicit}) disagrees with sum of atoms.get_initial_charges() ({initial_total})"
+        )))
+    }
+
     /// `checkpoint_every=` checked against `checkpoint=` (exactly an `int`).
     #[staticmethod]
     fn checkpoint_every(
@@ -1011,7 +1029,7 @@ impl PySession {
             energy_ha,
             free_energy_ha,
             cells,
-            self.capability.name == "dft",
+            matches!(self.capability.name, "dft" | "uhf" | "ghf"),
             periodic_magmom,
             particles,
         )
@@ -1574,6 +1592,43 @@ impl PySession {
         atomic_units: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
         crate::real_time::crystal_gw_dos(py, result, qp_eigenvalues, energies, width, atomic_units)
+    }
+
+    #[staticmethod]
+    #[pyo3(signature=(reference, *, absorbing_atom=0, core_hole="hch1s", energies, broadening="gaussian",
+                      fwhm=0.5, fwhm_max=None, e_onset=None, e_ramp_end=None, dscf_onset=None,
+                      polarization=None, atomic_units=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn molecular_xas<'py>(
+        py: Python<'py>,
+        reference: &crate::molecular::PyMeanField,
+        absorbing_atom: usize,
+        core_hole: &str,
+        energies: Vec<f64>,
+        broadening: &str,
+        fwhm: f64,
+        fwhm_max: Option<f64>,
+        e_onset: Option<f64>,
+        e_ramp_end: Option<f64>,
+        dscf_onset: Option<f64>,
+        polarization: Option<[f64; 3]>,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        crate::real_time::molecular_xas(
+            py,
+            reference,
+            absorbing_atom,
+            core_hole,
+            energies,
+            broadening,
+            fwhm,
+            fwhm_max,
+            e_onset,
+            e_ramp_end,
+            dscf_onset,
+            polarization,
+            atomic_units,
+        )
     }
 
     #[staticmethod]

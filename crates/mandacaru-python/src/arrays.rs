@@ -6,7 +6,8 @@ use numpy::{
 };
 use pyo3::{
     exceptions::{
-        PyMemoryError, PyNotImplementedError, PyOverflowError, PyRuntimeError, PyValueError,
+        PyKeyboardInterrupt, PyMemoryError, PyNotImplementedError, PyOverflowError, PyRuntimeError,
+        PyValueError,
     },
     prelude::*,
 };
@@ -40,6 +41,7 @@ pub(crate) fn error(error: Error) -> PyErr {
             PyMemoryError::new_err(error.to_string())
         }
         Error::Kernel(_) | Error::Interrupted(_) => PyRuntimeError::new_err(error.to_string()),
+        Error::Cancelled => PyKeyboardInterrupt::new_err(""),
     }
 }
 

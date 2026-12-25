@@ -6,7 +6,7 @@
 //! exact-exchange `K^s` of a hybrid and the one-center terms of a PAW set. The one-body part
 //! `h` cancels in the difference, so no part of the Fock build is written twice: the potential is
 //! two calls of the one build the SCF itself uses.
-use super::operators::{hermitian_part, huzinaga, scaled, Matrix};
+use super::operators::{build_projector, hermitian_part, metric_roots, Matrix, ProjectorKind};
 use super::partition::{weighted_trace, Partition};
 use crate::real::MolecularReal;
 use crate::{invalid, MolecularIntegrals};
@@ -26,8 +26,10 @@ pub struct EmbeddingPotential<R: MolecularReal> {
     pub fock_a: Vec<Matrix<R>>,
     /// `v_emb^s = F^s[gamma_A + gamma_B] - F^s[gamma_A]`.
     pub v_emb: Vec<Matrix<R>>,
-    /// The Huzinaga projector `P_B^s = -(F^s gamma_B^s S + S gamma_B^s F^s)`.
+    /// The projector `P_B^s` (Huzinaga or Manby-Miller).
     pub p_b: Vec<Matrix<R>>,
+    /// Which projector generated `p_b`.
+    pub projector: ProjectorKind,
     /// The electronic Kohn-Sham energy of the whole system, `E[gamma_A + gamma_B]`.
     pub energy_total: R,
     /// The electronic Kohn-Sham energy of A alone, `E[gamma_A]`.
@@ -38,13 +40,31 @@ pub struct EmbeddingPotential<R: MolecularReal> {
 }
 
 impl<R: MolecularReal> EmbeddingPotential<R> {
-    /// Evaluate the potential and the projector of `partition`. `metric` is the overlap of the
-    /// frame the matrices are in (the identity for the orthonormal frame).
+    /// Evaluate the potential and the Huzinaga projector of `partition`. `metric` is the overlap
+    /// of the frame the matrices are in (the identity for the orthonormal frame).
     pub fn new(
         integrals: &MolecularIntegrals<R>,
         functional: &str,
         partition: &Partition<R>,
         metric: &Matrix<R>,
+    ) -> Result<Self> {
+        Self::new_with_projector(
+            integrals,
+            functional,
+            partition,
+            metric,
+            ProjectorKind::Huzinaga,
+        )
+    }
+
+    /// Evaluate the potential and the requested projector (`Huzinaga` or `ManbyMiller`) of
+    /// `partition` for an arbitrary Hermitian positive-definite `metric`.
+    pub fn new_with_projector(
+        integrals: &MolecularIntegrals<R>,
+        functional: &str,
+        partition: &Partition<R>,
+        metric: &Matrix<R>,
+        projector: ProjectorKind,
     ) -> Result<Self> {
         if integrals.has_spin_orbit() {
             return Err(mandacaru_math::Error::Unsupported(
@@ -69,15 +89,14 @@ impl<R: MolecularReal> EmbeddingPotential<R> {
             .zip(&fock_a)
             .map(|(t, a)| hermitian_part(&(t - a)))
             .collect();
-        // The projector pushes an orbital of B from `epsilon - mu` to `mu - epsilon` (the Fock
-        // matrix measured from the reference level `mu`): above every occupied orbital of the
-        // whole system only when the levels are measured from above the highest of them. A
-        // periodic supercell's levels are all positive (the lattice sum of the Coulomb kernel
-        // leaves a constant); at zero the projector would pull B below A. The shift changes
-        // nothing in the space orthogonal to B.
+        // Covariant reference level: in the S-orthonormal frame S^(1/2) C, the occupied projected
+        // Fock matrix is S^(1/2) gamma F gamma S^(1/2), whose nonzero eigenvalues are the exact
+        // occupied eigenvalues for any positive-definite metric S (reducing to gamma F gamma when
+        // S = I).
+        let (root, _) = metric_roots(metric)?;
         let reference = (0..channels)
             .map(|c| {
-                let occupied = &total[c] * &fock_total[c] * &total[c];
+                let occupied = &root * &total[c] * &fock_total[c] * &total[c] * &root;
                 eigen(hermitian_part(&occupied)).map(|(levels, _)| {
                     levels
                         .into_iter()
@@ -90,8 +109,13 @@ impl<R: MolecularReal> EmbeddingPotential<R> {
             + R::constant(PROJECTOR_GAP);
         let p_b = (0..channels)
             .map(|c| {
-                let measured = &fock_total[c] - scaled(metric, reference);
-                hermitian_part(&huzinaga(&measured, &partition.gamma_b[c], metric))
+                hermitian_part(&build_projector(
+                    projector,
+                    &fock_total[c],
+                    &partition.gamma_b[c],
+                    metric,
+                    reference,
+                ))
             })
             .collect();
         Ok(Self {
@@ -100,6 +124,7 @@ impl<R: MolecularReal> EmbeddingPotential<R> {
             fock_a,
             v_emb,
             p_b,
+            projector,
             energy_total,
             energy_a,
             reference_level: reference,

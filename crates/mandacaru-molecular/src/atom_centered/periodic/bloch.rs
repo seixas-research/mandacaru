@@ -7,7 +7,10 @@
 use super::{grid::PeriodicGrid, lattice::KPoint};
 use crate::atom_centered::engine::column_scaled;
 use mandacaru_basis::{Basis, Orbital, RadialMemo};
-use mandacaru_math::{gemm::real_product, Context, Result};
+use mandacaru_math::{
+    gemm::{real_product, real_product_in},
+    Context, Result,
+};
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 use num_complex::Complex;
@@ -45,6 +48,24 @@ impl<R: GridReal> Cx<R> {
                 re += real_product(&ai, &bi.transpose());
             }
             im -= real_product(&ai, &b.re.transpose());
+        }
+        DMatrix::from_fn(m, m, |i, j| Complex::new(re[(i, j)], im[(i, j)]))
+    }
+    /// Like [`Self::cross`], dispatching dense products through `ctx` (GPU when available).
+    pub fn cross_in(ctx: &Context, a: &Cx<R>, b: &Cx<R>, f: &[R]) -> DMatrix<Complex<R>> {
+        let m = a.re.nrows();
+        let ar = column_scaled(&a.re, f);
+        let mut re = real_product_in(ctx, &ar, &b.re.transpose());
+        let mut im = DMatrix::<R>::zeros(m, m);
+        if let Some(bi) = &b.im {
+            im += real_product_in(ctx, &ar, &bi.transpose());
+        }
+        if let Some(ai) = &a.im {
+            let ai = column_scaled(ai, f);
+            if let Some(bi) = &b.im {
+                re += real_product_in(ctx, &ai, &bi.transpose());
+            }
+            im -= real_product_in(ctx, &ai, &b.re.transpose());
         }
         DMatrix::from_fn(m, m, |i, j| Complex::new(re[(i, j)], im[(i, j)]))
     }
@@ -176,7 +197,7 @@ pub struct RealChunk<R: GridReal> {
 /// Compact k-independent basis evaluator that streams Bloch sums on demand in small point chunks
 /// instead of materializing all `nk x 8 x m x n` dense matrices simultaneously.
 pub struct BlochTable<R: GridReal> {
-    orbitals: Vec<Orbital>,
+    pub(super) orbitals: Vec<Orbital>,
     by_atom: Vec<Vec<usize>>,
     atom_centers: Vec<[f64; 3]>,
     radius: Vec<f64>,
@@ -314,6 +335,81 @@ impl<R: GridReal> BlochTable<R> {
             need_gradient,
             translations,
             entries,
+        }
+    }
+
+    /// Read-only view of the k-points this table was built on.
+    pub fn kpoints_slice(&self) -> &[KPoint] {
+        &self.kpoints
+    }
+
+    /// Projects a [`RealChunk`] onto an arbitrary fractional k-point `frac`, writing into `buf`.
+    pub fn project_fraction(&self, chunk: &RealChunk<R>, frac: [f64; 3], buf: &mut Bloch<R>) {
+        let m = self.orbitals.len();
+        let n = chunk.len;
+        let complex = frac.iter().any(|v| v.abs() > 1e-12);
+        let need_grad = chunk.need_gradient;
+        if buf.value.re.nrows() != m
+            || buf.value.re.ncols() != n
+            || buf.value.im.is_some() != complex
+            || (need_grad && buf.gradient[0].re.ncols() != n)
+        {
+            *buf = Bloch::zeros(frac, m, n, complex, need_grad);
+        } else {
+            buf.fraction = frac;
+            buf.clear();
+        }
+        let phases: Vec<(R, R)> = chunk
+            .translations
+            .iter()
+            .map(|tn| {
+                let angle = 2.
+                    * PI
+                    * (frac[0] * tn[0] as f64 + frac[1] * tn[1] as f64 + frac[2] * tn[2] as f64);
+                (R::constant(angle.cos()), R::constant(angle.sin()))
+            })
+            .collect();
+        let val_re = buf.value.re.as_mut_slice();
+        let mut val_im = buf.value.im.as_mut().map(|m| m.as_mut_slice());
+        if need_grad {
+            let [g0, g1, g2] = &mut buf.gradient;
+            let (g0r, g1r, g2r) = (
+                g0.re.as_mut_slice(),
+                g1.re.as_mut_slice(),
+                g2.re.as_mut_slice(),
+            );
+            let mut g0i = g0.im.as_mut().map(|m| m.as_mut_slice());
+            let mut g1i = g1.im.as_mut().map(|m| m.as_mut_slice());
+            let mut g2i = g2.im.as_mut().map(|m| m.as_mut_slice());
+            for e in &chunk.entries {
+                let (c, s) = phases[e.trans as usize];
+                let idx = e.col as usize * m + e.orb as usize;
+                val_re[idx] += c * e.val[0];
+                g0r[idx] += c * e.val[1];
+                g1r[idx] += c * e.val[2];
+                g2r[idx] += c * e.val[3];
+                if let Some(im) = val_im.as_deref_mut() {
+                    im[idx] += s * e.val[0];
+                }
+                if let Some(im) = g0i.as_deref_mut() {
+                    im[idx] += s * e.val[1];
+                }
+                if let Some(im) = g1i.as_deref_mut() {
+                    im[idx] += s * e.val[2];
+                }
+                if let Some(im) = g2i.as_deref_mut() {
+                    im[idx] += s * e.val[3];
+                }
+            }
+        } else {
+            for e in &chunk.entries {
+                let (c, s) = phases[e.trans as usize];
+                let idx = e.col as usize * m + e.orb as usize;
+                val_re[idx] += c * e.val[0];
+                if let Some(im) = val_im.as_deref_mut() {
+                    im[idx] += s * e.val[0];
+                }
+            }
         }
     }
 

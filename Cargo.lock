@@ -105,7 +105,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "mandacaru-algebra"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "mandacaru-math",
  "num-complex",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-basis"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-kernels",
@@ -127,14 +127,14 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-communications"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "mandacaru-math",
 ]
 
 [[package]]
 name = "mandacaru-core"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-algebra",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-engine"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-basis",
@@ -173,8 +173,9 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-gpu"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
+ "libc",
  "num-complex",
  "objc2",
  "objc2-foundation",
@@ -185,11 +186,11 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-kernels"
-version = "26.12.15"
+version = "26.12.16"
 
 [[package]]
 name = "mandacaru-math"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-gpu",
@@ -202,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-models"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-math",
@@ -213,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-molecular"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-algebra",
@@ -233,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-parquet"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "mandacaru-math",
  "ruzstd",
@@ -241,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-paw"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-basis",
@@ -256,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-periodic"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "libm",
  "mandacaru-basis",
@@ -274,8 +275,9 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-python"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
+ "libc",
  "mandacaru-algebra",
  "mandacaru-basis",
  "mandacaru-communications",
@@ -298,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-quantum"
-version = "26.12.15"
+version = "26.12.16"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-basis",

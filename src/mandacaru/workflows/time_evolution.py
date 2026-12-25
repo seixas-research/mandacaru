@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, TypeAlias
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from ..core.checkpoint import WavefunctionCheckpoint
-from .._native import real_pauli_terms, require_normalized_state
+from .._native import real_pauli_terms, require_normalized_state, state_qubits
 from ..core.mapping import PauliSum
 from ..resources import native_context
 
@@ -76,8 +76,14 @@ def _state_vector(
             precision=precision, resources=resources
         )
     state = np.array(initial_state, dtype=dtype, copy=True)
-    if state.ndim != 1 or state.size != 2**n_qubits:
-        raise ValueError(f"initial_state must have shape ({2**n_qubits},)")
+    if state.ndim != 1:
+        raise ValueError("initial_state must be a one-dimensional state vector")
+    try:
+        state_n = state_qubits(int(state.size))
+    except ValueError as exc:
+        raise ValueError(f"initial_state length {state.size} does not match {n_qubits} qubits") from exc
+    if state_n != n_qubits:
+        raise ValueError(f"initial_state has {state_n} qubits, expected {n_qubits}")
     if not np.all(np.isfinite(state)):
         raise ValueError("initial_state must contain only finite amplitudes")
     require_normalized_state(state)
@@ -124,8 +130,6 @@ class SuzukiTrotter:
         self._dtype = state_dtype(precision)
         self.precision = precision
         order = _positive_integer(order, "order")
-        if order != 1 and order % 2:
-            raise ValueError("order must be 1 or a positive even integer")
         if not isinstance(hamiltonian, PauliSum):
             raise TypeError("hamiltonian must be a PauliSum")
         self.n_qubits = hamiltonian.num_qubits

@@ -67,17 +67,24 @@ pub trait Scalar: Real {
     }
 }
 
-/// Amplitudes of a float32 register from which a rotation runs on the device (`2^18`): the
-/// measured break-even (`crossover_timings_of_the_rotation_and_the_overlap`, Apple M3, best of
-/// three, 2026-12-14). At 2^16 rows the rotation takes 0.00027 s on the host against 0.00028 s on
-/// the device, at 2^18 0.00099 against 0.00053 s (1.9 times faster on the device), at 2^22
-/// 0.0134 against 0.0062 s, at 2^24 0.051 against 0.022 s.
+/// Amplitudes of a register from which a rotation runs on the device.
+///
+/// - **Linux (CUDA):** `4` (2 qubits) — GPU is used by default for all quantum registers when CUDA
+///   is available.
+/// - **macOS (Metal):** `2^18` (18 qubits).
+#[cfg(target_os = "linux")]
+pub const DEVICE_ROTATION_ROWS: usize = 4;
+#[cfg(not(target_os = "linux"))]
 pub const DEVICE_ROTATION_ROWS: usize = 1 << 18;
 
-/// Amplitudes of a float32 register from which an overlap runs on the device (`2^22`): at 2^16
-/// to 2^20 rows the host is as fast or faster (2^18: 0.00060 s on both; 2^20: 0.0014 s against
-/// 0.0019 s), at 2^22 the device ties it (0.0067 against 0.0062 s) and at 2^24 it is 1.25 times
-/// faster (0.028 against 0.023 s). Measured as the rotation's constant is.
+/// Amplitudes of a register from which an overlap runs on the device.
+///
+/// - **Linux (CUDA):** `4` (2 qubits) — GPU is used by default for all quantum registers when CUDA
+///   is available.
+/// - **macOS (Metal):** `2^22` (22 qubits).
+#[cfg(target_os = "linux")]
+pub const DEVICE_OVERLAP_ROWS: usize = 4;
+#[cfg(not(target_os = "linux"))]
 pub const DEVICE_OVERLAP_ROWS: usize = 1 << 22;
 
 impl Scalar for f64 {
@@ -93,6 +100,97 @@ impl Scalar for f64 {
     const OPTIMIZER_TOLERANCE: f64 = 1e-9;
     fn norm_tolerance(_applications: usize) -> f64 {
         1e-10
+    }
+    fn rotate_on_device(
+        ctx: &Context,
+        flip: u64,
+        strings: &[(u64, Complex<f64>)],
+        linear: f64,
+        quadratic: f64,
+        row: &mut [Complex<f64>],
+    ) -> bool {
+        use mandacaru_math::gpu::{RotationF64, MAX_STRINGS};
+        let Some(device) = ctx.device() else {
+            return false;
+        };
+        if !device.supports_f64() {
+            return false;
+        }
+        if row.len() < DEVICE_ROTATION_ROWS {
+            ctx.note_host_rotation(true);
+            return false;
+        }
+        if !row.len().is_power_of_two()
+            || flip == 0
+            || flip >= row.len() as u64
+            || strings.is_empty()
+            || strings.len() > MAX_STRINGS
+        {
+            ctx.note_host_rotation(false);
+            return false;
+        }
+        let Ok(_staging) = ctx.reserve(mandacaru_math::gpu::staging_bytes(
+            row.len().saturating_mul(16),
+        )) else {
+            ctx.note_host_rotation(false);
+            return false;
+        };
+        let pairs: Vec<(u64, [f64; 2])> = strings.iter().map(|&(z, c)| (z, [c.re, c.im])).collect();
+        let rotation = RotationF64 {
+            flip,
+            strings: &pairs,
+            linear,
+            quadratic,
+        };
+        if device.rotate_chain_f64(row, &[rotation]).is_err() {
+            ctx.note_host_rotation(false);
+            return false;
+        }
+        ctx.note_device_rotation();
+        true
+    }
+    fn overlap_on_device(
+        ctx: &Context,
+        flip: u64,
+        strings: &[(u64, Complex<f64>)],
+        bra: &[Complex<f64>],
+        ket: &[Complex<f64>],
+    ) -> Option<Complex<f64>> {
+        use mandacaru_math::gpu::MAX_STRINGS;
+        let device = ctx.device()?;
+        if !device.supports_f64() {
+            return None;
+        }
+        if bra.len() < DEVICE_OVERLAP_ROWS {
+            ctx.note_host_overlap(true);
+            return None;
+        }
+        if !bra.len().is_power_of_two()
+            || ket.len() != bra.len()
+            || flip == 0
+            || flip >= bra.len() as u64
+            || strings.is_empty()
+            || strings.len() > MAX_STRINGS
+        {
+            ctx.note_host_overlap(false);
+            return None;
+        }
+        let blocks = bra.len().div_ceil(mandacaru_math::gpu::OVERLAP_BLOCK);
+        let Ok(_staging) = ctx.reserve(
+            mandacaru_math::gpu::staging_bytes(bra.len().saturating_mul(16))
+                .saturating_mul(2)
+                .saturating_add(mandacaru_math::gpu::staging_bytes(blocks * 16)),
+        ) else {
+            ctx.note_host_overlap(false);
+            return None;
+        };
+        let pairs: Vec<(u64, [f64; 2])> = strings.iter().map(|&(z, c)| (z, [c.re, c.im])).collect();
+        let Ok(sum) = device.overlap_f64(bra, ket, flip, &pairs) else {
+            ctx.note_host_overlap(false);
+            return None;
+        };
+        ctx.note_device_overlap();
+        Some(Complex::new(sum[0], sum[1]))
     }
 }
 

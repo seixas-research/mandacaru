@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 /// a float32 array stays float32. A complex array converts its real and imaginary parts alike
 /// (the conversions are linear), without `plus` or `total`.
 #[pyfunction]
-#[pyo3(signature=(values, quantity, atomic_units=false, cells=1, total=false, plus=None))]
+#[pyo3(signature=(values, quantity, atomic_units=false, cells=1, total=false, plus=None, voigt=false))]
 pub fn to_user_units<'py>(
     py: Python<'py>,
     values: &Bound<'py, PyAny>,
@@ -22,6 +22,7 @@ pub fn to_user_units<'py>(
     cells: u64,
     total: bool,
     plus: Option<&Bound<'py, PyAny>>,
+    voigt: bool,
 ) -> PyResult<Bound<'py, PyAny>> {
     let quantity = units::Quantity::parse(quantity).map_err(error)?;
     let request = Request {
@@ -30,8 +31,14 @@ pub fn to_user_units<'py>(
         cells,
         total,
         plus,
+        voigt,
     };
     if let Ok(value) = values.extract::<f64>() {
+        if voigt {
+            return Err(error(mandacaru_math::Error::Invalid(
+                "voigt=True requires a 3x3 or 6-element stress array".into(),
+            )));
+        }
         let plus: Option<Vec<f64>> = plus
             .map(|p| {
                 p.extract::<PyReadonlyArrayDyn<'py, f64>>()
@@ -61,7 +68,23 @@ struct Request<'a, 'py> {
     cells: u64,
     total: bool,
     plus: Option<&'a Bound<'py, PyAny>>,
+    voigt: bool,
 }
+
+fn expand_stress_3x3<T: Real>(data: &[T], shape: &[usize]) -> Result<Vec<T>, mandacaru_math::Error> {
+    if shape == [3, 3] && data.len() == 9 {
+        return Ok(data.to_vec());
+    }
+    if shape == [6] && data.len() == 6 {
+        // ASE Voigt order: [xx, yy, zz, yz, xz, xy]
+        let (xx, yy, zz, yz, xz, xy) = (data[0], data[1], data[2], data[3], data[4], data[5]);
+        return Ok(vec![xx, xy, xz, xy, yy, yz, xz, yz, zz]);
+    }
+    Err(mandacaru_math::Error::Invalid(format!(
+        "stress tensor must have shape (3, 3) or (6,), got {shape:?}"
+    )))
+}
+
 impl<'py> Request<'_, 'py> {
     /// A real array converted in its own precision `T`.
     fn real<T: Real + numpy::Element>(
@@ -69,17 +92,29 @@ impl<'py> Request<'_, 'py> {
         py: Python<'py>,
         array: PyReadonlyArrayDyn<'py, T>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let data = array.as_array().iter().copied().collect::<Vec<T>>();
+        let raw_data = array.as_array().iter().copied().collect::<Vec<T>>();
         if self.total {
-            let sum = units::to_user_total(&data, self.quantity, self.atomic, self.cells)
+            let sum = units::to_user_total(&raw_data, self.quantity, self.atomic, self.cells)
                 .map_err(error)?;
             return Ok(sum.report().into_pyobject(py)?.into_any());
         }
+        let is_stress_pack = self.quantity == units::Quantity::Stress
+            && (self.voigt || (array.shape() == [6] && self.plus.is_some()));
+        let (data, out_shape) = if is_stress_pack || (self.quantity == units::Quantity::Stress && array.shape() == [6]) {
+            (expand_stress_3x3(&raw_data, array.shape()).map_err(error)?, vec![3, 3])
+        } else {
+            (raw_data, array.shape().to_vec())
+        };
         let plus: Option<Vec<T>> = self
             .plus
-            .map(|p| {
-                p.extract::<PyReadonlyArrayDyn<'py, T>>()
-                    .map(|a| a.as_array().iter().copied().collect())
+            .map(|p| -> PyResult<Vec<T>> {
+                let arr = p.extract::<PyReadonlyArrayDyn<'py, T>>()?;
+                let v: Vec<T> = arr.as_array().iter().copied().collect();
+                if self.quantity == units::Quantity::Stress && arr.shape() == [6] && out_shape == [3, 3] {
+                    expand_stress_3x3(&v, arr.shape()).map_err(error)
+                } else {
+                    Ok(v)
+                }
             })
             .transpose()?;
         let out = units::to_user_values(
@@ -90,8 +125,18 @@ impl<'py> Request<'_, 'py> {
             plus.as_deref(),
         )
         .map_err(error)?;
+        if self.voigt {
+            if self.quantity != units::Quantity::Stress || out.len() != 9 {
+                return Err(error(mandacaru_math::Error::Invalid(
+                    "voigt=True is only valid for a 3x3 or 6-element stress tensor".into(),
+                )));
+            }
+            let packed = vec![out[0], out[4], out[8], out[5], out[2], out[1]];
+            let result: Bound<'py, PyArrayDyn<T>> = packed.into_pyarray(py).reshape(vec![6])?;
+            return Ok(result.into_any());
+        }
         let result: Bound<'py, PyArrayDyn<T>> =
-            out.into_pyarray(py).reshape(array.shape().to_vec())?;
+            out.into_pyarray(py).reshape(out_shape)?;
         Ok(result.into_any())
     }
     /// A complex array converted in its own precision `T`, part by part.

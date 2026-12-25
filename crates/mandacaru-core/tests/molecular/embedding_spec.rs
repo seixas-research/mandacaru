@@ -13,6 +13,20 @@ fn embedding_option_is_validated_by_name_and_describes_itself() {
     assert_eq!(spec.describe(), again.describe());
     assert_eq!(spec.describe()["localization"], "pipek-mezey");
     assert_eq!(spec.describe()["threshold"], 0.5);
+    assert_eq!(spec.describe()["projector"], "huzinaga");
+    assert!(spec.describe()["level_shift"].is_null());
+    let mm = EmbeddingSpec::parse(
+        r#"{"active_atoms": [0], "projector": "manby-miller", "level_shift": 1e5}"#,
+    )
+    .unwrap();
+    assert_eq!(mm.describe()["projector"], "manby-miller");
+    assert_eq!(mm.describe()["level_shift"], 1e5);
+    assert!(mm.citations().contains(&"ManbyStellaGoodpasterMiller2012"));
+    assert!(!mm.citations().contains(&"Huzinaga1971"));
+    let mm_alias =
+        EmbeddingSpec::parse(r#"{"active_atoms": [0], "projector": "level-shift"}"#).unwrap();
+    assert_eq!(mm_alias.describe()["projector"], "manby-miller");
+    assert_eq!(mm_alias.describe()["level_shift"], 1e6);
     for (text, word) in [
         (
             r#"{"active_atoms": [0], "shells": 1}"#,
@@ -29,19 +43,35 @@ fn embedding_option_is_validated_by_name_and_describes_itself() {
         (r#"{"active_atoms": [0], "buffer": 0.0}"#, "buffer"),
         (r#"{"active_atoms": [0], "buffer": -1.5}"#, "buffer"),
         (r#"{"active_atoms": [0], "buffer": "wide"}"#, "buffer"),
+        (
+            r#"{"active_atoms": [0], "projector": "unknown"}"#,
+            "unknown embedding projector",
+        ),
+        (
+            r#"{"active_atoms": [0], "projector": "huzinaga", "level_shift": 100.0}"#,
+            "level_shift",
+        ),
+        (
+            r#"{"active_atoms": [0], "projector": "manby-miller", "level_shift": -1.0}"#,
+            "level_shift",
+        ),
     ] {
         match EmbeddingSpec::parse(text) {
             Err(Error::Invalid(m)) => assert!(m.contains(word), "{text}: {m}"),
             other => panic!("{text}: {other:?}"),
         }
     }
-    for name in ["foster-boys", "ibo", "spade", "wannier"] {
+    for name in ["foster-boys", "ibo"] {
         let text = format!(r#"{{"active_atoms": [0], "localization": "{name}"}}"#);
         assert!(
             matches!(EmbeddingSpec::parse(&text), Err(Error::Unsupported(_))),
             "{name}"
         );
     }
+    assert!(matches!(
+        EmbeddingSpec::parse(r#"{"active_atoms": [0], "xc": "b2plyp"}"#),
+        Err(Error::Unsupported(_))
+    ));
     assert!(spec.citations().contains(&"Mulliken1955"));
     // The buffer is a radius in Angstrom, kept in Bohr and described back in Angstrom.
     let buffered = EmbeddingSpec::parse(r#"{"active_atoms": [0], "buffer": 2.5}"#).unwrap();

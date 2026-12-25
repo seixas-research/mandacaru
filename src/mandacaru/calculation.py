@@ -81,8 +81,12 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None, solvent=None, solvent_optical_mode=None, electrolyte_conc=None, ionic_valence=None, electrolyte_temperature=None, pb_mode=None, ion_exclusion_scale=None, charge_analysis=None, electric_field=None, dipole_correction=False, sawtooth_center=None):
         super().__init__()
         opts = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
-        # What `set` merges new options into: the constructor's own arguments.
-        self._constructor_options = dict(opts)
+        # What `set` merges new options into: omit `atoms` so WeakAttachedAtoms keeps no strong cycle.
+        self._constructor_options = {k: v for k, v in opts.items() if k != "atoms"}
+        self.parameters = {
+            k: v for k, v in self._constructor_options.items()
+            if isinstance(v, (type(None), bool, int, float, str, list, tuple, dict))
+        }
         defaults = {k: p.default for k, p in inspect.signature(Mandacaru.__init__).parameters.items() if p.default is not inspect.Parameter.empty}
         self._session = _native.Session(opts, defaults)
         self._method = self._session.method
@@ -113,7 +117,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def _init_resources_and_basis(self, opts, xc, vdw_norm):
         from .pseudopotentials.families import lookup_family
 
-        self._grid_spacing, self._charge = _native.Session.grid_spacing(opts["grid_spacing"]), _native.Session.charge(opts["charge"])
+        self._requested_charge = _native.Session.charge(opts["charge"])
+        self._grid_spacing, self._charge = _native.Session.grid_spacing(opts["grid_spacing"]), self._requested_charge
         native_model, parallelization = opts["native_model"], opts["parallelization"]
         self._session.validate_supplied_sources(
             native_model is not None, bool(opts["resources"]), parallelization is not None,
@@ -156,7 +161,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             family.validate_options({} if isinstance(basis, str) else {k: v for k, v in basis.items() if k != "name"})
         self._vdw, self._requested_xc, self._xc, self._mbd_options = vdw_norm, xc, ("lda" if xc is None else xc), _native.Session.mbd_options(xc=xc, vdw=vdw_norm, **{k: opts[k] for k in opts if k.startswith("mbd_")})
         self._basis_spec = json.loads(_native.nao_ae_reference_functional(json.dumps(self._basis_spec), self._xc))
-        self._unrestricted, self._n_electrons = opts["spin"] or opts["unrestricted"], opts["n_electrons"]
+        self._requested_unrestricted = bool(opts["spin"] or opts["unrestricted"])
+        self._unrestricted, self._n_electrons = self._requested_unrestricted, opts["n_electrons"]
         self._scf_options = dict(opts["scf_options"] or {}, **_native.Session.excited_state_options(opts["excited_state"]))
         self._mapping, self._requested_mapping = opts["mapping"] or "jordan_wigner", opts["mapping"]
         self._active_spec, self._explicit_grid, self._kinetic, self._loaded_two_body = opts["active_space"], opts["grid"], opts["kinetic"], None
@@ -169,6 +175,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         # them here (the frozen core folded in); the model given is not changed.
         if native_model is not None and self._active_spec is not None:
             native_model = native_model.active_space(json.dumps(self._active_spec))
+        self._user_supplied_model = native_model
         self._supplied_model, self._supplied_hamiltonian = native_model, opts["hamiltonian"]
         self._hamiltonian_orbitals, self._hamiltonian_particles = opts["n_spatial_orbitals"], opts["num_particles"]
         fmt = opts["hamiltonian_format"]
@@ -239,7 +246,12 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         self._periodic_symmetry = opts["symmetry"]
         self._solvent_options = {k: opts[k] for k in ("solvent", "solvent_optical_mode", "electrolyte_conc", "ionic_valence", "electrolyte_temperature", "pb_mode", "ion_exclusion_scale") if opts[k] is not None}
         self._charge_analysis = opts["charge_analysis"]
-        self._electric_field_options = {k: opts[k] for k in ("electric_field", "dipole_correction", "sawtooth_center") if opts[k] not in (None, False)}
+        ef_opts = {}
+        for k in ("electric_field", "dipole_correction", "sawtooth_center"):
+            v = opts[k]
+            if v is not None and v is not False:
+                ef_opts[k] = np.asarray(v, dtype=float).tolist() if k == "electric_field" else v
+        self._electric_field_options = ef_opts
         if self._electric_field_options.get("electric_field") is not None:
             self._periodic_symmetry = False
         self._hubbard_u = hubbard.validate(opts["hubbard_u"], xc=self._xc, precision=opts["precision"])
@@ -416,6 +428,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 self.integrals = self._molecular_integrals(geometry)
             if (ef := self._electric_field_options.get("electric_field")) is not None:
                 self.integrals.apply_electric_field([float(v) for v in ef])
+            if self._solvent_options:
+                self.integrals.apply_solvent(json.dumps(self._solvent_options))
             particles = self.integrals.particles(
                 charge=self._charge, n_electrons=self._n_electrons,
                 magnetic_moments=[float(m) for m in geometry.magnetic_moments],
@@ -459,6 +473,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         if (
             self._basis_spec is None and self.integrals is not None and self._force_grid is not None
             and self._geometry is not None and geometry.numbers == self._geometry.numbers
+            and geometry.pbc == self._geometry.pbc and geometry.ghosts == self._geometry.ghosts
             and np.array_equal(geometry.cell, self._geometry.cell)
         ):
             old, self.integrals = self.integrals, None
@@ -578,18 +593,30 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
             executor = CircuitExecutor(self)
             preflight_run_budget(self, opts)
+        self._resume_lineage = None if resumed is None else _native.snapshot_lineage(resumed)
+        if self._live_quantum_preface:
+            from .integrations.reporting import write_quantum_preface
+
+            self._quantum_preface_written = bool(write_quantum_preface(self, reference, self._search_geometry))
         if self._search is None and self.capabilities.objective == "subspace":
             weights = [2.0, 1.0] if self._weights is None else list(self._weights)
-            with self._stage("parameter optimization"):
-                raw = self.problem.solve_subspace(weights, resume=resumed, executor=executor, **{k: v for k, v in opts.items() if k not in ("quenching", "tetris", "prune")})
+            subspace_opts = {k: v for k, v in opts.items() if k not in ("quenching", "tetris", "prune", "initial_indices", "initial_hessian")}
+            with self.context.live_progress(*self._live_quantum_args) as live_q:
+                with self._stage("parameter optimization"):
+                    raw = self.problem.solve_subspace(weights, resume=resumed, executor=executor, **subspace_opts)
+            self._live_quantum_emitted = frozenset(live_q.emitted())
             for note in raw.get("notes", ()):
                 warnings.warn(note, RuntimeWarning, stacklevel=2)
+            if executor is not None:
+                raw["execution"], raw["state_kind"], raw["execution_usage"] = self.provider.name, ("none" if self._shots else "statevector"), self.provider.run_usage()
+            record_transfer(self, raw)
+            self.checkpoint = self.problem.subspace_checkpoint(
+                raw["indices"], raw["parameters"].tolist(), adapt=opts["adapt"], product_form=opts["adapt"] or self._trotter,
+                weights=weights, energies_ha=raw["energies_ha"], hessian=raw.get("hessian"), hessian_optimizer=self._optimizer["method"],
+                status_json=json.dumps({"complete": True, "converged": raw["success"], "termination": raw["message"]}),
+            )
             if self._checkpoint_path is not None:
-                self.problem.subspace_checkpoint(
-                    raw["indices"], raw["parameters"].tolist(), adapt=opts["adapt"], product_form=opts["adapt"] or self._trotter,
-                    weights=weights, energies_ha=raw["energies_ha"], hessian=raw.get("hessian"), hessian_optimizer=self._optimizer["method"],
-                    status_json=json.dumps({"complete": True, "converged": raw["success"], "termination": raw["message"]}),
-                ).save(str(self._checkpoint_path))
+                self.checkpoint.save(str(self._checkpoint_path))
         else:
             observer = None
             if callback is not None and self._search is None:
@@ -598,34 +625,35 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                     info["energy"] = _native.to_user_units(float(info["energy_ha"]), "energy", atomic_units=self._atomic_units)
                     info["ansatz"] = AnsatzView(self.problem, info["indices"], True)
                     callback(info)
-            if self._search is not None:
-                if callback is not None:
-                    raise ValueError("growth callbacks apply to ADAPT, not architecture edits")
-                from .integrations.search import run as run_search
+            with self.context.live_progress(*self._live_quantum_args) as live_q:
+                if self._search is not None:
+                    if callback is not None:
+                        raise ValueError("growth callbacks apply to ADAPT, not architecture edits")
+                    from .integrations.search import run as run_search
 
-                with self._stage("parameter optimization"):
-                    raw = run_search(self, initial_parameters, executor=executor, resume=resumed)
-            else:
-                self.run_budget_exhausted = None
-                self._resume_lineage = None if resumed is None else _native.snapshot_lineage(resumed)
-                try:
                     with self._stage("parameter optimization"):
-                        raw = self.problem.solve(
-                            resume=resumed, callback=observer, executor=executor,
-                            checkpoint_path=None if self._checkpoint_every is None else str(self._checkpoint_path),
-                            checkpoint_every=self._checkpoint_every or 0, **opts,
-                        )
-                except RuntimeError as exc:
-                    if executor is not None and executor.stopped is not None:
-                        from .backends.measurement import RunBudgetExceeded
+                        raw = run_search(self, initial_parameters, executor=executor, resume=resumed)
+                else:
+                    self.run_budget_exhausted = None
+                    try:
+                        with self._stage("parameter optimization"):
+                            raw = self.problem.solve(
+                                resume=resumed, callback=observer, executor=executor,
+                                checkpoint_path=None if self._checkpoint_every is None else str(self._checkpoint_path),
+                                checkpoint_every=self._checkpoint_every or 0, **opts,
+                            )
+                    except RuntimeError as exc:
+                        if executor is not None and executor.stopped is not None:
+                            from .backends.measurement import RunBudgetExceeded
 
-                        raise RunBudgetExceeded(executor.stopped) from exc
-                    raise
-                for note in raw.get("notes", ()):
-                    warnings.warn(note, RuntimeWarning, stacklevel=2)
-                if raw.get("budget_stopped"):
-                    self.run_budget_exhausted = raw["message"]
-                    warnings.warn(f"the run budget stopped the optimization at its best point so far: {raw['message']}", RuntimeWarning, stacklevel=2)
+                            raise RunBudgetExceeded(executor.stopped) from exc
+                        raise
+                    for note in raw.get("notes", ()):
+                        warnings.warn(note, RuntimeWarning, stacklevel=2)
+                    if raw.get("budget_stopped"):
+                        self.run_budget_exhausted = raw["message"]
+                        warnings.warn(f"the run budget stopped the optimization at its best point so far: {raw['message']}", RuntimeWarning, stacklevel=2)
+            self._live_quantum_emitted = frozenset(live_q.emitted())
             if executor is not None:
                 raw["execution"], raw["state_kind"], raw["execution_usage"] = self.provider.name, ("none" if self._shots else "statevector"), self.provider.run_usage()
             record_transfer(self, raw)
@@ -655,6 +683,11 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             model=None if reference is None else reference.hamiltonian, raw=raw, mapping=self._mapping, atomic_units=self._atomic_units,
         )
         result._device = weakref.ref(self)
+        if self._supplied_model is not None and self._search_geometry is not None and any(self._search_geometry.pbc):
+            result._nao_ae_model = self._supplied_model
+            result._nao_ae_geometry = self._search_geometry
+        if resumed is not None:
+            self._resume_path = None
         if result.optimizer_failures:
             warnings.warn(
                 f"the inner optimizer did not converge in {len(result.optimizer_failures)} inner minimizations; "
@@ -695,7 +728,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         self.context.release_freed_memory()
         states = {"save_state": None if self._save_state is None else str(self._save_state),
                   "load_state": None if self._load_state is None else str(self._load_state)}
-        periodic = self.periodic_problem.solve(**self._periodic_options, **self._scf_checkpoint, **states)
+        with self._stage("self-consistent field (SCF)"):
+            periodic = self.periodic_problem.solve(**self._periodic_options, **self._scf_checkpoint, **states)
         return CalculationResult(
             method=self.method, context=self.context, raw=periodic.snapshot(include_matrices=False),
             periodic=periodic, crystal=self.periodic_problem, atomic_units=self._atomic_units, dispersion=self._dispersion(geometry, periodic=periodic),
@@ -752,9 +786,17 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 raise RuntimeError("calculator is closed")
             source = geometry if geometry is not None else self._attached_atoms
             value = geometry_value(source) if source is not None else self._geometry
+            self._charge = int(_native.Session.resolve_charge(
+                float(self._requested_charge),
+                0.0 if value is None else float(value.total_initial_charge),
+            ))
             self._search_geometry = value
             xfer.capture(self)
             self.result = self.solver = self.checkpoint = self.native_reference = self.problem = self._resume_lineage = None
+            self._supplied_model, self._embedded = self._user_supplied_model, None
+            self._unrestricted = self._requested_unrestricted or (
+                self.method == "dft" and value is not None and any(value.pbc) and any(value.magnetic_moments)
+            )
             self.results, self.n_supercells = {}, 1
             is_periodic = plane_waves.require_cell(self, value) or (value is not None and any(value.pbc))
             route = nao_ae_crystal.route(self, value, self._session.validate_run(
@@ -765,16 +807,25 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 crystal_orbitals=self._crystal_orbitals, kpts_workers=self.context.kpts, bands_workers=self.context.bands,
                 exxdiv_treatment=self._periodic_options["exxdiv_treatment"], xc=self._xc,
             ))
+            if (self._save_state or self._load_state) and route != "periodic_dft":
+                raise ValueError("save_state and load_state keep the converged state of a crystal's SCF: this run is not one")
+            self._require_embedding_route(route)
             from .utils.logging import live_targets
+            from .integrations.reporting import write_calculation, write_step_header
 
-            # The rows of the run reach the log as each iteration ends; its record replaces them.
-            with self.context.live_progress(*live_targets(self.txt, self.trace), "Ha" if self._atomic_units else "eV"):
-                if (self._save_state or self._load_state) and route != "periodic_dft":
-                    raise ValueError("save_state and load_state keep the converged state of a crystal's SCF: this run is not one")
-                self._require_embedding_route(route)
-                if route == "periodic_dft":
-                    result = self._periodic(value)
-                elif route == "periodic_quantum":
+            # Single live-written log stream: open the step header once, append live solver
+            # blocks/rows as each iteration completes, and append the closing summary on finish.
+            header_written = bool(self.trace or self.txt is not None)
+            if header_written:
+                write_step_header(self, value)
+            live_args = (*live_targets(self.txt, self.trace, append=header_written or None), "Ha" if self._atomic_units else "eV")
+            quantum_route = route in ("molecular_quantum", "periodic_quantum", "supplied_quantum")
+            self._live_quantum_preface = header_written and quantum_route
+            self._live_quantum_args = (None, False, None, live_args[-1]) if log_expressivity else live_args
+            self._quantum_preface_written = False
+            self._live_quantum_emitted = frozenset()
+            if quantum_route:
+                if route == "periodic_quantum":
                     result = self._periodic_quantum(value, initial_parameters, callback)
                 elif route == "supplied_quantum":
                     result = self._quantum(None, initial_parameters, callback)
@@ -785,23 +836,41 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                         raise RuntimeError("native SCF did not converge")
                     if self._save_hamiltonian:
                         reference.save_hamiltonian(self._save_hamiltonian, format=self._hamiltonian_format)
-                    result = self._quantum_over_candidates(reference, initial_parameters, callback) if route == "molecular_quantum" else reference
-                self._geometry = value
-                if isinstance(source, Atoms):
-                    self.atoms = source.copy()
-                self.result = hubbard.warn_shells(result)
-                cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
-                periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None or nao_ae_crystal.is_route(self, value))) else None
-                particles = tuple(self.native_reference.num_particles) if (self.method == "dft" and result.periodic is None and self._plane_waves is None and not nao_ae_crystal.is_route(self, value)) else None
-                self.results = self._session.run_results(float(result.energy_hartree), float(result.free_energy_hartree),
-                                                         cells=cells, periodic_magmom=periodic_magmom, particles=particles)
-                if self._charge_analysis:
-                    methods = [self._charge_analysis] if isinstance(self._charge_analysis, str) else list(self._charge_analysis)
-                    self.results["partial_charges"] = {m: self.result.partial_charges(method=m) for m in methods}
-            if self.trace or self.txt is not None:
-                from .integrations.reporting import write_calculation
-
-                write_calculation(self, result, value, log_expressivity=log_expressivity)
+                    result = self._quantum_over_candidates(reference, initial_parameters, callback)
+                live_emitted = self._live_quantum_emitted
+                scf_times = ()
+            else:
+                with self.context.live_progress(*live_args) as live:
+                    if route == "periodic_dft":
+                        result = self._periodic(value)
+                    else:
+                        hubbard.require_crystal(self._hubbard_u, value.pbc, method=self._method)
+                        reference = self._mean_field(value)
+                        if not reference.success:
+                            raise RuntimeError("native SCF did not converge")
+                        if self._save_hamiltonian:
+                            reference.save_hamiltonian(self._save_hamiltonian, format=self._hamiltonian_format)
+                        result = reference
+                live_emitted = frozenset(live.emitted())
+                scf_times = live.scf_clock_times()
+            self._geometry = value
+            if isinstance(source, Atoms):
+                self.atoms = source.copy()
+            self.result = hubbard.warn_shells(result)
+            cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
+            periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None or nao_ae_crystal.is_route(self, value))) else None
+            particles = tuple(self.native_reference.num_particles) if (self.method in ("dft", "uhf", "ghf") and self.native_reference is not None and result.periodic is None and self._plane_waves is None and not nao_ae_crystal.is_route(self, value)) else None
+            self.results = self._session.run_results(float(result.energy_hartree), float(result.free_energy_hartree),
+                                                     cells=cells, periodic_magmom=periodic_magmom, particles=particles)
+            if self._charge_analysis:
+                methods = [self._charge_analysis] if isinstance(self._charge_analysis, str) else list(self._charge_analysis)
+                self.results["partial_charges"] = {m: self.result.partial_charges(method=m) for m in methods}
+            if header_written:
+                write_calculation(
+                    self, result, value, log_expressivity=log_expressivity,
+                    live_emitted=live_emitted, header_written=header_written,
+                    scf_clock_times=scf_times, preface_written=self._quantum_preface_written,
+                )
             return result
 
     def energy_levels(self, num_states=2, *, restarts=4, beta=None, seed=0):
@@ -831,16 +900,20 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 raise RuntimeError("calculator is closed")
             started, self._stages, self._native_marks = time.perf_counter(), {}, self.context.stage_seconds()
             source = atoms if atoms is not None else (self._attached_atoms if self._attached_atoms is not None else self._geometry)
-            geometry = geometry_value(source)
+            geometry = None if source is None else geometry_value(source)
             if isinstance(source, Atoms):
                 Calculator.calculate(self, source, properties, system_changes)
             periodic_geometry = geometry is not None and any(geometry.pbc)
             plane_waves.refuse_properties(self, properties)
+            charged_in_field = (
+                self._electric_field_options.get("electric_field") is not None
+                and bool(self._charge)
+            )
             plan = self._session.validate_calculate(
                 list(properties), is_periodic=periodic_geometry, precision=self._precision,
                 kinetic=self._kinetic,
-                project_translation_false=self._project_translation is False,
-                n_atoms=len(geometry.numbers), is_paw_basis=self._basis_spec is None, xc=self.xc,
+                project_translation_false=(self._project_translation is False) or charged_in_field,
+                n_atoms=0 if geometry is None else len(geometry.numbers), is_paw_basis=self._basis_spec is None, xc=self.xc,
             )
             if plan["stress_nonperiodic"]:
                 raise PropertyNotImplementedError("stress is only available for periodic structures")
@@ -848,8 +921,21 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 from .integrations.bloch import check_derivatives
 
                 check_derivatives(self, properties)
-            reusable = self.result is not None and "energy" in self.results and geometry.same_as(self._geometry)
+            reusable = (
+                self.result is not None and "energy" in self.results
+                and (geometry is None if self._geometry is None else geometry.same_as(self._geometry))
+            )
             if not reusable:
+                if (
+                    self._force_grid is not None and geometry is not None and self._geometry is not None
+                    and (
+                        geometry.numbers != self._geometry.numbers
+                        or geometry.pbc != self._geometry.pbc
+                        or geometry.ghosts != self._geometry.ghosts
+                        or not np.array_equal(geometry.cell, self._geometry.cell)
+                    )
+                ):
+                    self._force_grid = None
                 self._drop_crystal()
                 self.solver = self.problem = self.native_reference = None
                 self.results.clear()
@@ -859,38 +945,76 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                     self.integrals.grid if (reusable and self.integrals is not None) else self._grid(geometry)
                 ) or _native.SpatialGrid.from_geometry(geometry.native(), [to_bohr(float(self._grid_spacing))] * 3)
             result = self.result if reusable else self.run(geometry)
+            did_compute = not reusable
             if plan["want_forces"]:
                 from .integrations.reporting import write_forces
 
                 if result.periodic is not None:
                     with self._stage("nuclear gradient (forces)"):
                         self.results["forces"] = result.forces()
-                    try:
-                        with self._stage("stress tensor"):
-                            self.results["stress"] = result.stress()
-                    except (NotImplementedError, ValueError):
-                        self.results.pop("stress", None)
+                    did_compute = True
+                    if "stress" not in self.results and (plan["want_stress"] or self._session.requested_derivatives().get("stress")):
+                        try:
+                            with self._stage("stress tensor"):
+                                self.results["stress"] = result.stress()
+                        except (NotImplementedError, ValueError):
+                            self.results.pop("stress", None)
                     write_forces(self, result, geometry, internal=False, translated=False)
                 elif periodic_geometry and self.capabilities.quantum and self._basis_spec is not None:
                     from .integrations.bloch import hao_forces
 
-                    with self._stage("nuclear gradient (forces)"):
+                    had_cached = getattr(result, "_crystal_forces", None) is not None
+                    if had_cached:
                         self.results["forces"] = hao_forces(self, geometry, result)
+                    else:
+                        with self._stage("nuclear gradient (forces)"):
+                            self.results["forces"] = hao_forces(self, geometry, result)
+                        did_compute = True
+                    if "stress" not in self.results and hasattr(result, "_crystal_stress"):
+                        self.results["stress"] = result.stress()
+                    write_forces(self, result, geometry, internal=False, translated=False)
                 else:
                     if reusable and self._basis_report:
                         from .pseudopotentials.diffuse import warn_if_cut
 
                         warn_if_cut(self._basis_report.get("diffuse_box"))
-                    with self._stage("nuclear gradient (forces)"):
+                    had_cached = (
+                        (isinstance(result, nao_ae_crystal.NaoAeCrystalResult) and "forces_hartree_bohr" in result._raw)
+                        or (isinstance(result, plane_waves.PlaneWaveResult) and "forces_hartree_bohr" in result._raw.get("plane_wave_basis", {}))
+                    )
+                    if had_cached:
                         self.results["forces"] = result.forces(internal=plan["internal_forces"], project_translation=plan["project_translation"])
+                    else:
+                        with self._stage("nuclear gradient (forces)"):
+                            self.results["forces"] = result.forces(internal=plan["internal_forces"], project_translation=plan["project_translation"])
+                        did_compute = True
+                    if (
+                        "stress" not in self.results
+                        and isinstance(result, nao_ae_crystal.NaoAeCrystalResult)
+                        and "stress_hartree_bohr3" in result._raw
+                    ):
+                        self.results["stress"] = result.stress()
                     write_forces(self, result, geometry, internal=plan["internal_forces"], translated=plan["project_translation"])
                 self._arm_exit_hook()
             if plan["want_stress"] and "stress" not in self.results:
-                with self._stage("stress tensor"):
+                had_cached_stress = (
+                    hasattr(result, "_crystal_stress")
+                    or (isinstance(result, nao_ae_crystal.NaoAeCrystalResult) and "stress_hartree_bohr3" in result._raw)
+                    or (isinstance(result, plane_waves.PlaneWaveResult) and "stress_hartree_bohr3" in result._raw.get("plane_wave_basis", {}))
+                )
+                if had_cached_stress:
                     self.results["stress"] = result.stress()
+                else:
+                    with self._stage("stress tensor"):
+                        self.results["stress"] = result.stress()
+                    did_compute = True
+                if not plan["want_forces"]:
+                    from .integrations.reporting import write_stress
+
+                    write_stress(self, self.results["stress"])
             if "charges" in properties and "charges" not in self.results: self.results["charges"] = np.asarray(result.partial_charges(getattr(result, "default_charge_method", "bader"))["charges"], dtype=float)
             if "magmoms" in properties and "magmoms" not in self.results: self.results["magmoms"] = np.asarray(result.magnetic_moments(), dtype=float)
-            if self.trace or self.txt is not None:
+            if did_compute and (self.trace or self.txt is not None):
                 from .integrations.reporting import write_performance
 
                 write_performance(self, result, time.perf_counter() - started, solver_ran=not reusable)
@@ -930,11 +1054,12 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 raise RuntimeError("calculator is closed")
             if name not in self.implemented_properties:
                 raise PropertyNotImplementedError(f"{name} is not implemented for {self.method}")
-            geometry = None if atoms is None else geometry_value(atoms)
+            target = atoms if atoms is not None else self._attached_atoms
+            geometry = None if target is None else geometry_value(target)
             if self.result is None or (geometry is not None and not geometry.same_as(self._geometry)) or name not in self.results:
                 if not allow_calculation:
                     return None
-                self.calculate(atoms if atoms is not None else self._attached_atoms, properties=(name,))
+                self.calculate(target, properties=(name,))
             value = self.results[name]
             return np.array(value, copy=True) if isinstance(value, np.ndarray) else value
 
@@ -976,8 +1101,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 atomic_units=self._atomic_units,
             )
             if isinstance(self.result, nao_ae_crystal.NaoAeCrystalResult):
-                return nao_ae_crystal.hubbard_response(self, self.result, alphas_ha[0], energy_scale, unit, self_consistent)
-            if self.result.periodic is not None:
+                resp = nao_ae_crystal.hubbard_response(self, self.result, alphas_ha[0], energy_scale, unit, self_consistent)
+            elif self.result.periodic is not None:
                 resp = self.result.periodic.hubbard_response(
                     alphas=alphas_ha, self_consistent=bool(self_consistent), damping=float(damping),
                     max_iterations=int(max_iterations), tolerance_ha=tol_ha, kernel=kernel,
@@ -997,6 +1122,11 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def reset(self):
         with self.resources.lock:
             self.atoms = self.result = self._geometry = self.integrals = self.native_reference = self.problem = self.solver = self._force_grid = None
+            self._supplied_model, self._embedded = self._user_supplied_model, None
+            self._unrestricted = self._requested_unrestricted
+            self._last_nao_ae_state = self._last_force_geometry = self._transfer_seed = None
+            self.__dict__.pop("_bloch_reference", None)
+            self.__dict__.pop("_held", None)
             self.results = {}
             self._drop_crystal()
 
@@ -1007,12 +1137,25 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
     def close(self):
         with self.resources.lock:
+            if getattr(self, "_optimization_history", None) and not getattr(self, "_summary_written", False):
+                self._write_summary_at_exit()
             self.reset()
             hist = self.__dict__.pop("_optimization_history", None)
             if hasattr(hist, "close"):
                 hist.close()
             self._attached_atoms = None
             self.resources.close()
+
+    def __getstate__(self):
+        return {"options": copy.deepcopy(self._constructor_options)}
+
+    def __setstate__(self, state):
+        self.__init__(**state["options"])
+
+    def __deepcopy__(self, memo):
+        clone = type(self)(**copy.deepcopy(self._constructor_options, memo))
+        memo[id(self)] = clone
+        return clone
 
     def __enter__(self): return self
     def __exit__(self, *args): self.close()

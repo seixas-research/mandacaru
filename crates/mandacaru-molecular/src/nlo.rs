@@ -169,8 +169,7 @@ pub fn apply_electric_field<R: MolecularReal>(
     if field.iter().all(|&v| v.abs() <= 1e-14) {
         return Ok(());
     }
-    let pos_mats = multipoles::one_center_positions(integrals, origin)?
-        .ok_or_else(|| invalid("molecular basis lacks dipole position integrals"))?;
+    let pos_mats = multipoles::position_integrals(integrals, origin)?;
     let m = integrals.m();
     let field_in = field.map(R::constant);
     let dst = integrals.one.as_mut_slice();
@@ -198,6 +197,13 @@ pub fn apply_electric_field<R: MolecularReal>(
         e_nuc_shift -= z * dot;
     }
     integrals.nuclear += R::constant(e_nuc_shift);
+    integrals.electric_field = Some(match integrals.electric_field {
+        Some((prev, prev_origin)) => {
+            let combined = [prev[0] + field[0], prev[1] + field[1], prev[2] + field[2]];
+            (combined, prev_origin)
+        }
+        None => (field, origin),
+    });
     Ok(())
 }
 

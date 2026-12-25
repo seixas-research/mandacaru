@@ -693,7 +693,7 @@ class TestSearchOptimizationSetup:
               "replace_start",
               "screen_insertions", "seed",
               "state_vector_backend", "device", "backend_provider", "circuit_execution",
-              "shots", "energy_unit", "reference_energy_Ha")
+              "shots", "compute_device", "energy_unit", "reference_energy_Ha")
 
     @pytest.fixture(scope="class")
     def text(self, tmp_path_factory):
@@ -1985,12 +1985,13 @@ class TestLiveProgress:
         monkeypatch.setattr(sys, "stdout", Terminal())
         atoms = self._h2(out, method="adapt-vqe", pool="fermionic", max_iterations=1, trace=True)
         atoms.get_potential_energy()
-        live = [(text, disk) for text, disk in seen if "[LIVE PROGRESS]" in disk]
+        live = [(text, disk) for text, disk in seen if "[SCF ITERATIONS]" in disk]
         assert len(live) > 3
         assert all(text in disk for text, disk in live)
         assert "[ITERATIONS]" in live[-1][1] and "[SCF ITERATIONS]" in live[0][1]
         text = open(out).read()
         assert "[LIVE PROGRESS]" not in text and "[STOPPED]" not in text
+        assert text.count("[SCF ITERATIONS]") == 1
         assert parse_output(out)["summary"]
 
     def test_a_step_that_raises_keeps_its_rows_and_says_why(self, tmp_path):
@@ -1999,7 +2000,8 @@ class TestLiveProgress:
         with pytest.raises(RuntimeError, match="did not converge"):
             atoms.get_potential_energy()
         text = open(out).read()
-        assert "[LIVE PROGRESS]" in text and "[SCF ITERATIONS]" in text
+        assert "[LIVE PROGRESS]" not in text
+        assert "[SYSTEM]" in text and "[SCF ITERATIONS]" in text and "[STOPPED]" in text
         assert text.rstrip().splitlines()[-1].strip().startswith("reason: ")
         assert parse_output(out)["scf_iterations"]
 
@@ -2012,7 +2014,9 @@ class TestLiveProgress:
         assert atoms.get_potential_energy() < 0
         assert not (tmp_path / "<stdout>").exists()
         if target == "<stdout>":
-            assert "[LIVE PROGRESS]" in capsys.readouterr().out
+            captured = capsys.readouterr().out
+            assert "[LIVE PROGRESS]" not in captured
+            assert captured.count("[SCF ITERATIONS]") == 1
 
 
 class TestFixedAnsatzBlock:

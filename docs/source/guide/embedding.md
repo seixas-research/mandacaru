@@ -3,8 +3,10 @@
 A variational circuit pays for every orbital twice. `embedding` keeps the circuit for the few
 orbitals that need a wavefunction (a bond that breaks, a radical center) and leaves the rest of the
 system to Kohn-Sham density functional theory. It is projection-based embedding in the
-formulation of Manby and Miller, with the Huzinaga operator enforcing the orthogonality of the
-two subsystems, and the active subsystem is solved by any quantum method of `Mandacaru`.
+formulation of Manby and Miller, supporting both the **Huzinaga** projector (default) and the
+**Manby-Miller level-shift** projector (`"projector": "manby-miller"` / `"level-shift"`) to enforce
+orthogonality between the two subsystems, and the active subsystem is solved by any quantum method
+of `Mandacaru` (with `NAO-AE`, `PAW-LCAO`, `HAO`, or Gaussian bases).
 
 ```python
 from ase import Atoms
@@ -75,7 +77,9 @@ frontier) is refused by name: embedding partitions determinants.
 | `"reference"` | `"auto"`, `"rks"`, `"uks"` or `"roks"` |
 | `"localization"` | `"pipek-mezey"` (default), `"spade"` or `"mlwf"` (a k mesh); `"foster-boys"` and `"ibo"` raise `NotImplementedError` |
 | `"spade_orbitals"`, `"spade_electrons"` | SPADE only, at most one: the number of orbitals (one per shell, or one number) or the electrons of A, replacing the automatic cut at the largest gap |
-| `"wannier"` | `"mlwf"` only, required: `{"centers": [[x, y, z], ...], "bands": [...]}`, the starting s functions in Angstrom (one per occupied band) and optionally the occupied bands to localize |
+| `"wannier"` | `"mlwf"` only, required: `{"centers": [[x, y, z], ...]}` (or `{"alpha": {"centers": ...}, "beta": {"centers": ...}}` for open-shell) in Angstrom, plus optional `"windows": {"outer": [lo, hi], "frozen": [lo, hi]}` in eV for disentanglement |
+| `"projector"` | `"huzinaga"` (default) or `"manby-miller"` (alias `"level-shift"`) |
+| `"level_shift"` | Manby-Miller level-shift parameter `μ > 0` in Hartree (default `1e6`; refused when `"projector": "huzinaga"`) |
 | `"population"` | `"lowdin"` (default) or `"mulliken"` |
 | `"threshold"` | the active weight above which an orbital belongs to A, in (0, 1) |
 | `"frozen"` | the number of A's occupied orbitals per spin folded into the constant |
@@ -127,19 +131,47 @@ F_A^σ = F^σ[γ_A] + v_emb^σ,     v_emb^σ = F^σ[γ_A + γ_B] - F^σ[γ_A],
 ```
 
 so that the Coulomb, exchange-correlation and (for a hybrid) exact-exchange response of A to B is
-inside `v_emb`. The orthogonality of A to B's occupied space is enforced by the Huzinaga operator,
+inside `v_emb`. The orthogonality of A to B's occupied space is enforced by either the shifted
+Huzinaga projector (default) or the Manby-Miller level-shift projector:
 
 ```
-P_B^σ = -(F^σ γ_B^σ S + S γ_B^σ F^σ),   with F -> F - mu S,
+P_B^σ (Huzinaga)     = -((F^σ - μ_ref S) γ_B^σ S + S γ_B^σ (F^σ - μ_ref S)),
+P_B^σ (Manby-Miller) = μ S γ_B^σ S   (μ > 0, default 10^6 Ha),
 ```
 
-built from `F - mu S` with `mu` above the highest occupied level, which makes `P_B` vanish on the
-space orthogonal to B and lifts B's orbitals out of A's solution. The embedded Kohn-Sham problem
-`(F_A + P_B) c = S c e` of A then reproduces the whole system (DFT-in-DFT), and the same operator
-(`h + v_emb + P_B` in the active orbitals) is the one-body part of the Hamiltonian that a quantum
-method solves. Spin is carried per channel: restricted Kohn-Sham has one operator for both spins,
-unrestricted has `v_emb^α` and `v_emb^β`, and a restricted open-shell state is partitioned in its
-doubly and singly occupied shells with the Roothaan effective operator.
+where `μ_ref = max(ε_HOMO, 0) + 0.5 Ha` ensures B's orbitals lie strictly above A's occupied
+levels in the Huzinaga operator, while `μ` shifts B's occupied manifold up by `μ` Hartree in the
+Manby-Miller operator. Both operators are Hermitian and vanish identically on the space
+`S`-orthogonal to B (`γ_B S C_A = 0`). The embedded Kohn-Sham problem `(F_A + P_B) c = S c e` of A
+reproduces the whole system (DFT-in-DFT; exact for Huzinaga and converging as `O(1/μ)` for
+Manby-Miller). For WF-in-DFT, the occupied environment subspace is projected out explicitly via
+the complement basis (`γ_B S C_A = 0`), so both projectors prevent Pauli-violating excitations into
+occupied environment orbitals and yield consistent embedded WF-in-DFT Hamiltonians as `μ → ∞`.
+
+### Using `NAO-AE` with projection-based embedding
+
+Both molecular and periodic (`kpts` folded to Gamma) `NAO-AE` calculations support PBET with
+`"pipek-mezey"` (`"lowdin"` or `"mulliken"` populations) and `"spade"` localization, both
+`"huzinaga"` and `"manby-miller"` projectors, and `"frozen"` / `"active_orbitals"` selection.
+
+```python
+from ase import Atoms
+from mandacaru import Mandacaru
+
+atoms = Atoms("H4", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 3.5], [0, 0, 4.24]])
+atoms.calc = Mandacaru(
+    method="vqe",
+    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
+    embedding={
+        "active_atoms": [0, 1],
+        "xc": "pbe",
+        "localization": "spade",
+        "projector": "manby-miller",
+        "level_shift": 1e6,
+    },
+)
+energy = atoms.get_potential_energy()
+```
 
 On a k mesh every matrix has a block at each point, `F(k)`, `S(k)`, `γ_A(k)`, `γ_B(k)`, and
 
@@ -181,9 +213,10 @@ atoms; the partition is then the orbitals above the threshold. It needs the swee
 and a bond across the cut gives an orbital near `threshold` (`result.embedding` lists the
 orbitals within 0.2 of it).
 
-**MLWF** applies to a k mesh (below). The Wannier functions come from the periodic engine (one
-function per occupied band, no disentanglement: the bands must be isolated), and a function
-belongs to A when its center is nearer to an active atom than to any other atom of the lattice.
+**MLWF** applies to a k mesh (below). The Wannier functions come from the periodic engine
+(isolated occupied bands by default, or entangled bands with `"windows"` disentanglement), and a
+function belongs to A when its center is nearer to an active atom than to any other atom of the
+lattice.
 
 ## Periodic systems
 

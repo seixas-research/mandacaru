@@ -36,6 +36,7 @@ impl<R: MolecularReal> Solid<R> {
             exchange_fraction: 0.,
             exchange_omega: 0.,
             degeneracy: 1.,
+            solvation: None,
         }
     }
 
@@ -186,7 +187,12 @@ impl<R: MolecularReal> Solid<R> {
         }
         let mut c = state.coefficients[0].clone();
         super::real_phase(&mut c);
-        if c.iter().any(|z| z.im.mag() > R::constant(1e-8)) {
+        let imag_tol = if std::mem::size_of::<R>() == 4 {
+            1e-5
+        } else {
+            1e-8
+        };
+        if c.iter().any(|z| z.im.mag() > R::constant(imag_tol)) {
             return Err(invalid("the variational force needs real Gamma orbitals"));
         }
         let c_complex = c.clone();
@@ -225,7 +231,12 @@ impl<R: MolecularReal> Solid<R> {
                 matrix_free_above: cphf::MATRIX_FREE_ABOVE,
             },
         )?;
-        if relaxed.cluster.iter().any(|v| v.mag() > R::constant(1e-10)) {
+        let cluster_tol = if std::mem::size_of::<R>() == 4 {
+            1e-5
+        } else {
+            1e-10
+        };
+        if relaxed.cluster.iter().any(|v| v.mag() > R::constant(cluster_tol)) {
             return Err(invalid(
                 "the variational force of a crystal state that mixes exactly degenerate orbitals is not built",
             ));

@@ -1955,8 +1955,9 @@ fn the_live_rows_open_each_table_once_and_reopen_a_restarted_scf() {
     let mut live = run_log::live::LiveLog::new("Ha").unwrap();
     assert!(live.stopped("never ran").is_empty());
     let first = live.lines(&scf_row(1, -1.0), "00:00:01").unwrap();
-    assert_eq!(first[0], LIVE_SECTION);
-    assert!(first.iter().any(|l| l == "[SCF ITERATIONS]"));
+    assert_eq!(first[0], "[SCF ITERATIONS]");
+    assert_eq!(live.emitted(), &["SCF ITERATIONS"]);
+    assert_eq!(live.scf_clock_times(), &["00:00:01"]);
     let second = live
         .lines(&scf_row(2, -1.5).energy("delta", -0.5), "00:00:02")
         .unwrap();
@@ -1966,6 +1967,7 @@ fn the_live_rows_open_each_table_once_and_reopen_a_restarted_scf() {
         "a row of the open table is one line: {second:?}"
     );
     assert!(second[0].contains("-1.5000000000") && second[0].contains("-0.5000000000"));
+    assert_eq!(live.scf_clock_times(), &["00:00:01", "00:00:02"]);
     // A second SCF (a restart) opens its table again; another table opens its own.
     let restart = live.lines(&scf_row(1, -1.2), "00:00:03").unwrap();
     assert!(restart.contains(&"[SCF ITERATIONS]".to_string()));

@@ -13,10 +13,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 from ase import Atoms
+from ase.units import kcal, mol
 from mandacaru import Mandacaru
-
-HA_TO_KCAL_MOL = 627.5094740631
-HA_TO_EV = 27.211386245988
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 PAW_DIR = os.path.join(DATA, "paw_gs")
@@ -34,17 +32,16 @@ half_angle = np.radians(104.5 * 0.5)
 dx = r_oh * np.sin(half_angle)
 dz = r_oh * np.cos(half_angle)
 
-def make_water_atoms():
-    return Atoms(
-        "OH2",
-        positions=[
-            [0.5 * L, 0.5 * L, 0.5 * L],
-            [0.5 * L + dx, 0.5 * L, 0.5 * L + dz],
-            [0.5 * L - dx, 0.5 * L, 0.5 * L + dz],
-        ],
-        cell=[L, L, L],
-        pbc=True,
-    )
+h2o_vac = Atoms(
+    "OH2",
+    positions=[
+        [0.5 * L, 0.5 * L, 0.5 * L],
+        [0.5 * L + dx, 0.5 * L, 0.5 * L + dz],
+        [0.5 * L - dx, 0.5 * L, 0.5 * L + dz],
+    ],
+    cell=[L, L, L],
+    pbc=True,
+)
 
 common = dict(
     method="dft",
@@ -56,18 +53,17 @@ common = dict(
 )
 
 # 1. Vacuum reference
-h2o_vac = make_water_atoms()
 h2o_vac.calc = Mandacaru(**common)
 e_vac_ev = h2o_vac.get_potential_energy()
 
 # 2. Implicit SCCS water
-h2o_sol = make_water_atoms()
+h2o_sol = h2o_vac.copy()
 h2o_sol.calc = Mandacaru(**common, solvent="water")
 e_sol_ev = h2o_sol.get_potential_energy()
 
 solvation = h2o_sol.calc.result.solvation
 delta_g_ev = e_sol_ev - e_vac_ev
-delta_g_kcal = delta_g_ev * (HA_TO_KCAL_MOL / HA_TO_EV)
+delta_g_kcal = delta_g_ev / (kcal / mol)
 print(solvation.txt)
 print(f"Hydration energy DeltaG_solv = {delta_g_kcal:.3f} kcal/mol ({delta_g_ev:.4f} eV)")
 assert delta_g_kcal < -1.0

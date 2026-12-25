@@ -1,12 +1,10 @@
-"""Ethanol relaxed with ADAPT-VQE forces from a Gaussian-deformed geometry.
+"""Ethanol relaxed with analytic ADAPT-VQE forces from a Gaussian-deformed geometry.
 
 Every Cartesian coordinate of the equilibrium structure is displaced by a
 normal deviate (standard deviation 0.1 Angstrom, fixed seed), and BFGS walks
-the molecule back. With virtual orbitals deleted, the force is the central
-difference of the reduced Hamiltonian along the 21 internal directions; the
-two-electron integrals are Cholesky factors, and every displaced geometry is
-factored on the reference's pivots. Those 42 rebuilds per step are why the
-basis is DZP on a 0.30 Angstrom grid.
+the molecule back using analytic active-space forces (CPHF + MP2 natural-orbital
+Lagrangian response) with Cholesky two-electron integrals in a PAW-LCAO SZP basis
+on a 0.30 Angstrom grid.
 The deformed start, the trajectory and the run log (with the forces on every
 atom at every step) are written to ``data/``.
 """

@@ -984,6 +984,7 @@ where
     let mut partly_filled = false;
 
     for iteration in 1..=options.max_iterations {
+        ctx.check_cancelled()?;
         let potential_stage = ctx.stage("SCF potential");
         let terms = exchange_correlation_in(medium, &mut fft, &rho_in, tau_in.as_deref())?;
         // The first iteration diagonalizes without `v_tau`: its states give the kinetic-energy
@@ -1302,8 +1303,23 @@ where
         .root();
         history.push((energy, residual));
         drop(energy_stage);
+        let delta = if iteration > 1 {
+            Some((energy - previous).report())
+        } else {
+            None
+        };
         let change = (energy - previous).mag();
         previous = energy;
+        ctx.report(|| {
+            let mut p = mandacaru_math::progress::Progress::new("scf")
+                .count("iter", iteration)
+                .energy("energy", energy.report())
+                .number("residual", residual.report());
+            if let Some(d) = delta {
+                p = p.energy("dE", d);
+            }
+            p
+        });
         let converged = iteration > 1
             && (sphere.is_none() || sphere_live)
             && is_converged(options, residual, change, energy);

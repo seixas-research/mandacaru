@@ -216,10 +216,10 @@ pub fn validate_supplied_sources(sources: SuppliedSources) -> Result<(), Request
 /// Returns the ASE `implemented_properties` list for a calculator configuration.
 pub fn implemented_properties(capability: Capability, kinetic: &str) -> Vec<&'static str> {
     let mut values = vec!["energy", "free_energy", "charges"];
-    if capability.name == "dft" || capability.quantum {
+    if matches!(capability.name, "dft" | "rhf" | "uhf" | "ghf") || capability.quantum {
         values.push("stress");
     }
-    if capability.name == "dft" {
+    if matches!(capability.name, "dft" | "uhf" | "ghf") {
         values.push("magmom");
         values.push("magmoms");
     }

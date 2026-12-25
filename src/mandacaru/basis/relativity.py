@@ -228,17 +228,11 @@ def potential_derivatives(r, potential, atomic_number: float = 0.0):
 
 def mass_factor(r, potential, energy: float, atomic_number: float = 0.0,
                 c: float = SPEED_OF_LIGHT, derivatives=None):
-    r"""``(M, M', M'')`` of :math:`M = 1 + (\varepsilon - V)/2c^2`.
-
-    ``derivatives`` is an already-computed ``(V', V'')`` from
-    :func:`potential_derivatives`; it is recomputed when omitted.
-    """
-    derivs = ((np.ascontiguousarray(derivatives[0], dtype=float),
-              np.ascontiguousarray(derivatives[1], dtype=float))
-             if derivatives is not None else None)
+    r"""``(M, M', M'')`` of :math:`M = 1 + (\varepsilon - V)/2c^2`."""
+    _ = derivatives
     return _native.relativity_mass_factor(
         np.ascontiguousarray(r, dtype=float), np.ascontiguousarray(potential, dtype=float),
-        float(energy), float(atomic_number), float(c), derivs)
+        float(energy), float(atomic_number), float(c))
 
 
 def darwin_spin_orbit_term(r, potential, kappa, M, atomic_number=0.0,

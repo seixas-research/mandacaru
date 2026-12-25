@@ -28,7 +28,10 @@ pub use hamiltonian::{
     ActiveOptions, EmbeddedHamiltonian, HamiltonianReport, Swap, NEAR_DEGENERACY,
 };
 pub use localize::{LocalizationFrame, Localizer, PipekMezey, Population, Spade};
-pub use operators::{complement_basis, huzinaga, identity_metric, Matrix};
+pub use operators::{
+    build_projector, complement_basis, huzinaga, identity_metric, manby_miller, Matrix,
+    ProjectorKind, DEFAULT_LEVEL_SHIFT,
+};
 pub use partition::{
     Partition, PartitionReport, Reference, Region, Selection, SelectionRecord, Shell, SpinKind,
 };
@@ -53,10 +56,13 @@ pub struct EmbeddingOptions {
     pub threshold: f64,
     /// An orbital or electron count for the active region (SPADE only), or [`Selection::Auto`].
     pub selection: Selection,
+    /// The projector enforcing orthogonality to the environment (`huzinaga` or `manby-miller`).
+    pub projector: ProjectorKind,
 }
 
 impl EmbeddingOptions {
-    /// Atoms `active_atoms` of the geometry, Pipek-Mezey with Lowdin populations, threshold 0.5.
+    /// Atoms `active_atoms` of the geometry, Pipek-Mezey with Lowdin populations, threshold 0.5,
+    /// Huzinaga projector.
     pub fn atoms(active_atoms: Vec<usize>) -> Self {
         Self {
             region: Region::Atoms(active_atoms),
@@ -64,6 +70,7 @@ impl EmbeddingOptions {
             population: Population::Lowdin,
             threshold: 0.5,
             selection: Selection::Auto,
+            projector: ProjectorKind::Huzinaga,
         }
     }
 }
@@ -106,10 +113,28 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         active: &[nalgebra::DMatrix<R>],
         name: &'static str,
     ) -> Result<Embedding<R>> {
+        self.embed_active_with_projector(reference, region, active, name, ProjectorKind::Huzinaga)
+    }
+
+    /// [`Self::embed_active`] with an explicit projector choice (`Huzinaga` or `ManbyMiller`).
+    pub fn embed_active_with_projector(
+        &self,
+        reference: &Reference<R>,
+        region: Region,
+        active: &[nalgebra::DMatrix<R>],
+        name: &'static str,
+        projector: ProjectorKind,
+    ) -> Result<Embedding<R>> {
         let frame = LocalizationFrame::from_integrals(self);
         let metric = identity_metric::<R>(self.m());
         let partition = Partition::from_active(&frame, reference, &region, active, name, &metric)?;
-        let potential = EmbeddingPotential::new(self, &reference.functional, &partition, &metric)?;
+        let potential = EmbeddingPotential::new_with_projector(
+            self,
+            &reference.functional,
+            &partition,
+            &metric,
+            projector,
+        )?;
         Ok(Embedding {
             functional: reference.functional.clone(),
             kind: reference.kind,
@@ -138,7 +163,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             options.threshold,
             &metric,
         )?;
-        let potential = EmbeddingPotential::new(self, &reference.functional, &partition, &metric)?;
+        let potential = EmbeddingPotential::new_with_projector(
+            self,
+            &reference.functional,
+            &partition,
+            &metric,
+            options.projector,
+        )?;
         Ok(Embedding {
             functional: reference.functional.clone(),
             kind: reference.kind,

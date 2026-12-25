@@ -469,7 +469,7 @@ impl PyQuantumProblem {
             check_untapered(problem)?;
             let resume_ckpt = resume_checkpoint(resume_json, problem, &options)?;
             let mut execution_error = None;
-            let result_or_err = py.detach(|| {
+            let result_or_err = crate::cancel::detach_cancellable(py, &problem.context, || {
                 let model = load_model(&problem.context, proposal_model)?;
                 let init_idx = initial_indices.unwrap_or_default();
                 let init_params: Vec<_> = entered(&initial_parameters.unwrap_or_default());
@@ -498,7 +498,7 @@ impl PyQuantumProblem {
             if let Some(err) = execution_error {
                 return Err(err);
             }
-            search_output(py, result_or_err.map_err(error)?, seed, replicas)
+            search_output(py, result_or_err?, seed, replicas)
             });
         }
         with_problem!(&self.inner, problem => {

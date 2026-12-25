@@ -50,6 +50,61 @@ pub fn trace_product<R: MolecularReal>(a: &Matrix<R>, b: &Matrix<R>) -> R {
     sum
 }
 
+/// The default level-shift parameter `mu` (Hartree) for the Manby-Miller projector `mu S gamma_B S`.
+pub const DEFAULT_LEVEL_SHIFT: f64 = 1e6;
+
+/// The level-shift or Huzinaga projector that enforces Pauli orthogonality between active
+/// subsystem A and frozen environment B.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum ProjectorKind {
+    /// Shifted Huzinaga projector `P_B = -((F - mu_ref S) gamma_B S + S gamma_B (F - mu_ref S))`.
+    #[default]
+    Huzinaga,
+    /// Manby-Miller level-shift projector `P_B = mu * S gamma_B S` (`mu > 0`, Hartree).
+    ManbyMiller { level_shift: f64 },
+}
+
+impl ProjectorKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Huzinaga => "huzinaga",
+            Self::ManbyMiller { .. } => "manby-miller",
+        }
+    }
+
+    pub fn level_shift(self) -> Option<f64> {
+        match self {
+            Self::Huzinaga => None,
+            Self::ManbyMiller { level_shift } => Some(level_shift),
+        }
+    }
+
+    pub fn parse(name: &str, level_shift: Option<f64>) -> Result<Self> {
+        match name {
+            "huzinaga" => {
+                if level_shift.is_some() {
+                    return Err(crate::invalid(
+                        "embedding level_shift applies only to \"projector\": \"manby-miller\" (or \"level-shift\")",
+                    ));
+                }
+                Ok(Self::Huzinaga)
+            }
+            "manby-miller" | "level-shift" => {
+                let mu = level_shift.unwrap_or(DEFAULT_LEVEL_SHIFT);
+                if !(mu.is_finite() && mu > 0.0) {
+                    return Err(crate::invalid(
+                        "embedding level_shift must be a positive finite number in Hartree",
+                    ));
+                }
+                Ok(Self::ManbyMiller { level_shift: mu })
+            }
+            other => Err(crate::invalid(format!(
+                "unknown embedding projector {other:?} (huzinaga or manby-miller)"
+            ))),
+        }
+    }
+}
+
 /// The Huzinaga projector of the environment density `gamma_b`, `P_B = -(F gamma_B S + S gamma_B F)`
 /// (Hermitian for a Hermitian `F`, `gamma_B` and `S`). `F` is the Fock matrix of the whole system
 /// and is held fixed while the active subsystem is solved, so that an orbital of B, at the energy
@@ -65,8 +120,41 @@ pub fn huzinaga<R: MolecularReal>(
     scaled(&sum, -R::ONE)
 }
 
+/// The Manby-Miller level-shift projector of the environment density `gamma_b`,
+/// `P_B = mu * S gamma_B S` (Hermitian positive semidefinite for `mu > 0`, Hermitian `gamma_B`
+/// and `S`). An orbital in the span of B is pushed up by `mu` Hartree; an orbital `S`-orthogonal
+/// to B is not touched.
+pub fn manby_miller<R: MolecularReal>(
+    gamma_b: &Matrix<R>,
+    metric: &Matrix<R>,
+    level_shift: R,
+) -> Matrix<R> {
+    scaled(&(metric * gamma_b * metric), level_shift)
+}
+
+/// Build the projection operator `P_B` specified by `kind` for environment density `gamma_b`,
+/// whole-system Fock matrix `fock`, metric `metric`, and Huzinaga reference level
+/// `reference_level`.
+pub fn build_projector<R: MolecularReal>(
+    kind: ProjectorKind,
+    fock: &Matrix<R>,
+    gamma_b: &Matrix<R>,
+    metric: &Matrix<R>,
+    reference_level: R,
+) -> Matrix<R> {
+    match kind {
+        ProjectorKind::Huzinaga => {
+            let measured = fock - scaled(metric, reference_level);
+            huzinaga(&measured, gamma_b, metric)
+        }
+        ProjectorKind::ManbyMiller { level_shift } => {
+            manby_miller(gamma_b, metric, R::constant(level_shift))
+        }
+    }
+}
+
 /// `S^(1/2)` and `S^(-1/2)` of a Hermitian positive-definite metric.
-fn metric_roots<R: MolecularReal>(metric: &Matrix<R>) -> Result<(Matrix<R>, Matrix<R>)> {
+pub(crate) fn metric_roots<R: MolecularReal>(metric: &Matrix<R>) -> Result<(Matrix<R>, Matrix<R>)> {
     let (values, vectors) = eigen(metric.clone())?;
     let m = values.len();
     let build = |power: fn(R) -> R| {

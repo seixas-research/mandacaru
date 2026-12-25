@@ -271,6 +271,15 @@ fn validate_response_setup<R: MolecularReal>(
     let supercell =
         integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
     model.require_factorized_force(supercell)?;
+    if integrals.atomic.is_some()
+        && (model.factorized.is_some() || model.spinor_factorized.is_some())
+    {
+        return Err(mandacaru_math::Error::Unsupported(
+            "analytic variational forces for NAO-AE with double-factorized two-body integrals \
+             are not built: use exact dense/Cholesky two-body integrals for NAO-AE forces"
+                .into(),
+        ));
+    }
     if supercell {
         mandacaru_molecular::periodic::paw::require_gap(reference)?;
     }
@@ -531,6 +540,12 @@ fn explicit_gradient<R: MolecularReal>(
         }
     }
     if let Some(density) = relaxed.spin_orbit.as_ref().filter(|_| !supercell) {
+        if integrals.atomic.is_some() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "analytic variational forces for spin-orbit NAO-AE molecules are not built"
+                    .into(),
+            ));
+        }
         let setup = integrals
             .paw_setup
             .as_ref()
@@ -1572,6 +1587,15 @@ fn check_device_setup<R: MolecularReal>(
     let supercell =
         integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
     model.require_factorized_force(supercell)?;
+    if integrals.atomic.is_some()
+        && (model.factorized.is_some() || model.spinor_factorized.is_some())
+    {
+        return Err(mandacaru_math::Error::Unsupported(
+            "analytic variational forces for NAO-AE with double-factorized two-body integrals \
+             are not built: use exact dense/Cholesky two-body integrals for NAO-AE forces"
+                .into(),
+        ));
+    }
     if supercell {
         mandacaru_molecular::periodic::paw::require_gap(reference)?;
         if internal {

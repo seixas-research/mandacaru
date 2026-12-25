@@ -82,7 +82,7 @@ impl Broadening {
     /// Evaluate normalized broadening profile at detuning `de = omega - e_trans` and transition
     /// energy `e_trans`, in the scalar `R` of the spectrum (the widths are float64 inputs, rounded
     /// once).
-    fn profile<R: Real>(&self, de: R, e_trans: R) -> R {
+    pub fn profile<R: Real>(&self, de: R, e_trans: R) -> R {
         let (half, pi) = (R::constant(0.5), R::constant(PI));
         match *self {
             Self::Gaussian { fwhm } => {
@@ -653,6 +653,79 @@ where
         warnings: mismatch.into_iter().collect(),
         precision: R::PRECISION,
     })
+}
+
+/// Apply the optional $\Delta\text{SCF}$ onset shift and broaden raw XAS stick transitions into
+/// a full [`XasResult`]. Shared between PAW, molecular `NAO-AE`, and periodic `NAO-AE` XAS so
+/// every backend produces identical spectra, units, and `[XAS / XANES]` log output.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_xas_result(
+    request: &XasRequest,
+    element: String,
+    core_energy_ha: f64,
+    lumo_ha: f64,
+    mut transitions: Vec<XasTransition>,
+    warnings: Vec<String>,
+    precision: Precision,
+) -> XasResult {
+    let allowed_floor = 1e-8;
+    let first_allowed = transitions
+        .iter()
+        .filter(|t| t.osc_iso > allowed_floor)
+        .map(|t| t.energy_ha)
+        .reduce(f64::min);
+    let energy_shift = match (request.dscf_onset_ha, first_allowed) {
+        (Some(onset), Some(first)) => onset - first,
+        _ => 0.0,
+    };
+    for tr in &mut transitions {
+        tr.energy_ha += energy_shift;
+    }
+    let onset = first_allowed.map_or(0.0, |first| first + energy_shift);
+    let broadening = request.broadening.resolved(onset);
+
+    let n_e = request.energies_ha.len();
+    let mut sigma_x = vec![0.0; n_e];
+    let mut sigma_y = vec![0.0; n_e];
+    let mut sigma_z = vec![0.0; n_e];
+    let mut sigma_iso = vec![0.0; n_e];
+    let mut sigma_pol_vec = request.polarization.map(|_| vec![0.0; n_e]);
+    let radiation = 4.0 * PI * PI / 137.035_999_084;
+
+    for tr in &transitions {
+        let positive = tr.energy_ha.max(0.0);
+        let pre = radiation * positive;
+        for (i, &omega) in request.energies_ha.iter().enumerate() {
+            let prof = broadening.profile(omega - tr.energy_ha, tr.energy_ha);
+            let factor = pre * prof;
+            sigma_x[i] += factor * tr.osc_x;
+            sigma_y[i] += factor * tr.osc_y;
+            sigma_z[i] += factor * tr.osc_z;
+            sigma_iso[i] += factor * tr.osc_iso;
+            if let Some(sp) = sigma_pol_vec.as_mut() {
+                sp[i] += factor * tr.osc_pol;
+            }
+        }
+    }
+
+    XasResult {
+        absorbing_atom: request.absorbing_atom,
+        element,
+        core_hole: request.core_hole.clone(),
+        core_energy_ha,
+        lumo_ha,
+        dscf_onset_ha: request.dscf_onset_ha,
+        energy_shift_ha: energy_shift,
+        energies_ha: request.energies_ha.clone(),
+        sigma_x,
+        sigma_y,
+        sigma_z,
+        sigma_iso,
+        sigma_pol: sigma_pol_vec,
+        transitions,
+        warnings,
+        precision,
+    }
 }
 
 /// One dipole transition of the run, in the scalar of the crystal (reported as an

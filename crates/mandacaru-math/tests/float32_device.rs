@@ -89,12 +89,12 @@ fn a_product_above_the_crossover_runs_on_the_device_and_agrees_with_the_host() {
     };
     let (device, host) = (run(&on), run(&off));
     assert!(
-        on.device_report().contains("1 matrix products"),
+        on.device_report().starts_with("GPU (") && on.device_report().contains("1 matrix products"),
         "{}",
         on.device_report()
     );
     assert!(
-        off.device_report().starts_with("not used"),
+        off.device_report().starts_with("CPU ("),
         "{}",
         off.device_report()
     );
@@ -350,47 +350,61 @@ fn work_below_the_break_even_is_counted_on_the_host() {
     if on.device().is_none() {
         return;
     }
-    let n = 64;
-    let a = draw(n * n, 31);
-    let b = draw(n * n, 32);
-    let mut c = vec![0f32; n * n];
-    multiply_in(
-        &on,
-        false,
-        MatrixRef {
-            values: &a,
-            rows: n,
-            columns: n,
-            leading: n,
-        },
-        MatrixRef {
-            values: &b,
-            rows: n,
-            columns: n,
-            leading: n,
-        },
-        MatrixMut {
-            values: &mut c,
-            rows: n,
-            columns: n,
-            leading: n,
-        },
-        1.,
-        0.,
-    )
-    .unwrap();
-    let report = on.device_report();
-    println!("{report}");
-    assert!(report.contains("(Metal): 0 matrix products"), "{report}");
-    assert!(
-        report.contains("below the device's break-even: 1 matrix products"),
-        "{report}"
-    );
-    // Nothing was refused above the break-even: that count is its own.
-    assert!(
-        report.contains("above it but not taken by the device: 0 matrix products"),
-        "{report}"
-    );
+    if mandacaru_math::DEVICE_PRODUCT_FLOPS > 2 * 64 * 64 * 64 {
+        let n = 64;
+        let a = draw(n * n, 31);
+        let b = draw(n * n, 32);
+        let mut c = vec![0f32; n * n];
+        multiply_in(
+            &on,
+            false,
+            MatrixRef {
+                values: &a,
+                rows: n,
+                columns: n,
+                leading: n,
+            },
+            MatrixRef {
+                values: &b,
+                rows: n,
+                columns: n,
+                leading: n,
+            },
+            MatrixMut {
+                values: &mut c,
+                rows: n,
+                columns: n,
+                leading: n,
+            },
+            1.,
+            0.,
+        )
+        .unwrap();
+        let report = on.device_report();
+        println!("{report}");
+        assert!(report.starts_with("CPU (GPU available:"), "{report}");
+        assert!(
+            report.contains("below the device's break-even: 1 matrix products"),
+            "{report}"
+        );
+        assert!(
+            report.contains("above it but not taken by the device: 0 matrix products"),
+            "{report}"
+        );
+    } else {
+        // On CUDA, grids smaller than 128^3 stay on CPU and are counted there.
+        let shape = [32usize, 32, 32];
+        let mut fft = Fft3::<f32>::new(&on, shape).unwrap();
+        let mut data = vec![Complex32::new(1.0, 0.0); 32 * 32 * 32];
+        fft.transform(&mut data, false).unwrap();
+        let report = on.device_report();
+        println!("{report}");
+        assert!(report.starts_with("CPU (GPU available:"), "{report}");
+        assert!(
+            report.contains("below the device's break-even: 0 matrix products, 1 transforms"),
+            "{report}"
+        );
+    }
 }
 
 /// A product above the break-even whose staging the budget cannot hold, an odd leading dimension
@@ -439,7 +453,10 @@ fn a_product_the_budget_cannot_stage_runs_on_the_host_and_is_counted() {
         let (got, host) = (run(&tight), run(&off));
         assert!(got == host, "the host ran the product, n = {n}");
         let report = tight.device_report();
-        assert!(report.contains("(Metal): 0 matrix products"), "{report}");
+        assert!(
+            report.starts_with("CPU (GPU available:") && report.contains(": 0 matrix products"),
+            "{report}"
+        );
         assert!(
             report.contains("above it but not taken by the device: 1 matrix products"),
             "{report}"

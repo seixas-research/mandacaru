@@ -28,6 +28,61 @@ fn narrowed_complex<R: MolecularReal>(m: &Matrix<f64>) -> Matrix<R> {
 }
 /// The refusal of a mean-field request: an unknown method name or invalid controls.
 const INVALID_SCF: &str = "invalid SCF method, occupation, iteration budget or tolerance";
+/// Multi-level integration-grid SCF strategy for `NAO-AE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MultigridScf {
+    /// Automatic policy (default): activates 2-level FAS `VCycle` (`L2 <-> L0`) whenever
+    /// `integration_level == 2` (both molecules and crystals), and stays single-level on `L0`/`L1`.
+    #[default]
+    Auto,
+    /// Standard single-level SCF directly on the requested `integration_level`.
+    Off,
+    /// One-way Cascadic Multigrid (`L0 -> L_target`): pre-converge on `integration_level = 0`
+    /// sharing the same built `Basis`, drop `L0`, then converge tightly on `L_target`.
+    Cascadic,
+    /// Two-level Full Approximation Scheme (FAS) Defect-Correction V-Cycle (`L_target <-> L0`):
+    /// alternate exact fine-grid Fock defect evaluations `Delta_F = F_f[D] - F_c[D]` with cheap
+    /// coarse-grid solves of `(F_c[D] + Delta_F) C = S_f C E` until the fine grid converges.
+    VCycle,
+}
+
+impl MultigridScf {
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Ok(Self::Auto),
+            "off" | "none" | "false" | "single" => Ok(Self::Off),
+            "cascadic" | "fmg" | "nested" => Ok(Self::Cascadic),
+            "vcycle" | "v-cycle" | "v_cycle" | "fas" => Ok(Self::VCycle),
+            other => Err(invalid(format!(
+                "unknown multigrid_scf mode '{other}' (expected 'auto', 'off', 'cascadic', or 'vcycle')"
+            ))),
+        }
+    }
+
+    /// Resolve `Auto` to a concrete strategy for `target_level` (`VCycle` on `L2`, `Off` otherwise).
+    pub fn resolve(self, target_level: u8) -> Self {
+        match self {
+            Self::Auto => {
+                if target_level >= 2 {
+                    Self::VCycle
+                } else {
+                    Self::Off
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::Cascadic => "cascadic",
+            Self::VCycle => "vcycle",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ScfOptions {
     pub max_iterations: usize,
@@ -116,6 +171,8 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// SCF did not project. The one record of the group, which the run log reports.
     pub projection: Option<ProjectionGroup>,
     pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference<R>>>,
+    /// Implicit continuum solvation summary (present when solved with `solvent=...` on `NAO-AE`).
+    pub solvation: Option<mandacaru_periodic::solvation::SolvationState>,
     _memory: Reservation,
 }
 pub(super) fn density<R: MolecularReal>(c: &Matrix<R>, n: usize) -> Matrix<R> {
@@ -742,6 +799,7 @@ fn iterate<R: MolecularReal>(
         Some(checkpoint::Entry::Fresh) | None => {}
     }
     for iteration in first_iteration..=options.max_iterations {
+        integrals.context.check_cancelled()?;
         let f = {
             let _stage = integrals.context.stage("Fock build");
             fock(source.two_body.as_ref(), h, &d, method)?
@@ -1141,6 +1199,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             hubbard: hubbard.map(|v| v.1),
             projection: projector.map(|projector| projector.record()),
             periodic_reference: None,
+            solvation: self.solvent.as_ref().and_then(|s| s.last_state()),
             _memory: workspace,
         };
         state.fix_frame(self)?;
@@ -1341,6 +1400,18 @@ impl<R: MolecularReal> MeanField<R> {
         let model = Arc::new(model);
         *cache = Some(model.clone());
         Ok(model)
+    }
+
+    /// Build a second-quantized `Model<R>` in an explicit orthonormal-frame orbital basis
+    /// `orbitals` (e.g., gauge-matched displaced orbitals for finite-difference response).
+    pub fn model_in_orbitals(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        orbitals: &Matrix<R>,
+    ) -> Result<Model<R>> {
+        integrals.require_hartree_fock_core()?;
+        self.require_frame()?;
+        self.build_model_from_orbitals(integrals, orbitals, None)
     }
 }
 

@@ -83,7 +83,7 @@ fn check(xc: &str, folder: &str, path: &str) -> Result<(), Box<dyn std::error::E
     };
     println!("ENERGIES {symbol} {path} atoms {:?} hydride {:?}", e, h);
     let theirs = match reference.as_ref() {
-        Some(r) if atoms_ok => Some(reference_energies(&ctx, r, &folder, xc)),
+        Some(r) if atoms_ok => Some(reference_energies(&ctx, r, folder, xc)),
         _ => None,
     };
     for row in engine_rows_from(&e, theirs.as_deref(), &h) {

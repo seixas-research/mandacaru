@@ -97,6 +97,7 @@ class VolumetricField:
     def write(self, path, format=None, comment=None):
         from ..utils.cube import detect_format
 
+        cell_arg = None if self.cell is None else np.asarray(self.cell, dtype=float).tolist()
         self.context.write_field(
             str(path),
             np.ascontiguousarray(self.data),
@@ -106,6 +107,8 @@ class VolumetricField:
             self.positions.tolist(),
             format=detect_format(path, format),
             charges=self.charges.tolist(),
+            cell=cell_arg,
+            periodic=bool(self.grid.periodic),
             comment=self.comment() if comment is None else str(comment),
         )
         self.output_path = str(Path(path))

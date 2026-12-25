@@ -1549,11 +1549,9 @@ let sampler = Sampler::new(&**periodic, &**state, &setup)?;
     Ok(dict)
 }
 
-/// PAW XAS / XANES cross-section for an absorbing atom with a core-hole or half-core-hole setup.
+/// Parse common XAS request arguments into a native `XasRequest` (in Hartree).
 #[allow(clippy::too_many_arguments)]
-pub fn crystal_xas<'py>(
-    py: Python<'py>,
-    result: &PyPeriodicResult,
+pub fn parse_xas_request(
     absorbing_atom: usize,
     core_hole: &str,
     energies: Vec<f64>,
@@ -1564,12 +1562,11 @@ pub fn crystal_xas<'py>(
     e_ramp_end: Option<f64>,
     dscf_onset: Option<f64>,
     polarization: Option<[f64; 3]>,
-    kpts: Option<[usize; 3]>,
     atomic_units: bool,
-) -> PyResult<Bound<'py, PyDict>> {
-    use mandacaru_math::{units::from_user, units::to_user, units::Quantity};
+) -> PyResult<mandacaru_periodic::optics::xas::XasRequest> {
+    use mandacaru_math::units::{from_user, Quantity};
     use mandacaru_paw::generate::core_hole::CoreHole;
-    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::xas};
+    use mandacaru_periodic::optics::xas;
 
     let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
     let parsed_hole = CoreHole::parse(core_hole).map_err(error)?;
@@ -1591,29 +1588,25 @@ pub fn crystal_xas<'py>(
             )))
         }
     };
-    let req = xas::XasRequest {
+    Ok(xas::XasRequest {
         absorbing_atom,
         core_hole: parsed_hole,
         energies_ha,
         broadening: broad,
         dscf_onset_ha: dscf_onset.map(energy),
         polarization,
-    };
+    })
+}
 
-    let setup = result.resolve_setup(py)?;
-    let out = py
-        .detach(|| {
-            let size = match kpts {
-                Some(size) => size,
-                None => crystal::scf_mesh(&setup)?,
-            };
-            with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            xas::xas(&sampler, &mesh, &req)
-        })})
-        .map_err(error)?;
-
+/// Convert an `XasResult` into the standard Python dictionary wrapped by `XasSpectrum`.
+pub fn xas_result_to_pydict<'py>(
+    py: Python<'py>,
+    out: &mandacaru_periodic::optics::xas::XasResult,
+    reference_label: String,
+    functional: String,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::units::{to_user, Quantity};
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
     let dict = PyDict::new(py);
     dict.set_item("absorbing_atom", out.absorbing_atom)?;
@@ -1645,7 +1638,7 @@ let sampler = Sampler::new(&**periodic, &**state, &setup)?;
     )?;
     dict.set_item("transitions", out.transitions.len())?;
     dict.set_item("warnings", out.warnings.clone())?;
-    dict.set_item("functional", result.functional_name().clone())?;
+    dict.set_item("functional", functional)?;
     dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
     let energy_text = |v: f64| {
         format!(
@@ -1654,10 +1647,7 @@ let sampler = Sampler::new(&**periodic, &**state, &setup)?;
         )
     };
     let mut record: Vec<(String, String)> = vec![
-        (
-            "reference".into(),
-            format!("kohn-sham {}", result.functional_name()),
-        ),
+        ("reference".into(), reference_label),
         (
             "absorbing_atom".into(),
             format!("{} ({})", out.absorbing_atom, out.element),
@@ -1676,6 +1666,118 @@ let sampler = Sampler::new(&**periodic, &**state, &setup)?;
     dict.set_item("sticks_csv", out.sticks_csv())?;
     dict.set_item("json", out.to_json().map_err(error)?)?;
     Ok(dict)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn molecular_xas<'py>(
+    py: Python<'py>,
+    reference: &PyMeanField,
+    absorbing_atom: usize,
+    core_hole: &str,
+    energies: Vec<f64>,
+    broadening: &str,
+    fwhm: f64,
+    fwhm_max: Option<f64>,
+    e_onset: Option<f64>,
+    e_ramp_end: Option<f64>,
+    dscf_onset: Option<f64>,
+    polarization: Option<[f64; 3]>,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let req = parse_xas_request(
+        absorbing_atom,
+        core_hole,
+        energies,
+        broadening,
+        fwhm,
+        fwhm_max,
+        e_onset,
+        e_ramp_end,
+        dscf_onset,
+        polarization,
+        atomic_units,
+    )?;
+    let (out, functional) = match &reference.held {
+        Held::Float64(integrals, state) => {
+            let func = state.functional.clone().unwrap_or_else(|| "hf".to_string());
+            let res = crate::cancel::detach_cancellable(py, &integrals.context, || {
+                mandacaru_molecular::xas::molecular_xas(integrals, state, &req)
+            })?;
+            (res, func)
+        }
+        Held::Float32(integrals, state) => {
+            let func = state.functional.clone().unwrap_or_else(|| "hf".to_string());
+            let res = crate::cancel::detach_cancellable(py, &integrals.context, || {
+                mandacaru_molecular::xas::molecular_xas(integrals, state, &req)
+            })?;
+            (res, func)
+        }
+    };
+    xas_result_to_pydict(
+        py,
+        &out,
+        format!("kohn-sham {functional} (NAO-AE molecular)"),
+        functional,
+        atomic_units,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn crystal_xas<'py>(
+    py: Python<'py>,
+    result: &PyPeriodicResult,
+    absorbing_atom: usize,
+    core_hole: &str,
+    energies: Vec<f64>,
+    broadening: &str,
+    fwhm: f64,
+    fwhm_max: Option<f64>,
+    e_onset: Option<f64>,
+    e_ramp_end: Option<f64>,
+    dscf_onset: Option<f64>,
+    polarization: Option<[f64; 3]>,
+    kpts: Option<[usize; 3]>,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_periodic::{bloch_mesh::MeshIndex, optics::xas};
+
+    let req = parse_xas_request(
+        absorbing_atom,
+        core_hole,
+        energies,
+        broadening,
+        fwhm,
+        fwhm_max,
+        e_onset,
+        e_ramp_end,
+        dscf_onset,
+        polarization,
+        atomic_units,
+    )?;
+
+    let setup = result.resolve_setup(py)?;
+    let out = py
+        .detach(|| {
+            let size = match kpts {
+                Some(size) => size,
+                None => crystal::scf_mesh(&setup)?,
+            };
+            with_solved!(&result.inner, (R, periodic, state) => {
+                let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                let mesh = MeshIndex::new(size, [0.; 3])?;
+                xas::xas(&sampler, &mesh, &req)
+            })
+        })
+        .map_err(error)?;
+
+    let functional = result.functional_name().clone();
+    xas_result_to_pydict(
+        py,
+        &out,
+        format!("kohn-sham {functional}"),
+        functional,
+        atomic_units,
+    )
 }
 
 /// Generate a core-hole PAW-LCAO dataset JSON file for `symbol` (`hch1s`, `fch1s`, `xch1s`, ...).

@@ -6,6 +6,7 @@ mod solver_support;
 mod advanced;
 mod basis_invariance;
 mod basis_sector_dimension;
+mod born_charges;
 mod configuration;
 mod davidson;
 mod deflation;

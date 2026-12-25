@@ -1299,16 +1299,18 @@ Madelung energy of the isolated hole in the constant), written as a second-quant
 `active_space` selects orbitals as for a molecule. The determinant of the model reproduces the
 Hartree-Fock energy of the cell.
 
-`embedding={"active_atoms": [...], "xc": ..., "threshold": ...}` with a quantum method embeds the
-active atoms (every copy of them in the folded supercell) in the Kohn-Sham crystal at Gamma: the
-occupied orbitals of the restricted closed-shell solution are localized (Pipek-Mezey, Lowdin
-populations), those with the threshold weight on the active atoms form the active density, the
-Huzinaga projector and the embedding potential `F[gamma_A + gamma_B] - F[gamma_A]` come from the Fock
-matrices of the self-consistent loop, and the model of `h + v_emb + P_B` with the lattice-summed
-two-body integrals goes to the solver. With every atom active the model is that of the Kohn-Sham
-orbitals; with the Hartree-Fock functional as environment the determinant of the embedded model has
-the Hartree-Fock energy of the whole crystal (an exact identity, tested). Spin-polarized references,
-SPADE, Wannier localization, `frozen`, `active_orbitals` and `buffer` raise by name.
+`embedding={"active_atoms": [...], "xc": ..., "projector": "huzinaga" | "manby-miller", ...}` with
+a quantum method embeds the active atoms (every copy of them in the folded supercell) in the
+Kohn-Sham crystal at Gamma: the occupied orbitals of the restricted closed-shell solution are
+partitioned with Pipek-Mezey (`"lowdin"` or `"mulliken"` populations) or SPADE (`"spade"`), the
+embedding potential `v_emb = F[gamma_A + gamma_B] - F[gamma_A]` and the chosen projector (shifted
+Huzinaga or Manby-Miller level-shift `mu S gamma_B S`) are built from the self-consistent Fock
+operator, the embedded Kohn-Sham problem is solved to verify DFT-in-DFT, and the occupied
+environment subspace is explicitly projected out (`gamma_B S C_A = 0`) before building the active
+second-quantized model (supporting `"frozen"` and `"active_orbitals"`). With every atom active the
+model is that of the Kohn-Sham orbitals; with the Hartree-Fock functional as environment the
+determinant of the embedded model reproduces the Hartree-Fock energy of the whole crystal.
+Spin-polarized references, Wannier localization (`"mlwf"`), and `"buffer"` raise by name.
 
 `save_state=path` writes the converged state of a crystal (the Fock matrices of the last iteration,
 one per k-point and spin block, real and imaginary parts, in one column of a Parquet table written

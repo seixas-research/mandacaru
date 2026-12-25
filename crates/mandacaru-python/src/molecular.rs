@@ -1321,7 +1321,9 @@ impl PyMeanField {
             return excited_gradient(py, excited, &self.held);
         }
         with_held!(&self.held, (R, integrals, state) => {
-        let gradient = py.detach(|| integrals.gradient(state)).map_err(error)?;
+        let gradient = crate::cancel::detach_cancellable(py, &integrals.context, || {
+            integrals.gradient(state)
+        })?;
         let shape = [gradient.total.as_slice().len() / 3, 3];
         let out = PyDict::new(py);
         out.set_item(
@@ -1370,6 +1372,458 @@ impl PyMeanField {
         let user =
             units::to_user(&moment, units::Quantity::Length, atomic_units, 1).map_err(error)?;
         array(py, &[3], user)
+    }
+
+    /// Electric dipole moment (e*Angstrom or e*Bohr) from a converged quantum statevector's 1-RDM.
+    #[pyo3(signature=(problem, model, state, *, atomic_units=false))]
+    fn quantum_dipole_moment<'py>(
+        &self,
+        py: Python<'py>,
+        problem: &PyQuantumProblem,
+        model: &PyModel,
+        state: Bound<'py, PyAny>,
+        atomic_units: bool,
+    ) -> PyResult<Array<'py, f64>> {
+        use mandacaru_math::units;
+        let moment = with_held_problem!(&self.held, &model.source, &problem.inner, (R, integrals, state_of, source, problem_r) => {
+            let (values, _memory, _, _) = prepare_variational_inputs(
+                self.held.context(),
+                problem_r,
+                &state,
+                &None,
+                &None,
+                None,
+            )?;
+            py.detach(|| {
+                mandacaru_quantum::born_charges::quantum_dipole_moment(
+                    integrals,
+                    state_of,
+                    source,
+                    problem_r,
+                    values.as_slice(),
+                    [0.0; 3],
+                )
+            })
+            .map_err(error)?
+        });
+        let user =
+            units::to_user(&moment, units::Quantity::Length, atomic_units, 1).map_err(error)?;
+        array(py, &[3], user)
+    }
+
+    /// Molecular Born effective charges $Z^*_{\kappa,\alpha\beta}$ (in units of $e$).
+    #[pyo3(signature=(*, method="dipole_derivative", displacement=0.01, field_step=0.001, impose_asr=false, origin=[0.0, 0.0, 0.0], tolerance=1e-10, max_iterations=300))]
+    #[allow(clippy::too_many_arguments)]
+    fn born_charges<'py>(
+        &self,
+        py: Python<'py>,
+        method: &str,
+        displacement: f64,
+        field_step: f64,
+        impose_asr: bool,
+        origin: [f64; 3],
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_models::spin::SpinRep;
+        use mandacaru_molecular::born_charges::{
+            born_effective_charges, MolecularBornMethod, MolecularBornRequest,
+        };
+        use mandacaru_molecular::nlo::NloMethod;
+        let born_method = match method.to_ascii_lowercase().as_str() {
+            "dipole_derivative" | "dipole-derivative" => MolecularBornMethod::DipoleDerivative,
+            "finite_field_force" | "finite-field-force" => MolecularBornMethod::FiniteFieldForce,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "method must be 'dipole_derivative' or 'finite_field_force', got {other:?}"
+                )))
+            }
+        };
+        let req = MolecularBornRequest {
+            method: born_method,
+            displacement,
+            field_step,
+            scf_options: ScfOptions {
+                tolerance,
+                max_iterations,
+                ..Default::default()
+            },
+            origin,
+            impose_asr,
+        };
+        let res = with_held!(&self.held, (R, integrals, state) => {
+            let nlo_method = match (&state.functional, state.method) {
+                (Some(xc), SpinRep::Spinor) => NloMethod::SpinorKohnSham { functional: xc.clone() },
+                (Some(xc), SpinRep::Unrestricted) => NloMethod::KohnSham { functional: xc.clone(), unrestricted: true },
+                (Some(xc), SpinRep::Restricted) => NloMethod::KohnSham { functional: xc.clone(), unrestricted: false },
+                (None, SpinRep::Spinor) => NloMethod::SpinorHartreeFock,
+                (None, SpinRep::Unrestricted) => NloMethod::HartreeFock { unrestricted: true },
+                (None, SpinRep::Restricted) => NloMethod::HartreeFock { unrestricted: false },
+            };
+            let particles = state.particles;
+            py.detach(|| born_effective_charges(integrals, &nlo_method, particles, &req))
+                .map_err(error)?
+        });
+        let d = PyDict::new(py);
+        d.set_item("charges", super::properties_ext::born_tensors_array(py, &res.charges)?)?;
+        match &res.corrected {
+            Some(c) => d.set_item("corrected", super::properties_ext::born_tensors_array(py, c)?)?,
+            None => d.set_item("corrected", py.None())?,
+        }
+        d.set_item("sum_rule", super::properties_ext::asr_dict(py, &res.sum_rule)?)?;
+        d.set_item("method", res.method)?;
+        d.set_item("step", res.step)?;
+        d.set_item("dipole_au", array(py, &[3], res.dipole.to_vec())?)?;
+        Ok(d)
+    }
+
+    /// Born effective charges $Z^*_{\kappa,\alpha\beta}$ from a converged variational quantum
+    /// wavefunction (VQE, ADAPT-VQE, VASQA, or VALSQA).
+    #[pyo3(signature=(problem, model, state, indices, parameters, *, solver="vqe", method="dipole_derivative", mapping="jordan_wigner", pool="fermionic", sector=true, symmetry_sector=false, include_singles=true, sparse=false, taper=false, whole_pool=None, trotter=false, displacement=0.01, field_step=0.001, impose_asr=false, origin=[0.0, 0.0, 0.0], tolerance=1e-10, max_iterations=200))]
+    #[allow(clippy::too_many_arguments)]
+    fn quantum_born_charges<'py>(
+        &self,
+        py: Python<'py>,
+        problem: &PyQuantumProblem,
+        model: &PyModel,
+        state: Bound<'py, PyAny>,
+        indices: Vec<usize>,
+        parameters: PyReadonlyArray1<'py, f64>,
+        solver: &str,
+        method: &str,
+        mapping: &str,
+        pool: &str,
+        sector: bool,
+        symmetry_sector: bool,
+        include_singles: bool,
+        sparse: bool,
+        taper: bool,
+        whole_pool: Option<String>,
+        trotter: bool,
+        displacement: f64,
+        field_step: f64,
+        impose_asr: bool,
+        origin: [f64; 3],
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_quantum::born_charges::{
+            born_effective_charges as q_born_charges, QuantumBornMethod, QuantumBornRequest,
+            QuantumSolverKind,
+        };
+        use mandacaru_quantum::model::{Measurement, ProblemOptions};
+        use mandacaru_quantum::SolveOptions;
+        let solver_kind = match solver.to_ascii_lowercase().as_str() {
+            "vqe" => QuantumSolverKind::Vqe,
+            "adapt-vqe" | "adapt_vqe" => QuantumSolverKind::AdaptVqe,
+            "vasqa" => QuantumSolverKind::Vasqa,
+            "valsqa" => QuantumSolverKind::Valsqa,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "solver must be 'vqe', 'adapt-vqe', 'vasqa', or 'valsqa', got {other:?}"
+                )))
+            }
+        };
+        let born_method = match method.to_ascii_lowercase().as_str() {
+            "dipole_derivative" | "dipole-derivative" => QuantumBornMethod::DipoleDerivative,
+            "finite_field_force" | "finite-field-force" => QuantumBornMethod::FiniteFieldForce,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "method must be 'dipole_derivative' or 'finite_field_force', got {other:?}"
+                )))
+            }
+        };
+        let params_f64: Vec<f64> = parameters.as_slice()?.to_vec();
+        let res = with_held_problem!(&self.held, &model.source, &problem.inner, (R, integrals, state_of, source, problem_r) => {
+            let (values, _memory, _, _) = prepare_variational_inputs(
+                self.held.context(),
+                problem_r,
+                &state,
+                &None,
+                &None,
+                None,
+            )?;
+            let params_r: Vec<R> = params_f64.iter().map(|&v| R::constant(v)).collect();
+            let problem_opts = ProblemOptions {
+                mapping: mapping.to_string(),
+                sector,
+                symmetry_sector,
+                dense: false,
+                include_singles,
+                sparse,
+                pool: pool.to_string(),
+                precision: R::precision(),
+                taper,
+                register_free: false,
+                measurement: Measurement::Qwc,
+                bloch_momentum: None,
+                whole_pool,
+            };
+            let solve_opts = SolveOptions::<R> {
+                trotter,
+                optimizer: mandacaru_quantum::optimizer::Options {
+                    tolerance: Some(tolerance),
+                    max_iterations,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let req = QuantumBornRequest {
+                solver: solver_kind,
+                method: born_method,
+                displacement,
+                field_step,
+                origin,
+                scf_options: ScfOptions {
+                    tolerance,
+                    max_iterations: max_iterations.max(200),
+                    ..Default::default()
+                },
+                impose_asr,
+            };
+            crate::cancel::detach_cancellable(py, &integrals.context, || {
+                q_born_charges(
+                    integrals,
+                    state_of,
+                    source,
+                    problem_r,
+                    &indices,
+                    &params_r,
+                    values.as_slice(),
+                    &problem_opts,
+                    &solve_opts,
+                    &req,
+                )
+            })?
+        });
+        let d = PyDict::new(py);
+        d.set_item("charges", super::properties_ext::born_tensors_array(py, &res.charges)?)?;
+        match &res.corrected {
+            Some(c) => d.set_item("corrected", super::properties_ext::born_tensors_array(py, c)?)?,
+            None => d.set_item("corrected", py.None())?,
+        }
+        d.set_item("sum_rule", super::properties_ext::asr_dict(py, &res.sum_rule)?)?;
+        d.set_item("solver", res.solver)?;
+        d.set_item("method", res.method)?;
+        d.set_item("step", res.step)?;
+        d.set_item("dipole_au", array(py, &[3], res.dipole.to_vec())?)?;
+        Ok(d)
+    }
+
+    /// Molecular vibrational modes, IR intensities, and optional Placzek Raman activities.
+    #[pyo3(signature=(*, displacement=0.01, field_step=0.002, compute_raman=true, impose_asr=true, masses_amu=None, tolerance=1e-10, max_iterations=300))]
+    #[allow(clippy::too_many_arguments)]
+    fn ir_raman<'py>(
+        &self,
+        py: Python<'py>,
+        displacement: f64,
+        field_step: f64,
+        compute_raman: bool,
+        impose_asr: bool,
+        masses_amu: Option<Vec<f64>>,
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_models::spin::SpinRep;
+        use mandacaru_molecular::nlo::NloMethod;
+        use mandacaru_molecular::vibrations::{molecular_ir_raman, MolecularSpectroscopyRequest};
+        let req = MolecularSpectroscopyRequest {
+            displacement,
+            field_step,
+            compute_raman,
+            masses_amu,
+            impose_asr,
+            scf_options: ScfOptions {
+                tolerance,
+                max_iterations,
+                ..Default::default()
+            },
+            origin: [0.0, 0.0, 0.0],
+        };
+        let res = with_held!(&self.held, (R, integrals, state) => {
+            let nlo_method = match (&state.functional, state.method) {
+                (Some(xc), SpinRep::Spinor) => NloMethod::SpinorKohnSham { functional: xc.clone() },
+                (Some(xc), SpinRep::Unrestricted) => NloMethod::KohnSham { functional: xc.clone(), unrestricted: true },
+                (Some(xc), SpinRep::Restricted) => NloMethod::KohnSham { functional: xc.clone(), unrestricted: false },
+                (None, SpinRep::Spinor) => NloMethod::SpinorHartreeFock,
+                (None, SpinRep::Unrestricted) => NloMethod::HartreeFock { unrestricted: true },
+                (None, SpinRep::Restricted) => NloMethod::HartreeFock { unrestricted: false },
+            };
+            let particles = state.particles;
+            py.detach(|| molecular_ir_raman(integrals, &nlo_method, particles, &req))
+                .map_err(error)?
+        });
+        let n = res.force_constants.len();
+        let d = PyDict::new(py);
+        d.set_item(
+            "force_constants",
+            array(
+                py,
+                &[n, n],
+                res.force_constants.iter().flatten().copied().collect(),
+            )?,
+        )?;
+        d.set_item("modes", super::properties_ext::modes_dict(py, &res.modes)?)?;
+        d.set_item("born_charges", super::properties_ext::born_tensors_array(py, &res.born_charges)?)?;
+        d.set_item("sum_rule", super::properties_ext::asr_dict(py, &res.sum_rule)?)?;
+        d.set_item("ir", super::properties_ext::ir_list(py, &res.ir)?)?;
+        match &res.polarizability_au {
+            Some(a) => d.set_item(
+                "polarizability_au",
+                array(py, &[3, 3], a.iter().flatten().copied().collect())?,
+            )?,
+            None => d.set_item("polarizability_au", py.None())?,
+        }
+        match &res.raman {
+            Some(r) => d.set_item("raman", super::properties_ext::raman_list(py, r)?)?,
+            None => d.set_item("raman", py.None())?,
+        }
+        Ok(d)
+    }
+
+    /// Finite-field molecular static polarizability $\alpha$, first hyperpolarizability $\beta$,
+    /// and optional diagonal second hyperpolarizability $\gamma_{ijjj}$ (`mandacaru_molecular::nlo`).
+    #[pyo3(signature=(*, field_step=0.005, compute_gamma=false, origin=[0.0, 0.0, 0.0], tolerance=1e-10, max_iterations=400))]
+    fn hyperpolarizability<'py>(
+        &self,
+        py: Python<'py>,
+        field_step: f64,
+        compute_gamma: bool,
+        origin: [f64; 3],
+        tolerance: f64,
+        max_iterations: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_models::spin::SpinRep;
+        use mandacaru_molecular::nlo::{hyperpolarizability, MolecularNloRequest, NloMethod};
+        let req = MolecularNloRequest {
+            field_step,
+            scf_options: ScfOptions {
+                tolerance,
+                max_iterations,
+                ..Default::default()
+            },
+            origin,
+            compute_gamma,
+        };
+        let res = match &self.held {
+            Held::Float64(integrals, state) => {
+                use mandacaru_molecular::real::MolecularReal;
+                let nlo_method = match (&state.functional, state.method) {
+                    (Some(xc), SpinRep::Spinor) => {
+                        NloMethod::SpinorKohnSham { functional: xc.clone() }
+                    }
+                    (Some(xc), SpinRep::Unrestricted) => NloMethod::KohnSham {
+                        functional: xc.clone(),
+                        unrestricted: true,
+                    },
+                    (Some(xc), SpinRep::Restricted) => NloMethod::KohnSham {
+                        functional: xc.clone(),
+                        unrestricted: false,
+                    },
+                    (None, SpinRep::Spinor) => NloMethod::SpinorHartreeFock,
+                    (None, SpinRep::Unrestricted) => {
+                        NloMethod::HartreeFock { unrestricted: true }
+                    }
+                    (None, SpinRep::Restricted) => NloMethod::HartreeFock {
+                        unrestricted: false,
+                    },
+                };
+                let particles = state.particles;
+                py.detach(|| {
+                    let mut owned = f64::continue_at(integrals, integrals.geometry.clone())?;
+                    hyperpolarizability(&mut owned, &nlo_method, particles, &req)
+                })
+                .map_err(error)?
+            }
+            Held::Float32(_, _) => {
+                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                    "molecular finite-field hyperpolarizability requires precision='float64'",
+                ));
+            }
+        };
+        let d = PyDict::new(py);
+        d.set_item("dipole_au", array(py, &[3], res.dipole.to_vec())?)?;
+        d.set_item(
+            "alpha_au",
+            array(py, &[3, 3], res.alpha.iter().flatten().copied().collect())?,
+        )?;
+        d.set_item("alpha_iso_au", res.alpha_iso)?;
+        d.set_item(
+            "beta_au",
+            array(
+                py,
+                &[3, 3, 3],
+                res.beta.iter().flat_map(|a| a.iter().flatten()).copied().collect(),
+            )?,
+        )?;
+        d.set_item(
+            "beta_esu_e30",
+            array(
+                py,
+                &[3, 3, 3],
+                res.beta_esu_e30
+                    .iter()
+                    .flat_map(|a| a.iter().flatten())
+                    .copied()
+                    .collect(),
+            )?,
+        )?;
+        d.set_item("beta_vec_au", array(py, &[3], res.beta_vec.to_vec())?)?;
+        d.set_item("beta_tot_au", res.beta_tot)?;
+        d.set_item("beta_tot_esu_e30", res.beta_tot_esu_e30)?;
+        d.set_item("beta_parallel_au", res.beta_parallel)?;
+        match res.gamma_diagonal {
+            Some(g) => d.set_item(
+                "gamma_diagonal_au",
+                array(py, &[3, 3], g.iter().flatten().copied().collect())?,
+            )?,
+            None => d.set_item("gamma_diagonal_au", py.None())?,
+        }
+        d.set_item("json", res.to_json().map_err(error)?)?;
+        Ok(d)
+    }
+
+    /// Energy-windowed 3D molecular LDOS on the integrals' spatial grid.
+    #[pyo3(signature=(e_min_ha, e_max_ha, *, fermi_ha=None, fermi_referenced=true, smearing="step", smearing_width_ha=0.005))]
+    fn ldos<'py>(
+        &self,
+        py: Python<'py>,
+        e_min_ha: f64,
+        e_max_ha: f64,
+        fermi_ha: Option<f64>,
+        fermi_referenced: bool,
+        smearing: &str,
+        smearing_width_ha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_molecular::ldos::{molecular_ldos_grid, LdosWindow};
+        let sm = super::properties_ext::parse_smearing(smearing, smearing_width_ha)?;
+        let window = LdosWindow {
+            e_min_ha,
+            e_max_ha,
+            fermi_referenced,
+            smearing: sm,
+        };
+        let res = with_held!(&self.held, (R, integrals, state) => {
+            let ef = match fermi_ha {
+                Some(v) => v,
+                None => {
+                    let occ_e = state
+                        .energies
+                        .iter()
+                        .zip(&state.occupations)
+                        .flat_map(|(es, os)| {
+                            es.iter()
+                                .zip(os)
+                                .filter_map(|(e, o)| (o.report() > 0.5).then_some(e.report()))
+                        })
+                        .fold(f64::NEG_INFINITY, f64::max);
+                    if occ_e.is_finite() { occ_e } else { 0.0 }
+                }
+            };
+            py.detach(|| molecular_ldos_grid(integrals, state, &integrals.grid, ef, &window))
+                .map_err(error)?
+        });
+        super::properties_ext::ldos_dict(py, &res)
     }
     #[getter]
     fn converged(&self) -> bool {
@@ -1479,6 +1933,26 @@ impl PyMeanField {
             alternatives,
             crate::request::json_value(py, &problem.diagnostics.to_string())?,
         ))
+    }
+    /// The implicit continuum solvation summary for a molecular `NAO-AE` run with `solvent=...`,
+    /// or `None` when solved in vacuum.
+    #[pyo3(signature=(*, atomic_units=false))]
+    fn solvation<'py>(
+        &self,
+        py: Python<'py>,
+        atomic_units: bool,
+    ) -> PyResult<Option<Bound<'py, PyDict>>> {
+        with_held!(&self.held, (R, integrals, state) => {
+            match (integrals.solvent.as_ref(), state.solvation.as_ref()) {
+                (Some(ws), Some(s)) => Ok(Some(crate::periodic::solvation_dict(
+                    py,
+                    &ws.model,
+                    s,
+                    atomic_units,
+                )?)),
+                _ => Ok(None),
+            }
+        })
     }
     #[pyo3(signature=(spec,*,representation="dense",truncation=None))]
     fn active_model(

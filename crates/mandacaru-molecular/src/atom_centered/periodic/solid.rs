@@ -25,7 +25,7 @@ use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 use rayon::prelude::*;
 
-type Matrix<R> = DMatrix<Complex<R>>;
+pub(super) type Matrix<R> = DMatrix<Complex<R>>;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -99,6 +99,10 @@ pub struct Options {
     pub save_state: Option<std::path::PathBuf>,
     /// The file the SCF starts from (the state a run of the same problem saved).
     pub load_state: Option<std::path::PathBuf>,
+    /// Optional implicit continuum solvent (SCCS-GPE reaction field).
+    pub solvent: Option<mandacaru_periodic::solvation::SolventModel>,
+    /// Multi-level `NAO-AE` integration-grid SCF strategy (`Off`, `Cascadic`, or `VCycle`).
+    pub multigrid_scf: crate::MultigridScf,
 }
 
 impl Default for Options {
@@ -128,6 +132,8 @@ impl Default for Options {
             guess: StateBlocks::default(),
             save_state: None,
             load_state: None,
+            solvent: None,
+            multigrid_scf: crate::MultigridScf::Off,
         }
     }
 }
@@ -209,6 +215,8 @@ pub struct Output {
     pub orbitals: usize,
     pub bloch_memory_mib: f64,
     pub scf_iterations: Vec<ScfRow>,
+    /// Implicit continuum solvation summary (present when solved with `options.solvent`).
+    pub solvation: Option<mandacaru_periodic::solvation::SolvationState>,
 }
 
 /// The scaled-ZORA correction of a converged crystal state (Hartree): the levels
@@ -246,6 +254,8 @@ pub struct State<R: MolecularReal> {
     pub exchange_omega: f64,
     /// The spin degeneracy of the occupations (2 for one spin-restricted channel, else 1).
     pub degeneracy: f64,
+    /// Implicit continuum solvation fields at the converged state (for analytic forces/stress).
+    pub solvation: Option<super::solvation::CrystalSolvationEval>,
 }
 
 pub struct Solid<R: MolecularReal> {
@@ -277,7 +287,7 @@ pub struct Solid<R: MolecularReal> {
     nuclear: Vec<Matrix<R>>,
     /// The space group the grid is invariant under, with the images of the points (None: the
     /// plain grid).
-    pub(super) sym: Option<super::grid::Symmetric>,
+    pub(crate) sym: Option<super::grid::Symmetric>,
     /// The operations of the rows of `sym` (the lattice data the double group's Bloch
     /// representation is built from).
     pub(super) operations: Vec<super::symmetry::Operation>,
@@ -301,6 +311,8 @@ pub struct Solid<R: MolecularReal> {
     hubbard: Option<hubbard::CrystalHubbard<R>>,
     /// The little group of each k-point on the point sweeps (built at first use).
     k_groups: std::sync::OnceLock<Vec<Option<kgroups::KGroup<R>>>>,
+    /// Lazy reaction-field solvation workspace (initialized on first call when `options.solvent` is set).
+    pub(super) solvation: std::sync::OnceLock<super::solvation::CrystalSolvation>,
 }
 
 mod bands;
@@ -363,7 +375,7 @@ impl Moments<'_> {
     }
 }
 
-fn hermitian<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
+pub(super) fn hermitian<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
     (a + a.adjoint()).map(|z| z * Complex::new(R::constant(0.5), R::ZERO))
 }
 
@@ -728,18 +740,6 @@ impl<R: MolecularReal> Solid<R> {
         let nk = stars.points.len();
         let m = basis.orbitals.len();
         let n = grid.len();
-        let sym_ops = sym.as_ref().map_or(1, |s| s.len());
-        let bloch_mib = bloch.working_bytes() as f64 / (1024. * 1024.);
-        ctx.report(|| {
-            mandacaru_math::progress::Progress::new("setup")
-                .text("section", "SCF SETUP")
-                .count("n_points", n)
-                .count("nk_full", kpoints.len())
-                .count("nk_ibz", nk)
-                .count("symmetry_operations", sym_ops)
-                .count("m_orbitals", m)
-                .number("bloch_memory_mib", bloch_mib)
-        });
         let _chunk_mem = ctx.reserve(bloch.working_bytes())?;
         // For small systems whose full Bloch tables fit inside the cache budget (<= 64 MiB),
         // populate the cache once and build one-body matrices directly; larger multi-k solids
@@ -750,19 +750,20 @@ impl<R: MolecularReal> Solid<R> {
         if bloch.fast_cache() {
             for ik in 0..nk {
                 let b = bloch.full(ctx, &grid, ik);
-                overlap[ik] = Cx::cross(&b.value, &b.value, &w_one);
+                overlap[ik] = Cx::cross_in(ctx, &b.value, &b.value, &w_one);
                 let mut t = Matrix::<R>::zeros(m, m);
                 for c in 0..3 {
-                    t += Cx::cross(&b.gradient[c], &b.gradient[c], &w_kin);
+                    t += Cx::cross_in(ctx, &b.gradient[c], &b.gradient[c], &w_kin);
                 }
                 kinetic[ik] = t;
-                nuclear[ik] = Cx::cross(&b.value, &b.value, &w_nuc);
+                nuclear[ik] = Cx::cross_in(ctx, &b.value, &b.value, &w_nuc);
             }
         } else {
             let n_chunks = n.div_ceil(CHUNK);
             let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
             type OneBodyChunk<T> = (Vec<Matrix<T>>, Vec<Matrix<T>>, Vec<Matrix<T>>);
             for base in (0..n_chunks).step_by(batch) {
+                ctx.check_cancelled()?;
                 let stop = (base + batch).min(n_chunks);
                 let partials: Vec<OneBodyChunk<R>> = (base..stop)
                     .into_par_iter()
@@ -837,11 +838,36 @@ impl<R: MolecularReal> Solid<R> {
             radii: std::sync::OnceLock::new(),
             hubbard: None,
             k_groups: std::sync::OnceLock::new(),
+            solvation: std::sync::OnceLock::new(),
         })
     }
     /// The operations of the space group the grid is invariant under (1: the plain grid).
     pub fn symmetry_operations(&self) -> usize {
         self.sym.as_ref().map_or(1, |s| s.len())
+    }
+
+    /// The AO overlap matrix `S(k)` at k-point `k`.
+    pub(crate) fn overlap_matrix(&self, k: usize) -> &Matrix<R> {
+        &self.overlap[k]
+    }
+
+    /// Crate-visible Fock build helper used by periodic MOM core-hole SCF (`periodic::xas`).
+    pub(crate) fn fock_pass_pub(
+        &self,
+        options: &Options,
+        exact_and_omega: (f64, f64),
+        coefficients: &[Matrix<R>],
+        occupations: &[Vec<R>],
+        channels_and_deg: (usize, f64),
+    ) -> Result<fock::Pass<R>> {
+        self.fock_pass(
+            options,
+            exact_and_omega,
+            coefficients,
+            occupations,
+            channels_and_deg,
+            None,
+        )
     }
 
     /// The group a Fock build averages over: the grid's (the solid was built with the group, whose
@@ -906,12 +932,16 @@ impl<R: MolecularReal> Solid<R> {
     pub fn m(&self) -> usize {
         self.overlap[0].nrows()
     }
+
+    pub(super) fn overlap_k(&self, k: usize) -> &Matrix<R> {
+        &self.overlap[k]
+    }
     /// The overlap, kinetic and nuclear matrices of k-point `ik`.
     pub fn one_body(&self, ik: usize) -> (&Matrix<R>, &Matrix<R>, &Matrix<R>) {
         (&self.overlap[ik], &self.kinetic[ik], &self.nuclear[ik])
     }
 
-    fn orthogonalizer(&self, ik: usize) -> Result<Matrix<R>> {
+    pub(super) fn orthogonalizer(&self, ik: usize) -> Result<Matrix<R>> {
         let (values, vectors) = eigen(self.overlap[ik].clone())?;
         if values[0] <= R::OVERLAP_FLOOR {
             return Err(invalid(format!(
@@ -1038,11 +1068,31 @@ impl<R: MolecularReal> Solid<R> {
         let mut eigenvalues: Vec<Vec<R>> = vec![];
         let mut mu;
         let mut mus = vec![R::ZERO; channels];
-        // The core Hamiltonian is the first Fock matrix.
-        let mut fock: Vec<Matrix<R>> = if options.guess.is_empty() {
+        // The core Hamiltonian is the first Fock matrix (or warm-started from a previous step's
+        // converged Fock blocks when dimensions match).
+        let core_h = || -> Vec<Matrix<R>> {
             (0..blocks)
                 .map(|b| hermitian(&(&self.kinetic[nk_of(b)] + &self.nuclear[nk_of(b)])))
                 .collect()
+        };
+        let mut fock: Vec<Matrix<R>> = if options.guess.is_empty() {
+            if options.solvent.is_some() {
+                // Pre-converge a fast vacuum guess so implicit continuum solvation never sees an
+                // unphysical bare-proton HCore initial density.
+                let mut pre_opts = options.clone();
+                pre_opts.solvent = None;
+                pre_opts.tolerance = 1e-2;
+                pre_opts.max_iterations = 20;
+                if let Ok(pre_out) = self.solve(&pre_opts) {
+                    blocks_of::<R>(&pre_out.fock, blocks, m).unwrap_or_else(|_| core_h())
+                } else {
+                    core_h()
+                }
+            } else {
+                core_h()
+            }
+        } else if options.load_state.is_none() {
+            blocks_of::<R>(&options.guess, blocks, m).unwrap_or_else(|_| core_h())
         } else {
             blocks_of::<R>(&options.guess, blocks, m)?
         };
@@ -1092,15 +1142,18 @@ impl<R: MolecularReal> Solid<R> {
             orbitals: m,
             bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
             scf_iterations: vec![],
+            solvation: None,
         };
         // A hybrid solves the full set of k-points, but its grid is invariant under the group and
         // the exchange derivatives sweep the irreducible points: the group's order is reported.
         out.symmetry_operations = self.symmetry_operations();
         out.spin_flip_operations = flip.map_or(0, |f| f.count);
+        let warm_started = !options.guess.is_empty();
         for iteration in 0..options.max_iterations {
-            // Diagonalize.
+            self.ctx.check_cancelled()?;
+            // Diagonalize. Skip crude 50/50 damping when warm-started so DIIS activates immediately.
             let damped: Vec<Matrix<R>> = match (&previous, iteration) {
-                (Some(p), 1..=2) => fock
+                (Some(p), 1..=2) if !warm_started => fock
                     .iter()
                     .zip(p)
                     .map(|(f, p)| (f + p).map(|z| z * Complex::new(half, R::ZERO)))
@@ -1108,7 +1161,7 @@ impl<R: MolecularReal> Solid<R> {
                 _ => fock.clone(),
             };
             let mut damped = damped;
-            if biased && iteration < 3 {
+            if biased && !warm_started && iteration < 3 {
                 let scale = starts.iter().fold(0., |a: f64, v| a.max(v.abs()));
                 for (b, f) in damped.iter_mut().enumerate() {
                     let s = &self.overlap[nk_of(b)];
@@ -1231,6 +1284,8 @@ impl<R: MolecularReal> Solid<R> {
                 e_hubbard,
                 hubbard_n,
                 grid_electrons,
+                e_solvation,
+                solvation_eval,
             } = self.fock_pass(
                 options,
                 (exact, omega),
@@ -1306,9 +1361,11 @@ impl<R: MolecularReal> Solid<R> {
                 + e_xc
                 + e_exact
                 + e_hubbard
+                + e_solvation
                 + R::constant(self.es.nuclear_repulsion)
                 - entropy;
             out.energy = total.report();
+            out.solvation = solvation_eval.as_ref().map(|s| s.state.clone());
             out.exact_exchange = e_exact.report();
             out.hubbard_energy = e_hubbard.report();
             out.hubbard = self.hubbard_report(&hubbard_n);
@@ -1336,6 +1393,7 @@ impl<R: MolecularReal> Solid<R> {
                 exchange_fraction: exact,
                 exchange_omega: omega,
                 degeneracy,
+                solvation: solvation_eval,
             });
             // Convergence: the commutator error and the energy change.
             let mut error = vec![];
@@ -1426,7 +1484,8 @@ impl<R: MolecularReal> Solid<R> {
                 history.remove(0);
             }
             let count = history.len();
-            let weights = if count > 1 && iteration >= 2 {
+            let diis_ready = if warm_started { count > 1 } else { count > 1 && iteration >= 2 };
+            let weights = if diis_ready {
                 let mut gram = DMatrix::<R>::zeros(count + 1, count + 1);
                 for i in 0..count {
                     for j in 0..count {
@@ -1494,6 +1553,540 @@ impl<R: MolecularReal> Solid<R> {
         Ok((out, state))
     }
 
+    /// Two-level Full Approximation Scheme (FAS) Defect-Correction V-Cycle (`self` fine grid
+    /// paired with `coarse` level-0 grid sharing the exact same AO basis, k-mesh, and symmetry).
+    ///
+    /// 1. Pre-converges an initial Fock guess cheaply on `coarse`.
+    /// 2. At each outer V-cycle step, performs **1 exact fine-grid `fock_pass`** on `self` to
+    ///    evaluate the exact fine energy, fine commutator residual, and fine `State<R>`.
+    /// 3. If not yet converged, evaluates `coarse.fock_pass` at the exact same `(C, occ)` to form
+    ///    the exact grid-defect matrix $\Delta F = F_f - F_c$, then runs cheap inner coarse DIIS
+    ///    iterations solving $(F_c[D] + \Delta F) C = S_f C E$ using `self`'s exact orthogonalizer
+    ///    and overlap matrices before returning to the fine grid.
+    ///
+    /// Converges to the exact same fine-grid fixed point as [`Self::solve_state`] (within
+    /// `options.tolerance`), typically in 2–3 fine-grid evaluations.
+    pub fn solve_state_vcycle(
+        &self,
+        coarse: &Solid<R>,
+        options: &Options,
+    ) -> Result<(Output, State<R>)> {
+        let definition = mandacaru_models::functional(&options.functional)?;
+        if definition.screened_exchange.is_some() || options.solvent.is_some() {
+            return self.solve_state(options);
+        }
+        let m = self.m();
+        let n = self.grid.len();
+        let nk = self.kpoints.len();
+        let spin_polarized = options.moment.is_some() || options.free_moment;
+        let channels = if spin_polarized { 2 } else { 1 };
+        let degeneracy = if spin_polarized { 1. } else { 2. };
+        let blocks = channels * nk;
+        let nk_of = |b: usize| b % nk;
+        let electrons = self.charges.iter().sum::<f64>() - options.charge;
+        let free = spin_polarized && options.free_moment && options.moment.is_none();
+        let smeared = options.smearing > 0.;
+        let populations: Vec<f64> = if let Some(moment) = options.moment {
+            vec![0.5 * (electrons + moment), 0.5 * (electrons - moment)]
+        } else if free {
+            vec![0.5 * electrons, 0.5 * electrons]
+        } else {
+            vec![electrons]
+        };
+        let flip = if spin_polarized {
+            self.flip.as_ref()
+        } else {
+            None
+        };
+        let nonlocal_b = definition.nonlocal_b;
+        let meta = definition.semilocal.meta();
+        let x: Vec<Matrix<R>> = (0..nk)
+            .map(|k| self.orthogonalizer(k))
+            .collect::<Result<_>>()?;
+        let weights: Vec<R> = self.kpoints.iter().map(|k| R::constant(k.weight)).collect();
+
+        // Step 0: Cheap coarse-grid initial solve on L0 (silenced so only fine iterations log).
+        let mut init_opts = options.clone();
+        init_opts.multigrid_scf = crate::MultigridScf::Off;
+        init_opts.tolerance = (options.tolerance * 1e4).clamp(1e-5, 1e-4);
+        init_opts.max_iterations = options.max_iterations.min(45);
+        let (init_out, _) = self
+            .ctx
+            .without_progress(|| coarse.solve_state(&init_opts))?;
+        let mut fock = blocks_of::<R>(&init_out.fock, blocks, m)?;
+
+        let diag_and_fill = |fock_mats: &[Matrix<R>]| -> Result<(Vec<Matrix<R>>, Vec<Vec<R>>, Vec<Vec<R>>, Vec<R>)> {
+            let mut coefficients = Vec::with_capacity(blocks);
+            let mut eigenvalues = Vec::with_capacity(blocks);
+            for b in 0..(if flip.is_some() { nk } else { blocks }) {
+                let k = nk_of(b);
+                let transformed = hermitian(&(x[k].adjoint() * &fock_mats[b] * &x[k]));
+                let (values, vectors) = eigen(transformed)?;
+                coefficients.push(&x[k] * vectors);
+                eigenvalues.push(values);
+            }
+            if let Some(f) = flip {
+                let down = f.coefficients(&coefficients);
+                let levels: Vec<Vec<R>> =
+                    (0..nk).map(|r| eigenvalues[f.source(r)].clone()).collect();
+                coefficients.extend(down);
+                eigenvalues.extend(levels);
+            }
+            let mut mus = vec![R::ZERO; channels];
+            let mut occupations = Vec::with_capacity(blocks);
+            for c in 0..channels {
+                let own = &eigenvalues[c * nk..(c + 1) * nk];
+                if smeared {
+                    mus[c] = if free {
+                        let both: Vec<R> = weights.iter().chain(weights.iter()).copied().collect();
+                        fermi(
+                            &eigenvalues[..2 * nk],
+                            &both,
+                            R::constant(electrons),
+                            options.scheme,
+                            R::constant(options.smearing),
+                            R::constant(degeneracy),
+                        )?
+                    } else {
+                        fermi(
+                            own,
+                            &weights,
+                            R::constant(populations[c]),
+                            options.scheme,
+                            R::constant(options.smearing),
+                            R::constant(degeneracy),
+                        )?
+                    };
+                    for e in own {
+                        occupations.push(
+                            e.iter()
+                                .map(|&v| {
+                                    R::constant(degeneracy)
+                                        * options.scheme.occupation(
+                                            (v - mus[c]) / R::constant(options.smearing),
+                                        )
+                                })
+                                .collect(),
+                        );
+                    }
+                } else {
+                    let filled = (populations[c] / degeneracy).round() as usize;
+                    if filled > m {
+                        return Err(invalid("the basis has fewer functions than occupied bands"));
+                    }
+                    for e in own {
+                        occupations.push(
+                            (0..e.len())
+                                .map(|i| {
+                                    if i < filled {
+                                        R::constant(degeneracy)
+                                    } else {
+                                        R::ZERO
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                    if filled > 0 {
+                        mus[c] = own.iter().map(|e| e[filled - 1]).fold(own[0][0], |a, b| {
+                            if b > a { b } else { a }
+                        });
+                    }
+                }
+            }
+            Ok((coefficients, eigenvalues, occupations, mus))
+        };
+
+        let commutator_err = |f_mats: &[Matrix<R>],
+                              coeffs: &[Matrix<R>],
+                              occs: &[Vec<R>]|
+         -> (R, Vec<R>) {
+            let mut error = Vec::new();
+            let mut size = R::ZERO;
+            for b in 0..blocks {
+                let k = nk_of(b);
+                let c = &coeffs[b];
+                let occupied = DMatrix::from_fn(m, m, |i, j| {
+                    if i == j {
+                        Complex::new(occs[b][i], R::ZERO)
+                    } else {
+                        Complex::new(R::ZERO, R::ZERO)
+                    }
+                });
+                let d = c * occupied * c.adjoint();
+                let comm =
+                    &f_mats[b] * &d * &self.overlap[k] - &self.overlap[k] * &d * &f_mats[b];
+                let e = x[k].adjoint() * comm * &x[k];
+                size += e.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
+                error.extend(flatten(&e));
+            }
+            (size.root(), error)
+        };
+
+        let mut out = Output {
+            energy: 0.,
+            kinetic: 0.,
+            electron_nuclear: 0.,
+            hartree: 0.,
+            exchange_correlation: 0.,
+            nuclear_repulsion: self.es.nuclear_repulsion,
+            entropy_term: 0.,
+            second_order: 0.,
+            exact_exchange: 0.,
+            hubbard_energy: 0.,
+            hubbard: vec![],
+            grid_electrons: 0.,
+            atomic_charges: vec![],
+            mulliken_charges: vec![],
+            mulliken_spin: vec![],
+            magnetic_moment: 0.,
+            fermi: 0.,
+            iterations: 0,
+            symmetry_operations: self.symmetry_operations(),
+            spin_flip_operations: flip.map_or(0, |f| f.count),
+            antiunitary_operations: 0,
+            spin_orbit: 0.,
+            eigensolve: Default::default(),
+            converged: false,
+            eigenvalues: vec![],
+            kpoints: self
+                .full_kpoints
+                .iter()
+                .map(|k| (k.fraction, k.weight))
+                .collect(),
+            irreducible_kpoints: self
+                .kpoints
+                .iter()
+                .map(|k| (k.fraction, k.weight))
+                .collect(),
+            scaled_zora: None,
+            fock: StateBlocks::Empty,
+            grid_points: n,
+            orbitals: m,
+            bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
+            scf_iterations: vec![],
+            solvation: None,
+        };
+
+        let mut captured: Option<State<R>> = None;
+        let mut energy_old = R::ZERO;
+        let mut prev_res = f64::INFINITY;
+        let mut fallback_needed = false;
+        let max_outer = options.max_iterations.clamp(2, 20);
+
+        for outer in 0..max_outer {
+            self.ctx.check_cancelled()?;
+            let (coefficients, eigenvalues, occupations, mus) = diag_and_fill(&fock)?;
+            let Pass {
+                next: f_fine,
+                rho,
+                v_h,
+                scalar,
+                vector,
+                tau_slope,
+                eps,
+                total_gradient,
+                e_h,
+                e_xc,
+                e_exact,
+                e_kin,
+                e_en,
+                e_hubbard,
+                hubbard_n,
+                grid_electrons,
+                e_solvation,
+                solvation_eval,
+            } = self.fock_pass(
+                options,
+                (0.0, 0.0),
+                &coefficients,
+                &occupations,
+                (channels, degeneracy),
+                flip,
+            )?;
+
+            out.grid_electrons = grid_electrons;
+            out.magnetic_moment = 0.;
+            if channels == 2 {
+                for (b, row) in occupations.iter().enumerate() {
+                    let sign = if b / nk == 0 { 1. } else { -1. };
+                    out.magnetic_moment +=
+                        sign * (weights[nk_of(b)] * row.iter().copied().sum::<R>()).report();
+                }
+            }
+            out.mulliken_charges = self.charges.clone();
+            out.mulliken_spin = vec![];
+            for (b, c) in coefficients.iter().enumerate() {
+                let k = nk_of(b);
+                let sc = &self.overlap[k] * c;
+                for (nb, occupation) in occupations[b].iter().enumerate() {
+                    let f = *occupation * weights[k];
+                    for (mu_i, atom) in self.function_atom.iter().enumerate() {
+                        let gross = (c[(mu_i, nb)].conj() * sc[(mu_i, nb)]).re;
+                        out.mulliken_charges[*atom] -= (f * gross).report();
+                        if channels == 2 {
+                            if out.mulliken_spin.is_empty() {
+                                out.mulliken_spin = vec![0.; self.charges.len()];
+                            }
+                            let sign = if b / nk == 0 { 1. } else { -1. };
+                            out.mulliken_spin[*atom] += sign * (f * gross).report();
+                        }
+                    }
+                }
+            }
+            if self.active_symmetry(0.0).is_some() {
+                let mut population: Vec<f64> = self
+                    .charges
+                    .iter()
+                    .zip(&out.mulliken_charges)
+                    .map(|(z, q)| z - q)
+                    .collect();
+                self.average_atoms(&mut population, 0.0);
+                for ((q, z), p) in out
+                    .mulliken_charges
+                    .iter_mut()
+                    .zip(&self.charges)
+                    .zip(&population)
+                {
+                    *q = z - p;
+                }
+                self.average_atoms(&mut out.mulliken_spin, 0.0);
+            }
+            let mut entropy = R::ZERO;
+            if smeared {
+                for b in 0..blocks {
+                    let wk = weights[nk_of(b)];
+                    for v in &eigenvalues[b] {
+                        let s = options
+                            .scheme
+                            .entropy((*v - mus[b / nk]) / R::constant(options.smearing));
+                        entropy += wk * R::constant(degeneracy) * s;
+                    }
+                }
+                entropy *= R::constant(options.smearing);
+            }
+            let total = e_kin
+                + e_en
+                + e_h
+                + e_xc
+                + e_exact
+                + e_hubbard
+                + e_solvation
+                + R::constant(self.es.nuclear_repulsion)
+                - entropy;
+            out.energy = total.report();
+            out.solvation = solvation_eval.as_ref().map(|s| s.state.clone());
+            out.exact_exchange = e_exact.report();
+            out.hubbard_energy = e_hubbard.report();
+            out.hubbard = self.hubbard_report(&hubbard_n);
+            out.kinetic = e_kin.report();
+            out.electron_nuclear = e_en.report();
+            out.hartree = e_h.report();
+            out.exchange_correlation = e_xc.report();
+            out.entropy_term = entropy.report();
+            out.fermi = mus[0].report();
+            out.iterations = outer + 1;
+
+            captured = Some(State {
+                coefficients: coefficients.clone(),
+                occupations: occupations.clone(),
+                eigenvalues: eigenvalues.clone(),
+                hartree: v_h.clone(),
+                scalar: scalar.clone(),
+                vector: vector.clone(),
+                tau_slope: if meta { tau_slope.clone() } else { vec![] },
+                energy_density: eps.clone(),
+                channels,
+                adjoint_density: rho.clone(),
+                total_gradient,
+                nonlocal_b,
+                nonlocal_reach: options.nonlocal_reach,
+                exchange_fraction: 0.0,
+                exchange_omega: 0.0,
+                degeneracy,
+                solvation: solvation_eval,
+            });
+
+            let (size, _) = commutator_err(&f_fine, &coefficients, &occupations);
+            let res_f = size.report();
+            let diff = total - energy_old;
+            let change = diff.mag().report();
+            let delta = (outer > 0).then_some(diff.report());
+            energy_old = total;
+
+            out.scf_iterations.push(ScfRow {
+                iteration: outer + 1,
+                energy: total.report(),
+                delta,
+                residual: res_f,
+                moment: (channels == 2).then_some(out.magnetic_moment),
+            });
+            self.ctx.report(|| {
+                let row = mandacaru_math::progress::Progress::new("crystal_scf")
+                    .count("iteration", outer + 1)
+                    .energy("energy", total.report())
+                    .energy_if("delta", delta)
+                    .number("residual", res_f);
+                if channels == 2 {
+                    row.number("moment", out.magnetic_moment)
+                } else {
+                    row
+                }
+            });
+
+            let reach = if std::mem::size_of::<R>() == 4 {
+                options
+                    .tolerance
+                    .max(4. * f64::from(f32::EPSILON) * (1. + total.report().abs()))
+            } else {
+                options.tolerance
+            };
+            if res_f < reach.sqrt() * 1e-1 && (outer > 0 && change < reach || res_f < reach * 1e-1)
+            {
+                out.converged = true;
+                out.fock = numbers_of(&f_fine);
+                if let Some(state) = captured.as_mut() {
+                    for b in 0..(if flip.is_some() { nk } else { blocks }) {
+                        let k = nk_of(b);
+                        let transformed = hermitian(&(x[k].adjoint() * &f_fine[b] * &x[k]));
+                        let (values, vectors) = eigen(transformed)?;
+                        state.coefficients[b] = &x[k] * vectors;
+                        state.eigenvalues[b] = values;
+                    }
+                    if let Some(f) = flip {
+                        let down = f.coefficients(&state.coefficients[..nk]);
+                        for (r, c) in down.into_iter().enumerate() {
+                            state.eigenvalues[nk + r] = state.eigenvalues[f.source(r)].clone();
+                            state.coefficients[nk + r] = c;
+                        }
+                    }
+                }
+                break;
+            }
+
+            // Safeguard: if V-cycle stops contracting after 2 cycles, finish via fine DIIS.
+            if outer >= 2 && res_f > 0.5 * prev_res {
+                fallback_needed = true;
+                fock = f_fine;
+                break;
+            }
+            prev_res = res_f;
+
+            // Coarse defect evaluation: Delta_F = F_fine[C, occ] - F_coarse[C, occ]
+            let c_pass = coarse.fock_pass(
+                options,
+                (0.0, 0.0),
+                &coefficients,
+                &occupations,
+                (channels, degeneracy),
+                flip,
+            )?;
+            let defect: Vec<Matrix<R>> = f_fine
+                .iter()
+                .zip(&c_pass.next)
+                .map(|(ff, fc)| ff - fc)
+                .collect();
+
+            // Inner coarse FAS solve: (F_c[D] + Delta_F) C = S_f C E with exact fine S_f & X_f
+            let inner_target = (0.05 * res_f).max(0.1 * reach.sqrt() * 1e-1);
+            let mut fock_c = f_fine.clone();
+            let mut inner_hist: Vec<(Vec<R>, Vec<R>)> = Vec::new();
+            for _inner in 0..12 {
+                self.ctx.check_cancelled()?;
+                let (c_in, _, occ_in, _) = diag_and_fill(&fock_c)?;
+                let p_in = coarse.fock_pass(
+                    options,
+                    (0.0, 0.0),
+                    &c_in,
+                    &occ_in,
+                    (channels, degeneracy),
+                    flip,
+                )?;
+                let f_eff: Vec<Matrix<R>> = p_in
+                    .next
+                    .iter()
+                    .zip(&defect)
+                    .map(|(fc, df)| hermitian(&(fc + df)))
+                    .collect();
+                let (err_in, err_vec) = commutator_err(&f_eff, &c_in, &occ_in);
+                if err_in.report() < inner_target {
+                    fock_c = f_eff;
+                    break;
+                }
+                inner_hist.push((f_eff.iter().flat_map(flatten).collect(), err_vec));
+                if inner_hist.len() > 6 {
+                    inner_hist.remove(0);
+                }
+                let cnt = inner_hist.len();
+                let w = if cnt > 1 {
+                    let mut gram = DMatrix::<R>::zeros(cnt + 1, cnt + 1);
+                    for i in 0..cnt {
+                        for j in 0..cnt {
+                            gram[(i, j)] = inner_hist[i]
+                                .1
+                                .iter()
+                                .zip(&inner_hist[j].1)
+                                .map(|(a, b)| *a * *b)
+                                .sum();
+                        }
+                        gram[(i, cnt)] = -R::ONE;
+                        gram[(cnt, i)] = -R::ONE;
+                    }
+                    let mut rhs = DVector::<R>::zeros(cnt + 1);
+                    rhs[cnt] = -R::ONE;
+                    gram.lu()
+                        .solve(&rhs)
+                        .map(|s| s.iter().take(cnt).copied().collect::<Vec<R>>())
+                } else {
+                    None
+                };
+                fock_c = match w {
+                    Some(wv) if wv.iter().all(|v| v.is_finite_value()) => {
+                        let mut mixed = vec![R::ZERO; inner_hist[0].0.len()];
+                        for (wi, (fm, _)) in wv.iter().zip(&inner_hist) {
+                            for (a, b) in mixed.iter_mut().zip(fm) {
+                                *a += *wi * *b;
+                            }
+                        }
+                        let mut it = mixed.chunks(2 * m * m);
+                        (0..blocks)
+                            .map(|_| {
+                                let chunk = it.next().unwrap_or(&[]);
+                                Matrix::<R>::from_fn(m, m, |i, j| {
+                                    let p = 2 * (j * m + i);
+                                    Complex::new(chunk[p], chunk[p + 1])
+                                })
+                            })
+                            .collect()
+                    }
+                    _ => f_eff,
+                };
+            }
+            fock = fock_c;
+        }
+
+        if fallback_needed || !out.converged {
+            let mut fin_opts = options.clone();
+            fin_opts.multigrid_scf = crate::MultigridScf::Off;
+            fin_opts.guess = numbers_of(&fock);
+            return self.solve_state(&fin_opts);
+        }
+
+        let state = captured.ok_or_else(|| invalid("the V-cycle SCF ran no iteration"))?;
+        out.atomic_charges = self.becke_charges(&state.adjoint_density)?;
+        let reported: Vec<Vec<f64>> = state
+            .eigenvalues
+            .iter()
+            .map(|e| e.iter().map(|v| v.report()).collect())
+            .collect();
+        out.eigenvalues = self.unfold_blocks(&reported, channels);
+        out.scaled_zora = self.scaled_zora(&state).map(|mut z| {
+            z.eigenvalues = self.unfold_blocks(&z.eigenvalues, channels);
+            z
+        });
+        Ok((out, state))
+    }
+
     /// The scaled-ZORA levels and energy correction of a converged state (`None` for a
     /// nonrelativistic basis): the operator `1/2 int k^2/(4 c^2) grad phi_a* . grad phi_b` of
     /// every k-point is built like the kinetic matrix.
@@ -1516,6 +2109,9 @@ impl<R: MolecularReal> Solid<R> {
         let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
         let mut operator: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
         for base in (0..n_chunks).step_by(batch) {
+            if self.ctx.is_cancelled() {
+                return None;
+            }
             let stop = (base + batch).min(n_chunks);
             let partials: Vec<Vec<Matrix<R>>> = (base..stop)
                 .into_par_iter()

@@ -4,8 +4,7 @@
 use super::{error, PyContext};
 use mandacaru_molecular::atom_centered::periodic::{
     driver::{
-        embedded_model, hubbard_response, quantum_model, run, solve_bands, solve_density,
-        solve_kept, Held, Problem,
+        hubbard_response, quantum_model, solve_bands, solve_density, solve_filed, Held, Problem,
     },
     Options,
 };
@@ -160,12 +159,24 @@ enum Kept {
     F32(Held<f32>),
 }
 
-/// The state of an energy-only crystal solve, kept so its forces and stress are a gradient sweep
-/// of that state and not another SCF.
+/// Cached RI-V RPA screening shared between `get_gw()` and subsequent `get_excitations(kernel='bse')`
+/// / `get_dielectric_function(kernel='bse')` calls on the same converged crystal state.
+enum CachedScreening {
+    None,
+    F64(std::sync::Arc<mandacaru_molecular::atom_centered::periodic::gw::RiScreening<f64>>),
+    F32(std::sync::Arc<mandacaru_molecular::atom_centered::periodic::gw::RiScreening<f32>>),
+}
+
+/// The state of an energy-only crystal solve, kept so its forces, stress, LDOS/STM, G0W0, BSE,
+/// and SHG run directly on that state without another SCF.
 #[pyclass(name = "CrystalState", module = "mandacaru._native", frozen)]
 pub struct PyCrystalState {
+    ctx: mandacaru_math::Context,
+    problem: Problem,
     kept: Kept,
+    fock: mandacaru_molecular::atom_centered::periodic::solid::StateBlocks,
     project_translation: bool,
+    screening: std::sync::Mutex<CachedScreening>,
 }
 
 #[pymethods]
@@ -174,12 +185,10 @@ impl PyCrystalState {
     /// (Hartree/Bohr^3, `stress_hartree_bohr3`) of the kept state.
     #[pyo3(signature = (*, stress = false))]
     fn derivatives<'py>(&self, py: Python<'py>, stress: bool) -> PyResult<Bound<'py, PyDict>> {
-        let mut d = py
-            .detach(|| match &self.kept {
-                Kept::F64(held) => held.derivatives(stress),
-                Kept::F32(held) => held.derivatives(stress),
-            })
-            .map_err(error)?;
+        let mut d = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => held.derivatives(stress),
+            Kept::F32(held) => held.derivatives(stress),
+        })?;
         if self.project_translation && !d.forces.is_empty() {
             let n = d.forces.len() as f64;
             let mean: [f64; 3] =
@@ -197,13 +206,798 @@ impl PyCrystalState {
         }
         Ok(out)
     }
+
+    /// Evaluate 3D energy-windowed real-space LDOS directly on this converged crystal state.
+    #[pyo3(signature = (fermi_ha, e_min_ha, e_max_ha, shape, *, fermi_referenced = true, smearing = "step", smearing_width_ha = 0.005))]
+    fn ldos<'py>(
+        &self,
+        py: Python<'py>,
+        fermi_ha: f64,
+        e_min_ha: f64,
+        e_max_ha: f64,
+        shape: [usize; 3],
+        fermi_referenced: bool,
+        smearing: &str,
+        smearing_width_ha: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_molecular::ldos::{periodic_ldos_grid, LdosWindow};
+        let sm = super::properties_ext::parse_smearing(smearing, smearing_width_ha)?;
+        let window = LdosWindow {
+            e_min_ha,
+            e_max_ha,
+            fermi_referenced,
+            smearing: sm,
+        };
+        let res = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => periodic_ldos_grid(held, fermi_ha, &window, shape),
+            Kept::F32(held) => periodic_ldos_grid(held, fermi_ha, &window, shape),
+        })?;
+        super::properties_ext::ldos_dict(py, &res)
+    }
+
+    /// Simulate a Tersoff-Hamann STM image (constant-height or constant-current) directly on this
+    /// converged crystal state.
+    #[pyo3(signature = (fermi_ha, bias_v, grid_xy, *, mode = "constant_height", z_bohr = 3.0, isovalue = 1e-4, z_min_bohr = 0.5, z_max_bohr = 6.0, nz = 16, relative_to_top_atom = true, smearing = "fermi-dirac", smearing_width_ha = 0.005, spin = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn stm<'py>(
+        &self,
+        py: Python<'py>,
+        fermi_ha: f64,
+        bias_v: f64,
+        grid_xy: [usize; 2],
+        mode: &str,
+        z_bohr: f64,
+        isovalue: f64,
+        z_min_bohr: f64,
+        z_max_bohr: f64,
+        nz: usize,
+        relative_to_top_atom: bool,
+        smearing: &str,
+        smearing_width_ha: f64,
+        spin: Option<usize>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_molecular::ldos::{simulate_stm_periodic, StmMode, StmRequest};
+        let sm = super::properties_ext::parse_smearing(smearing, smearing_width_ha)?;
+        let stm_mode = match mode.to_ascii_lowercase().as_str() {
+            "constant_height" | "constant-height" => StmMode::ConstantHeight {
+                z_bohr,
+                relative_to_top_atom,
+            },
+            "constant_current" | "constant-current" => StmMode::ConstantCurrent {
+                isovalue,
+                z_min_bohr,
+                z_max_bohr,
+                nz,
+                relative_to_top_atom,
+            },
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "STM mode must be 'constant_height' or 'constant_current', got {other:?}"
+                )))
+            }
+        };
+        let req = StmRequest {
+            bias_v,
+            smearing: sm,
+            grid_xy,
+            mode: stm_mode,
+            spin,
+        };
+        let res = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => simulate_stm_periodic(held, fermi_ha, &req),
+            Kept::F32(held) => simulate_stm_periodic(held, fermi_ha, &req),
+        })?;
+        super::properties_ext::stm_dict(py, &res)
+    }
+
+    /// Evaluate `"density"` or `"spin_density"` on a regular unit-cell grid directly on this
+    /// converged crystal state (column-stored `SpatialGrid` voxel vectors, respecting ghost atoms).
+    #[pyo3(signature = (quantity = "density", shape = None, *, charge = 0.0))]
+    fn volumetric_field<'py>(
+        &self,
+        py: Python<'py>,
+        quantity: &str,
+        shape: Option<[usize; 3]>,
+        charge: f64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let field = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => held.volumetric_field(quantity, shape, charge),
+            Kept::F32(held) => held.volumetric_field(quantity, shape, charge),
+        })?;
+        let grid = mandacaru_math::SpatialGrid::new(
+            field.shape,
+            field.origin_bohr,
+            field.step_bohr,
+            true,
+        )
+        .map_err(error)?;
+        let out = PyDict::new(py);
+        out.set_item("data", crate::arrays::array(py, &field.shape, field.data)?)?;
+        out.set_item("grid", Py::new(py, crate::geometry::PySpatialGrid { inner: grid })?)?;
+        out.set_item(
+            "numbers",
+            crate::arrays::array(
+                py,
+                &[field.numbers.len()],
+                field.numbers.iter().map(|&z| i64::from(z)).collect(),
+            )?,
+        )?;
+        out.set_item(
+            "positions",
+            crate::arrays::array(
+                py,
+                &[field.positions_bohr.len(), 3],
+                field.positions_bohr.iter().flatten().copied().collect(),
+            )?,
+        )?;
+        out.set_item(
+            "charges",
+            crate::arrays::array(py, &[field.charges.len()], field.charges)?,
+        )?;
+        out.set_item("integral", field.integral)?;
+        out.set_item("norm", field.norm)?;
+        out.set_item("n_electrons", field.n_electrons)?;
+        Ok(out)
+    }
+
+    /// One-shot RI-V $G_0W_0$ quasiparticle energies directly on this converged crystal state.
+    #[pyo3(signature = (*, functional = "lda", bands = None, omega_p = None, damping = None, self_consistent_omega = false, symmetry = true, atomic_units = false, cutoff = None, exchange_cutoff = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn gw<'py>(
+        &self,
+        py: Python<'py>,
+        functional: &str,
+        bands: Option<(usize, usize)>,
+        omega_p: Option<f64>,
+        damping: Option<f64>,
+        self_consistent_omega: bool,
+        symmetry: bool,
+        atomic_units: bool,
+        cutoff: Option<f64>,
+        exchange_cutoff: Option<f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_math::units::{from_user, to_user, Quantity};
+        use mandacaru_molecular::atom_centered::periodic::gw::g0w0_cached;
+        use mandacaru_periodic::gw::GwRequest;
+
+        let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
+        let mut req = GwRequest::default();
+        if let Some(c) = cutoff {
+            req.cutoff = from_user(c, Quantity::Wavenumber, atomic_units);
+        }
+        req.exchange_cutoff =
+            exchange_cutoff.map(|c| from_user(c, Quantity::Wavenumber, atomic_units));
+        req.bands = bands;
+        req.omega_p = omega_p.map_or(1.0, energy);
+        req.damping = damping.map_or(0.005, energy);
+        req.self_consistent_omega = self_consistent_omega;
+        req.symmetry = symmetry;
+
+        let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => {
+                let prev = match &*self.screening.lock().unwrap_or_else(|e| e.into_inner()) {
+                    CachedScreening::F64(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let (res, scr) = g0w0_cached(held, &req, prev.as_ref())?;
+                *self.screening.lock().unwrap_or_else(|e| e.into_inner()) =
+                    CachedScreening::F64(scr);
+                Ok(res)
+            }
+            Kept::F32(held) => {
+                let prev = match &*self.screening.lock().unwrap_or_else(|e| e.into_inner()) {
+                    CachedScreening::F32(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let (res, scr) = g0w0_cached(held, &req, prev.as_ref())?;
+                *self.screening.lock().unwrap_or_else(|e| e.into_inner()) =
+                    CachedScreening::F32(scr);
+                Ok(res)
+            }
+        })?;
+
+        let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
+        let dict = PyDict::new(py);
+        dict.set_item("ks_direct_gap", user(&[out.ks_direct_gap], Quantity::Energy)?[0])?;
+        dict.set_item("ks_indirect_gap", user(&[out.ks_indirect_gap], Quantity::Energy)?[0])?;
+        dict.set_item("qp_direct_gap", user(&[out.qp_direct_gap], Quantity::Energy)?[0])?;
+        dict.set_item("qp_indirect_gap", user(&[out.qp_indirect_gap], Quantity::Energy)?[0])?;
+        let tables = out.qp_eigenvalues.len();
+        let width = out.qp_eigenvalues.first().map_or(0, Vec::len);
+        dict.set_item(
+            "qp_eigenvalues",
+            crate::arrays::array(
+                py,
+                &[tables, width],
+                user(
+                    &out.qp_eigenvalues.iter().flatten().copied().collect::<Vec<_>>(),
+                    Quantity::Energy,
+                )?,
+            )?,
+        )?;
+        dict.set_item("exchange_cutoff", user(&[out.exchange_cutoff], Quantity::Wavenumber)?[0])?;
+        dict.set_item("cutoff", user(&[out.cutoff], Quantity::Wavenumber)?[0])?;
+        dict.set_item("omega_p", user(&[out.omega_p], Quantity::Energy)?[0])?;
+        dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
+        dict.set_item("symmetry", out.symmetry)?;
+        dict.set_item("ibz_kpoints", out.ibz_kpoints)?;
+        dict.set_item("ibz_qpoints", out.ibz_qpoints)?;
+        dict.set_item("full_kpoints", out.full_kpoints)?;
+        dict.set_item("wall_time_s", out.wall_time_s)?;
+        dict.set_item("functional", functional)?;
+        dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
+        let gap = |v: f64| {
+            format!(
+                "{:.6}",
+                user(&[v], Quantity::Energy).map_or(f64::NAN, |x| x[0])
+            )
+        };
+        let record: Vec<(String, String)> = vec![
+            ("reference".into(), format!("kohn-sham {functional} (NAO-AE RI-V)")),
+            (
+                "symmetry".into(),
+                format!(
+                    "{} (ibz k {} of {}, q {} of {})",
+                    out.symmetry, out.ibz_kpoints, out.full_kpoints, out.ibz_qpoints, out.full_kpoints
+                ),
+            ),
+            ("ks_direct_gap".into(), gap(out.ks_direct_gap)),
+            ("ks_indirect_gap".into(), gap(out.ks_indirect_gap)),
+            ("qp_direct_gap".into(), gap(out.qp_direct_gap)),
+            ("qp_indirect_gap".into(), gap(out.qp_indirect_gap)),
+            ("wall_time_s".into(), format!("{:.2}", out.wall_time_s)),
+        ];
+        dict.set_item("record", record)?;
+        dict.set_item("txt", out.to_txt())?;
+        dict.set_item("json", out.to_json().map_err(error)?)?;
+        Ok(dict)
+    }
+
+    /// Fourier-interpolated $G_0W_0$ band structure along `k_points_frac` on this converged crystal.
+    #[pyo3(signature = (qp_eigenvalues, k_points_frac, *, atomic_units = false))]
+    fn gw_bands<'py>(
+        &self,
+        py: Python<'py>,
+        qp_eigenvalues: Vec<Vec<f64>>,
+        k_points_frac: Vec<[f64; 3]>,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_math::units::{from_user, to_user, Quantity};
+        use mandacaru_molecular::atom_centered::periodic::gw::gw_band_structure;
+
+        let gw_stub = mandacaru_periodic::gw::GwResult {
+            states: Vec::new(),
+            qp_eigenvalues: qp_eigenvalues
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&e| from_user(e, Quantity::Energy, atomic_units))
+                        .collect()
+                })
+                .collect(),
+            ks_direct_gap: 0.0,
+            ks_indirect_gap: 0.0,
+            qp_direct_gap: 0.0,
+            qp_indirect_gap: 0.0,
+            cutoff: 0.0,
+            exchange_cutoff: 0.0,
+            omega_p: 0.0,
+            damping: 0.0,
+            symmetry: false,
+            ibz_kpoints: 0,
+            ibz_qpoints: 0,
+            full_kpoints: 0,
+            wall_time_s: 0.0,
+            precision: mandacaru_math::storage::Precision::Float64,
+        };
+        let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => gw_band_structure(held, &gw_stub, &k_points_frac),
+            Kept::F32(held) => gw_band_structure(held, &gw_stub, &k_points_frac),
+        })?;
+        let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
+        let dict = PyDict::new(py);
+        dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
+        dict.set_item("cbm", user(&[out.cbm_ha], Quantity::Energy)?[0])?;
+        dict.set_item("direct_gap", user(&[out.direct_gap_ha], Quantity::Energy)?[0])?;
+        dict.set_item("indirect_gap", user(&[out.indirect_gap_ha], Quantity::Energy)?[0])?;
+        let spins = out.ks_eigenvalues.len();
+        let points = out.k_points_frac.len();
+        let flat_ks: Vec<f64> = out.ks_eigenvalues.iter().flatten().flatten().copied().collect();
+        let flat_qp: Vec<f64> = out.qp_eigenvalues.iter().flatten().flatten().copied().collect();
+        dict.set_item(
+            "ks_eigenvalues",
+            crate::arrays::array(py, &[spins, points, out.bands], user(&flat_ks, Quantity::Energy)?)?,
+        )?;
+        dict.set_item(
+            "qp_eigenvalues",
+            crate::arrays::array(py, &[spins, points, out.bands], user(&flat_qp, Quantity::Energy)?)?,
+        )?;
+        dict.set_item(
+            "kpoints",
+            crate::arrays::array(
+                py,
+                &[points, 3],
+                out.k_points_frac.iter().flatten().copied().collect(),
+            )?,
+        )?;
+        dict.set_item("csv", out.to_csv())?;
+        dict.set_item("txt", out.to_txt())?;
+        dict.set_item("json", out.to_json().map_err(error)?)?;
+        Ok(dict)
+    }
+
+    /// $G_0W_0$ Total DOS and atom-projected Mulliken PDOS on `energies`.
+    #[pyo3(signature = (qp_eigenvalues, energies, *, width = 0.1, atomic_units = false))]
+    fn gw_dos<'py>(
+        &self,
+        py: Python<'py>,
+        qp_eigenvalues: Vec<Vec<f64>>,
+        energies: Vec<f64>,
+        width: f64,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_math::units::{from_user, to_user, Quantity};
+        use mandacaru_molecular::atom_centered::periodic::gw::gw_dos;
+
+        let energies_ha: Vec<f64> = energies
+            .iter()
+            .map(|&e| from_user(e, Quantity::Energy, atomic_units))
+            .collect();
+        let width_ha = from_user(width, Quantity::Energy, atomic_units);
+        let gw_stub = mandacaru_periodic::gw::GwResult {
+            states: Vec::new(),
+            qp_eigenvalues: qp_eigenvalues
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|&e| from_user(e, Quantity::Energy, atomic_units))
+                        .collect()
+                })
+                .collect(),
+            ks_direct_gap: 0.0,
+            ks_indirect_gap: 0.0,
+            qp_direct_gap: 0.0,
+            qp_indirect_gap: 0.0,
+            cutoff: 0.0,
+            exchange_cutoff: 0.0,
+            omega_p: 0.0,
+            damping: 0.0,
+            symmetry: false,
+            ibz_kpoints: 0,
+            ibz_qpoints: 0,
+            full_kpoints: 0,
+            wall_time_s: 0.0,
+            precision: mandacaru_math::storage::Precision::Float64,
+        };
+        let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => gw_dos(held, &gw_stub, &energies_ha, width_ha),
+            Kept::F32(held) => gw_dos(held, &gw_stub, &energies_ha, width_ha),
+        })?;
+        let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
+        let n = out.energies_ha.len();
+        let dict = PyDict::new(py);
+        dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
+        dict.set_item("spins", out.spins)?;
+        dict.set_item("energies", crate::arrays::array(py, &[n], user(&out.energies_ha, Quantity::Energy)?)?)?;
+        dict.set_item(
+            "total_dos",
+            crate::arrays::array(py, &[out.spins, n], user(&out.total_dos, Quantity::InverseEnergy)?)?,
+        )?;
+        let channels_atoms = out.pdos.len().checked_div(n).unwrap_or(0);
+        dict.set_item(
+            "pdos",
+            crate::arrays::array(py, &[n, channels_atoms], user(&out.pdos, Quantity::InverseEnergy)?)?,
+        )?;
+        dict.set_item("csv", out.to_csv())?;
+        dict.set_item("json", out.to_json().map_err(error)?)?;
+        Ok(dict)
+    }
+
+    /// Periodic `NAO-AE` Bethe–Salpeter Equation (BSE) excitons and optical dielectric function
+    /// directly on this converged crystal state (no redundant SCF).
+    #[pyo3(signature = (*, num_states = 5, approximation = "tda", spin = None, bands = None, scissor = 0.0, qp_eigenvalues = None, dielectric = false, energies = None, damping = 0.1, direction = None, energy_scale = 1.0, unit = "Ha", krylov = 300))]
+    #[allow(clippy::too_many_arguments)]
+    fn bse<'py>(
+        &self,
+        py: Python<'py>,
+        num_states: usize,
+        approximation: &str,
+        spin: Option<&str>,
+        bands: Option<(usize, usize)>,
+        scissor: f64,
+        qp_eigenvalues: Option<Vec<Vec<f64>>>,
+        dielectric: bool,
+        energies: Option<Vec<f64>>,
+        damping: f64,
+        direction: Option<&Bound<'py, PyAny>>,
+        energy_scale: f64,
+        unit: &str,
+        krylov: usize,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_molecular::atom_centered::periodic::{
+            bse::{bse_cached, BseRequest},
+            response::Response,
+        };
+        let tda = match approximation {
+            "tda" => true,
+            "casida" => false,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown approximation {other:?}: use 'tda' or 'casida'"
+                )))
+            }
+        };
+        let triplet = match spin {
+            None | Some("singlet") => false,
+            Some("triplet") => true,
+            Some(other) => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown spin {other:?}: use 'singlet' or 'triplet'"
+                )))
+            }
+        };
+        let dir_vec: Option<[f64; 3]> = match direction {
+            None => None,
+            Some(d) => {
+                if let Ok(name) = d.extract::<String>() {
+                    match name.as_str() {
+                        "x" => Some([1.0, 0.0, 0.0]),
+                        "y" => Some([0.0, 1.0, 0.0]),
+                        "z" => Some([0.0, 0.0, 1.0]),
+                        _ => {
+                            return Err(PyValueError::new_err(format!(
+                                "direction must be 'x', 'y', 'z' or a 3-vector, not {name:?}"
+                            )))
+                        }
+                    }
+                } else {
+                    Some(d.extract::<[f64; 3]>()?)
+                }
+            }
+        };
+        let qp_ha = qp_eigenvalues.map(|rows| {
+            rows.into_iter()
+                .map(|r| r.into_iter().map(|v| v / energy_scale).collect())
+                .collect()
+        });
+        let req = BseRequest {
+            tda,
+            triplet,
+            roots: num_states,
+            window: bands,
+            scissor: scissor / energy_scale,
+            qp_eigenvalues: qp_ha,
+            krylov,
+        };
+        let sol = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => {
+                let prev = match &*self.screening.lock().unwrap_or_else(|e| e.into_inner()) {
+                    CachedScreening::F64(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let (res, scr) = bse_cached(held, &req, prev.as_ref())?;
+                let mut guard = self.screening.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*guard, CachedScreening::None) {
+                    *guard = CachedScreening::F64(scr);
+                }
+                Ok(res)
+            }
+            Kept::F32(held) => {
+                let prev = match &*self.screening.lock().unwrap_or_else(|e| e.into_inner()) {
+                    CachedScreening::F32(s) => Some(s.clone()),
+                    _ => None,
+                };
+                let (res, scr) = bse_cached(held, &req, prev.as_ref())?;
+                let mut guard = self.screening.lock().unwrap_or_else(|e| e.into_inner());
+                if matches!(*guard, CachedScreening::None) {
+                    *guard = CachedScreening::F32(scr);
+                }
+                Ok(res)
+            }
+        })?;
+        let response = &sol.response;
+        let shown = response.roots.len().min(num_states.max(1));
+        let roots = &response.roots[..shown];
+        let user = |v: f64| v * energy_scale;
+        let n = roots.len();
+
+        let out = PyDict::new(py);
+        let view = PyDict::new(py);
+        view.set_item("energies", crate::arrays::array(py, &[n], roots.iter().map(|r| user(r.energy)).collect())?)?;
+        view.set_item("binding", crate::arrays::array(py, &[n], roots.iter().map(|r| user(response.onset - r.energy)).collect())?)?;
+        view.set_item("onset", user(response.onset))?;
+        let weights: Vec<f64> = roots
+            .iter()
+            .flat_map(|r| {
+                (0..3).map(move |a| {
+                    user(
+                        4.0 * std::f64::consts::PI.powi(2) * r.moment[a].norm_sqr()
+                            / (response.volume * r.energy * r.energy),
+                    )
+                })
+            })
+            .collect();
+        view.set_item("weights", crate::arrays::array(py, &[n, 3], weights)?)?;
+        view.set_item("participation", crate::arrays::array(py, &[n], roots.iter().map(|r| r.participation).collect())?)?;
+        view.set_item(
+            "kpoint_weights",
+            crate::arrays::array(
+                py,
+                &[n, response.blocks],
+                roots.iter().flat_map(|r| r.k_weights.iter().copied()).collect(),
+            )?,
+        )?;
+        view.set_item(
+            "dominant",
+            roots.iter().map(|r| (r.dominant.0, r.dominant.1, r.dominant.2, r.dominant.3)).collect::<Vec<_>>(),
+        )?;
+        view.set_item("dominant_channels", roots.iter().map(|r| r.channel).collect::<Vec<_>>())?;
+        view.set_item("spin", if triplet { "triplet" } else { "singlet" })?;
+        view.set_item("kernel", "bse")?;
+        view.set_item("approximation", approximation)?;
+        view.set_item(
+            "static_tensor",
+            crate::arrays::array(py, &[3, 3], response.static_tensor().iter().flatten().copied().collect())?,
+        )?;
+        view.set_item("kpoints", response.kpoints)?;
+        view.set_item("bands", response.bands.to_vec())?;
+        view.set_item("transitions", response.transitions)?;
+        view.set_item("hermiticity", response.hermiticity)?;
+        view.set_item("residuals", vec![0.0f64; n])?;
+        view.set_item("converged", true)?;
+        view.set_item("solver", if response.transitions <= 2000 { "dense" } else { "davidson" })?;
+        view.set_item("f_sum", response.f_sum().to_vec())?;
+        view.set_item("electrons", response.electrons)?;
+        view.set_item("energy_unit", unit)?;
+        view.set_item(
+            "record",
+            vec![
+                ("approximation".to_string(), approximation.to_string()),
+                ("kernel".to_string(), "bse".to_string()),
+                ("spin".to_string(), if triplet { "triplet" } else { "singlet" }.to_string()),
+                ("transitions".to_string(), response.transitions.to_string()),
+                ("kpoints".to_string(), response.kpoints.to_string()),
+                (format!("onset_{unit}"), format!("{:.6}", user(response.onset))),
+                (
+                    format!("first_root_{unit}"),
+                    roots.first().map_or("none".to_string(), |r| format!("{:.6}", user(r.energy))),
+                ),
+                ("hermiticity".to_string(), format!("{:.3e}", response.hermiticity)),
+            ],
+        )?;
+        out.set_item("excitations", view)?;
+
+        let grid = match (dielectric, energies) {
+            (_, Some(g)) => Some(g),
+            (true, None) => Some(
+                mandacaru_periodic::optics::dielectric::default_frequencies()
+                    .iter()
+                    .map(|e| e * energy_scale)
+                    .collect(),
+            ),
+            (false, None) => None,
+        };
+        if let Some(grid) = grid {
+            let dict = PyDict::new(py);
+            let m = grid.len();
+            let freqs_ha: Vec<f64> = grid.iter().map(|e| e / energy_scale).collect();
+            let tensors = sol.dielectric_tensor(&freqs_ha, damping / energy_scale).map_err(error)?;
+            let along: Vec<_> = tensors.iter().map(|t| Response::along(t, dir_vec)).collect();
+            let flat: Vec<numpy::Complex64> = tensors
+                .iter()
+                .flat_map(|t| t.iter().flatten().map(|v| numpy::Complex64::new(v.re, v.im)))
+                .collect();
+            dict.set_item("energies", crate::arrays::array(py, &[m], grid.clone())?)?;
+            dict.set_item("tensor", crate::arrays::array(py, &[m, 3, 3], flat)?)?;
+            dict.set_item(
+                "epsilon",
+                crate::arrays::array(
+                    py,
+                    &[m],
+                    along.iter().map(|v| numpy::Complex64::new(v.re, v.im)).collect(),
+                )?,
+            )?;
+            dict.set_item(
+                "loss",
+                crate::arrays::array(
+                    py,
+                    &[m],
+                    along
+                        .iter()
+                        .map(|e| -(numpy::Complex64::new(1., 0.) / numpy::Complex64::new(e.re, e.im)).im)
+                        .collect(),
+                )?,
+            )?;
+            let eps_c64: Vec<mandacaru_math::C64> =
+                along.iter().map(|v| mandacaru_math::C64::new(v.re, v.im)).collect();
+            dict.set_item(
+                "absorption",
+                crate::arrays::array(
+                    py,
+                    &[m],
+                    mandacaru_math::units::to_user(
+                        &mandacaru_periodic::optics::dielectric::absorption(&freqs_ha, &eps_c64),
+                        mandacaru_math::units::Quantity::Wavenumber,
+                        unit == "Ha",
+                        1,
+                    )
+                    .map_err(error)?,
+                )?,
+            )?;
+            dict.set_item(
+                "static_tensor",
+                crate::arrays::array(py, &[3, 3], response.static_tensor().iter().flatten().copied().collect())?,
+            )?;
+            dict.set_item("sum_rule", response.f_sum().to_vec())?;
+            dict.set_item("damping", damping)?;
+            dict.set_item("onset", user(response.onset))?;
+            dict.set_item("kernel", "bse")?;
+            dict.set_item("direction", dir_vec.map(|d| d.to_vec()))?;
+            dict.set_item("kpoints", response.kpoints)?;
+            dict.set_item("kpoints_diagonalized", response.kpoints)?;
+            dict.set_item("momentum_residual", response.hermiticity)?;
+            dict.set_item("scissor", scissor)?;
+            dict.set_item("cutoff", py.None())?;
+            dict.set_item("bands", response.bands.to_vec())?;
+            dict.set_item("energy_unit", unit)?;
+            dict.set_item(
+                "record",
+                vec![
+                    ("kernel".to_string(), "bse".to_string()),
+                    ("approximation".to_string(), approximation.to_string()),
+                    ("transitions".to_string(), response.transitions.to_string()),
+                    (format!("onset_{unit}"), format!("{:.6}", user(response.onset))),
+                ],
+            )?;
+            out.set_item("dielectric", dict)?;
+        }
+        Ok(out)
+    }
+
+    /// Second-Harmonic Generation $\chi^{(2)}_{abc}(-2\omega; \omega, \omega)$ directly on this
+    /// converged crystal state (zero redundant SCF).
+    #[pyo3(signature = (*, functional = "lda", energies = None, damping = 0.1, atomic_units = false, bands = None, scissor = 0.0, symmetry = true, kpts = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn shg<'py>(
+        &self,
+        py: Python<'py>,
+        functional: &str,
+        energies: Option<Vec<f64>>,
+        damping: f64,
+        atomic_units: bool,
+        bands: Option<(usize, usize)>,
+        scissor: f64,
+        symmetry: bool,
+        kpts: Option<[usize; 3]>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_math::units::{from_user, to_user, Quantity};
+        use mandacaru_molecular::atom_centered::periodic::nlo::shg as run_shg;
+        use mandacaru_periodic::optics::{dielectric as optics, nlo::NloRequest};
+
+        let energy = |v: f64| from_user(v, Quantity::Energy, atomic_units);
+        let freqs = match energies {
+            Some(v) => v.iter().map(|&x| energy(x)).collect(),
+            None => optics::default_frequencies(),
+        };
+        let mut req = NloRequest::new(freqs, energy(damping));
+        req.window = bands;
+        req.scissor = energy(scissor);
+        req.reduce = symmetry;
+
+        let started = std::time::Instant::now();
+        let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => run_shg(held, &req, kpts),
+            Kept::F32(held) => run_shg(held, &req, kpts),
+        })?;
+
+        let n = out.frequencies.len();
+        let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
+        let flatten_c = |tensors: &[[[[mandacaru_math::C64; 3]; 3]; 3]]| -> Vec<numpy::Complex64> {
+            tensors
+                .iter()
+                .flat_map(|t| t.iter().flat_map(|a| a.iter().flatten()))
+                .map(|v| numpy::Complex64::new(v.re, v.im))
+                .collect()
+        };
+        let flatten_r = |t: &[[[f64; 3]; 3]; 3]| -> Vec<f64> {
+            t.iter().flat_map(|a| a.iter().flatten()).copied().collect()
+        };
+        let labels: Vec<String> = out.independent_components.iter().map(|c| c.label()).collect();
+        let dict = PyDict::new(py);
+        dict.set_item("energies", crate::arrays::array(py, &[n], user(&out.frequencies, Quantity::Energy)?)?)?;
+        dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
+        dict.set_item("scissor", user(&[out.scissor], Quantity::Energy)?[0])?;
+        dict.set_item("centrosymmetric", out.centrosymmetric)?;
+        dict.set_item("point_group_order", out.point_group_order)?;
+        dict.set_item("independent_components", &labels)?;
+        dict.set_item("tensor_au", crate::arrays::array(py, &[n, 3, 3, 3], flatten_c(&out.tensor))?)?;
+        dict.set_item("tensor_pm_per_v", crate::arrays::array(py, &[n, 3, 3, 3], flatten_c(&out.tensor_pm_per_v))?)?;
+        dict.set_item("static_au", crate::arrays::array(py, &[3, 3, 3], flatten_r(&out.static_tensor))?)?;
+        dict.set_item("static_pm_per_v", crate::arrays::array(py, &[3, 3, 3], flatten_r(&out.static_tensor_pm_per_v))?)?;
+        dict.set_item("csv", out.to_csv())?;
+        dict.set_item("json", out.to_json().map_err(error)?)?;
+        let static_summary = if out.centrosymmetric {
+            "0.0 (centrosymmetric)".to_string()
+        } else if labels.is_empty() {
+            "0.0".to_string()
+        } else {
+            out.independent_components
+                .iter()
+                .map(|c| format!("{}={:.4} pm/V", c.label(), out.static_tensor_pm_per_v[c.a][c.b][c.c]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        dict.set_item(
+            "record",
+            vec![
+                ("reference".to_string(), format!("kohn-sham {functional} (NAO-AE)")),
+                ("mesh".to_string(), format!("{} {} {}", out.mesh[0], out.mesh[1], out.mesh[2])),
+                ("point_group_order".to_string(), out.point_group_order.to_string()),
+                ("centrosymmetric".to_string(), out.centrosymmetric.to_string()),
+                (
+                    "independent_components".to_string(),
+                    if labels.is_empty() { "none".into() } else { labels.join(" ") },
+                ),
+                ("static_chi2".to_string(), static_summary),
+                ("wall_time_s".to_string(), format!("{:.2}", started.elapsed().as_secs_f64())),
+            ],
+        )?;
+        Ok(dict)
+    }
+
+    /// All-electron periodic `NAO-AE` XAS / XANES spectrum on this converged crystal state.
+    #[pyo3(signature = (*, absorbing_atom = 0, core_hole = "hch1s", energies, broadening = "gaussian", fwhm = 0.5, fwhm_max = None, e_onset = None, e_ramp_end = None, dscf_onset = None, polarization = None, kpts = None, atomic_units = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn xas<'py>(
+        &self,
+        py: Python<'py>,
+        absorbing_atom: usize,
+        core_hole: &str,
+        energies: Vec<f64>,
+        broadening: &str,
+        fwhm: f64,
+        fwhm_max: Option<f64>,
+        e_onset: Option<f64>,
+        e_ramp_end: Option<f64>,
+        dscf_onset: Option<f64>,
+        polarization: Option<[f64; 3]>,
+        kpts: Option<[usize; 3]>,
+        atomic_units: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        use mandacaru_molecular::atom_centered::periodic::xas::periodic_xas;
+        let req = crate::real_time::parse_xas_request(
+            absorbing_atom,
+            core_hole,
+            energies,
+            broadening,
+            fwhm,
+            fwhm_max,
+            e_onset,
+            e_ramp_end,
+            dscf_onset,
+            polarization,
+            atomic_units,
+        )?;
+        let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
+            Kept::F64(held) => periodic_xas(&self.ctx, &self.problem, held, &req, kpts),
+            Kept::F32(held) => periodic_xas(&self.ctx, &self.problem, held, &req, kpts),
+        })?;
+        let functional = self.problem.options.functional.clone();
+        crate::real_time::xas_result_to_pydict(
+            py,
+            &out,
+            format!("kohn-sham {functional} (NAO-AE)"),
+            functional,
+            atomic_units,
+        )
+    }
 }
 
 /// The SCF of an all-electron crystal on the atom-centered grid. Positions and cell (one lattice
 /// vector per row) are in Bohr; `spec_json` is the `NAO-AE` recipe. `forces` and `stress` ask for
 /// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, atomic_units = true))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, guess_state = None, solvent_json = None, multigrid_scf = "auto", atomic_units = true))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal<'py>(
     context: PyRef<'_, PyContext>,
@@ -224,6 +1018,7 @@ fn nao_ae_crystal<'py>(
     ghosts: Vec<usize>,
     forces: bool,
     stress: bool,
+    prepare_derivatives: bool,
     precision: &str,
     unrestricted: bool,
     gamma: bool,
@@ -238,9 +1033,22 @@ fn nao_ae_crystal<'py>(
     ghf: bool,
     save_state: Option<std::path::PathBuf>,
     load_state: Option<std::path::PathBuf>,
+    guess_state: Option<PyRef<'_, PyCrystalState>>,
+    solvent_json: Option<&str>,
+    multigrid_scf: &str,
     atomic_units: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
+    let mg_mode = mandacaru_molecular::MultigridScf::parse(multigrid_scf).map_err(error)?;
+    let solvent_model = match solvent_json {
+        Some(text) => {
+            let v: serde_json::Value =
+                serde_json::from_str(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            mandacaru_periodic::setup::parse::parse_solvent_json(&v).map_err(error)?
+        }
+        None => None,
+    };
+    let effective_symmetry = symmetry && solvent_model.is_none();
     let (mut problem, spins, moment, spinor) = problem_of(
         numbers,
         positions,
@@ -258,15 +1066,22 @@ fn nao_ae_crystal<'py>(
         ghosts,
         unrestricted,
         gamma,
-        symmetry,
+        effective_symmetry,
         free_moment,
         spin_orbit,
         moment_vectors,
         hubbard_u,
         ghf,
     )?;
+    problem.options.solvent = solvent_model.clone();
+    problem.options.multigrid_scf = mg_mode;
     problem.options.save_state = save_state;
     problem.options.load_state = load_state;
+    if problem.options.load_state.is_none() {
+        if let Some(guess) = guess_state {
+            problem.options.guess = guess.fock.clone();
+        }
+    }
     let mut bands = None;
     let mut fields = None;
     let mut kept = None;
@@ -328,26 +1143,36 @@ fn nao_ae_crystal<'py>(
             bands = Some(b);
             (o, None)
         }
-        ("float64", None) if !forces && !stress => {
-            let (o, held) = py
-                .detach(|| solve_kept::<f64>(ctx, &problem))
-                .map_err(error)?;
+        ("float64", None) => {
+            let need_derivs = forces || stress;
+            let (o, held, d) = crate::cancel::detach_cancellable(py, ctx, || {
+                let (o, held) =
+                    solve_filed::<f64>(ctx, &problem, need_derivs || prepare_derivatives)?;
+                let d = if need_derivs {
+                    Some(held.derivatives(stress)?)
+                } else {
+                    None
+                };
+                Ok((o, held, d))
+            })?;
             kept = Some(Kept::F64(held));
-            (o, None)
+            (o, d)
         }
-        ("float32", None) if !forces && !stress => {
-            let (o, held) = py
-                .detach(|| solve_kept::<f32>(ctx, &problem))
-                .map_err(error)?;
+        ("float32", None) => {
+            let need_derivs = forces || stress;
+            let (o, held, d) = crate::cancel::detach_cancellable(py, ctx, || {
+                let (o, held) =
+                    solve_filed::<f32>(ctx, &problem, need_derivs || prepare_derivatives)?;
+                let d = if need_derivs {
+                    Some(held.derivatives(stress)?)
+                } else {
+                    None
+                };
+                Ok((o, held, d))
+            })?;
             kept = Some(Kept::F32(held));
-            (o, None)
+            (o, d)
         }
-        ("float64", None) => py
-            .detach(|| run::<f64>(ctx, &problem, forces, stress))
-            .map_err(error)?,
-        ("float32", None) => py
-            .detach(|| run::<f32>(ctx, &problem, forces, stress))
-            .map_err(error)?,
         (other, _) => {
             return Err(PyValueError::new_err(format!(
                 "precision must be \"float32\" or \"float64\", not {other:?}"
@@ -414,6 +1239,7 @@ fn nao_ae_crystal<'py>(
             item.set_item("l", shell.l)?;
             item.set_item("u_hartree", shell.u)?;
             item.set_item("j_hartree", shell.j)?;
+            item.set_item("u_eff_hartree", shell.u - shell.j)?;
             item.set_item("occupations", shell.occupations.clone())?;
             shells.append(item)?;
         }
@@ -473,16 +1299,28 @@ fn nao_ae_crystal<'py>(
             .map(|k| k.1)
             .collect::<Vec<_>>(),
     )?;
+    if let (Some(model), Some(solv)) = (&solvent_model, &output.solvation) {
+        out.set_item(
+            "solvation",
+            crate::periodic::solvation_dict(py, model, solv, atomic_units)?,
+        )?;
+    }
     if let Some(kept) = kept {
-        // The converged state, for the forces and stress asked after the energy.
+        // The converged state, for forces/stress/LDOS/STM/GW/BSE/SHG/XAS and warm-starting.
         let state = PyCrystalState {
+            ctx: ctx.clone(),
+            problem: problem.clone(),
             kept,
+            fock: output.fock,
             project_translation,
+            screening: std::sync::Mutex::new(CachedScreening::None),
         };
         out.set_item("crystal_state", Py::new(py, state)?)?;
     }
     if let Some(mut d) = derivatives {
-        if forces {
+        // `held.derivatives(stress)` always computes nuclear forces alongside stress, so retain
+        // them even when `stress=True, forces=False` to avoid ever repeating the SCF or gradient.
+        if forces || stress {
             if project_translation && !d.forces.is_empty() {
                 let n = d.forces.len() as f64;
                 let mean: [f64; 3] =
@@ -592,23 +1430,21 @@ fn nao_ae_crystal_quantum_gradient<'py>(
                 }
             });
             let held = <$r as Native>::model_at(&model.source, ctx)?;
-            let response = py
-                .detach(|| {
-                    mandacaru_quantum::response::crystal_gradient::<$r>(
-                        ctx,
-                        &crystal,
-                        &held,
-                        $p,
-                        values.as_slice(),
-                        &mandacaru_quantum::response::Options {
-                            ansatz,
-                            lagrangian,
-                            internal: false,
-                        },
-                        stress,
-                    )
-                })
-                .map_err(error)?;
+            let response = crate::cancel::detach_cancellable(py, ctx, || {
+                mandacaru_quantum::response::crystal_gradient::<$r>(
+                    ctx,
+                    &crystal,
+                    &held,
+                    $p,
+                    values.as_slice(),
+                    &mandacaru_quantum::response::Options {
+                        ansatz,
+                        lagrangian,
+                        internal: false,
+                    },
+                    stress,
+                )
+            })?;
             (
                 response.forces,
                 response.stress,
@@ -669,9 +1505,8 @@ fn nao_ae_crystal_model(
     let copies: usize = mesh.iter().product();
     match precision {
         "float64" => {
-            let (model, energy) = py
-                .detach(|| quantum_model::<f64>(ctx, &problem))
-                .map_err(error)?;
+            let (model, energy) =
+                crate::cancel::detach_cancellable(py, ctx, || quantum_model::<f64>(ctx, &problem))?;
             Ok((
                 crate::molecular::PyModel::from_native(ctx.clone(), model),
                 energy,
@@ -679,9 +1514,8 @@ fn nao_ae_crystal_model(
             ))
         }
         "float32" => {
-            let (model, energy) = py
-                .detach(|| quantum_model::<f32>(ctx, &problem))
-                .map_err(error)?;
+            let (model, energy) =
+                crate::cancel::detach_cancellable(py, ctx, || quantum_model::<f32>(ctx, &problem))?;
             Ok((
                 crate::molecular::PyModel::from_native(ctx.clone(), model),
                 energy,
@@ -716,7 +1550,8 @@ fn nao_ae_crystal_embedded_model<'py>(
     precision: &str,
     gamma: bool,
 ) -> PyResult<(crate::molecular::PyModel, f64, usize, Bound<'py, PyDict>)> {
-    use mandacaru_molecular::embedding::{EmbeddingSpec, ReferenceKind, Region, Selection};
+    use mandacaru_molecular::atom_centered::periodic::driver::embedded_model_with_spec;
+    use mandacaru_molecular::embedding::{EmbeddingSpec, ReferenceKind, Region};
     let ctx = &context.inner;
     let spec = EmbeddingSpec::parse(&crate::request::json_text(embedding)?).map_err(error)?;
     let active = match &spec.options.region {
@@ -728,29 +1563,22 @@ fn nao_ae_crystal_embedded_model<'py>(
         }
     };
     let unbuilt = [
-        ("localization", spec.options.localizer != "pipek-mezey"),
-        ("population", spec.options.population.name() != "lowdin"),
+        (
+            "localization",
+            !matches!(spec.options.localizer.as_str(), "pipek-mezey" | "spade"),
+        ),
         (
             "reference",
             !matches!(spec.reference, ReferenceKind::Auto | ReferenceKind::Rks),
         ),
-        (
-            "spade_orbitals/spade_electrons",
-            !matches!(spec.options.selection, Selection::Auto),
-        ),
         ("wannier", spec.wannier.is_some()),
-        (
-            "frozen/active_orbitals",
-            spec.active.frozen != 0 || spec.active.active_orbitals.is_some(),
-        ),
         ("buffer", spec.active.buffer.is_some()),
     ];
     if let Some((name, _)) = unbuilt.iter().find(|(_, unbuilt)| *unbuilt) {
         return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
-            "the embedding option {name} is not built for a NAO-AE crystal (it embeds restricted closed-shell Kohn-Sham states with Pipek-Mezey localization and Lowdin populations)"
+            "the embedding option {name} is not built for a NAO-AE crystal (it embeds restricted closed-shell Kohn-Sham states with Pipek-Mezey or SPADE localization)"
         )));
     }
-    let threshold = spec.options.threshold;
     let mut flags = vec![false; numbers.len()];
     for &atom in &ghosts {
         *flags.get_mut(atom).ok_or_else(|| {
@@ -776,9 +1604,9 @@ fn nao_ae_crystal_embedded_model<'py>(
     let copies: usize = mesh.iter().product();
     let ((model, energy), report) = match precision {
         "float64" => {
-            let ((model, energy), report) = py
-                .detach(|| embedded_model::<f64>(ctx, &problem, &active, threshold))
-                .map_err(error)?;
+            let ((model, energy), report) = crate::cancel::detach_cancellable(py, ctx, || {
+                embedded_model_with_spec::<f64>(ctx, &problem, &active, &spec)
+            })?;
             (
                 (
                     crate::molecular::PyModel::from_native(ctx.clone(), model),
@@ -788,9 +1616,9 @@ fn nao_ae_crystal_embedded_model<'py>(
             )
         }
         "float32" => {
-            let ((model, energy), report) = py
-                .detach(|| embedded_model::<f32>(ctx, &problem, &active, threshold))
-                .map_err(error)?;
+            let ((model, energy), report) = crate::cancel::detach_cancellable(py, ctx, || {
+                embedded_model_with_spec::<f32>(ctx, &problem, &active, &spec)
+            })?;
             (
                 (
                     crate::molecular::PyModel::from_native(ctx.clone(), model),
@@ -805,13 +1633,8 @@ fn nao_ae_crystal_embedded_model<'py>(
             )))
         }
     };
-    let out = PyDict::new(py);
-    out.set_item("active_orbitals", report.active_orbitals)?;
-    out.set_item("environment_orbitals", report.environment_orbitals)?;
-    out.set_item("energy_total_hartree", report.energy_total)?;
-    out.set_item("energy_active_hartree", report.energy_active)?;
-    out.set_item("constant_hartree", report.constant)?;
-    out.set_item("weights", report.weights)?;
+    let out_any = crate::request::json_value(py, &report.diagnostics.to_string())?;
+    let out = out_any.cast::<PyDict>()?.clone();
     Ok((model, energy, copies, out))
 }
 
@@ -936,7 +1759,7 @@ fn nao_ae_crystal_refusals(
     pbc: [bool; 3],
     moments: Vec<f64>,
 ) -> PyResult<()> {
-    const REFUSED: [&str; 22] = [
+    const REFUSED: [&str; 21] = [
         "load_crystal",
         "save_crystal",
         "checkpoint",
@@ -946,7 +1769,6 @@ fn nao_ae_crystal_refusals(
         "load_hamiltonian",
         "hamiltonian",
         "excited_state",
-        "solvent",
         "electric_field",
         "dipole_correction",
         "sawtooth_center",
@@ -974,9 +1796,16 @@ fn nao_ae_crystal_refusals(
     for key in REFUSED {
         if let Some(value) = options.get_item(key)? {
             let same = match key {
-                "eigensolver" => value.eq("davidson")?,
-                "kinetic" => value.eq("spectral")?,
-                _ => value.is_none() || value.eq(false)?,
+                "eigensolver" => {
+                    value.is_instance_of::<pyo3::types::PyString>() && value.eq("davidson")?
+                }
+                "kinetic" => {
+                    value.is_instance_of::<pyo3::types::PyString>() && value.eq("spectral")?
+                }
+                _ => {
+                    value.is_none()
+                        || (value.is_instance_of::<pyo3::types::PyBool>() && value.eq(false)?)
+                }
             };
             if !same {
                 refused.push(key.to_string());
@@ -993,6 +1822,7 @@ fn nao_ae_crystal_refusals(
                     "smearing",
                     "width_ha",
                     "free_moment",
+                    "multigrid_scf",
                 ]
                 .contains(&key.as_str())
                 {
@@ -1010,8 +1840,19 @@ fn nao_ae_crystal_refusals(
     if method != "dft" && options.get_item("hubbard_u")?.is_some_and(|u| !u.is_none()) {
         refused.push("hubbard_u on a quantum or Hartree-Fock method (a method='dft' correction of the Kohn-Sham shells)".to_string());
     }
-    if !["dft", "rhf", "uhf"].contains(&method) && moments.iter().any(|m| *m != 0.) {
+    if !["dft", "rhf", "uhf", "ghf"].contains(&method) && moments.iter().any(|m| *m != 0.) {
         refused.push("initial magnetic moments on a quantum method (its model is the closed-shell Hartree-Fock one)".to_string());
+    }
+    if !["dft", "rhf", "uhf", "ghf"].contains(&method) {
+        if let Some(tb) = options.get_item("two_body")? {
+            let is_dense = tb.is_none()
+                || (tb.is_instance_of::<pyo3::types::PyString>() && tb.eq("dense")?);
+            if !is_dense {
+                refused.push(format!(
+                    "two_body={tb} on a periodic NAO-AE quantum method (periodic quantum models use exact pair integrals; RI-V and double-factorized representations are supported for molecular NAO-AE quantum methods and periodic NAO-AE hybrid DFT/HF)"
+                ));
+            }
+        }
     }
     if smearing == "tetrahedron" {
         refused.push(

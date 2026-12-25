@@ -450,6 +450,7 @@ impl<T: Scalar> QuantumProblem<T> {
                 && ctx.pool().is_some()
                 && !parallel::is_inside();
             for step in start_step..if kernel.is_some() {chain_steps} else {start_step} {
+                ctx.check_cancelled()?;
                 let Some(kernel) = kernel.as_ref() else { break; };
                 if parallel_replicas {
                     let Some(pool) = ctx.pool() else {

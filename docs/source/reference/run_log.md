@@ -667,6 +667,7 @@ SPADE partition of a water dimer:
     partition: spade
     population: lowdin
     threshold: 0.5
+    projector: huzinaga
     electrons_active: 4, 4
     electrons_environment: 4, 4
     sz_active: 0

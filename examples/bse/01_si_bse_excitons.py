@@ -61,7 +61,6 @@ eps_bse = si.calc.get_dielectric_function(
     energies=omegas, damping=0.15, kernel="bse", bands=(4, 4), cutoff=1.8
 )
 
-eps2_ipa = np.mean([np.trace(t).imag / 3.0 for t in eps_ipa.tensor])
 eps2_bse = np.array([np.trace(t).imag / 3.0 for t in eps_bse.tensor])
 eps2_ipa_arr = np.array([np.trace(t).imag / 3.0 for t in eps_ipa.tensor])
 
@@ -75,4 +74,5 @@ ax.legend()
 plt.tight_layout()
 out_png = os.path.join(DATA, "si_bse_absorption.png")
 plt.savefig(out_png, dpi=150)
+plt.close(fig)
 print(f"Saved BSE absorption spectrum to {out_png}")

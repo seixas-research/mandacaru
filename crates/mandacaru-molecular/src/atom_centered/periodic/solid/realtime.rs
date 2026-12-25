@@ -19,12 +19,79 @@ use nalgebra::DMatrix;
 use num_complex::Complex;
 use std::f64::consts::PI;
 
+/// Driving vector potential waveform $A(t)$ for velocity-gauge real-time propagation.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum Waveform {
+    /// Impulse kick $A(t) = A_0 \theta(t)$ (linear optics / dielectric function).
+    #[default]
+    Step,
+    /// Smoothly ramped continuous-wave laser $A(t) = A_0 \, s(t/\tau_{\text{ramp}}) \sin(\omega t)$
+    /// where $s(u) = \sin^2(\frac{\pi}{2} \min(u, 1))$, suited for harmonic extraction ($\chi^{(2)}, \chi^{(3)}$).
+    ContinuousWave { frequency_ha: f64, ramp_au: f64 },
+    /// Gaussian-enveloped laser pulse $A(t) = A_0 \exp\!\left(-\frac{(t - t_0)^2}{2\sigma^2}\right) \sin(\omega (t - t_0))$.
+    GaussianPulse {
+        frequency_ha: f64,
+        center_au: f64,
+        width_au: f64,
+    },
+}
+
+impl Waveform {
+    /// Dimensionless envelope value $f(t)$ such that $A(t) = A_0 f(t)$.
+    pub fn evaluate(&self, t: f64) -> f64 {
+        match *self {
+            Waveform::Step => 1.0,
+            Waveform::ContinuousWave {
+                frequency_ha,
+                ramp_au,
+            } => {
+                let env = if ramp_au > 0.0 && t < ramp_au {
+                    let s = (0.5 * PI * (t / ramp_au).clamp(0.0, 1.0)).sin();
+                    s * s
+                } else {
+                    1.0
+                };
+                env * (frequency_ha * t).sin()
+            }
+            Waveform::GaussianPulse {
+                frequency_ha,
+                center_au,
+                width_au,
+            } => {
+                let dt = t - center_au;
+                let w = width_au.max(1e-6);
+                (-0.5 * (dt / w).powi(2)).exp() * (frequency_ha * dt).sin()
+            }
+        }
+    }
+}
+
+/// Extracted optical harmonics from a real-time laser-driven current $j(t)$.
+#[derive(Clone, Debug)]
+pub struct HarmonicResponse {
+    pub frequency_ha: f64,
+    /// Fundamental current Fourier amplitude $j(\omega)$ (a.u.).
+    pub j1: [Complex<f64>; 3],
+    /// Second-harmonic current Fourier amplitude $j(2\omega)$ (a.u.).
+    pub j2: [Complex<f64>; 3],
+    /// Third-harmonic current Fourier amplitude $j(3\omega)$ (a.u.).
+    pub j3: [Complex<f64>; 3],
+    /// Effective $\chi^{(1)}_{a, e}(\omega)$ (a.u.).
+    pub chi1: [Complex<f64>; 3],
+    /// Effective $\chi^{(2)}_{a, e, e}(-2\omega; \omega, \omega)$ (a.u.).
+    pub chi2_au: [Complex<f64>; 3],
+    /// Effective $\chi^{(2)}_{a, e, e}(-2\omega; \omega, \omega)$ (pm/V).
+    pub chi2_pm_per_v: [Complex<f64>; 3],
+    /// Effective $\chi^{(3)}_{a, e, e, e}(-3\omega; \omega, \omega, \omega)$ (a.u.).
+    pub chi3_au: [Complex<f64>; 3],
+}
+
 /// What to propagate.
 #[derive(Clone, Debug)]
 pub struct Request {
-    /// The unit vector of the vector potential's step.
+    /// The unit vector of the vector potential.
     pub direction: [f64; 3],
-    /// `A0` (atomic units).
+    /// Peak amplitude `A0` (atomic units).
     pub strength: f64,
     /// Atomic units of time.
     pub time_step: f64,
@@ -98,11 +165,90 @@ impl RealTime {
         }
         out
     }
+
+    /// Extract nonlinear harmonic susceptibilities $\chi^{(1)}(\omega)$, $\chi^{(2)}(-2\omega;\omega,\omega)$,
+    /// and $\chi^{(3)}(-3\omega;\omega,\omega,\omega)$ from a monochromatic/CW laser-driven run
+    /// with vector potential $A(t) = A_0 \sin(\omega t)$ (electric field $E(t) = -\partial_t A = -\omega A_0 \cos(\omega t)$).
+    ///
+    /// Integrates over $t \ge t_{\text{start}}$ using a Hann window to suppress turn-on transients.
+    pub fn harmonic_susceptibilities(
+        &self,
+        frequency_ha: f64,
+        window_start_au: f64,
+    ) -> Result<HarmonicResponse> {
+        if !(frequency_ha.is_finite() && frequency_ha > 0.0) {
+            return Err(invalid("driving frequency must be positive and finite"));
+        }
+        let t_end = self.times.last().copied().unwrap_or(0.0);
+        let t0 = window_start_au.clamp(0.0, t_end);
+        let span = t_end - t0;
+        if span <= 0.0 {
+            return Err(invalid("harmonic demodulation window is empty"));
+        }
+        let dt = self.times.get(1).copied().unwrap_or(1.0) - self.times[0];
+        let mut w_sum = 0.0f64;
+        let mut j1 = [Complex::new(0.0, 0.0); 3];
+        let mut j2 = [Complex::new(0.0, 0.0); 3];
+        let mut j3 = [Complex::new(0.0, 0.0); 3];
+        for (&t, j) in self.times.iter().zip(&self.current) {
+            if t < t0 {
+                continue;
+            }
+            let u = (t - t0) / span;
+            let hann = 0.5 * (1.0 - (2.0 * PI * u).cos());
+            w_sum += hann * dt;
+            let e1 = Complex::from_polar(hann * dt, frequency_ha * t);
+            let e2 = Complex::from_polar(hann * dt, 2.0 * frequency_ha * t);
+            let e3 = Complex::from_polar(hann * dt, 3.0 * frequency_ha * t);
+            for a in 0..3 {
+                j1[a] += e1 * j[a];
+                j2[a] += e2 * j[a];
+                j3[a] += e3 * j[a];
+            }
+        }
+        if w_sum > 1e-15 {
+            let norm = 2.0 / w_sum;
+            for a in 0..3 {
+                j1[a] *= norm;
+                j2[a] *= norm;
+                j3[a] *= norm;
+            }
+        }
+        // Electric field amplitude E0 = -omega * A0 (complex positive-frequency amplitude E(w) = E0 / 2).
+        // Polarization P(n w) = i j(n w) / (n w).
+        let e0 = -frequency_ha * self.strength;
+        let to_pm = mandacaru_periodic::optics::nlo::AU_TO_PM_PER_V;
+        let chi1 = std::array::from_fn(|a| {
+            let p1 = Complex::new(0.0, 1.0) * j1[a] / frequency_ha;
+            p1 / e0
+        });
+        // P(2w) = (1/2) chi^(2) E0^2  => chi^(2) = 2 P(2w) / E0^2 = i j(2w) / (w E0^2)
+        let chi2_au = std::array::from_fn(|a| {
+            let p2 = Complex::new(0.0, 1.0) * j2[a] / (2.0 * frequency_ha);
+            (2.0 * p2) / (e0 * e0)
+        });
+        let chi2_pm_per_v = std::array::from_fn(|a| chi2_au[a] * to_pm);
+        // P(3w) = (1/4) chi^(3) E0^3 => chi^(3) = 4 P(3w) / E0^3
+        let chi3_au = std::array::from_fn(|a| {
+            let p3 = Complex::new(0.0, 1.0) * j3[a] / (3.0 * frequency_ha);
+            (4.0 * p3) / (e0 * e0 * e0)
+        });
+        Ok(HarmonicResponse {
+            frequency_ha,
+            j1,
+            j2,
+            j3,
+            chi1,
+            chi2_au,
+            chi2_pm_per_v,
+            chi3_au,
+        })
+    }
 }
 
 impl<R: MolecularReal> Solid<R> {
     /// The momentum matrix `P_a(k) = <chi| -i d_a |chi>` of the basis at k-point `k` on the grid.
-    fn momentum_matrices(&self, k: usize) -> [Matrix<R>; 3] {
+    pub(crate) fn momentum_matrices(&self, k: usize) -> [Matrix<R>; 3] {
         let bloch = self.bloch_k(k);
         std::array::from_fn(|a| {
             let cross = Cx::cross(&bloch.value, &bloch.gradient[a], &self.weight);
@@ -143,12 +289,24 @@ impl<R: MolecularReal> Solid<R> {
             .collect())
     }
 
-    /// Propagate the converged state under the kick.
+    /// Propagate the converged state under the step kick `A(t) = A0 theta(t) e`.
     pub fn real_time(
         &self,
         state: &State<R>,
         options: &Options,
         request: &Request,
+    ) -> Result<RealTime> {
+        self.real_time_with_waveform(state, options, request, Waveform::Step)
+    }
+
+    /// Propagate the converged state under an arbitrary driving vector-potential [`Waveform`]
+    /// (step kick for linear optics, or CW / Gaussian laser pulse for real-time NLO harmonics).
+    pub fn real_time_with_waveform(
+        &self,
+        state: &State<R>,
+        options: &Options,
+        request: &Request,
+        waveform: Waveform,
     ) -> Result<RealTime> {
         let definition = mandacaru_models::functional(&options.functional)?;
         if definition.nonlocal_b.is_some() || definition.semilocal.meta() {
@@ -223,14 +381,7 @@ impl<R: MolecularReal> Solid<R> {
         };
         let kick: Vec<Matrix<R>> = (0..nk).map(|k| along(&momenta[k])).collect();
         let half = R::constant(0.5);
-        // The field part of the Fock matrix of every block at the (constant) vector potential.
-        let field: Vec<Matrix<R>> = (0..blocks)
-            .map(|b| {
-                let k = b % nk;
-                &kick[k] * Complex::new(a0, R::ZERO)
-                    + &self.overlap[k] * Complex::new(half * a0 * a0, R::ZERO)
-            })
-            .collect();
+        let a_at = |t: f64| -> R { a0 * R::constant(waveform.evaluate(t)) };
         let mut coefficients = state.coefficients.clone();
         let occupations = state.occupations.clone();
         let weight_of = |b: usize| R::constant(self.kpoints[b % nk].weight);
@@ -256,7 +407,7 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
-        let pass = |c: &[Matrix<R>]| -> Result<Vec<Matrix<R>>> {
+        let pass = |c: &[Matrix<R>], a_val: R| -> Result<Vec<Matrix<R>>> {
             let pass = self.fock_pass(
                 options,
                 (exact, omega),
@@ -271,12 +422,14 @@ impl<R: MolecularReal> Solid<R> {
             Ok(pass
                 .next
                 .iter()
-                .zip(&field)
                 .enumerate()
-                .map(|(b, (f, v))| {
+                .map(|(b, f)| {
+                    let k = b % nk;
+                    let v = &kick[k] * Complex::new(a_val, R::ZERO)
+                        + &self.overlap[k] * Complex::new(half * a_val * a_val, R::ZERO);
                     let mut matrix = f + v;
                     if !imaginary.is_empty() {
-                        matrix += self.hubbard_fock_complex(b % nk, &imaginary[b / nk]);
+                        matrix += self.hubbard_fock_complex(k, &imaginary[b / nk]);
                     }
                     hermitian(&matrix)
                 })
@@ -284,7 +437,7 @@ impl<R: MolecularReal> Solid<R> {
         };
         let volume = self.grid.cell.volume;
         let inverse_volume = R::constant(1. / volume);
-        let current_of = |c: &[Matrix<R>]| -> [f64; 3] {
+        let current_of = |c: &[Matrix<R>], a_val: R| -> [f64; 3] {
             let mut j = [R::ZERO; 3];
             for (b, (cb, occ)) in c.iter().zip(&occupations).enumerate() {
                 let k = b % nk;
@@ -299,7 +452,7 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
-            std::array::from_fn(|a| (-(j[a] + a0 * e[a] * electrons) * inverse_volume).report())
+            std::array::from_fn(|a| (-(j[a] + a_val * e[a] * electrons) * inverse_volume).report())
         };
         let norm_error = |c: &[Matrix<R>]| -> f64 {
             let mut worst = R::ZERO;
@@ -318,12 +471,13 @@ impl<R: MolecularReal> Solid<R> {
             }
             worst.report()
         };
+        let a_init = a_at(0.0);
         let mut times = vec![0.];
-        let mut currents = vec![current_of(&coefficients)];
+        let mut currents = vec![current_of(&coefficients, a_init)];
         let mut worst = norm_error(&coefficients);
         let mut errors = vec![worst];
         let mut passes = 0;
-        let mut f_now = pass(&coefficients)?;
+        let mut f_now = pass(&coefficients, a_init)?;
         passes += 1;
         // `result[s][b]` is block `b` advanced by `dts[s]` with its matrix `f[b]`.
         let step = |f: &[Matrix<R>], c: &[Matrix<R>], dts: &[R]| -> Result<Vec<Vec<Matrix<R>>>> {
@@ -339,21 +493,23 @@ impl<R: MolecularReal> Solid<R> {
             Ok(out)
         };
         for n in 0..request.steps {
+            let t_next = (n + 1) as f64 * request.time_step;
+            let a_next = a_at(t_next);
             // Predictor: a whole step with the matrix at the beginning.
             // The same matrix serves the predictor and the first half step: one eigenproblem.
             let mut first = step(&f_now, &coefficients, &[dt, half * dt])?.into_iter();
             let predicted = first.next().unwrap_or_default();
             let middle = first.next().unwrap_or_default();
-            let f_next = pass(&predicted)?;
+            let f_next = pass(&predicted, a_next)?;
             passes += 1;
             // Enforced time-reversal symmetry: half a step with each matrix.
             coefficients = step(&f_next, &middle, &[half * dt])?
                 .pop()
                 .unwrap_or_default();
-            f_now = pass(&coefficients)?;
+            f_now = pass(&coefficients, a_next)?;
             passes += 1;
-            times.push((n + 1) as f64 * request.time_step);
-            currents.push(current_of(&coefficients));
+            times.push(t_next);
+            currents.push(current_of(&coefficients, a_next));
             let error = norm_error(&coefficients);
             errors.push(error);
             worst = worst.max(error);

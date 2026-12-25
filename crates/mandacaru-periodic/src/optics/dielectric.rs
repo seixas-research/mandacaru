@@ -639,6 +639,11 @@ where
     let (tensor, last) = tensor.split_at(request.frequencies.len());
     let mut tensor = tensor.to_vec();
     let mut static_tensor = last[0].map(|row| row.map(|v| v.re));
+    if request.solvent_optical_mode.is_some() && sampler.crystal.solvent.is_none() {
+        return Err(invalid(
+            "solvent_optical_mode requires an active solvent=... calculation",
+        ));
+    }
     if let Some(model) = &sampler.crystal.solvent {
         let mode = request.solvent_optical_mode.unwrap_or(model.optical_mode);
         if mode != crate::solvation::SolventOpticalMode::GsOnly {

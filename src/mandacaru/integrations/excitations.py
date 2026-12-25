@@ -22,11 +22,16 @@ def _reference(calculation, atoms=None):
             f"'rhf', 'uhf' or 'ghf' (closed shell, open shell or two-component), not the correlated quantum state of method={calculation.method!r} "
             "(energy_levels and the subspace methods give the excited states of a quantum run)"
         )
-    if calculation.result is None or atoms is not None:
-        atoms = calculation._attached_atoms if atoms is None else atoms
-        if atoms is None:
+    from ..structure import geometry_value
+
+    target = calculation._attached_atoms if atoms is None else atoms
+    if calculation.result is None or atoms is not None or (
+        target is not None and calculation._geometry is not None
+        and not calculation._geometry.same_as(geometry_value(target))
+    ):
+        if target is None:
             raise RuntimeError("run a calculation before asking for excitations")
-        calculation.get_property("energy", atoms)
+        calculation.get_property("energy", target)
     if calculation.result.periodic is not None:
         return calculation.result.periodic
     reference = calculation.result.reference or (calculation.result if hasattr(calculation.result, "propagate") else None)
@@ -57,6 +62,6 @@ def excitations(calculation, num_states=5, *, approximation="tda", spin=None,
 
 
 def dipole_moment(calculation, atoms=None):
-    """``get_dipole_moment``: the native reference's moment (a crystal's result raises
-    ``NotImplementedError`` naming ``get_polarization``)."""
-    return _reference(calculation, atoms).dipole_moment(atomic_units=calculation._atomic_units)
+    """``get_dipole_moment``: the native reference's moment in ASE units (e*A; a crystal's result
+    raises ``NotImplementedError`` naming ``get_polarization``)."""
+    return _reference(calculation, atoms).dipole_moment(atomic_units=False)

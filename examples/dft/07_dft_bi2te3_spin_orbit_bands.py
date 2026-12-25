@@ -37,19 +37,17 @@ kpts_scf = {"size": (3, 3, 3), "gamma": True}
 grid_spacing = 0.25
 path = "ZGFZL"
 npoints = 30
-precision="float32"
+precision = "float32"
 
 # 2. Run WITHOUT Spin-Orbit Coupling ('pbe-sr') -> Normal Insulator
 print("Running PBE WITHOUT Spin-Orbit Coupling (pbe-sr)...")
 calc_nosoc = Mandacaru(
-    atoms=atoms,
     method="dft",
     xc="pbe",
     paw_dataset="pbe-sr",
     basis=basis_opts,
     kpts=kpts_scf,
     grid_spacing=grid_spacing,
-    trace=False,
     precision=precision,
     periodic_scf_options={"max_iterations": 45},
 )
@@ -65,14 +63,12 @@ print(f"Normal Insulator Bandgap (No SOC): {fund_gap_nosoc:.4f} eV")
 # 3. Run WITH Spin-Orbit Coupling ('pbe-fr') -> Topological Insulator
 print("Running PBE WITH Spin-Orbit Coupling (pbe-fr)...")
 calc_soc = Mandacaru(
-    atoms=atoms,
     method="dft",
     xc="pbe",
     paw_dataset="pbe-fr",
     basis=basis_opts,
     kpts=kpts_scf,
     grid_spacing=grid_spacing,
-    trace=False,
     precision=precision,
     periodic_scf_options={"max_iterations": 45},
 )
@@ -97,45 +93,33 @@ kpath = bs_soc.path
 xcoords, special_x, special_labels = kpath.get_linear_kpoint_axis()
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 6), sharey=True)
-
-# Without SOC
-ax1.plot(xcoords, energies_nosoc, color="tab:blue", lw=1.2, alpha=0.85)
-ax1.plot(xcoords, energies_nosoc[:, 38], color="navy", lw=2.0, label="VBM (Te $p_z$)")
-ax1.plot(xcoords, energies_nosoc[:, 39], color="darkred", lw=2.0, label="CBM (Bi $p_z$)")
-ax1.axhline(0.0, color="gray", linestyle="--", lw=1.0, label=r"$E_F$")
-for x in special_x:
-    ax1.axvline(x, color="black", lw=0.6, linestyle=":")
-ax1.set_xticks(special_x)
-ax1.set_xticklabels([r"$\Gamma$" if l == "G" else l for l in special_labels], fontsize=11)
-ax1.set_xlim(0, xcoords[-1])
-ax1.set_ylim(-2.0, 2.5)
+panels = [
+    (ax1, energies_nosoc, 38, 39, "tab:blue", "VBM (Te $p_z$)", "CBM (Bi $p_z$)",
+     r"Without SOC ($\mathtt{pbe\text{-}sr}$) — Normal Insulator"),
+    (ax2, energies_soc, 77, 78, "tab:red", "VBM (Bi $p_z$ + $p_{xy}$)", "CBM (Te $p_z$ inverted)",
+     r"With SOC ($\mathtt{pbe\text{-}fr}$) — Topological Insulator"),
+]
+tick_labels = [r"$\Gamma$" if l == "G" else l for l in special_labels]
+for ax, e_panel, vbm_i, cbm_i, color, vbm_lbl, cbm_lbl, title in panels:
+    ax.plot(xcoords, e_panel, color=color, lw=1.2, alpha=0.85)
+    ax.plot(xcoords, e_panel[:, vbm_i], color="navy", lw=2.0, label=vbm_lbl)
+    ax.plot(xcoords, e_panel[:, cbm_i], color="darkred", lw=2.0, label=cbm_lbl)
+    ax.axhline(0.0, color="gray", linestyle="--", lw=1.0, label=r"$E_F$")
+    for x in special_x:
+        ax.axvline(x, color="black", lw=0.6, linestyle=":")
+    ax.set_xticks(special_x)
+    ax.set_xticklabels(tick_labels, fontsize=11)
+    ax.set_xlim(0, xcoords[-1])
+    ax.set_ylim(-2.0, 2.5)
+    ax.set_title(title, fontsize=13, fontweight="bold")
+    ax.grid(True, alpha=0.25, linestyle="--")
+    ax.legend(loc="upper right", frameon=True, fontsize=10)
 ax1.set_ylabel(r"$E - E_F\ (\mathrm{eV})$", fontsize=12)
-ax1.set_title(r"Without SOC ($\mathtt{pbe\text{-}sr}$) — Normal Insulator", fontsize=13, fontweight="bold")
-ax1.grid(True, alpha=0.25, linestyle="--")
-ax1.legend(loc="upper right", frameon=True, fontsize=10)
-
-# With SOC
-ax2.plot(xcoords, energies_soc, color="tab:red", lw=1.2, alpha=0.85)
-ax2.plot(xcoords, energies_soc[:, 77], color="navy", lw=2.0, label="VBM (Bi $p_z$ + $p_{xy}$)")
-ax2.plot(xcoords, energies_soc[:, 78], color="darkred", lw=2.0, label="CBM (Te $p_z$ inverted)")
-ax2.axhline(0.0, color="gray", linestyle="--", lw=1.0, label=r"$E_F$")
-for x in special_x:
-    ax2.axvline(x, color="black", lw=0.6, linestyle=":")
-ax2.set_xticks(special_x)
-ax2.set_xticklabels([r"$\Gamma$" if l == "G" else l for l in special_labels], fontsize=11)
-ax2.set_xlim(0, xcoords[-1])
-ax2.set_ylim(-2.0, 2.5)
-ax2.set_title(r"With SOC ($\mathtt{pbe\text{-}fr}$) — Topological Insulator", fontsize=13, fontweight="bold")
-ax2.grid(True, alpha=0.25, linestyle="--")
-ax2.legend(loc="upper right", frameon=True, fontsize=10)
 
 fig.suptitle(r"Bulk $\mathrm{Bi}_2\mathrm{Te}_3$ Band Structure & Inversion: PBE PAW-LCAO ($R\bar{3}m$)", fontsize=14, fontweight="bold")
 plt.tight_layout()
 
 out_png = os.path.join(DATA, "bi2te3_bands_soc.png")
-try:
-    fig.savefig(out_png, dpi=150)
-    print(f"Saved figure to {out_png}")
-except Exception as ex:
-    print(f"Could not save to {out_png}: {ex}")
+fig.savefig(out_png, dpi=150)
+print(f"Saved figure to {out_png}")
 plt.close(fig)

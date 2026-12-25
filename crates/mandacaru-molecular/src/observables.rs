@@ -33,6 +33,13 @@ pub struct Analysis<R: MolecularReal = f64> {
     _memory: Reservation,
 }
 
+impl<R: MolecularReal> Analysis<R> {
+    /// Total spin-summed density matrix in the orthonormal frame (`Tr[D] = N_e`).
+    pub fn total_density(&self) -> &Matrix<R> {
+        &self.density
+    }
+}
+
 fn validate_gamma<R: MolecularReal>(gamma: &[Complex<R>], n: usize) -> Result<()> {
     if n == 0 || gamma.len() != product(&[n, n])? {
         return Err(invalid(

@@ -665,6 +665,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
     let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
         .map(|(set_index, block_index)| {
+            solid.ctx.check_cancelled()?;
             let set = &sets[set_index];
             let sweep = set.sym;
             let n = sweep.map_or(grid.len(), |s| s.irr.len());
@@ -873,12 +874,22 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                 // without blocks carries only the terms of the whole density).
                 for at in 0..(if set.blocks.is_empty() { 0 } else { atoms }) {
                     let c = &grid.rules[at].center;
-                    let delta: [f64; 3] =
-                        std::array::from_fn(|k| grid.rules[owner].center[k] - c[k]);
-                    for t in grid
-                        .cell
-                        .translations_around(delta, grid.rules[owner].reach + largest[at])
-                    {
+                    // Search directly around the actual grid point `p` with the exact maximum of
+                    // the atom's orbital cutoff and ZORA potential radius (instead of the far
+                    // larger `owner.reach + largest[at]` sphere around the owner nucleus).
+                    let zora_r = if any_kernel {
+                        basis
+                            .zora
+                            .get(at)
+                            .and_then(|opt| opt.as_ref())
+                            .map_or(0.0, |pot| pot.radius())
+                    } else {
+                        0.0
+                    };
+                    let search_r = largest[at].max(zora_r);
+                    let delta: [f64; 3] = std::array::from_fn(|k| p[k] - c[k]);
+                    let mut phases: Vec<Cx<R>> = Vec::with_capacity(nk);
+                    for t in grid.cell.translations_around(delta, search_r) {
                         let q: [f64; 3] = std::array::from_fn(|k| p[k] - t.vector[k]);
                         if let (true, Some(Some(potential))) = (any_kernel, basis.zora.get(at)) {
                             // The kernel follows the atom image: dk/dR = -k^2/(2c^2) grad V.
@@ -898,6 +909,18 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                                 }
                             }
                         }
+                        let dist2_atom: f64 = (0..3).map(|k| (q[k] - c[k]).powi(2)).sum();
+                        if dist2_atom > largest[at] * largest[at] {
+                            continue;
+                        }
+                        // Precompute Bloch phase e^{i k.T} once per translation across all orbitals.
+                        phases.clear();
+                        for k in &solid.kpoints {
+                            let angle = 2.
+                                * PI
+                                * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
+                            phases.push(Cx::new(R::constant(angle.cos()), R::constant(angle.sin())));
+                        }
                         for &o in &by_atom[at] {
                             let orbital = &basis.orbitals[o];
                             let d2: f64 = (0..3).map(|k| (q[k] - orbital.center[k]).powi(2)).sum();
@@ -911,11 +934,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                                 ));
                             };
                             for &b in &set.blocks {
-                                let k = &solid.kpoints[b % nk];
-                                let angle = 2.
-                                    * PI
-                                    * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
-                                let e = Cx::new(R::constant(angle.cos()), R::constant(angle.sin()));
+                                let e = phases[b % nk];
                                 let xe = xs[b][o] * e;
                                 let ye: [Cx<R>; 3] = std::array::from_fn(|i| ys[b][i][o] * e);
                                 for j in 0..3 {
@@ -962,6 +981,11 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                         }
                         dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
                     }
+                    if let Some(solv) = &state.solvation {
+                        for j in 0..3 {
+                            dedr_other[owner][j] += wr * R::constant(solv.grad_v_solv_atom[point][j]);
+                        }
+                    }
                     if let Some(ex) = &prep.exact {
                         for j in 0..3 {
                             let mut total = R::ZERO;
@@ -972,9 +996,13 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                             dedr_other[owner][j] += half * w * total;
                         }
                     }
+                    let v_solv_g = state
+                        .solvation
+                        .as_ref()
+                        .map_or(R::ZERO, |s| R::constant(s.v_solv_atom[point]));
                     f_g += state.energy_density[point]
                         + pass_kernel * kin
-                        + (nuclear_g + state.hartree[point]) * rho_g
+                        + (nuclear_g + state.hartree[point] + v_solv_g) * rho_g
                         + prep.exact.as_ref().map_or(R::ZERO, |ex| ex.density[point])
                         - ovl;
                 }
@@ -1063,6 +1091,13 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                     e[k] += v[k];
                 }
             }
+            if let Some(solv) = &state.solvation {
+                for (e, nf) in enn.iter_mut().zip(&solv.nuclear_forces) {
+                    for k in 0..3 {
+                        e[k] += nf[k];
+                    }
+                }
+            }
         }
     }
     // The sums over the irreducible points or k-points are completed by the group average: the
@@ -1131,8 +1166,19 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
         Some(v) => v,
     };
     let volume = grid.cell.volume;
-    let raw: [[f64; 3]; 3] =
-        std::array::from_fn(|i| std::array::from_fn(|j| (partial[i][j]).report() + enn[i][j]));
+    let raw: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let cont = if whole {
+                state
+                    .solvation
+                    .as_ref()
+                    .map_or(0.0, |s| s.continuum_virial[i][j])
+            } else {
+                0.0
+            };
+            (partial[i][j]).report() + enn[i][j] + cont
+        })
+    });
     let sigma =
         std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (raw[i][j] + raw[j][i]) / volume));
     Ok((forces, Some(sigma)))

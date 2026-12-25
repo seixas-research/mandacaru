@@ -61,6 +61,7 @@ quantum_echoes
 ```{toctree}
 :maxdepth: 1
 
+gpu
 measurement_cost
 backends
 aws_braket

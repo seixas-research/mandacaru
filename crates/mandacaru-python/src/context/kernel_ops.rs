@@ -180,8 +180,23 @@ impl PyContext {
     ) -> PyResult<molecular::PyIntegrals> {
         let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
         let geometry = geometry.inner.clone();
+        let is_nao_ae = serde_json::from_str::<serde_json::Value>(basis_spec)
+            .ok()
+            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s == "NAO-AE"))
+            .unwrap_or(false);
+        let zero_cell = !geometry.pbc().iter().any(|&p| p)
+            && geometry
+                .cell()
+                .iter()
+                .all(|row| row.iter().all(|&v| v == 0.0));
         let grid = match grid {
             Some(grid) => grid.inner.clone(),
+            None if is_nao_ae && zero_cell => mandacaru_math::SpatialGrid::from_geometry_padded(
+                &geometry,
+                [spacing_bohr; 3],
+                4.0 * mandacaru_math::units::ANGSTROM_TO_BOHR,
+            )
+            .map_err(error)?,
             None => mandacaru_math::SpatialGrid::from_geometry(
                 &geometry,
                 [spacing_bohr; 3],

@@ -87,9 +87,9 @@ impl<R: MolecularReal> Solid<R> {
         Ok((os, ss))
     }
 
-    /// The model of the orbitals `c` (columns, any orthonormal set of the whole space) with the
-    /// one-body operator `one_body` (atomic orbital basis), `count` electrons and `extra` added to
-    /// the constant: the Hartree-Fock constant `E_nn + v_M count / 2` plus `extra`.
+    /// The model of the orbitals `c` (columns, any `S`-orthonormal set of `n = c.ncols()` orbitals)
+    /// with the one-body operator `one_body` (atomic orbital basis), `count` electrons and `extra`
+    /// added to the constant: the Hartree-Fock constant `E_nn + v_M count / 2` plus `extra`.
     pub(super) fn model_in(
         &self,
         ctx: &Context,
@@ -98,7 +98,7 @@ impl<R: MolecularReal> Solid<R> {
         count: usize,
         extra: R,
     ) -> Result<Model<R>> {
-        let m = self.m();
+        let m = c.ncols();
         let count = count as f64;
         let mut one = ctx.allocate::<Complex<R>>(product(&[m, m])?)?;
         let h = c.adjoint() * one_body * c;
@@ -114,13 +114,14 @@ impl<R: MolecularReal> Solid<R> {
         Model::new(ctx, m, [occupied, occupied], one, two, constant, false)
     }
 
-    /// The two-body tensor `<pq|rs> = (pr|qs)` (row-major `m^4`) of the orbitals `c` (columns).
+    /// The two-body tensor `<pq|rs> = (pr|qs)` (row-major `n^4`, `n = c.ncols()`) of the orbitals
+    /// `c` (columns).
     pub(super) fn pair_tensor(
         &self,
         ctx: &Context,
         c: &super::Matrix<R>,
     ) -> Result<mandacaru_math::Buffer<Complex<R>>> {
-        let m = self.m();
+        let m = c.ncols();
         let n = self.grid.len();
         let (pr, pi) = self.bloch_k(0).value.bands(c);
         // The pair densities rho_pr = conj(psi_p) psi_r and the potentials of the pairs q <= s.
@@ -143,6 +144,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut two = ctx.allocate::<Complex<R>>(product(&[m, m, m, m])?)?;
         let densities: Vec<(Vec<R>, Vec<R>)> = (0..m * m).map(|k| pair(k / m, k % m)).collect();
         for q in 0..m {
+            ctx.check_cancelled()?;
             for s in q..m {
                 let (re, im) = &densities[q * m + s];
                 let vr = mean(re)?;

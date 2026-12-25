@@ -495,14 +495,14 @@ real_scalar!(
     false,
     1e-12,
     1e-6,
-    no_device,
-    crate::device::no_transform,
-    crate::device::no_solve,
+    float64_on_device,
+    crate::device::float64_transform,
+    crate::device::float64_solve,
     crate::device::no_pages,
     crate::device::no_pages_bytes,
     crate::device::no_view,
     crate::device::no_view_mut,
-    crate::device::no_gram_tile,
+    crate::device::float64_gram_tile,
     multiply_complex_f64
 );
 real_scalar!(
@@ -538,36 +538,103 @@ real_scalar!(
     multiply_complex_f32
 );
 
-/// The precisions with no device (float64: the device computes in float32 at best) run every
-/// product on the host.
-fn no_device<T: Real>(
-    _ctx: &Context,
-    _transpose_a: bool,
-    _a: &MatrixRef<'_, T>,
-    _b: &MatrixRef<'_, T>,
-    _c: &mut MatrixMut<'_, T>,
-    _alpha: T,
-    _beta: T,
+/// Float64 matrix product on CUDA when the device supports float64 (`cublasDgemm_v2`).
+fn float64_on_device(
+    ctx: &Context,
+    transpose_a: bool,
+    a: &MatrixRef<'_, f64>,
+    b: &MatrixRef<'_, f64>,
+    c: &mut MatrixMut<'_, f64>,
+    alpha: f64,
+    beta: f64,
 ) -> Result<bool> {
-    Ok(false)
+    let Some(device) = ctx.device() else {
+        return Ok(false);
+    };
+    if !device.supports_f64() {
+        return Ok(false);
+    }
+    let (rows, inner) = if transpose_a {
+        (a.columns, a.rows)
+    } else {
+        (a.rows, a.columns)
+    };
+    if validate(a.values.len(), a.rows, a.columns, a.leading).is_err()
+        || validate(b.values.len(), b.rows, b.columns, b.leading).is_err()
+        || validate(c.values.len(), c.rows, c.columns, c.leading).is_err()
+        || rows == 0
+        || b.columns == 0
+        || inner == 0
+        || inner != b.rows
+        || c.rows != rows
+        || c.columns != b.columns
+        || !alpha.is_finite()
+        || !beta.is_finite()
+    {
+        return Ok(false);
+    }
+    let flops = rows
+        .saturating_mul(b.columns)
+        .saturating_mul(inner)
+        .saturating_mul(2);
+    if flops < DEVICE_PRODUCT_FLOPS {
+        ctx.note_host(crate::device::Kernel::Product);
+        return Ok(false);
+    }
+    let staged = [
+        a.columns * a.leading,
+        b.columns * b.leading,
+        c.columns * c.leading,
+    ]
+    .iter()
+    .fold(0usize, |sum, entries| {
+        sum.saturating_add(mandacaru_gpu::staging_bytes(entries.saturating_mul(8)))
+    });
+    let Ok(_staging) = ctx.reserve(staged) else {
+        ctx.note_host_or_refused(crate::device::Kernel::Product, false);
+        return Ok(false);
+    };
+    if device
+        .gemm_f64(
+            transpose_a,
+            rows,
+            b.columns,
+            inner,
+            alpha,
+            a.values,
+            a.leading,
+            b.values,
+            b.leading,
+            beta,
+            &mut *c.values,
+            c.leading,
+        )
+        .is_err()
+    {
+        ctx.note_host_or_refused(crate::device::Kernel::Product, false);
+        return Ok(false);
+    }
+    ctx.note_device(crate::device::Kernel::Product);
+    Ok(true)
 }
 
-/// Floating-point operations (`2 m n k`) from which a float32 product is sent to the device: the
-/// measured break-even of a product whose operands are host slices (`crossover_timings_of_products_and_transforms`,
-/// Apple M3, best of three, 2026-12-14): square products of 1024^3 and 1536^3 take 0.0017 and
-/// 0.0057 s on the host against 0.0044 and 0.0063 s on the device, 2048^3 takes 0.036 s against
-/// 0.014 s (2.6 times faster on the device), 3072^3 4.3 times and 4096^3 4.6 times. The floor is
-/// the first measured size the device wins by a margin, `2 * 2048^3`; a product below it runs on
-/// the host and is counted there in the run log (`[PERFORMANCE]`, `device`), never silently.
+/// Floating-point operations (`2 m n k`) from which a matrix product is sent to the device.
+///
+/// - **Linux (CUDA):** `1` — GPU is used by default for all matrix products when CUDA is available.
+/// - **macOS (Metal, Apple M3):** `2^34` (`2048^3`).
+#[cfg(target_os = "linux")]
+pub const DEVICE_PRODUCT_FLOPS: usize = 1;
+#[cfg(not(target_os = "linux"))]
 pub const DEVICE_PRODUCT_FLOPS: usize = 1 << 34;
 
-/// Floating-point operations of the four products of a float32 Gram tile from which they go to
-/// the device as one submission: `4 * 2 * count * n^2`. Measured (`crossover_timings_of_products_and_transforms`,
-/// Apple M3, tile of 4096 points, best of three, 2026-12-14): the host's four products against one
-/// submission of four jobs take 0.0032 s against 0.0071 s at 256 functions, 0.0145 s against
-/// 0.0107 s at 512 (1.35 times faster on the device), 0.055 s against 0.024 s at 1024 and 0.27 s
-/// against 0.079 s at 2048. One submission pays the launch once, so its floor (`2^33`, 512
-/// functions) is a quarter of the four single products' (`4 * 2^34`).
+/// Floating-point operations of the four products of a Gram tile (`4 * 2 * count * n^2`)
+/// from which they go to the device.
+///
+/// - **Linux (CUDA):** `1` — GPU is used by default for all Gram tiles when CUDA is available.
+/// - **macOS (Metal, Apple M3):** `2^33` (`4096 x 512`).
+#[cfg(target_os = "linux")]
+pub const DEVICE_GRAM_FLOPS: usize = 1;
+#[cfg(not(target_os = "linux"))]
 pub const DEVICE_GRAM_FLOPS: usize = 1 << 33;
 
 /// The float32 product on the device, when the shape rule sends it there: at least
@@ -982,6 +1049,38 @@ pub fn real_product<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
     assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
     let mut out = DMatrix::zeros(a.nrows(), b.ncols());
     let result = multiply(
+        MatrixRef {
+            values: a.as_slice(),
+            rows: a.nrows(),
+            columns: a.ncols(),
+            leading: a.nrows(),
+        },
+        MatrixRef {
+            values: b.as_slice(),
+            rows: b.nrows(),
+            columns: b.ncols(),
+            leading: b.nrows(),
+        },
+        MatrixMut {
+            rows: a.nrows(),
+            columns: b.ncols(),
+            leading: a.nrows(),
+            values: out.as_mut_slice(),
+        },
+        T::ONE,
+        T::ZERO,
+    );
+    result.expect("the checked dimensions of a matrix product agree");
+    out
+}
+
+/// Like [`real_product`], routed through `ctx` so the product executes on GPU when available.
+pub fn real_product_in<T: Real>(ctx: &Context, a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
+    assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
+    let mut out = DMatrix::zeros(a.nrows(), b.ncols());
+    let result = multiply_in(
+        ctx,
+        false,
         MatrixRef {
             values: a.as_slice(),
             rows: a.nrows(),

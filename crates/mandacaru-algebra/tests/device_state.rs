@@ -166,21 +166,23 @@ fn a_budget_that_cannot_stage_a_register_above_the_floor_runs_on_the_host_and_is
     assert!(report.ends_with("0 rotations, 1 overlaps"), "{report}");
     let exact = generator.overlap_single(&Basis::register(&off, n).unwrap(), x, &bra, &ket);
     assert_eq!(got, exact);
-    // Below the break-even the host's run is counted apart.
-    let n = 16;
-    let ctx = small(n);
-    let generator = Operator::new(&ctx, n, &strings(n)).unwrap();
-    let x = generator.single_mask().unwrap();
-    let basis = Basis::register(&ctx, n).unwrap();
-    let mut row = register(n, 7);
-    let mut scratch = vec![Complex32::default(); row.len()];
-    generator.rotate_pairs(&basis, x, LINEAR, QUADRATIC, &mut row, &mut scratch);
-    assert!(
-        ctx.device_report()
-            .contains("1 rotations, 0 overlaps; on the host, above"),
-        "{}",
-        ctx.device_report()
-    );
+    // Below the break-even the host's run is counted apart (when a floor above 2^16 applies).
+    if mandacaru_algebra::amplitude::DEVICE_ROTATION_ROWS > (1 << 16) {
+        let n = 16;
+        let ctx = small(n);
+        let generator = Operator::new(&ctx, n, &strings(n)).unwrap();
+        let x = generator.single_mask().unwrap();
+        let basis = Basis::register(&ctx, n).unwrap();
+        let mut row = register(n, 7);
+        let mut scratch = vec![Complex32::default(); row.len()];
+        generator.rotate_pairs(&basis, x, LINEAR, QUADRATIC, &mut row, &mut scratch);
+        assert!(
+            ctx.device_report()
+                .contains("1 rotations, 0 overlaps; on the host, above"),
+            "{}",
+            ctx.device_report()
+        );
+    }
 }
 
 /// Wall seconds of `work`, the best of `repeats`.

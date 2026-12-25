@@ -132,10 +132,10 @@ def anomalous_hall(calculation, kpts=None, stacklevel=3):
     return AnomalousHall.from_native(raw, calculation._atomic_units, stacklevel=stacklevel)
 
 
-def wannier_charge_center_flow(calculation, plane, direction, kpts=None, offset=0.0, bands=None):
+def wannier_charge_center_flow(calculation, plane, direction=None, kpts=None, offset=0.0, bands=None):
     normal = _axis(plane, "plane")
-    along = _axis(direction, "direction")
-    if along == normal:
+    along = None if direction is None else _axis(direction, "direction")
+    if along is not None and along == normal:
         raise ValueError(
             f"the strings of a flow run in the plane normal to G_{normal}: direction must differ "
             f"from plane; got {direction!r}"
@@ -177,7 +177,7 @@ def z2_invariant(calculation, kpts=None, plane=None, offset=0.0, direction=None,
                            planes={(normal, half): index}, parity=whole.parity,
                            inversion_center=whole.inversion_center,
                            spin_degenerate=whole.spin_degenerate, strings=whole.strings)
-    along = (normal + 1) % 3 if direction is None else _axis(direction, "direction")
+    along = None if direction is None else _axis(direction, "direction")
     flow = wannier_charge_center_flow(calculation, normal, along, kpts=kpts, offset=offset)
     if flow.z2 is None:
         raise NotImplementedError(
@@ -194,13 +194,16 @@ _PIEZO_IONS = ("clamped", "relaxed")
 
 
 def _positive_step(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    import math
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be a positive real number; got {value!r}")
     return float(value)
 
 
 def born_effective_charges(calculation, displacement=0.01, kpts=None, richardson=False,
-                           acoustic_sum_rule="report"):
+                           acoustic_sum_rule="report", method="dipole_derivative", field_step=0.001,
+                           symmetry_reduce=True):
     if not isinstance(richardson, bool):
         raise ValueError(f"richardson must be a bool; got {richardson!r}")
     if acoustic_sum_rule not in _ASR_MODES:
@@ -208,6 +211,23 @@ def born_effective_charges(calculation, displacement=0.01, kpts=None, richardson
             f"acoustic_sum_rule must be one of {_ASR_MODES}; got {acoustic_sum_rule!r}"
         )
     step = _positive_step(displacement, "displacement")
+    # Route periodic NAO-AE, molecular mean-field, and variational quantum runs through properties_ext.
+    if calculation.capabilities.quantum or (calculation._basis_spec or {}).get("name") == "NAO-AE" or (
+        calculation.result is not None and calculation.result.periodic is None
+    ) or (
+        calculation.result is None and calculation._attached_atoms is not None and not any(calculation._attached_atoms.pbc)
+    ):
+        from .properties_ext import born_effective_charges_extended
+
+        return born_effective_charges_extended(
+            calculation,
+            method=method,
+            displacement=step,
+            field_step=field_step,
+            kpts=kpts,
+            symmetry_reduce=symmetry_reduce,
+            acoustic_sum_rule=acoustic_sum_rule,
+        )
     size = _size(calculation, kpts)
     raw = _crystal(calculation).born_charges(
         list(size),

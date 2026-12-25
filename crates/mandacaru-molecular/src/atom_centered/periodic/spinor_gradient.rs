@@ -232,6 +232,7 @@ pub fn derivatives<R: MolecularReal>(
     let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
         .map(|(set_index, block_index)| {
+            solid.ctx.check_cancelled()?;
             let set = &sets[set_index];
             let sweep = set.sym;
             let np = sweep.map_or(n, |s| s.irr.len());
@@ -566,6 +567,11 @@ pub fn derivatives<R: MolecularReal>(
                         }
                         dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
                     }
+                    if let Some(solv) = &state.solvation {
+                        for j in 0..3 {
+                            dedr_other[owner][j] += wr * R::constant(solv.grad_v_solv_atom[point][j]);
+                        }
+                    }
                     if let Some(ex) = &exact {
                         for j in 0..3 {
                             let mut sum = R::ZERO;
@@ -578,11 +584,15 @@ pub fn derivatives<R: MolecularReal>(
                     }
                 }
                 // The partition weights: the integrand against the derivative of the weight.
+                let v_solv_g = state
+                    .solvation
+                    .as_ref()
+                    .map_or(R::ZERO, |s| R::constant(s.v_solv_atom[point]));
                 let f_g = if set.global {
                     state.energy_density[point]
                         + exact.as_ref().map_or(R::ZERO, |ex| ex.density[point])
                         + kernel_g * kin
-                        + (nuclear_g + state.hartree[point]) * rho_g
+                        + (nuclear_g + state.hartree[point] + v_solv_g) * rho_g
                         + e_so
                         - ovl
                 } else {
@@ -660,7 +670,14 @@ pub fn derivatives<R: MolecularReal>(
         }
         pair_virial = virial;
     }
-    let enn = nuclear_repulsion_forces(solid, grid);
+    let mut enn = nuclear_repulsion_forces(solid, grid);
+    if let Some(solv) = &state.solvation {
+        for (e, nf) in enn.iter_mut().zip(&solv.nuclear_forces) {
+            for k in 0..3 {
+                e[k] += nf[k];
+            }
+        }
+    }
     // The sums over the irreducible k-points are completed by the group average: the force on
     // atom `g a` is the rotated force on atom `a`, the tensor is rotated both ways.
     let group = solid.symmetry_table();
@@ -718,8 +735,15 @@ pub fn derivatives<R: MolecularReal>(
     }
     let enn = nuclear_repulsion_virial(solid, grid);
     let volume = grid.cell.volume;
-    let raw: [[f64; 3]; 3] =
-        std::array::from_fn(|i| std::array::from_fn(|j| partial[i][j].report() + enn[i][j]));
+    let raw: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let cont = state
+                .solvation
+                .as_ref()
+                .map_or(0.0, |s| s.continuum_virial[i][j]);
+            partial[i][j].report() + enn[i][j] + cont
+        })
+    });
     let sigma =
         std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (raw[i][j] + raw[j][i]) / volume));
     Ok((forces, Some(sigma)))

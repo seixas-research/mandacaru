@@ -16,15 +16,12 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-try:
-    os.makedirs(DATA, exist_ok=True)
-except OSError:
-    pass
+os.makedirs(DATA, exist_ok=True)
 
 chain = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]], cell=np.diag([2.96, 3.7, 3.7]), pbc=True)
 chain.calc = Mandacaru(
     method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.3,
-    kpts={"size": (3, 1, 1), "gamma": True}, ansatz="uccsd",
+    kpts={"size": (3, 1, 1), "gamma": True},
     embedding={"active_atoms": [0, 1], "active_orbitals": 2, "localization": "mlwf",
                "wannier": {"centers": [[0.37, 0.0, 0.0]]}},
     optimizer={"method": "BFGS", "maxiter": 80},
@@ -45,8 +42,5 @@ for index, function in enumerate(report["mlwf"]["spin_channels"][0]["functions"]
 print(f"image terms: Madelung {report['energy']['madelung']:.4f} Ha, "
       f"quadrupole {report['energy']['quadrupole']:.4f} Ha")
 
-try:
-    with open(os.path.join(DATA, "pbet_h2_chain_mlwf.json"), "w") as handle:
-        json.dump({"energy_eV": energy_per_cell * cells, "embedding": report}, handle, indent=2)
-except OSError:
-    pass
+with open(os.path.join(DATA, "pbet_h2_chain_mlwf.json"), "w") as handle:
+    json.dump({"energy_eV": energy_per_cell * cells, "embedding": report}, handle, indent=2)

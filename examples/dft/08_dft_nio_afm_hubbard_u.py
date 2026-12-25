@@ -17,12 +17,9 @@ os.makedirs(DATA, exist_ok=True)
 
 U = 6.0   # eV; J defaults to 0, so U_eff = U
 
-
-def nio_afm2(a=4.17):
-    """The type-II cell: ferromagnetic (111) sheets of Ni with alternating moments."""
-    atoms = make_supercell(bulk("NiO", "rocksalt", a=a), [[1, 0, 0], [0, 1, 0], [-1, -1, 2]])
-    atoms.set_initial_magnetic_moments([2.0, 0.0, -2.0, 0.0])   # Ni, O, Ni, O
-    return atoms
+# Type-II antiferromagnetic cell: ferromagnetic (111) sheets of Ni with alternating moments.
+NIO_AFM2 = make_supercell(bulk("NiO", "rocksalt", a=4.17), [[1, 0, 0], [0, 1, 0], [-1, -1, 2]])
+NIO_AFM2.set_initial_magnetic_moments([2.0, 0.0, -2.0, 0.0])   # Ni, O, Ni, O
 
 
 def kohn_sham_gap(calc):
@@ -35,7 +32,7 @@ def kohn_sham_gap(calc):
 
 
 def calculate(hubbard_u, log):
-    atoms = nio_afm2()
+    atoms = NIO_AFM2.copy()
     atoms.calc = Mandacaru(method="dft",
                            xc="lda",
                            basis={"name": "PAW-LCAO", "size": "SZ"},

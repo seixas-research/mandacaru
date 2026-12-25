@@ -18,6 +18,10 @@ class Geometry:
     #: crystal: each carries its element's basis functions and no nucleus, electrons or relativistic
     #: potential. From ASE they are the true entries of the per-atom array ``"ghost"``.
     ghosts: tuple[int, ...] = ()
+    #: Per-atom initial charges (elementary charge), or ``None``.
+    initial_charges: np.ndarray | None = None
+    #: Sum of ``initial_charges`` (computed in Rust), or ``0.0``.
+    total_initial_charge: float = field(init=False, default=0.0)
     #: One initial moment vector per atom (``(N, 3)``, Bohr magneton) when the moments were
     #: given as vectors (a noncollinear start), else ``None``; ``magnetic_moments`` is then zero.
     moment_vectors: np.ndarray | None = field(init=False, default=None)
@@ -28,7 +32,10 @@ class Geometry:
         cell = np.array(self.cell, dtype=float, copy=True, order="C")
         numbers = tuple(self.numbers)
         ghosts = tuple(self.ghosts)
-        native = _native.Geometry(numbers, positions, cell, self.pbc, self.units, *([list(ghosts)] if ghosts else []))
+        init_q = None if self.initial_charges is None else [float(q) for q in self.initial_charges]
+        native = _native.Geometry(
+            numbers, positions, cell, self.pbc, self.units, list(ghosts), init_q,
+        )
         moments = (
             np.zeros(len(numbers))
             if self.magnetic_moments is None
@@ -41,7 +48,8 @@ class Geometry:
             raise ValueError(
                 "magnetic_moments must be one finite value, or one finite 3-vector, per atom"
             )
-        for value in (positions, cell, moments) + ((vectors,) if vectors is not None else ()):
+        charges_arr = None if self.initial_charges is None else np.array(self.initial_charges, dtype=float, copy=True)
+        for value in (positions, cell, moments) + ((vectors,) if vectors is not None else ()) + ((charges_arr,) if charges_arr is not None else ()):
             value.flags.writeable = False
         object.__setattr__(self, "numbers", numbers)
         object.__setattr__(self, "ghosts", ghosts)
@@ -50,6 +58,8 @@ class Geometry:
         object.__setattr__(self, "pbc", tuple(native.pbc))
         object.__setattr__(self, "magnetic_moments", moments)
         object.__setattr__(self, "moment_vectors", vectors)
+        object.__setattr__(self, "initial_charges", charges_arr)
+        object.__setattr__(self, "total_initial_charge", float(native.total_initial_charge))
         object.__setattr__(self, "_native_value", native)
 
     def native(self):
@@ -74,6 +84,7 @@ class Geometry:
                 self.moment_vectors is None
                 or np.array_equal(self.moment_vectors, other.moment_vectors)
             )
+            and self.total_initial_charge == other.total_initial_charge
         )
 
 
@@ -92,10 +103,12 @@ def geometry_value(value):
         hasattr(value, k)
         for k in ("get_atomic_numbers", "get_positions", "get_cell", "get_pbc")
     ):
+        init_q = value.get_initial_charges() if hasattr(value, "get_initial_charges") else None
         return Geometry(
             tuple(map(int, value.get_atomic_numbers())), value.get_positions(), value.get_cell(),
             tuple(map(bool, value.get_pbc())), magnetic_moments=value.get_initial_magnetic_moments(),
             ghosts=tuple(i for i, flag in enumerate(getattr(value, "arrays", {}).get("ghost", ())) if flag),
+            initial_charges=init_q,
         )
     raise TypeError(
         "geometry must be a Geometry, native Geometry, or an object implementing the geometry protocol"

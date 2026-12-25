@@ -1,9 +1,9 @@
-"""Silicon diamond crystal: G0W0 band structure and PAW-projected PDOS.
+"""Silicon diamond crystal: G0W0 band structure and DOS.
 
 Computes G0W0 quasiparticle corrections on a 2x2x2 Gamma-centered mesh,
 Fourier-interpolates Delta E^QP onto the Gamma -> X -> L -> Gamma high-symmetry
-path, evaluates the VBM-aligned GW Total DOS and PDOS, and saves CSV/JSON data
-plus a side-by-side PNG figure in ``examples/gw/data/``.
+path, evaluates the VBM-aligned GW Total DOS, and saves CSV data plus a
+side-by-side PNG figure in ``examples/gw/data/``.
 """
 
 import os
@@ -58,7 +58,7 @@ for b in range(ks_ev.shape[1]):
     ax_b.plot(x, qp_shifted[:, b], color="#1f77b4", lw=1.6, label="G0W0" if b == 0 else None)
 ax_b.axhline(0.0, color="k", lw=0.8, ls=":")
 ax_b.set_xticks(ticks)
-ax_b.set_xticklabels(labels)
+ax_b.set_xticklabels([r"$\Gamma$" if l == "G" else l for l in labels])
 ax_b.set_ylabel("Energy - VBM (eV)")
 ax_b.set_title("Bulk Si: PBE vs. G0W0 Bands")
 ax_b.legend(loc="upper right")
@@ -73,4 +73,5 @@ ax_d.legend(loc="upper right")
 plt.tight_layout()
 out_png = os.path.join(DATA, "si_gw_bands_dos.png")
 plt.savefig(out_png, dpi=150)
+plt.close(fig)
 print(f"Saved GW band structure + DOS plot to {out_png}")

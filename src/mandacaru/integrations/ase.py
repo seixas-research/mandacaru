@@ -1,5 +1,6 @@
 """Optional ASE adapter for the application-independent calculation API."""
 
+import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import (
     Calculator,
@@ -26,16 +27,16 @@ def atoms_from_geometry(geometry):
     )
     atoms.set_initial_magnetic_moments(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors)
     if geometry.ghosts:
-        atoms.set_array("ghost", [i in geometry.ghosts for i in range(len(atoms))])
+        atoms.set_array("ghost", np.asarray([i in geometry.ghosts for i in range(len(atoms))], dtype=bool))
     return atoms
 
 
 class ASECalculator(ASEProperties, Calculator):
     def __init__(self, calculation=None, **options):
-        super().__init__()
         if calculation is not None and options:
             raise ValueError("supply either a calculation or its constructor options")
         self.calculation = Mandacaru(**options) if calculation is None else calculation
+        super().__init__()
 
     @property
     def implemented_properties(self):
@@ -53,5 +54,26 @@ class ASECalculator(ASEProperties, Calculator):
             raise PropertyNotImplementedError(str(exc)) from exc
         self.results = dict(self.calculation.results)
 
+    def set(self, **kwargs):
+        if not kwargs:
+            return {}
+        changed = self.calculation.set(**kwargs)
+        self.results.clear()
+        return changed
+
+    def reset(self):
+        super().reset()
+        self.calculation.reset()
+
+    def set_atoms(self, atoms):
+        self.atoms = atoms.copy() if atoms is not None else None
+        self.calculation._attached_atoms = atoms
+
     def close(self):
         self.calculation.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()

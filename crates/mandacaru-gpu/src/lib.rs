@@ -17,7 +17,8 @@ mod shared;
 mod types;
 pub use shared::{Plain, Shared, Source, Target, ALIGNMENT};
 pub use types::{
-    staging_bytes, GemmJob, GemmOperand, GemmResult, Rotation, MAX_STRINGS, OVERLAP_BLOCK,
+    staging_bytes, GemmJob, GemmOperand, GemmResult, Rotation, RotationF64, MAX_STRINGS,
+    OVERLAP_BLOCK,
 };
 
 /// A device failure: what the system reported, or why a request cannot run on the device.
@@ -35,9 +36,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[cfg(target_os = "macos")]
 mod metal;
 #[cfg(target_os = "macos")]
-pub use metal::{Device, Fft3Plan};
+pub use metal::{Device, Fft3Plan, Fft3PlanF64};
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod cuda;
+#[cfg(target_os = "linux")]
+pub use cuda::{Device, Fft3Plan, Fft3PlanF64};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod absent;
-#[cfg(not(target_os = "macos"))]
-pub use absent::{Device, Fft3Plan};
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub use absent::{Device, Fft3Plan, Fft3PlanF64};

@@ -238,9 +238,9 @@ fn plane_wave_ground_state<'py>(
     };
     match setup.precision {
         Precision::Float64 => {
-            let found = py
-                .detach(|| solve_wanted::<f64>(ctx, &setup, &request, &options, &wanted))
-                .map_err(error)?;
+            let found = crate::cancel::detach_cancellable(py, ctx, || {
+                solve_wanted::<f64>(ctx, &setup, &request, &options, &wanted)
+            })?;
             let out = result_dict(
                 py,
                 &found.result,
@@ -252,9 +252,9 @@ fn plane_wave_ground_state<'py>(
             Ok(out)
         }
         Precision::Float32 => {
-            let found = py
-                .detach(|| solve_wanted::<f32>(ctx, &setup, &request, &options, &wanted))
-                .map_err(error)?;
+            let found = crate::cancel::detach_cancellable(py, ctx, || {
+                solve_wanted::<f32>(ctx, &setup, &request, &options, &wanted)
+            })?;
             let out = result_dict(
                 py,
                 &found.result,

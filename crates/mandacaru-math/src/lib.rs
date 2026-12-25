@@ -110,6 +110,8 @@ pub enum Error {
     /// budget is exhausted). Not a fault: solvers that can keep their best
     /// point catch it, every other caller propagates it.
     Interrupted(String),
+    /// The calculation was cancelled by an interrupt signal (e.g. Ctrl+C / SIGINT).
+    Cancelled,
 }
 
 impl std::fmt::Display for Error {
@@ -125,6 +127,7 @@ impl std::fmt::Display for Error {
             Self::Overflow => f.write_str("array shape or byte count exceeds addressable size"),
             Self::Budget { requested, available } => write!(f, "calculation memory budget exceeded: requested {requested} bytes, {available} available"),
             Self::Allocation => f.write_str("could not allocate calculation buffer"),
+            Self::Cancelled => f.write_str("calculation cancelled by interrupt"),
         }
     }
 }

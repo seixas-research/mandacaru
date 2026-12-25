@@ -1,8 +1,9 @@
-"""Mixed precision (float32 vs float64) in Kohn-Sham DFT.
+"""Single-precision (float32) vs double-precision (float64) in Kohn-Sham DFT.
 
-Using precision="float32" stores sampled molecular orbitals in float32, halving
-their retained storage. Integral accumulation, Hamiltonian matrices and FFT
-workspaces use float64. This compares the resulting SCF energies.
+Using precision="float32" runs the entire electronic-structure pipeline in pure
+float32 arithmetic (orbitals, integrals, Fock matrices, and eigensolver),
+halving memory and accelerating large calculations. This compares energies and
+wall times against float64.
 """
 import time
 from ase.build import molecule
@@ -25,7 +26,6 @@ for prec in ("float64", "float32"):
         basis={"name": "PAW-LCAO", "size": "DZP"},
         grid_spacing=0.2,
         precision=prec,
-        trace=False,
     )
     energy = atoms.get_potential_energy()
     dt = time.perf_counter() - t0

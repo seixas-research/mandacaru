@@ -197,6 +197,7 @@ impl<T: Scalar> QuantumProblem<T> {
                 && options.reuse_evaluations)
                 .then(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
             let mut objective = |t: &[T]| -> Result<optimizer::Probe<'_, T>> {
+                ctx.check_cancelled()?;
                 let v = probe_of(
                     self,
                     execution.as_deref_mut(),
@@ -613,7 +614,7 @@ impl<T: Scalar> QuantumProblem<T> {
                     mandacaru_math::progress::Progress::new("growth")
                         .count("iteration", iterations.len())
                         .energy("energy", step_energy.report())
-                        .energy("reference", reference.report())
+                        .energy("reference", energy.report())
                         .number("gradient_ha", final_gradient.report())
                         .count("optimizer_steps", outcome.steps)
                         .count("pool_index", selected)

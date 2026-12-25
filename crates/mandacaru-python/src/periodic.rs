@@ -670,6 +670,40 @@ impl Drop for PyPeriodicResult {
         let _ = mandacaru_math::release_freed_memory();
     }
 }
+/// Build the standard Python `solvation` dictionary from `(model, state)` in user units.
+pub(crate) fn solvation_dict<'py>(
+    py: Python<'py>,
+    model: &mandacaru_periodic::solvation::SolventModel,
+    state: &mandacaru_periodic::solvation::SolvationState,
+    atomic_units: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_math::units::{to_user, Quantity};
+    let user = |value: f64, quantity| to_user(&[value], quantity, atomic_units, 1).map_err(error);
+    let dict = PyDict::new(py);
+    dict.set_item("solvent", model.name.clone())?;
+    dict.set_item("eps_static", model.eps_static)?;
+    dict.set_item("eps_optical", model.eps_optical)?;
+    dict.set_item("optical_mode", format!("{:?}", model.optical_mode))?;
+    dict.set_item("total", user(state.e_total, Quantity::Energy)?[0])?;
+    dict.set_item(
+        "electrostatic",
+        user(state.e_electrostatic, Quantity::Energy)?[0],
+    )?;
+    dict.set_item("cavitation", user(state.e_cavitation, Quantity::Energy)?[0])?;
+    dict.set_item("ionic", user(state.e_ionic, Quantity::Energy)?[0])?;
+    dict.set_item("diffuse_ionic_charge", state.diffuse_ionic_charge)?;
+    dict.set_item("surface_area", user(state.surface_area, Quantity::Area)?[0])?;
+    dict.set_item(
+        "bulk_potential_plateau",
+        user(state.bulk_potential_plateau, Quantity::Energy)?[0],
+    )?;
+    dict.set_item("gpe_iterations", state.gpe_iterations)?;
+    dict.set_item("residual", state.residual)?;
+    dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
+    dict.set_item("txt", state.to_txt(model))?;
+    Ok(dict)
+}
+
 #[pymethods]
 impl PyPeriodicResult {
     /// The electrons of each spin of this crystal from its `(spins, kpoints, bands)` occupations
@@ -965,13 +999,14 @@ impl PyPeriodicResult {
         super::berry::berry_curvature(self, py, normal, size, offset, bands)
     }
     /// The Wannier-center flow of the plane normal to `G_normal` at the fractional `offset`, with
-    /// strings along `G_direction` of the mesh `size` (`periodic::berry::flow`).
+    /// strings along `G_direction` (or the default cyclic in-plane axis when `None`) of the mesh
+    /// `size` (`periodic::berry::flow`).
     #[pyo3(signature=(normal, direction, size, *, offset=0.0, bands=None))]
     fn wannier_flow<'py>(
         &self,
         py: Python<'py>,
         normal: usize,
-        direction: usize,
+        direction: Option<usize>,
         size: [usize; 3],
         offset: f64,
         bands: Option<(usize, usize)>,
@@ -2004,4 +2039,25 @@ impl PyPeriodicResult {
         })
         .map_err(error)
     }
+}
+
+/// Sum fatband weights over the selected boolean orbital mask along the last axis.
+#[pyfunction]
+pub(crate) fn project_fatbands<'py>(
+    py: Python<'py>,
+    weights: numpy::PyReadonlyArrayDyn<'py, f64>,
+    mask: Vec<bool>,
+) -> PyResult<crate::arrays::Array<'py, f64>> {
+    let shape = weights.shape();
+    if shape.is_empty() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "fatband weights array must have at least one dimension",
+        ));
+    }
+    let n_orb = *shape.last().unwrap();
+    let out_shape = &shape[..shape.len() - 1];
+    let flat: Vec<f64> = weights.as_array().iter().copied().collect();
+    let summed = mandacaru_periodic::fatbands::project_fatbands(&flat, n_orb, &mask)
+        .map_err(error)?;
+    array(py, out_shape, summed)
 }

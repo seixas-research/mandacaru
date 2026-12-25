@@ -205,6 +205,10 @@ pub struct Crystal<R: Real = f64> {
     /// The last solved solvent potential, the starting point of the next solve (the SCF and the
     /// GC-DFT loop change it little between calls). Empty until the first solve.
     pub(crate) solvation_guess: std::sync::Arc<std::sync::Mutex<Vec<f64>>>,
+    /// Cached `(density_fingerprint, SolvationState)` from the most recent GPE solve so energy
+    /// evaluation and reporting reuse the converged state without redundant GPE solves.
+    pub(crate) solvation_cache:
+        std::sync::Arc<std::sync::Mutex<Option<(u64, super::solvation::SolvationState)>>>,
     /// The k-points of `points` this process holds: all of them, unless the crystal was built
     /// on a group of ranks ([`crate::setup::PeriodicSetup::build_on`]), where the points of the
     /// other ranks are placeholders that keep their labels and carry no matrices.
@@ -705,6 +709,7 @@ impl<R: Real> Crystal<R> {
             open: None,
             solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             solvation_guess: Default::default(),
+            solvation_cache: Default::default(),
             share,
             source,
             _memory: memory,
@@ -839,6 +844,7 @@ impl<R: Real> Crystal<R> {
                 .transpose()?,
             solvation_excess_electrons: self.solvation_excess_electrons.clone(),
             solvation_guess: Default::default(),
+            solvation_cache: Default::default(),
             share: self.share.clone(),
             source,
             _memory: memory,
@@ -1416,6 +1422,7 @@ impl Crystal {
             open: None,
             solvation_excess_electrons: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             solvation_guess: Default::default(),
+            solvation_cache: Default::default(),
             share,
             source: kept,
             _memory: memory,

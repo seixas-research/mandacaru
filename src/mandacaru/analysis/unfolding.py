@@ -25,16 +25,16 @@ class Fatbands:
         sp_set = {species} if isinstance(species, str) else (set(species) if species is not None else None)
         at_set = {atoms} if isinstance(atoms, int) else (set(atoms) if atoms is not None else None)
         orb_set = {orbital} if isinstance(orbital, str) else (set(orbital) if orbital is not None else None)
-        mask = np.array([
+        mask = [
             (sp_set is None or o["species"] in sp_set)
             and (at_set is None or o["atom"] in at_set)
             and (l is None or o["l"] == l)
             and (orb_set is None or o["label"] in orb_set)
             for o in self.orbitals
-        ], dtype=bool)
-        if not np.any(mask):
-            return np.zeros(self.energies.shape if spin is None else self.energies.shape[1:], dtype=float)
-        summed = self.weights[..., mask].sum(axis=-1)
+        ]
+        from .. import _native
+
+        summed = _native.project_fatbands(np.ascontiguousarray(self.weights, dtype=float), mask)
         return summed if spin is None else summed[int(spin)]
 
     def save_npz(self, path):

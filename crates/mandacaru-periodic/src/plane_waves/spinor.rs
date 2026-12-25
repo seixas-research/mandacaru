@@ -1408,8 +1408,23 @@ where
         )
         .root();
         history.push((energy, residual));
+        let delta = if iteration > 1 {
+            Some((energy - previous).report())
+        } else {
+            None
+        };
         let change = (energy - previous).mag();
         previous = energy;
+        ctx.report(|| {
+            let mut p = mandacaru_math::progress::Progress::new("scf")
+                .count("iter", iteration)
+                .energy("energy", energy.report())
+                .number("residual", residual.report());
+            if let Some(d) = delta {
+                p = p.energy("dE", d);
+            }
+            p
+        });
         let converged = iteration > 1 && is_converged(options, residual, change, energy);
         if converged || iteration == options.max_iterations {
             let reference = medium.reference;

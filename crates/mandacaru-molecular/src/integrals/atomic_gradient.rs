@@ -67,8 +67,60 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         };
         let name = state.functional.as_deref();
         let basis = &self.basis;
-        let (hf, mut pulay, mut grid_term) =
-            gradient::gradient(engine, basis, name, &spins, &weighted)?;
+        let (mut hf, mut pulay, mut grid_term) = gradient::gradient_with_field(
+            engine,
+            basis,
+            name,
+            &spins,
+            &weighted,
+            self.electric_field,
+        )?;
+        if let Some(solv) = &self.solvent {
+            let mut total_ao = spins[0].clone();
+            for s in &spins[1..] {
+                total_ao += s;
+            }
+            if restricted {
+                total_ao *= R::constant(2.);
+            }
+            solv.evaluate(&self.context, engine, &total_ao)?;
+            if let Some(eval) = solv.last_eval() {
+                let v_atom: Vec<R> = eval.v_solv_atom.iter().map(|&v| R::constant(v)).collect();
+                let rho_total = engine.density(&total_ao);
+                let eps_solv: Vec<R> = rho_total
+                    .iter()
+                    .zip(&v_atom)
+                    .map(|(&r, &v)| r * v)
+                    .collect();
+                let empty_vec = [vec![], vec![], vec![]];
+                let (solv_pulay, mut solv_grid) = gradient::field_gradient(
+                    engine, basis, &spins, &v_atom, &empty_vec, &[], &eps_solv,
+                )?;
+                // Moving-grid derivative of the fixed-space solvation potential: when owner atom
+                // shifts by dR, point r_g shifts through grad v_solv(r_g), contributing
+                // +w_g * n(r_g) * grad v_solv(r_g) to owner's gradient (exact product-rule partner
+                // of the v_solv * grad n term inside `solv_grid`).
+                for (owner, atom) in engine.grid.atoms.iter().enumerate() {
+                    let count = atom.radial.len() * atom.angular;
+                    for g in atom.first..atom.first + count {
+                        let wr = engine.grid.weight[g] * rho_total[g];
+                        for k in 0..3 {
+                            solv_grid[3 * owner + k] +=
+                                wr * R::constant(eval.grad_v_solv_atom[g][k]);
+                        }
+                    }
+                }
+                for i in 0..pulay.len() {
+                    pulay[i] += solv_pulay[i];
+                    grid_term[i] += solv_grid[i];
+                }
+                for (a, g) in eval.nuclear_gradient.iter().enumerate() {
+                    for k in 0..3 {
+                        hf[3 * a + k] += R::constant(g[k]);
+                    }
+                }
+            }
+        }
         if let Some(b) = state
             .functional
             .as_deref()
@@ -138,6 +190,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             .as_mut_slice()
             .copy_from_slice(&pulay[..3 * atoms]);
         self.add_nuclear_repulsion_gradient(hellmann_feynman.as_mut_slice());
+        self.add_electric_field_nuclear_gradient(hellmann_feynman.as_mut_slice());
         for i in 0..3 * atoms {
             total.as_mut_slice()[i] = hellmann_feynman.as_slice()[i]
                 + pulay_buffer.as_slice()[i]
@@ -176,6 +229,20 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
     }
 
+    /// Adds the derivative of the nuclear external-electric-field energy
+    /// `E_nuc_ext = -sum_a Z_a E . (R_a - origin)` (`dE/dR_{a,k} = -Z_a E_k`) to `out`.
+    pub(crate) fn add_electric_field_nuclear_gradient(&self, out: &mut [R]) {
+        let Some((ef, _)) = self.electric_field else {
+            return;
+        };
+        let numbers = self.geometry.charges();
+        for (a, &z) in numbers.iter().enumerate() {
+            for k in 0..3 {
+                out[3 * a + k] -= R::constant(z * ef[k]);
+            }
+        }
+    }
+
     /// `d/dR [sum P h + 1/2 sum_k lambda_k (rho_k|rho_k) - tr(W S)] + d E_nn / dR` at fixed raw-AO
     /// densities on the atom-centered grid (Hartree per Bohr): the all-electron counterpart of the
     /// fixed-density gradient of a variational state (`variational_gradient::FixedDensities`).
@@ -190,6 +257,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             .atomic
             .as_ref()
             .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        if self.basis.fit.is_some() {
+            return Err(mandacaru_math::Error::Unsupported(
+                "analytic variational forces for NAO-AE with RI density fitting ('ri-v' / 'ri-lvl') \
+                 are not built: omit two_body density fitting for exact analytic variational forces"
+                    .into(),
+            ));
+        }
         let m = self.m();
         let atoms = self.geometry.numbers().len();
         let half = R::constant(0.5);
@@ -198,11 +272,12 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let one = sym(&densities.one) * half;
         // `weighted` is the energy-weighted density of the relaxed state (the weight of `-tr[W dS]`).
         let weighted = sym(&densities.weighted) * half;
-        let (mut hf, mut pulay, mut grid) = gradient::one_body_gradient(
+        let (mut hf, mut pulay, mut grid) = gradient::one_body_gradient_with_field(
             engine,
             &self.basis,
             std::slice::from_ref(&one),
             std::slice::from_ref(&weighted),
+            self.electric_field,
         )?;
         let frame = &densities.frame;
         if frame.nrows() != m {
@@ -218,6 +293,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             }
         }
         self.add_nuclear_repulsion_gradient(&mut hf);
+        self.add_electric_field_nuclear_gradient(&mut hf);
         if let Some(cluster) = &densities.cluster_frame {
             for (g, c) in grid.iter_mut().zip(cluster) {
                 *g += *c;

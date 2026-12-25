@@ -1883,6 +1883,7 @@ where
             // dual projections of the points.
             let sphere_dual = sphere.as_ref().is_some_and(|spheres| spheres.is_dual());
             for iteration in first_iteration..=options.max_iterations {
+                ctx.check_cancelled()?;
                 let potential_stage = ctx.stage("SCF potential");
                 let LocalPotential {
                     local: v,

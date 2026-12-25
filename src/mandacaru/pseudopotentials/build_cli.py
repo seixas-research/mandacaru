@@ -160,7 +160,7 @@ def build_one(family: str, symbol: str, options: dict, paw_dataset: str,
                  f"(read back: levels within {RELOAD_LEVEL_TOLERANCE:g} Ha of the generated dataset)")
     for c in answer["channels"]:
         line = (f"    l={c['l']}  r_c={c['r_cut']:.3f}  eps_ref={c['reference_energy']:+.6f}  "
-                f"lowest-eps_ref={c['lowest'] - c['reference_energy']:+.1e}  "
+                f"lowest-eps_ref={c['level_error']:+.1e}  "
                 f"{'GHOST' if c['ghost'] else 'no ghost'}")
         if c["phase"] is not None:
             line += f"  phase {c['phase'][0]:.3f}/{c['phase'][1]:.3f} rad"

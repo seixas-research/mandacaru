@@ -95,6 +95,12 @@ fn section_name(marker: &str) -> Option<&'static str> {
         "[HUBBARD RESPONSE]" => Some("hubbard_response"),
         "[MARKOV CHAIN]" => Some("markov_chain"),
         "[FORCES]" => Some("forces"),
+        "[STRESS]" => Some("stress"),
+        "[BORN EFFECTIVE CHARGES]" => Some("born_charges"),
+        "[ELASTIC CONSTANTS]" => Some("elastic_constants"),
+        "[IR / RAMAN SPECTRUM]" => Some("ir_raman"),
+        "[LDOS]" => Some("ldos"),
+        "[STM]" => Some("stm"),
         "[PERFORMANCE]" => Some("performance"),
         "[EXCITED STATES]" => Some("excited_states"),
         "[REAL TIME]" => Some("real_time"),
@@ -105,9 +111,11 @@ fn section_name(marker: &str) -> Option<&'static str> {
         "[XAS / XANES]" => Some("xas"),
         "[GEOMETRY OPTIMIZATION SUMMARY]" => Some("optimization"),
         "[RELAXATION COMPLETE]" => Some("completion"),
-        // The live rows of a step that stopped before its record: their tables ([SCF
-        // ITERATIONS], [MARKOV CHAIN], ...) are read as such, the banner and reason lines are not.
-        "[LIVE PROGRESS]" | "[STOPPED]" | "[OPTIMIZER EVALUATIONS]" => Some("live"),
+        "[EXTERNAL ELECTRIC FIELD]" => Some("electric_field"),
+        "[ATOMIC PARTIAL CHARGES]" => Some("partial_charges"),
+        "[STOPPED]" => Some("stopped"),
+        "[OPTIMIZER EVALUATIONS]" => Some("optimizer_evaluations"),
+        "[LIVE PROGRESS]" => Some("live"),
         _ => None,
     }
 }
@@ -273,6 +281,7 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                 match sec {
                     "iterations" => {
                         columns.clear();
+                        map_set(step, "iterations", LogValue::List(Vec::new()));
                     }
                     "scf_iterations" => {
                         columns.clear();
@@ -281,6 +290,10 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     "markov_chain" => {
                         columns.clear();
                         map_set(step, "markov_chain", LogValue::List(Vec::new()));
+                    }
+                    "optimizer_evaluations" => {
+                        columns.clear();
+                        map_set(step, "optimizer_evaluations", LogValue::List(Vec::new()));
                     }
                     "summary" => {
                         map_set(step, "summary", LogValue::Map(Vec::new()));
@@ -313,6 +326,9 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     | "measurement"
                     | "energy_measurement"
                     | "gradient_measurement"
+                    | "electric_field"
+                    | "partial_charges"
+                    | "stopped"
                     | "real_time"
                     | "dielectric_function"
                     | "second_harmonic_generation"
@@ -533,6 +549,15 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
             | "measurement"
             | "energy_measurement"
             | "gradient_measurement"
+            | "electric_field"
+            | "partial_charges"
+            | "stress"
+            | "born_charges"
+            | "elastic_constants"
+            | "ir_raman"
+            | "ldos"
+            | "stm"
+            | "stopped"
             | "real_time"
             | "dielectric_function"
             | "second_harmonic_generation"
@@ -718,6 +743,25 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                 }
                 map_get_or_insert_list(step, "scf_iterations").push(LogValue::Map(row));
             }
+            "optimizer_evaluations" => {
+                if columns.is_empty() {
+                    let head = stripped.replace("time (HH:MM:SS)", "time");
+                    columns = parse_header_columns(&head, true);
+                    continue;
+                }
+                let mut row = LogMap::with_capacity(columns.len());
+                for (name, value) in columns.iter().zip(stripped.split_whitespace()) {
+                    let val = if name == "time" {
+                        LogValue::Str(value.to_string())
+                    } else if value == "-" {
+                        LogValue::None
+                    } else {
+                        parse_typed_cell(value)
+                    };
+                    row.push((name.clone(), val));
+                }
+                map_get_or_insert_list(step, "optimizer_evaluations").push(LogValue::Map(row));
+            }
             "iterations" => {
                 if stripped.starts_with("operator_pool:") || stripped.starts_with('[') {
                     continue;
@@ -826,6 +870,12 @@ pub fn parse_output_str(text: &str) -> Result<LogMap> {
                     (
                         "optimizer_steps".to_string(),
                         LogValue::Str(find("steps").unwrap_or("-").to_string()),
+                    ),
+                    (
+                        "sigma".to_string(),
+                        find("sigma")
+                            .and_then(parse_number)
+                            .map_or(LogValue::None, LogValue::Float),
                     ),
                     ("columns".to_string(), LogValue::List(col_list)),
                 ];

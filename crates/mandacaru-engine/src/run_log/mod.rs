@@ -954,6 +954,12 @@ pub fn embedding(d: &serde_json::Value, unit: &str) -> Result<(Fields, Vec<Table
     if let Some(v) = json_f64(&d["threshold"]) {
         push(&mut fields, "threshold", g(v));
     }
+    if let Some(v) = text("projector") {
+        push(&mut fields, "projector", v);
+    }
+    if let Some(v) = json_f64(&d["level_shift"]) {
+        push(&mut fields, "level_shift_Ha", exponential(v, 3));
+    }
     for (key, name) in [
         ("electrons_active", "electrons_active"),
         ("electrons_environment", "electrons_environment"),
