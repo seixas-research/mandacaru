@@ -105,7 +105,6 @@ def lines() -> list[str]:
         "    developed by:  Leandro Seixas Rocha",
         "    website:       https://mandacaru.seixas.dev",
         "    repository:    https://github.com/seixas-research/mandacaru",
-        "    documentation: https://mandacaru.readthedocs.io/",
         "-----------------------------------------------------------------",
         "",
         "System:",

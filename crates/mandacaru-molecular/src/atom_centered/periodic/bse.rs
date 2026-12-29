@@ -198,525 +198,652 @@ pub fn bse_cached<R: MolecularReal>(
     cached: Option<&Arc<RiScreening<R>>>,
 ) -> Result<(BseSolution, Arc<RiScreening<R>>)> {
     with_full_mesh(held, |basis, data| {
-    if request.triplet && (data.channels > 1 || data.spinor) {
-        return Err(Error::Unsupported(
+        if request.triplet && (data.channels > 1 || data.spinor) {
+            return Err(Error::Unsupported(
             "spin='triplet' is only defined for spin-restricted crystals; spin-polarized and spinor BSE already include all spin excitations"
                 .into(),
         ));
-    }
-    if !request.scissor.is_finite() {
-        return Err(invalid("BSE scissor shift must be finite"));
-    }
-
-    let nk = data.nk();
-    let screening: Arc<RiScreening<R>> = match cached {
-        Some(s) => s.clone(),
-        None => Arc::new(compute_screening(basis, data, 1.0, false)?),
-    };
-
-    // Build effective quasiparticle eigenvalues `[ch][k][band]`.
-    let qp_evals: Vec<Vec<Vec<f64>>> = if let Some(ref qp) = request.qp_eigenvalues {
-        if qp.len() != data.channels * nk {
-            return Err(invalid(format!(
-                "qp_eigenvalues has {} blocks, expected {} (channels * nk)",
-                qp.len(),
-                data.channels * nk
-            )));
         }
-        (0..data.channels)
-            .map(|ch| {
-                (0..nk)
-                    .map(|k| {
-                        let row = &qp[ch * nk + k];
-                        if row.len() != data.n_bands {
-                            return Err(invalid("qp_eigenvalues band count does not match crystal"));
-                        }
-                        Ok(row.clone())
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        (0..data.channels)
-            .map(|ch| {
-                let nv = data.occ_count[ch];
-                (0..nk)
-                    .map(|k| {
-                        data.eigenvalues[ch][k]
-                            .iter()
-                            .enumerate()
-                            .map(|(b, &e)| if b >= nv { e + request.scissor } else { e })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .collect()
-    };
+        if !request.scissor.is_finite() {
+            return Err(invalid("BSE scissor shift must be finite"));
+        }
 
-    // Build transition index table and per-channel windows.
-    let mut windows: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(data.channels);
-    let mut transitions: Vec<Transition> = Vec::new();
-    let mut band_counts: Vec<(usize, usize)> = Vec::with_capacity(data.channels);
-
-    for ch in 0..data.channels {
-        let nv = data.occ_count[ch];
-        let nc = data.n_bands - nv;
-        let (v_win, c_win) = match request.window {
-            Some((vw, cw)) => (vw.min(nv).max(1), cw.min(nc).max(1)),
-            None => (nv, nc),
+        let nk = data.nk();
+        let screening: Arc<RiScreening<R>> = match cached {
+            Some(s) => s.clone(),
+            None => Arc::new(compute_screening(basis, data, 1.0, false)?),
         };
-        let v_start = nv - v_win;
-        let c_start = nv;
-        windows.push((v_start, v_win, c_start, c_win));
-        band_counts.push((v_win, c_win));
-        for k in 0..nk {
-            for vl in 0..v_win {
-                for cl in 0..c_win {
-                    transitions.push(Transition {
-                        ch,
-                        k,
-                        v: v_start + vl,
-                        c: c_start + cl,
-                    });
-                }
+
+        // Build effective quasiparticle eigenvalues `[ch][k][band]`.
+        let qp_evals: Vec<Vec<Vec<f64>>> = if let Some(ref qp) = request.qp_eigenvalues {
+            if qp.len() != data.channels * nk {
+                return Err(invalid(format!(
+                    "qp_eigenvalues has {} blocks, expected {} (channels * nk)",
+                    qp.len(),
+                    data.channels * nk
+                )));
             }
-        }
-    }
-
-    let n_trans = transitions.len();
-    if n_trans == 0 {
-        return Err(invalid("BSE transition space is empty"));
-    }
-    if !request.tda && n_trans > COUPLING_LIMIT {
-        return Err(Error::Unsupported(format!(
-            "full Casida BSE supports up to {COUPLING_LIMIT} transitions (got {n_trans}); use approximation='tda' or narrow the band window"
-        )));
-    }
-
-    // Diagonal energies D_t and velocity-rescaled momentum matrix elements p_t = <v|p|c>.
-    let mut diag_e = vec![0.0f64; n_trans];
-    let mut p_vc: Vec<[Complex<f64>; 3]> = vec![[Complex::new(0.0, 0.0); 3]; n_trans];
-    let mut onset = f64::INFINITY;
-
-    let band_p: Vec<Vec<[Matrix<R>; 3]>> = (0..data.channels)
-        .map(|ch| (0..nk).map(|k| data.band_momenta(ch, k)).collect())
-        .collect();
-
-    for (ti, t) in transitions.iter().enumerate() {
-        let de_qp = qp_evals[t.ch][t.k][t.c] - qp_evals[t.ch][t.k][t.v];
-        let de_ks = data.eigenvalues[t.ch][t.k][t.c] - data.eigenvalues[t.ch][t.k][t.v];
-        if de_qp <= 1e-8 {
-            return Err(invalid("BSE requires a positive quasiparticle band gap"));
-        }
-        diag_e[ti] = de_qp;
-        onset = onset.min(de_qp);
-        let rescale = if de_ks.abs() > 1e-8 {
-            de_qp / de_ks
+            (0..data.channels)
+                .map(|ch| {
+                    (0..nk)
+                        .map(|k| {
+                            let row = &qp[ch * nk + k];
+                            if row.len() != data.n_bands {
+                                return Err(invalid(
+                                    "qp_eigenvalues band count does not match crystal",
+                                ));
+                            }
+                            Ok(row.clone())
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+                .collect::<Result<Vec<_>>>()?
         } else {
-            1.0
+            (0..data.channels)
+                .map(|ch| {
+                    let nv = data.occ_count[ch];
+                    (0..nk)
+                        .map(|k| {
+                            data.eigenvalues[ch][k]
+                                .iter()
+                                .enumerate()
+                                .map(|(b, &e)| if b >= nv { e + request.scissor } else { e })
+                                .collect()
+                        })
+                        .collect()
+                })
+                .collect()
         };
-        for a in 0..3 {
-            let p = band_p[t.ch][t.k][a][(t.v, t.c)];
-            p_vc[ti][a] = Complex::new(p.re.report() * rescale, p.im.report() * rescale);
-        }
-    }
 
-    // Precompute real-space orbitals for every (ch, k).
-    let all_planes: Vec<Vec<Vec<(DMatrix<R>, DMatrix<R>)>>> = (0..data.channels)
-        .map(|ch| (0..nk).map(|k| data.band_planes(ch, k)).collect())
-        .collect();
+        // Build transition index table and per-channel windows.
+        let mut windows: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(data.channels);
+        let mut transitions: Vec<Transition> = Vec::new();
+        let mut band_counts: Vec<(usize, usize)> = Vec::with_capacity(data.channels);
 
-    // Assemble resonant BSE Hamiltonian H = D + K^x - K^d (stored in f64 for high-accuracy eigen).
-    let mut h_mat = DMatrix::<Complex<f64>>::zeros(n_trans, n_trans);
-    for t in 0..n_trans {
-        h_mat[(t, t)] = Complex::new(diag_e[t], 0.0);
-    }
-
-    // 1. Exchange kernel K^x (at q = 0): O(rank_0) GEMM!
-    let mut b_q0_vc: Option<(DMatrix<R>, DMatrix<R>)> = None;
-    let mut b_q0_cv: Option<(DMatrix<R>, DMatrix<R>)> = None;
-    if !request.triplet {
-        let proj0 = &screening.q_blocks[0].projector;
-        let rank0 = proj0.rank;
-        if rank0 > 0 {
-            let mut b_re_all = DMatrix::<R>::zeros(rank0, n_trans);
-            let mut b_im_all = DMatrix::<R>::zeros(rank0, n_trans);
-            let mut offset = 0usize;
-            for ch in 0..data.channels {
-                let (v_start, v_win, c_start, c_win) = windows[ch];
-                let block_len = v_win * c_win;
-                let mut pairs = Vec::with_capacity(block_len);
+        for ch in 0..data.channels {
+            let nv = data.occ_count[ch];
+            let nc = data.n_bands - nv;
+            let (v_win, c_win) = match request.window {
+                Some((vw, cw)) => (vw.min(nv).max(1), cw.min(nc).max(1)),
+                None => (nv, nc),
+            };
+            let v_start = nv - v_win;
+            let c_start = nv;
+            windows.push((v_start, v_win, c_start, c_win));
+            band_counts.push((v_win, c_win));
+            for k in 0..nk {
                 for vl in 0..v_win {
                     for cl in 0..c_win {
-                        pairs.push((v_start + vl, c_start + cl));
+                        transitions.push(Transition {
+                            ch,
+                            k,
+                            v: v_start + vl,
+                            c: c_start + cl,
+                        });
                     }
                 }
-                for k in 0..nk {
-                    let (rho_re, rho_im) =
-                        pair_densities_block(&all_planes[ch][k], &all_planes[ch][k], &pairs);
-                    let (bre, bim) = proj0.project(&rho_re, &rho_im);
-                    for col in 0..block_len {
-                        for r in 0..rank0 {
-                            b_re_all[(r, offset + col)] = bre[(r, col)];
-                            b_im_all[(r, offset + col)] = bim[(r, col)];
-                        }
-                    }
-                    offset += block_len;
-                }
             }
-            let kx_re = real_product(&b_re_all.transpose(), &b_re_all)
-                + real_product(&b_im_all.transpose(), &b_im_all);
-            let kx_im = real_product(&b_re_all.transpose(), &b_im_all)
-                - real_product(&b_im_all.transpose(), &b_re_all);
-            let x_scale = data.degeneracy / nk as f64;
-            for i in 0..n_trans {
-                for j in 0..n_trans {
-                    h_mat[(i, j)] += Complex::new(
-                        x_scale * kx_re[(i, j)].report(),
-                        x_scale * kx_im[(i, j)].report(),
-                    );
-                }
+        }
+
+        let n_trans = transitions.len();
+        if n_trans == 0 {
+            return Err(invalid("BSE transition space is empty"));
+        }
+        if !request.tda && n_trans > COUPLING_LIMIT {
+            return Err(Error::Unsupported(format!(
+            "full Casida BSE supports up to {COUPLING_LIMIT} transitions (got {n_trans}); use approximation='tda' or narrow the band window"
+        )));
+        }
+
+        // Diagonal energies D_t and velocity-rescaled momentum matrix elements p_t = <v|p|c>.
+        let mut diag_e = vec![0.0f64; n_trans];
+        let mut p_vc: Vec<[Complex<f64>; 3]> = vec![[Complex::new(0.0, 0.0); 3]; n_trans];
+        let mut onset = f64::INFINITY;
+
+        let band_p: Vec<Vec<[Matrix<R>; 3]>> = (0..data.channels)
+            .map(|ch| (0..nk).map(|k| data.band_momenta(ch, k)).collect())
+            .collect();
+
+        for (ti, t) in transitions.iter().enumerate() {
+            let de_qp = qp_evals[t.ch][t.k][t.c] - qp_evals[t.ch][t.k][t.v];
+            let de_ks = data.eigenvalues[t.ch][t.k][t.c] - data.eigenvalues[t.ch][t.k][t.v];
+            if de_qp <= 1e-8 {
+                return Err(invalid("BSE requires a positive quasiparticle band gap"));
             }
-            if !request.tda {
-                // For full Casida coupling B^x, also need B_{cv}(k, 0) = B_{vc}(k, 0)^* when real-space
-                // phi_0 is real! Let's project (c, v) directly for exactness.
-                let mut cv_re_all = DMatrix::<R>::zeros(rank0, n_trans);
-                let mut cv_im_all = DMatrix::<R>::zeros(rank0, n_trans);
+            diag_e[ti] = de_qp;
+            onset = onset.min(de_qp);
+            let rescale = if de_ks.abs() > 1e-8 {
+                de_qp / de_ks
+            } else {
+                1.0
+            };
+            for a in 0..3 {
+                let p = band_p[t.ch][t.k][a][(t.v, t.c)];
+                p_vc[ti][a] = Complex::new(p.re.report() * rescale, p.im.report() * rescale);
+            }
+        }
+
+        // Precompute real-space orbitals for every (ch, k).
+        let all_planes: Vec<Vec<Vec<(DMatrix<R>, DMatrix<R>)>>> = (0..data.channels)
+            .map(|ch| (0..nk).map(|k| data.band_planes(ch, k)).collect())
+            .collect();
+
+        // Assemble resonant BSE Hamiltonian H = D + K^x - K^d (stored in f64 for high-accuracy eigen).
+        let mut h_mat = DMatrix::<Complex<f64>>::zeros(n_trans, n_trans);
+        for t in 0..n_trans {
+            h_mat[(t, t)] = Complex::new(diag_e[t], 0.0);
+        }
+
+        // 1. Exchange kernel K^x (at q = 0): O(rank_0) GEMM!
+        let mut b_q0_vc: Option<(DMatrix<R>, DMatrix<R>)> = None;
+        let mut b_q0_cv: Option<(DMatrix<R>, DMatrix<R>)> = None;
+        if !request.triplet {
+            let proj0 = &screening.q_blocks[0].projector;
+            let rank0 = proj0.rank;
+            if rank0 > 0 {
+                let mut b_re_all = DMatrix::<R>::zeros(rank0, n_trans);
+                let mut b_im_all = DMatrix::<R>::zeros(rank0, n_trans);
                 let mut offset = 0usize;
                 for ch in 0..data.channels {
                     let (v_start, v_win, c_start, c_win) = windows[ch];
                     let block_len = v_win * c_win;
-                    let mut pairs_cv = Vec::with_capacity(block_len);
+                    let mut pairs = Vec::with_capacity(block_len);
                     for vl in 0..v_win {
                         for cl in 0..c_win {
-                            pairs_cv.push((c_start + cl, v_start + vl));
+                            pairs.push((v_start + vl, c_start + cl));
                         }
                     }
                     for k in 0..nk {
                         let (rho_re, rho_im) =
-                            pair_densities_block(&all_planes[ch][k], &all_planes[ch][k], &pairs_cv);
+                            pair_densities_block(&all_planes[ch][k], &all_planes[ch][k], &pairs);
                         let (bre, bim) = proj0.project(&rho_re, &rho_im);
                         for col in 0..block_len {
                             for r in 0..rank0 {
-                                cv_re_all[(r, offset + col)] = bre[(r, col)];
-                                cv_im_all[(r, offset + col)] = bim[(r, col)];
+                                b_re_all[(r, offset + col)] = bre[(r, col)];
+                                b_im_all[(r, offset + col)] = bim[(r, col)];
                             }
                         }
                         offset += block_len;
                     }
                 }
-                b_q0_vc = Some((b_re_all, b_im_all));
-                b_q0_cv = Some((cv_re_all, cv_im_all));
-            }
-        }
-    }
-
-    // 2. Screened direct attraction K^d across all (ch, k, k'), parallelized over (k, k') pairs!
-    let inv_nk = 1.0 / nk as f64;
-    let mut ch_offset = 0usize;
-    for ch in 0..data.channels {
-        let (v_start, v_win, c_start, c_win) = windows[ch];
-        let block_len = v_win * c_win;
-        let vv_pairs: Vec<(usize, usize)> = (0..v_win)
-            .flat_map(|v| (0..v_win).map(move |vp| (v_start + v, v_start + vp)))
-            .collect();
-        let cc_pairs: Vec<(usize, usize)> = (0..c_win)
-            .flat_map(|c| (0..c_win).map(move |cp| (c_start + c, c_start + cp)))
-            .collect();
-
-        // Exploit Hermiticity: K^d[(k', v', c'), (k, v, c)] = conj(K^d[(k, v, c), (k', v', c')]),
-        // so only evaluate the upper triangle `k <= kp` (nearly 2x speedup!).
-        let kk_list: Vec<(usize, usize)> = (0..nk)
-            .flat_map(|k| (k..nk).map(move |kp| (k, kp)))
-            .collect();
-
-        let kd_blocks: Vec<(usize, usize, DMatrix<Complex<f64>>)> = kk_list
-            .into_par_iter()
-            .map(|(k, kp)| -> Result<(usize, usize, DMatrix<Complex<f64>>)> {
-                data.solid.ctx.check_cancelled()?;
-                let q = data.k_minus_k(kp, k);
-                let qblk = &screening.q_blocks[q];
-                let rank = qblk.projector.rank;
-                let mut block = DMatrix::<Complex<f64>>::zeros(block_len, block_len);
-                if rank > 0 {
-                    let (vv_re, vv_im) =
-                        pair_densities_block(&all_planes[ch][k], &all_planes[ch][kp], &vv_pairs);
-                    let (bvv_re, bvv_im) = qblk.projector.project(&vv_re, &vv_im);
-
-                    let (cc_re, cc_im) =
-                        pair_densities_block(&all_planes[ch][k], &all_planes[ch][kp], &cc_pairs);
-                    let (bcc_re, bcc_im) = qblk.projector.project(&cc_re, &cc_im);
-
-                    // W_cc = eps_inv_0(q) * B_cc  (`rank x nc_win^2`)
-                    let w_re = DMatrix::from_fn(rank, rank, |i, j| qblk.eps_inv_0[(i, j)].re);
-                    let w_im = DMatrix::from_fn(rank, rank, |i, j| qblk.eps_inv_0[(i, j)].im);
-                    let wcc_re = real_product(&w_re, &bcc_re) - real_product(&w_im, &bcc_im);
-                    let wcc_im = real_product(&w_re, &bcc_im) + real_product(&w_im, &bcc_re);
-
-                    // M[(v,v'), (c,c')] = (B_vv^dagger * W_cc)[vv_idx, cc_idx]
-                    let bvv_re_t = bvv_re.transpose();
-                    let bvv_im_t = bvv_im.transpose();
-                    let m_re = real_product(&bvv_re_t, &wcc_re) + real_product(&bvv_im_t, &wcc_im);
-                    let m_im = real_product(&bvv_re_t, &wcc_im) - real_product(&bvv_im_t, &wcc_re);
-
-                    for v in 0..v_win {
-                        for c in 0..c_win {
-                            let row = v * c_win + c;
-                            for vp in 0..v_win {
-                                let vv_idx = v * v_win + vp;
-                                for cp in 0..c_win {
-                                    let col = vp * c_win + cp;
-                                    let cc_idx = c * c_win + cp;
-                                    block[(row, col)] = Complex::new(
-                                        inv_nk * m_re[(vv_idx, cc_idx)].report(),
-                                        inv_nk * m_im[(vv_idx, cc_idx)].report(),
-                                    );
-                                }
+                let kx_re = real_product(&b_re_all.transpose(), &b_re_all)
+                    + real_product(&b_im_all.transpose(), &b_im_all);
+                let kx_im = real_product(&b_re_all.transpose(), &b_im_all)
+                    - real_product(&b_im_all.transpose(), &b_re_all);
+                let x_scale = data.degeneracy / nk as f64;
+                for i in 0..n_trans {
+                    for j in 0..n_trans {
+                        h_mat[(i, j)] += Complex::new(
+                            x_scale * kx_re[(i, j)].report(),
+                            x_scale * kx_im[(i, j)].report(),
+                        );
+                    }
+                }
+                if !request.tda {
+                    // For full Casida coupling B^x, also need B_{cv}(k, 0) = B_{vc}(k, 0)^* when real-space
+                    // phi_0 is real! Let's project (c, v) directly for exactness.
+                    let mut cv_re_all = DMatrix::<R>::zeros(rank0, n_trans);
+                    let mut cv_im_all = DMatrix::<R>::zeros(rank0, n_trans);
+                    let mut offset = 0usize;
+                    for ch in 0..data.channels {
+                        let (v_start, v_win, c_start, c_win) = windows[ch];
+                        let block_len = v_win * c_win;
+                        let mut pairs_cv = Vec::with_capacity(block_len);
+                        for vl in 0..v_win {
+                            for cl in 0..c_win {
+                                pairs_cv.push((c_start + cl, v_start + vl));
                             }
                         }
+                        for k in 0..nk {
+                            let (rho_re, rho_im) = pair_densities_block(
+                                &all_planes[ch][k],
+                                &all_planes[ch][k],
+                                &pairs_cv,
+                            );
+                            let (bre, bim) = proj0.project(&rho_re, &rho_im);
+                            for col in 0..block_len {
+                                for r in 0..rank0 {
+                                    cv_re_all[(r, offset + col)] = bre[(r, col)];
+                                    cv_im_all[(r, offset + col)] = bim[(r, col)];
+                                }
+                            }
+                            offset += block_len;
+                        }
                     }
-                }
-                // Screened macroscopic q=0 head: +W_head(0) * delta_{k k'} delta_{v v'} delta_{c c'}.
-                if k == kp {
-                    for row in 0..block_len {
-                        block[(row, row)] += Complex::new(screening.w_head_0, 0.0);
-                    }
-                }
-                Ok((k, kp, block))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for (k, kp, block) in kd_blocks {
-            let r0 = ch_offset + k * block_len;
-            let c0 = ch_offset + kp * block_len;
-            for r in 0..block_len {
-                for c in 0..block_len {
-                    let val = block[(r, c)];
-                    h_mat[(r0 + r, c0 + c)] -= val;
-                    if k != kp {
-                        h_mat[(c0 + c, r0 + r)] -= val.conj();
-                    }
+                    b_q0_vc = Some((b_re_all, b_im_all));
+                    b_q0_cv = Some((cv_re_all, cv_im_all));
                 }
             }
         }
-        ch_offset += nk * block_len;
-    }
 
-    // Symmetrize H and measure anti-Hermitian residual.
-    let mut max_elem = 0.0f64;
-    let mut max_asym = 0.0f64;
-    for i in 0..n_trans {
-        h_mat[(i, i)] = Complex::new(h_mat[(i, i)].re, 0.0);
-        max_elem = max_elem.max(h_mat[(i, i)].re.abs());
-        for j in (i + 1)..n_trans {
-            let a = h_mat[(i, j)];
-            let b = h_mat[(j, i)].conj();
-            max_elem = max_elem.max(a.norm()).max(b.norm());
-            max_asym = max_asym.max((a - b).norm());
-            let avg = (a + b) * 0.5;
-            h_mat[(i, j)] = avg;
-            h_mat[(j, i)] = avg.conj();
-        }
-    }
-    let hermiticity = if max_elem > 0.0 {
-        max_asym / max_elem
-    } else {
-        0.0
-    };
-
-    let spin_moment_scale = (data.degeneracy / nk as f64).sqrt();
-    let electrons: f64 = data
-        .occ_count
-        .iter()
-        .map(|&nv| nv as f64 * data.degeneracy)
-        .sum();
-
-    // Solve TDA (dense or Davidson + Haydock) or Full Casida!
-    if !request.tda {
-        // Build coupling block B = B^x - B^d.
-        let mut b_mat = DMatrix::<Complex<f64>>::zeros(n_trans, n_trans);
-        if let (Some((vc_re, vc_im)), Some((cv_re, cv_im))) = (&b_q0_vc, &b_q0_cv) {
-            let bx_re =
-                real_product(&vc_re.transpose(), cv_re) + real_product(&vc_im.transpose(), cv_im);
-            let bx_im =
-                real_product(&vc_re.transpose(), cv_im) - real_product(&vc_im.transpose(), cv_re);
-            let x_scale = data.degeneracy / nk as f64;
-            for i in 0..n_trans {
-                for j in 0..n_trans {
-                    b_mat[(i, j)] += Complex::new(
-                        x_scale * bx_re[(i, j)].report(),
-                        x_scale * bx_im[(i, j)].report(),
-                    );
-                }
-            }
-        }
-        // B^d_{(k,v,c),(k',v',c')} = (1/Nk) sum_{PQ} B^P_{v c'}(k, q)^* eps^{-1}_{PQ}(q, 0) B^Q_{c v'}(k, q)
-        let mut ch_off = 0usize;
+        // 2. Screened direct attraction K^d across all (ch, k, k'), parallelized over (k, k') pairs!
+        let inv_nk = 1.0 / nk as f64;
+        let mut ch_offset = 0usize;
         for ch in 0..data.channels {
             let (v_start, v_win, c_start, c_win) = windows[ch];
             let block_len = v_win * c_win;
-            let vc_pairs: Vec<(usize, usize)> = (0..v_win)
-                .flat_map(|v| (0..c_win).map(move |cp| (v_start + v, c_start + cp)))
+            let vv_pairs: Vec<(usize, usize)> = (0..v_win)
+                .flat_map(|v| (0..v_win).map(move |vp| (v_start + v, v_start + vp)))
                 .collect();
-            let cv_pairs: Vec<(usize, usize)> = (0..c_win)
-                .flat_map(|c| (0..v_win).map(move |vp| (c_start + c, v_start + vp)))
+            let cc_pairs: Vec<(usize, usize)> = (0..c_win)
+                .flat_map(|c| (0..c_win).map(move |cp| (c_start + c, c_start + cp)))
                 .collect();
+
+            // Exploit Hermiticity: K^d[(k', v', c'), (k, v, c)] = conj(K^d[(k, v, c), (k', v', c')]),
+            // so only evaluate the upper triangle `k <= kp` (nearly 2x speedup!).
             let kk_list: Vec<(usize, usize)> = (0..nk)
-                .flat_map(|k| (0..nk).map(move |kp| (k, kp)))
+                .flat_map(|k| (k..nk).map(move |kp| (k, kp)))
                 .collect();
-            let bd_blocks: Vec<(usize, usize, DMatrix<Complex<f64>>)> = kk_list
+
+            let kd_blocks: Vec<(usize, usize, DMatrix<Complex<f64>>)> = kk_list
                 .into_par_iter()
                 .map(|(k, kp)| -> Result<(usize, usize, DMatrix<Complex<f64>>)> {
+                    data.solid.ctx.check_cancelled()?;
                     let q = data.k_minus_k(kp, k);
                     let qblk = &screening.q_blocks[q];
                     let rank = qblk.projector.rank;
                     let mut block = DMatrix::<Complex<f64>>::zeros(block_len, block_len);
                     if rank > 0 {
-                        let (vcp_re, vcp_im) =
-                            pair_densities_block(&all_planes[ch][k], &all_planes[ch][kp], &vc_pairs);
-                        let (bvcp_re, bvcp_im) = qblk.projector.project(&vcp_re, &vcp_im);
-                        let (cvp_re, cvp_im) =
-                            pair_densities_block(&all_planes[ch][k], &all_planes[ch][kp], &cv_pairs);
-                        let (bcvp_re, bcvp_im) = qblk.projector.project(&cvp_re, &cvp_im);
+                        let (vv_re, vv_im) = pair_densities_block(
+                            &all_planes[ch][k],
+                            &all_planes[ch][kp],
+                            &vv_pairs,
+                        );
+                        let (bvv_re, bvv_im) = qblk.projector.project(&vv_re, &vv_im);
 
+                        let (cc_re, cc_im) = pair_densities_block(
+                            &all_planes[ch][k],
+                            &all_planes[ch][kp],
+                            &cc_pairs,
+                        );
+                        let (bcc_re, bcc_im) = qblk.projector.project(&cc_re, &cc_im);
+
+                        // W_cc = eps_inv_0(q) * B_cc  (`rank x nc_win^2`)
                         let w_re = DMatrix::from_fn(rank, rank, |i, j| qblk.eps_inv_0[(i, j)].re);
                         let w_im = DMatrix::from_fn(rank, rank, |i, j| qblk.eps_inv_0[(i, j)].im);
-                        let wcv_re = real_product(&w_re, &bcvp_re) - real_product(&w_im, &bcvp_im);
-                        let wcv_im = real_product(&w_re, &bcvp_im) + real_product(&w_im, &bcvp_re);
+                        let wcc_re = real_product(&w_re, &bcc_re) - real_product(&w_im, &bcc_im);
+                        let wcc_im = real_product(&w_re, &bcc_im) + real_product(&w_im, &bcc_re);
 
-                        let bvcp_re_t = bvcp_re.transpose();
-                        let bvcp_im_t = bvcp_im.transpose();
+                        // M[(v,v'), (c,c')] = (B_vv^dagger * W_cc)[vv_idx, cc_idx]
+                        let bvv_re_t = bvv_re.transpose();
+                        let bvv_im_t = bvv_im.transpose();
                         let m_re =
-                            real_product(&bvcp_re_t, &wcv_re) + real_product(&bvcp_im_t, &wcv_im);
+                            real_product(&bvv_re_t, &wcc_re) + real_product(&bvv_im_t, &wcc_im);
                         let m_im =
-                            real_product(&bvcp_re_t, &wcv_im) - real_product(&bvcp_im_t, &wcv_re);
+                            real_product(&bvv_re_t, &wcc_im) - real_product(&bvv_im_t, &wcc_re);
 
                         for v in 0..v_win {
                             for c in 0..c_win {
                                 let row = v * c_win + c;
                                 for vp in 0..v_win {
-                                    let cv_idx = c * v_win + vp;
+                                    let vv_idx = v * v_win + vp;
                                     for cp in 0..c_win {
                                         let col = vp * c_win + cp;
-                                        let vc_idx = v * c_win + cp;
+                                        let cc_idx = c * c_win + cp;
                                         block[(row, col)] = Complex::new(
-                                            inv_nk * m_re[(vc_idx, cv_idx)].report(),
-                                            inv_nk * m_im[(vc_idx, cv_idx)].report(),
+                                            inv_nk * m_re[(vv_idx, cc_idx)].report(),
+                                            inv_nk * m_im[(vv_idx, cc_idx)].report(),
                                         );
                                     }
                                 }
                             }
                         }
                     }
+                    // Screened macroscopic q=0 head: +W_head(0) * delta_{k k'} delta_{v v'} delta_{c c'}.
+                    if k == kp {
+                        for row in 0..block_len {
+                            block[(row, row)] += Complex::new(screening.w_head_0, 0.0);
+                        }
+                    }
                     Ok((k, kp, block))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            for (k, kp, block) in bd_blocks {
-                let r0 = ch_off + k * block_len;
-                let c0 = ch_off + kp * block_len;
+
+            for (k, kp, block) in kd_blocks {
+                let r0 = ch_offset + k * block_len;
+                let c0 = ch_offset + kp * block_len;
                 for r in 0..block_len {
                     for c in 0..block_len {
-                        b_mat[(r0 + r, c0 + c)] -= block[(r, c)];
+                        let val = block[(r, c)];
+                        h_mat[(r0 + r, c0 + c)] -= val;
+                        if k != kp {
+                            h_mat[(c0 + c, r0 + r)] -= val.conj();
+                        }
                     }
                 }
             }
-            ch_off += nk * block_len;
+            ch_offset += nk * block_len;
         }
-        // Symmetrize B = (B + B^T) / 2.
+
+        // Symmetrize H and measure anti-Hermitian residual.
+        let mut max_elem = 0.0f64;
+        let mut max_asym = 0.0f64;
         for i in 0..n_trans {
+            h_mat[(i, i)] = Complex::new(h_mat[(i, i)].re, 0.0);
+            max_elem = max_elem.max(h_mat[(i, i)].re.abs());
             for j in (i + 1)..n_trans {
-                let avg = (b_mat[(i, j)] + b_mat[(j, i)]) * 0.5;
-                b_mat[(i, j)] = avg;
-                b_mat[(j, i)] = avg;
+                let a = h_mat[(i, j)];
+                let b = h_mat[(j, i)].conj();
+                max_elem = max_elem.max(a.norm()).max(b.norm());
+                max_asym = max_asym.max((a - b).norm());
+                let avg = (a + b) * 0.5;
+                h_mat[(i, j)] = avg;
+                h_mat[(j, i)] = avg.conj();
             }
         }
-        // Full Casida Hermitian matrix M = [[A, B], [B^dagger, A*]].
-        let m_full = DMatrix::from_fn(2 * n_trans, 2 * n_trans, |i, j| {
-            match (i < n_trans, j < n_trans) {
-                (true, true) => h_mat[(i, j)],
-                (true, false) => b_mat[(i, j - n_trans)],
-                (false, true) => b_mat[(j, i - n_trans)].conj(),
-                (false, false) => h_mat[(i - n_trans, j - n_trans)].conj(),
+        let hermiticity = if max_elem > 0.0 {
+            max_asym / max_elem
+        } else {
+            0.0
+        };
+
+        let spin_moment_scale = (data.degeneracy / nk as f64).sqrt();
+        let electrons: f64 = data
+            .occ_count
+            .iter()
+            .map(|&nv| nv as f64 * data.degeneracy)
+            .sum();
+
+        // Solve TDA (dense or Davidson + Haydock) or Full Casida!
+        if !request.tda {
+            // Build coupling block B = B^x - B^d.
+            let mut b_mat = DMatrix::<Complex<f64>>::zeros(n_trans, n_trans);
+            if let (Some((vc_re, vc_im)), Some((cv_re, cv_im))) = (&b_q0_vc, &b_q0_cv) {
+                let bx_re = real_product(&vc_re.transpose(), cv_re)
+                    + real_product(&vc_im.transpose(), cv_im);
+                let bx_im = real_product(&vc_re.transpose(), cv_im)
+                    - real_product(&vc_im.transpose(), cv_re);
+                let x_scale = data.degeneracy / nk as f64;
+                for i in 0..n_trans {
+                    for j in 0..n_trans {
+                        b_mat[(i, j)] += Complex::new(
+                            x_scale * bx_re[(i, j)].report(),
+                            x_scale * bx_im[(i, j)].report(),
+                        );
+                    }
+                }
             }
-        });
-        let (m_vals, m_vecs) = eigen(m_full)?;
-        if m_vals.iter().any(|&v| v <= 1e-10) {
-            return Err(invalid(
+            // B^d_{(k,v,c),(k',v',c')} = (1/Nk) sum_{PQ} B^P_{v c'}(k, q)^* eps^{-1}_{PQ}(q, 0) B^Q_{c v'}(k, q)
+            let mut ch_off = 0usize;
+            for ch in 0..data.channels {
+                let (v_start, v_win, c_start, c_win) = windows[ch];
+                let block_len = v_win * c_win;
+                let vc_pairs: Vec<(usize, usize)> = (0..v_win)
+                    .flat_map(|v| (0..c_win).map(move |cp| (v_start + v, c_start + cp)))
+                    .collect();
+                let cv_pairs: Vec<(usize, usize)> = (0..c_win)
+                    .flat_map(|c| (0..v_win).map(move |vp| (c_start + c, v_start + vp)))
+                    .collect();
+                let kk_list: Vec<(usize, usize)> = (0..nk)
+                    .flat_map(|k| (0..nk).map(move |kp| (k, kp)))
+                    .collect();
+                let bd_blocks: Vec<(usize, usize, DMatrix<Complex<f64>>)> = kk_list
+                    .into_par_iter()
+                    .map(|(k, kp)| -> Result<(usize, usize, DMatrix<Complex<f64>>)> {
+                        let q = data.k_minus_k(kp, k);
+                        let qblk = &screening.q_blocks[q];
+                        let rank = qblk.projector.rank;
+                        let mut block = DMatrix::<Complex<f64>>::zeros(block_len, block_len);
+                        if rank > 0 {
+                            let (vcp_re, vcp_im) = pair_densities_block(
+                                &all_planes[ch][k],
+                                &all_planes[ch][kp],
+                                &vc_pairs,
+                            );
+                            let (bvcp_re, bvcp_im) = qblk.projector.project(&vcp_re, &vcp_im);
+                            let (cvp_re, cvp_im) = pair_densities_block(
+                                &all_planes[ch][k],
+                                &all_planes[ch][kp],
+                                &cv_pairs,
+                            );
+                            let (bcvp_re, bcvp_im) = qblk.projector.project(&cvp_re, &cvp_im);
+
+                            let w_re =
+                                DMatrix::from_fn(rank, rank, |i, j| qblk.eps_inv_0[(i, j)].re);
+                            let w_im =
+                                DMatrix::from_fn(rank, rank, |i, j| qblk.eps_inv_0[(i, j)].im);
+                            let wcv_re =
+                                real_product(&w_re, &bcvp_re) - real_product(&w_im, &bcvp_im);
+                            let wcv_im =
+                                real_product(&w_re, &bcvp_im) + real_product(&w_im, &bcvp_re);
+
+                            let bvcp_re_t = bvcp_re.transpose();
+                            let bvcp_im_t = bvcp_im.transpose();
+                            let m_re = real_product(&bvcp_re_t, &wcv_re)
+                                + real_product(&bvcp_im_t, &wcv_im);
+                            let m_im = real_product(&bvcp_re_t, &wcv_im)
+                                - real_product(&bvcp_im_t, &wcv_re);
+
+                            for v in 0..v_win {
+                                for c in 0..c_win {
+                                    let row = v * c_win + c;
+                                    for vp in 0..v_win {
+                                        let cv_idx = c * v_win + vp;
+                                        for cp in 0..c_win {
+                                            let col = vp * c_win + cp;
+                                            let vc_idx = v * c_win + cp;
+                                            block[(row, col)] = Complex::new(
+                                                inv_nk * m_re[(vc_idx, cv_idx)].report(),
+                                                inv_nk * m_im[(vc_idx, cv_idx)].report(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Ok((k, kp, block))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                for (k, kp, block) in bd_blocks {
+                    let r0 = ch_off + k * block_len;
+                    let c0 = ch_off + kp * block_len;
+                    for r in 0..block_len {
+                        for c in 0..block_len {
+                            b_mat[(r0 + r, c0 + c)] -= block[(r, c)];
+                        }
+                    }
+                }
+                ch_off += nk * block_len;
+            }
+            // Symmetrize B = (B + B^T) / 2.
+            for i in 0..n_trans {
+                for j in (i + 1)..n_trans {
+                    let avg = (b_mat[(i, j)] + b_mat[(j, i)]) * 0.5;
+                    b_mat[(i, j)] = avg;
+                    b_mat[(j, i)] = avg;
+                }
+            }
+            // Full Casida Hermitian matrix M = [[A, B], [B^dagger, A*]].
+            let m_full = DMatrix::from_fn(2 * n_trans, 2 * n_trans, |i, j| {
+                match (i < n_trans, j < n_trans) {
+                    (true, true) => h_mat[(i, j)],
+                    (true, false) => b_mat[(i, j - n_trans)],
+                    (false, true) => b_mat[(j, i - n_trans)].conj(),
+                    (false, false) => h_mat[(i - n_trans, j - n_trans)].conj(),
+                }
+            });
+            let (m_vals, m_vecs) = eigen(m_full)?;
+            if m_vals.iter().any(|&v| v <= 1e-10) {
+                return Err(invalid(
                 "full Casida BSE stability matrix is not positive definite (excitonic instability); use approximation='tda'",
             ));
-        }
-        // L = V diag(sqrt(d)), S = L^dagger Sigma L.
-        let l_mat = DMatrix::from_fn(2 * n_trans, 2 * n_trans, |i, j| {
-            m_vecs[(i, j)] * m_vals[j].sqrt()
-        });
-        let sigma_l = DMatrix::from_fn(2 * n_trans, 2 * n_trans, |i, j| {
-            if i < n_trans {
-                l_mat[(i, j)]
-            } else {
-                -l_mat[(i, j)]
             }
-        });
-        let s_mat = l_mat.adjoint() * &sigma_l;
-        let (e_vals, u_vecs) = eigen(s_mat)?;
-        let z_mat = &sigma_l * &u_vecs;
+            // L = V diag(sqrt(d)), S = L^dagger Sigma L.
+            let l_mat = DMatrix::from_fn(2 * n_trans, 2 * n_trans, |i, j| {
+                m_vecs[(i, j)] * m_vals[j].sqrt()
+            });
+            let sigma_l = DMatrix::from_fn(2 * n_trans, 2 * n_trans, |i, j| {
+                if i < n_trans {
+                    l_mat[(i, j)]
+                } else {
+                    -l_mat[(i, j)]
+                }
+            });
+            let s_mat = l_mat.adjoint() * &sigma_l;
+            let (e_vals, u_vecs) = eigen(s_mat)?;
+            let z_mat = &sigma_l * &u_vecs;
 
-        let mut roots = Vec::with_capacity(n_trans);
-        for col in 0..(2 * n_trans) {
-            let e = e_vals[col];
-            if e <= 1e-8 {
-                continue;
+            let mut roots = Vec::with_capacity(n_trans);
+            for col in 0..(2 * n_trans) {
+                let e = e_vals[col];
+                if e <= 1e-8 {
+                    continue;
+                }
+                let norm_f = e.sqrt();
+                let mut x = vec![Complex::new(0.0, 0.0); n_trans];
+                let mut y = vec![Complex::new(0.0, 0.0); n_trans];
+                for t in 0..n_trans {
+                    x[t] = z_mat[(t, col)] / norm_f;
+                    y[t] = z_mat[(n_trans + t, col)] / norm_f;
+                }
+                roots.push(build_root(
+                    e,
+                    &x,
+                    Some(&y),
+                    &transitions,
+                    &p_vc,
+                    spin_moment_scale,
+                    request.triplet,
+                    nk,
+                ));
             }
-            let norm_f = e.sqrt();
-            let mut x = vec![Complex::new(0.0, 0.0); n_trans];
-            let mut y = vec![Complex::new(0.0, 0.0); n_trans];
-            for t in 0..n_trans {
-                x[t] = z_mat[(t, col)] / norm_f;
-                y[t] = z_mat[(n_trans + t, col)] / norm_f;
-            }
-            roots.push(build_root(
-                e,
-                &x,
-                Some(&y),
-                &transitions,
-                &p_vc,
-                spin_moment_scale,
-                request.triplet,
-                nk,
+            roots.sort_by(|a, b| a.energy.total_cmp(&b.energy));
+            return Ok((
+                BseSolution {
+                    response: Response {
+                        roots,
+                        onset,
+                        transitions: n_trans,
+                        bands: band_counts,
+                        volume: data.solid.grid.cell.volume,
+                        electrons,
+                        hermiticity,
+                        kpoints: nk,
+                        blocks: nk,
+                    },
+                    ctx: data.solid.ctx.clone(),
+                    haydock_hamiltonian: None,
+                    haydock_dipoles: vec![],
+                    haydock_prefactor: 0.0,
+                    krylov: request.krylov,
+                },
+                screening,
             ));
         }
-        roots.sort_by(|a, b| a.energy.total_cmp(&b.energy));
-        return Ok((
-            BseSolution {
-                response: Response {
-                    roots,
-                    onset,
-                    transitions: n_trans,
-                    bands: band_counts,
-                    volume: data.solid.grid.cell.volume,
-                    electrons,
-                    hermiticity,
-                    kpoints: nk,
-                    blocks: nk,
-                },
-                ctx: data.solid.ctx.clone(),
-                haydock_hamiltonian: None,
-                haydock_dipoles: vec![],
-                haydock_prefactor: 0.0,
-                krylov: request.krylov,
-            },
-            screening,
-        ));
-    }
 
-    // TDA branch: dense if small, Davidson + Haydock if large.
-    if n_trans <= DENSE_LIMIT {
-        let (evals, evecs) = eigen(h_mat)?;
-        let mut roots = Vec::with_capacity(n_trans);
-        for col in 0..n_trans {
-            let e = evals[col];
-            let x: Vec<Complex<f64>> = (0..n_trans).map(|t| evecs[(t, col)]).collect();
+        // TDA branch: dense if small, Davidson + Haydock if large.
+        if n_trans <= DENSE_LIMIT {
+            let (evals, evecs) = eigen(h_mat)?;
+            let mut roots = Vec::with_capacity(n_trans);
+            for col in 0..n_trans {
+                let e = evals[col];
+                let x: Vec<Complex<f64>> = (0..n_trans).map(|t| evecs[(t, col)]).collect();
+                roots.push(build_root(
+                    e,
+                    &x,
+                    None,
+                    &transitions,
+                    &p_vc,
+                    spin_moment_scale,
+                    request.triplet,
+                    nk,
+                ));
+            }
+            return Ok((
+                BseSolution {
+                    response: Response {
+                        roots,
+                        onset,
+                        transitions: n_trans,
+                        bands: band_counts,
+                        volume: data.solid.grid.cell.volume,
+                        electrons,
+                        hermiticity,
+                        kpoints: nk,
+                        blocks: nk,
+                    },
+                    ctx: data.solid.ctx.clone(),
+                    haydock_hamiltonian: None,
+                    haydock_dipoles: vec![],
+                    haydock_prefactor: 0.0,
+                    krylov: request.krylov,
+                },
+                screening,
+            ));
+        }
+
+        // Large TDA transition space: Davidson for lowest excitons + Haydock for broadband spectrum.
+        let want = request.roots.max(1).min(n_trans);
+        let mut diag2 = Vec::with_capacity(2 * n_trans);
+        for t in 0..n_trans {
+            diag2.push(h_mat[(t, t)].re);
+        }
+        for t in 0..n_trans {
+            diag2.push(h_mat[(t, t)].re);
+        }
+        let op = EmbeddedHermitian {
+            h: &h_mat,
+            diag: diag2,
+        };
+        let dav_opts = davidson::Options {
+            roots: (2 * want).min(2 * n_trans),
+            tolerance: 1e-6,
+            max_iterations: 200,
+            max_subspace: (8 * want + 32).min(2 * n_trans),
+        };
+        let sol = davidson::lowest(&op, &dav_opts)?;
+        // Complex Rayleigh-Ritz on the converged complex subspace.
+        let mut basis_c: Vec<Vec<Complex<f64>>> = Vec::new();
+        for col_idx in 0..sol.vectors.ncols() {
+            let mut z: Vec<Complex<f64>> = (0..n_trans)
+                .map(|i| {
+                    Complex::new(
+                        sol.vectors[(i, col_idx)],
+                        sol.vectors[(n_trans + i, col_idx)],
+                    )
+                })
+                .collect();
+            // Modified Gram-Schmidt against existing basis.
+            for prev in &basis_c {
+                let dot: Complex<f64> = prev.iter().zip(&z).map(|(a, b)| a.conj() * b).sum();
+                for (zi, pi) in z.iter_mut().zip(prev) {
+                    *zi -= dot * pi;
+                }
+            }
+            let norm = z.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
+            if norm > 1e-8 {
+                for zi in &mut z {
+                    *zi /= norm;
+                }
+                basis_c.push(z);
+            }
+        }
+        let sub_n = basis_c.len();
+        let mut h_sub = DMatrix::<Complex<f64>>::zeros(sub_n, sub_n);
+        for j in 0..sub_n {
+            let col_j = nalgebra::DVector::from_vec(basis_c[j].clone());
+            let h_col = &h_mat * &col_j;
+            for i in 0..sub_n {
+                let dot: Complex<f64> = basis_c[i]
+                    .iter()
+                    .zip(h_col.iter())
+                    .map(|(a, b)| a.conj() * b)
+                    .sum();
+                h_sub[(i, j)] = dot;
+            }
+        }
+        let (sub_vals, sub_vecs) = eigen(h_sub)?;
+        let mut roots = Vec::with_capacity(want.min(sub_n));
+        for col in 0..want.min(sub_n) {
+            let mut x = vec![Complex::new(0.0, 0.0); n_trans];
+            for b in 0..sub_n {
+                let w = sub_vecs[(b, col)];
+                for t in 0..n_trans {
+                    x[t] += w * basis_c[b][t];
+                }
+            }
             roots.push(build_root(
-                e,
+                sub_vals[col],
                 &x,
                 None,
                 &transitions,
@@ -726,7 +853,21 @@ pub fn bse_cached<R: MolecularReal>(
                 nk,
             ));
         }
-        return Ok((
+
+        // Prepare Haydock dipoles h^a_t = p^a_t / D_t for broadband spectrum.
+        let haydock_dipoles: Vec<[Complex<f64>; 3]> = (0..n_trans)
+            .map(|t| {
+                if request.triplet {
+                    [Complex::new(0.0, 0.0); 3]
+                } else {
+                    std::array::from_fn(|a| p_vc[t][a] / diag_e[t])
+                }
+            })
+            .collect();
+        let haydock_prefactor =
+            4.0 * PI * data.degeneracy / (nk as f64 * data.solid.grid.cell.volume);
+
+        Ok((
             BseSolution {
                 response: Response {
                     roots,
@@ -740,125 +881,13 @@ pub fn bse_cached<R: MolecularReal>(
                     blocks: nk,
                 },
                 ctx: data.solid.ctx.clone(),
-                haydock_hamiltonian: None,
-                haydock_dipoles: vec![],
-                haydock_prefactor: 0.0,
-                krylov: request.krylov,
+                haydock_hamiltonian: Some(h_mat),
+                haydock_dipoles,
+                haydock_prefactor,
+                krylov: request.krylov.max(16),
             },
             screening,
-        ));
-    }
-
-    // Large TDA transition space: Davidson for lowest excitons + Haydock for broadband spectrum.
-    let want = request.roots.max(1).min(n_trans);
-    let mut diag2 = Vec::with_capacity(2 * n_trans);
-    for t in 0..n_trans {
-        diag2.push(h_mat[(t, t)].re);
-    }
-    for t in 0..n_trans {
-        diag2.push(h_mat[(t, t)].re);
-    }
-    let op = EmbeddedHermitian {
-        h: &h_mat,
-        diag: diag2,
-    };
-    let dav_opts = davidson::Options {
-        roots: (2 * want).min(2 * n_trans),
-        tolerance: 1e-6,
-        max_iterations: 200,
-        max_subspace: (8 * want + 32).min(2 * n_trans),
-    };
-    let sol = davidson::lowest(&op, &dav_opts)?;
-    // Complex Rayleigh-Ritz on the converged complex subspace.
-    let mut basis_c: Vec<Vec<Complex<f64>>> = Vec::new();
-    for col_idx in 0..sol.vectors.ncols() {
-        let mut z: Vec<Complex<f64>> = (0..n_trans)
-            .map(|i| Complex::new(sol.vectors[(i, col_idx)], sol.vectors[(n_trans + i, col_idx)]))
-            .collect();
-        // Modified Gram-Schmidt against existing basis.
-        for prev in &basis_c {
-            let dot: Complex<f64> = prev.iter().zip(&z).map(|(a, b)| a.conj() * b).sum();
-            for (zi, pi) in z.iter_mut().zip(prev) {
-                *zi -= dot * pi;
-            }
-        }
-        let norm = z.iter().map(|c| c.norm_sqr()).sum::<f64>().sqrt();
-        if norm > 1e-8 {
-            for zi in &mut z {
-                *zi /= norm;
-            }
-            basis_c.push(z);
-        }
-    }
-    let sub_n = basis_c.len();
-    let mut h_sub = DMatrix::<Complex<f64>>::zeros(sub_n, sub_n);
-    for j in 0..sub_n {
-        let col_j = nalgebra::DVector::from_vec(basis_c[j].clone());
-        let h_col = &h_mat * &col_j;
-        for i in 0..sub_n {
-            let dot: Complex<f64> = basis_c[i]
-                .iter()
-                .zip(h_col.iter())
-                .map(|(a, b)| a.conj() * b)
-                .sum();
-            h_sub[(i, j)] = dot;
-        }
-    }
-    let (sub_vals, sub_vecs) = eigen(h_sub)?;
-    let mut roots = Vec::with_capacity(want.min(sub_n));
-    for col in 0..want.min(sub_n) {
-        let mut x = vec![Complex::new(0.0, 0.0); n_trans];
-        for b in 0..sub_n {
-            let w = sub_vecs[(b, col)];
-            for t in 0..n_trans {
-                x[t] += w * basis_c[b][t];
-            }
-        }
-        roots.push(build_root(
-            sub_vals[col],
-            &x,
-            None,
-            &transitions,
-            &p_vc,
-            spin_moment_scale,
-            request.triplet,
-            nk,
-        ));
-    }
-
-    // Prepare Haydock dipoles h^a_t = p^a_t / D_t for broadband spectrum.
-    let haydock_dipoles: Vec<[Complex<f64>; 3]> = (0..n_trans)
-        .map(|t| {
-            if request.triplet {
-                [Complex::new(0.0, 0.0); 3]
-            } else {
-                std::array::from_fn(|a| p_vc[t][a] / diag_e[t])
-            }
-        })
-        .collect();
-    let haydock_prefactor = 4.0 * PI * data.degeneracy / (nk as f64 * data.solid.grid.cell.volume);
-
-    Ok((
-        BseSolution {
-            response: Response {
-                roots,
-                onset,
-                transitions: n_trans,
-                bands: band_counts,
-                volume: data.solid.grid.cell.volume,
-                electrons,
-                hermiticity,
-                kpoints: nk,
-                blocks: nk,
-            },
-            ctx: data.solid.ctx.clone(),
-            haydock_hamiltonian: Some(h_mat),
-            haydock_dipoles,
-            haydock_prefactor,
-            krylov: request.krylov.max(16),
-        },
-        screening,
-    ))
+        ))
     })
 }
 

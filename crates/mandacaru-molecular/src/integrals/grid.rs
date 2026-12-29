@@ -37,13 +37,13 @@ pub struct PawSupercellSource<R: mandacaru_periodic::real::PeriodicReal = f64> {
     pub fock: crate::periodic::paw_fock::Cache,
 }
 /// The lattice-summed electrostatics of a periodic cell, built by `molecular::periodic`.
-pub(crate) struct PeriodicElectrostatics {
+pub(crate) struct PeriodicElectrostatics<R = f64> {
     /// Zero-mean Ewald potential of the ion lattice on the grid (what an electron feels).
-    pub external: Buffer<f64>,
+    pub external: Buffer<R>,
     /// Ion-ion Ewald energy of the cell.
-    pub ions: f64,
+    pub ions: R,
     /// `1/2 N_e v_M` for the neutral cell.
-    pub madelung: f64,
+    pub madelung: R,
     pub supercell: Arc<crate::periodic::Supercell>,
 }
 pub fn pair_integrals<T: Sample>(
@@ -865,6 +865,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             resolution_ratios: Vec::new(),
             corrections: None,
             paw_setup: None,
+            output: None,
             supercell: Some(supercell),
             madelung,
             paw_supercell: Some(Arc::new(source)),

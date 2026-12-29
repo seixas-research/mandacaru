@@ -946,7 +946,7 @@ fn float32_molecular_realtime_matches_float64() {
             ctx,
             geometry.clone(),
             grid.clone(),
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::NAO_SZ,
             "spectral",
             None,
         )

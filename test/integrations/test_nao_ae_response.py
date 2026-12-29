@@ -89,12 +89,11 @@ def test_a_request_that_cuts_a_spin_orbit_multiplet_returns_its_states():
     assert (np.asarray(four.oscillator_strengths)[1:] > 0).all()
 
 
-def test_a_fully_polarized_cation_has_forces_with_the_regularized_functional():
-    """H2+ is fully polarized (no minority spin anywhere): the spin scaling of plain PBE
-    correlation has no derivative there, so ``xc="pbe"`` raises by name at the excited-state
-    force, and ``xc="reg-pbe"`` (the same functional with the scaling smoothed at |zeta| = 1)
-    has it. The stretched cation's ground-state force restores the bond, and the first root
-    (the antibonding sigma_u state) pushes the atoms apart with equal and opposite forces."""
+def test_a_fully_polarized_cation_has_excited_state_forces():
+    """H2+ is fully polarized (no minority spin anywhere). The stretched cation's ground-state
+    force restores the bond, and its first excited state (``xc="pbe"`` and the regularized
+    ``xc="reg-pbe"``) has equal and opposite forces along the bond and none across it, pushing
+    the atoms apart. The meta-GGA refuses by name."""
     def cation(xc, **options):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.6]], cell=[6, 6, 6])
         atoms.center()
@@ -108,11 +107,13 @@ def test_a_fully_polarized_cation_has_forces_with_the_regularized_functional():
 
     ground = cation("reg-pbe").get_forces()[:, 2]
     assert ground[0] > 0.1 and ground[1] < -0.1 and abs(ground.sum()) < 1e-6, ground
-    excited = cation("reg-pbe", excited_state={"root": 0, "approximation": "tda"})
-    forces = excited.get_forces()[:, 2]
-    assert forces[1] > 0.1 and abs(forces.sum()) < 1e-6, forces
-    with pytest.raises(NotImplementedError, match="reg-pbe"):
-        cation("pbe", excited_state={"root": 0, "approximation": "tda"}).get_forces()
+    for xc in ("pbe", "reg-pbe"):
+        excited = cation(xc, excited_state={"root": 0, "approximation": "tda"})
+        forces = excited.get_forces()
+        assert forces[1, 2] > 0.1 and abs(forces[:, 2].sum()) < 1e-6, (xc, forces)
+        assert np.abs(forces[:, :2]).max() < 1e-5, (xc, forces)
+    with pytest.raises(NotImplementedError, match="fully polarized"):
+        cation("r2scan", excited_state={"root": 0, "approximation": "tda"}).get_forces()
 
 
 def test_the_spinor_hybrid_excited_state_force_pushes_the_bond_of_the_triplet_apart():
@@ -176,12 +177,12 @@ def test_the_bader_and_voronoi_populations_of_lithium_hydride_sum_to_the_electro
         assert q[0] > 0.05 and q[1] < -0.05, method
 
 
-def cation_roots(moments, spacing, xc="lda"):
+def cation_roots(moments, spacing, xc="lda", size="DZP"):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=[6, 6, 6])
     atoms.center()
     atoms.set_initial_magnetic_moments(moments)
     atoms.calc = Mandacaru(method="dft", xc=xc, grid_spacing=spacing, charge=1,
-                           basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0,
+                           basis={"name": "NAO-AE", "size": size, "integration_level": 0,
                                   "points": 600})
     return atoms.calc.get_excitations(2, approximation="casida")
 
@@ -205,8 +206,10 @@ def test_the_spinor_meta_gga_pole_does_not_depend_on_the_grid_spacing():
     """The spinor r2SCAN kernel is the engine's too: the cation's roots are the same at two
     spacings, and the second one is the collinear r2SCAN root."""
     tilted = np.array([[0.3, 0.0, 0.4], [0.3, 0.0, 0.4]])
-    found = [cation_roots(tilted, spacing, "r2scan").energies[:2] for spacing in (0.4, 0.25)]
-    collinear = cation_roots([0.5, 0.5], 0.4, "r2scan")
+    # one zeta: a meta-GGA's transition densities take the finer rule, several times the
+    # work of the other kernels
+    found = [cation_roots(tilted, spacing, "r2scan", "SZP").energies[:2] for spacing in (0.4, 0.25)]
+    collinear = cation_roots([0.5, 0.5], 0.4, "r2scan", "SZP")
     reference = collinear.energies[int(np.argmax(collinear.oscillator_strengths))]
     assert np.abs(found[0] - found[1]).max() < 1e-3, found
     assert np.abs(found[0] - reference).min() < 2e-3, (found, reference)
@@ -355,6 +358,25 @@ def test_the_float32_hse06_excited_state_force_follows_float64_to_the_float32_to
     # the force is 29.5 eV/Angstrom: 5.4e-3 is a relative 1.8e-4, the float32 level of the
     # screened hole's fourth derivative (the tolerance is set per type)
     assert np.abs(forces["float32"] - forces["float64"]).max() < 2e-2
+
+
+@pytest.mark.parametrize("precision, tol", [("float64", 1e-5), ("float32", 2e-2)])
+@pytest.mark.parametrize("xc", ["rhf", "pbe0"])
+def test_a_density_fitted_molecule_has_excited_state_forces(xc, precision, tol):
+    """The excited-state force of a fitted molecule takes the fit's exchange (and, for
+    Hartree-Fock, Coulomb) derivative: the repulsive triplet of H2 pushes the atoms apart with
+    equal and opposite forces, to the tolerance of the precision."""
+    method = {"method": "rhf"} if xc == "rhf" else {"method": "dft", "xc": xc}
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6, 6, 6])
+    atoms.center()
+    atoms.calc = Mandacaru(
+        precision=precision, grid_spacing=0.3, two_body={"method": "ri-v"},
+        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+        excited_state={"root": 0, "spin": "triplet", "approximation": "tda"},
+        **method,
+    )
+    forces = atoms.get_forces()[:, 2]
+    assert forces[1] > 1.0 and abs(forces.sum()) < tol, forces
 
 
 def test_the_float32_r2scan_excited_state_force_follows_float64_to_the_float32_tolerance():

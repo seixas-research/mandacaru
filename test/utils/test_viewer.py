@@ -161,7 +161,7 @@ class TestFromTheCalculator:
     def calc(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.6]], cell=[6, 6, 6])
         atoms.center()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.30,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.30,
                                trace=False)
         atoms.get_potential_energy()
         return atoms.calc
@@ -175,7 +175,7 @@ class TestFromTheCalculator:
 
     def test_h_resamples_on_a_finer_grid_of_the_same_box(self, calc, tmp_path):
         coarse = calc.volumetric_field("natural_orbital", 1)
-        viewer = Viewer3D(calc, "natural_orbital", 1, grid_spacing=0.2, mode="isosurface",
+        viewer = Viewer3D(calc, "natural_orbital", 1, grid_spacing=0.15, mode="isosurface",
                           figsize=(2, 2))
         assert viewer.field.data.size > coarse.data.size
         assert viewer.field.norm == pytest.approx(1.0, abs=0.05)

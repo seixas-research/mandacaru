@@ -533,7 +533,7 @@ def test_the_paw_integrations_are_in_the_zero_tier():
     tier = GATE["tier_of"]
     assert {tier(m) for m in (
         "integrations/paw.py",
-        "integrations/paw_molecular.py", "pseudopotentials/paw.py", "basis/hao.py",
+        "integrations/paw_molecular.py", "pseudopotentials/paw.py", "basis/gaussian.py",
         "integrals/grid.py", "models/basis.py")} == {"zero"}
     assert tier("core/mapping.py") == "q" and tier("workflows/qpe.py") == "q"
     assert tier("integrations/ase.py") == "a" and tier("calculation.py") == "a"

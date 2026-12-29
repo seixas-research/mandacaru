@@ -99,7 +99,7 @@ def test_the_two_directions_and_the_other_methods_are_refused(tmp_path):
     with pytest.raises(ValueError, match="load_state"):
         silicon(load_state=path, checkpoint=str(tmp_path / "c"), resume=str(tmp_path / "c"))
     with pytest.raises(ValueError, match="save_state"):
-        Mandacaru(method="vqe", basis="HAO", save_state=path)
+        Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, save_state=path)
 
 
 def test_a_float32_state_is_smaller_and_gives_back_its_energy(tmp_path):

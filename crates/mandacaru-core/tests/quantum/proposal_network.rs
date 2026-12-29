@@ -58,6 +58,54 @@ fn graph_descriptors_match_reference_occupations_and_weighted_pauli_supports() {
 }
 
 #[test]
+fn a_float32_graph_holds_the_float64_features_and_embeds_in_float32() {
+    use num_complex::Complex;
+    let context = Context::new(Some(1), 16 << 20).unwrap();
+    {
+        let wide = graph(&context);
+        let term = |label: &str, re: f32, im: f32| (label.to_string(), Complex::new(re, im));
+        let narrow = BipartiteGraph::<f32>::new(
+            &context,
+            4,
+            0b1001,
+            &[
+                term("ZIII", -0.3, 0.),
+                term("XXII", 0.2, 0.),
+                term("IYYI", 0.1, 0.),
+                term("IIIZ", 0.4, 0.),
+            ],
+            &[
+                vec![term("XIXI", 0., 1.), term("YIYI", 0., 0.5)],
+                vec![term("IYIZ", 0., 1.), term("ZIXI", 0., -0.2)],
+            ],
+        )
+        .unwrap();
+        for (a, b) in [
+            (&wide.qubit, &narrow.qubit),
+            (&wide.term, &narrow.term),
+            (&wide.descriptors, &narrow.descriptors),
+            (&wide.overlap, &narrow.overlap),
+            (&wide.global, &narrow.global),
+        ] {
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert!(
+                    (x - f64::from(*y)).abs() < 1e-6 * x.abs().max(1.),
+                    "{x} {y}"
+                );
+            }
+        }
+        let parameters = Parameters::<f32>::new(&context, 7).unwrap();
+        let mut tape = Tape::<f32>::new(&context);
+        let variables = parameters.variables(&mut tape).unwrap();
+        let (global, per_operator) = network::embed(&mut tape, &variables, &narrow).unwrap();
+        for id in [global, per_operator] {
+            assert!(tape.value(id).iter().all(|v| v.is_finite()));
+        }
+    }
+    assert_eq!(context.memory_used(), 0);
+}
+
+#[test]
 fn message_passing_parameter_gradients_and_serialization_match_independent_displacements() {
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {

@@ -1,0 +1,47 @@
+\chapter*{About this guide}
+\addcontentsline{toc}{chapter}{About this guide}
+\markboth{About this guide}{}
+
+Mandacaru is a framework for electronic structure and fermionic quantum
+simulation with variational quantum algorithms, aimed at NISQ hardware (IBM
+Quantum through Qiskit, Amazon Braket). One ASE calculator, \opt{Mandacaru},
+runs the whole pipeline: geometry, basis, real-space integrals, a
+second-quantized Hamiltonian, the fermion-to-qubit mapping, the ansatz and the
+variational solver. The same calculator runs Hartree--Fock and Kohn--Sham
+density functional theory for molecules and crystals. The numerical engine is
+written in Rust; Python is the interface.
+
+This is a short guide for the person who uses Mandacaru. It covers the path
+from installation to a first hardware rehearsal and leaves the full list of
+options to the online manual (Chapter~\ref{ch:reference}).
+
+\section*{Conventions}
+
+A listing with a green bar is something you type. A listing with a gray bar is
+what a run of this version printed:
+
+\begin{shell}
+mandacaru --version
+\end{shell}
+\begin{runoutput}
+26.12.16
+\end{runoutput}
+
+Printed numbers illustrate the form of the output. They were not converged with
+respect to basis size, grid spacing or k-point mesh, and they can differ in the
+last digits on another machine. No number appears here that a run did not print.
+
+\begin{mdnote}
+Background that explains why something behaves the way it does.
+\end{mdnote}
+\begin{mdtip}
+A working habit that saves time.
+\end{mdtip}
+\begin{mdwarn}
+Something that costs money or quota, raises an error, or limits the accuracy of
+a result.
+\end{mdwarn}
+
+Energies are in eV and positions and lattice constants in \AA, as in ASE.
+Radial quantities of a basis are in Bohr and pressures in GPa. This guide
+documents Mandacaru \textbf{\mandacaruversion}.

@@ -419,7 +419,7 @@ impl PyCrystal {
         };
         let opts = mandacaru_periodic::solver::Options::default();
         let (gc_txt, gc_dict, result) = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_built!(&self.inner, (R, c) => {
                     let gc = solve_constant_potential(&**c, &opts, &cfg, None)?;
                     let txt = gc.to_txt(&cfg);
@@ -440,7 +440,7 @@ impl PyCrystal {
                         held,
                     ))
                 })
-            })
+            }))
             .map_err(error)?;
         let (grand, excess, surface, potential, pzc, work, electrons, outer, converged) = gc_dict;
         let dict = pyo3::types::PyDict::new(py);
@@ -540,7 +540,7 @@ impl PyCrystal {
             with_built!(&self.inner, (R, c) => c.require_state_support()).map_err(error)?;
         }
         let inner = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_built!(&self.inner, (R, c) => {
                     if let Some(path) = &load_state {
                         let state = c.load_state(&options, std::path::Path::new(path))?;
@@ -555,7 +555,7 @@ impl PyCrystal {
                     }
                     Ok(<R as Precise>::solved(c.clone(), Arc::new(solved)))
                 })
-            })
+            }))
             .map_err(error)?;
         Ok(PyPeriodicResult {
             inner,
@@ -605,6 +605,32 @@ pub struct PyPeriodicResult {
 }
 
 /// The force and stress engine of a result, at the precision of its crystal.
+/// Forces per atom as an `(atoms, 3)` array of the run's scalar.
+fn force_array<R: numpy::Element>(
+    py: Python<'_>,
+    forces: Vec<[R; 3]>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let atoms = forces.len();
+    Ok(array(py, &[atoms, 3], forces.into_iter().flatten().collect())?.into_any())
+}
+
+/// The stress record with its tensors in the run's scalar; the volume is a Python float (float64:
+/// the interface).
+fn stress_dict<R: numpy::Element>(
+    py: Python<'_>,
+    stress: mandacaru_periodic::stress_terms::Stress<R>,
+) -> PyResult<Bound<'_, PyDict>> {
+    let out = PyDict::new(py);
+    for (name, tensor) in [("sigma", stress.sigma), ("gradient", stress.gradient)] {
+        out.set_item(
+            name,
+            array(py, &[3, 3], tensor.into_iter().flatten().collect())?,
+        )?;
+    }
+    out.set_item("volume", stress.volume)?;
+    Ok(out)
+}
+
 pub(crate) enum Forces {
     Float64(mandacaru_periodic::response::Response<f64>),
     Float32(mandacaru_periodic::response::Response<f32>),
@@ -855,11 +881,11 @@ impl PyPeriodicResult {
                 opts.spread_tolerance = st;
             }
             let out = py
-                .detach(|| {
+                .detach(crate::cancel::pooled(self.inner.context(), || {
                     with_solved!(&self.inner, (R, c, r) => {
                         converge_hubbard_u(&**c, &**r, &opts).map(|out| out.response)
                     })
-                })
+                }))
                 .map_err(error)?;
             return Ok(super::hubbard::PyHubbardResponse::from_periodic(
                 out,
@@ -868,11 +894,11 @@ impl PyPeriodicResult {
             ));
         }
         let res = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::hubbard_response(&**c, &**r, &alphas)
                 })
-            })
+            }))
             .map_err(error)?;
         Ok(super::hubbard::PyHubbardResponse::from_periodic(
             res,
@@ -903,73 +929,82 @@ impl PyPeriodicResult {
         // A float32 crystal is localized, screened and downfolded in float32, any other in
         // float64 (the arrays handed to Python are widened exactly).
         let inner = py
-            .detach(|| -> mandacaru_math::Result<super::wannier::Held> {
-                Ok(match &self.inner {
-                    Solved::Float32(crystal, state) => super::wannier::Held::Narrow(Arc::new(
-                        mandacaru_periodic::wannier::setup::Wannier::build(
-                            crystal.clone(),
-                            state.clone(),
-                            setup,
-                            request_json,
-                            &options,
-                        )?,
-                    )),
-                    Solved::Float64(crystal, state) => super::wannier::Held::Wide(Arc::new(
-                        mandacaru_periodic::wannier::setup::Wannier::build(
-                            crystal.clone(),
-                            state.clone(),
-                            setup,
-                            request_json,
-                            &options,
-                        )?,
-                    )),
-                })
-            })
+            .detach(crate::cancel::pooled(
+                self.inner.context(),
+                || -> mandacaru_math::Result<super::wannier::Held> {
+                    Ok(match &self.inner {
+                        Solved::Float32(crystal, state) => super::wannier::Held::Narrow(Arc::new(
+                            mandacaru_periodic::wannier::setup::Wannier::build(
+                                crystal.clone(),
+                                state.clone(),
+                                setup,
+                                request_json,
+                                &options,
+                            )?,
+                        )),
+                        Solved::Float64(crystal, state) => super::wannier::Held::Wide(Arc::new(
+                            mandacaru_periodic::wannier::setup::Wannier::build(
+                                crystal.clone(),
+                                state.clone(),
+                                setup,
+                                request_json,
+                                &options,
+                            )?,
+                        )),
+                    })
+                },
+            ))
             .map_err(error)?;
         Ok(super::wannier::PyWannierResult { inner })
     }
     /// The analytic force `-dF/dtau` per atom, Hartree/Bohr, shape `(n_atoms, 3)`, of the
     /// converged crystal, rebuilt in Rust from the crystal's own setup description. Raises
     /// `NotImplementedError` naming the cause for everything the engine does not differentiate.
-    fn forces<'py>(&self, py: Python<'py>) -> PyResult<Array<'py, f64>> {
-        let forces = py
-            .detach(|| {
-                Ok::<_, mandacaru_math::Error>(match (self.response()?, &self.inner) {
-                    (Forces::Float64(e), Solved::Float64(c, r)) => e.forces(c, r)?,
-                    (Forces::Float32(e), Solved::Float32(c, r)) => e.forces(c, r)?,
-                    _ => unreachable!("the engine of a result is of its precision"),
-                })
-            })
-            .map_err(error)?;
-        array(
-            py,
-            &[forces.len(), 3],
-            forces.into_iter().flatten().collect(),
-        )
+    fn forces<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        match (self.response().map_err(error)?, &self.inner) {
+            (Forces::Float64(e), Solved::Float64(c, r)) => {
+                let forces = py
+                    .detach(crate::cancel::pooled(self.inner.context(), || {
+                        e.forces_in(c, r)
+                    }))
+                    .map_err(error)?;
+                force_array(py, forces)
+            }
+            (Forces::Float32(e), Solved::Float32(c, r)) => {
+                let forces = py
+                    .detach(crate::cancel::pooled(self.inner.context(), || {
+                        e.forces_in(c, r)
+                    }))
+                    .map_err(error)?;
+                force_array(py, forces)
+            }
+            _ => unreachable!("the engine of a result is of its precision"),
+        }
     }
     /// The analytic stress at the pins of the crystal, Hartree/Bohr^3: `sigma = (g + g^T) / (2 Omega)`
     /// with `g_ab = dF/d eps_ab` (`gradient`, Hartree, symmetrized and averaged over the point group
     /// of the mesh) and the cell `volume` (Bohr^3). The 3x3 arrays are row-major `[a][b]`; the
     /// Voigt order and units are the Python caller's.
     fn stress<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let stress = py
-            .detach(|| {
-                Ok::<_, mandacaru_math::Error>(match (self.response()?, &self.inner) {
-                    (Forces::Float64(e), Solved::Float64(c, r)) => e.stress(c, r)?,
-                    (Forces::Float32(e), Solved::Float32(c, r)) => e.stress(c, r)?,
-                    _ => unreachable!("the engine of a result is of its precision"),
-                })
-            })
-            .map_err(error)?;
-        let out = PyDict::new(py);
-        for (name, tensor) in [("sigma", stress.sigma), ("gradient", stress.gradient)] {
-            out.set_item(
-                name,
-                array(py, &[3, 3], tensor.into_iter().flatten().collect())?,
-            )?;
+        match (self.response().map_err(error)?, &self.inner) {
+            (Forces::Float64(e), Solved::Float64(c, r)) => {
+                let stress = py
+                    .detach(crate::cancel::pooled(self.inner.context(), || {
+                        e.stress_in(c, r)
+                    }))
+                    .map_err(error)?;
+                stress_dict(py, stress)
+            }
+            (Forces::Float32(e), Solved::Float32(c, r)) => {
+                let stress = py
+                    .detach(crate::cancel::pooled(self.inner.context(), || {
+                        e.stress_in(c, r)
+                    }))
+                    .map_err(error)?;
+                stress_dict(py, stress)
+            }
+            _ => unreachable!("the engine of a result is of its precision"),
         }
-        out.set_item("volume", stress.volume)?;
-        Ok(out)
     }
     /// Berry phases and Wilson loops of the strings along `G_direction` of the mesh `size`
     /// (`periodic::berry::strings`); `bands` is `None` (an insulator's occupied bands) or a
@@ -1124,7 +1159,7 @@ impl PyPeriodicResult {
             }
             let (values, _input) = copy(&c.context, &trials)?;
             let out = py
-                .detach(|| mandacaru_periodic::analysis::projectability(&**c, &**r, &values, targets))
+                .detach(crate::cancel::pooled(self.inner.context(), || mandacaru_periodic::analysis::projectability(&**c, &**r, &values, targets)))
                 .map_err(error)?;
             let result = PyDict::new(py);
             result.set_item(
@@ -1336,7 +1371,7 @@ impl PyPeriodicResult {
         with_solved!(&self.inner, (R, c, r) => {
             let (energies, _memory) = copy(&c.context, &energies_ha)?;
             let out = py
-                .detach(|| {
+                .detach(crate::cancel::pooled(self.inner.context(), || {
                     mandacaru_periodic::analysis::density_of_states(
                         &**c,
                         &**r,
@@ -1344,7 +1379,7 @@ impl PyPeriodicResult {
                         width_ha,
                         projected,
                     )
-                })
+                }))
                 .map_err(error)?;
             array(
                 py,
@@ -1369,7 +1404,7 @@ impl PyPeriodicResult {
             .map_err(error)?;
         let owned = data_json.to_owned();
         let (eps, projections) = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 let v: serde_json::Value = serde_json::from_str(&owned)
                     .map_err(|e| mandacaru_math::Error::Invalid(e.to_string()))?;
                 let raw = v.as_array().filter(|a| !a.is_empty()).ok_or_else(|| {
@@ -1397,7 +1432,7 @@ impl PyPeriodicResult {
                 }
                 let bands = mandacaru_periodic::analysis::bands_of_points(c, r, &points)?;
                 Ok::<_, mandacaru_math::Error>((bands.eigenvalues, bands.projections))
-            })
+            }))
             .map_err(error)?;
         let nk = eps.len() / (c.spins * c.bands());
         let out = PyDict::new(py);
@@ -1420,7 +1455,7 @@ impl PyPeriodicResult {
         let setup = self.resolve_setup(py)?;
         with_solved!(&self.inner, (R, c, r) => {
             let bands = py
-                .detach(|| mandacaru_periodic::analysis::bands_at(&**c, &setup, &**r, &fractional_k))
+                .detach(crate::cancel::pooled(self.inner.context(), || mandacaru_periodic::analysis::bands_at(&**c, &setup, &**r, &fractional_k)))
                 .map_err(error)?;
             let nk = fractional_k.len();
             let out = PyDict::new(py);
@@ -1445,11 +1480,11 @@ impl PyPeriodicResult {
     ) -> PyResult<Bound<'py, PyDict>> {
         let setup = self.resolve_setup(py)?;
         let data = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::fatbands::fatbands_at(&**c, &setup, &**r, &fractional_k)
                 })
-            })
+            }))
             .map_err(error)?;
         let n_orb = data.orbitals.len();
         let out = PyDict::new(py);
@@ -1523,12 +1558,12 @@ impl PyPeriodicResult {
             }
         };
         let unfolded = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     let sampler = Sampler::new(&**c, &**r, &setup)?;
                     unfolding::unfold_bands(&sampler, &fractional_k, &m_mat)
                 })
-            })
+            }))
             .map_err(error)?;
 
         let out = PyDict::new(py);
@@ -1690,7 +1725,7 @@ impl PyPeriodicResult {
             None => None,
         };
         let dos = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                 let reduction = {
                     let _clock = c.context.stage("dos reduction");
@@ -1706,7 +1741,7 @@ impl PyPeriodicResult {
                 };
                 tetrahedron_dos(&**c, &setup, &**r, &reduction, axis, projected)
                 })
-            })
+            }))
             .map_err(error)?;
         let out = PyDict::new(py);
         let points = dos.axis.len();
@@ -1734,7 +1769,7 @@ impl PyPeriodicResult {
         degeneracy_tol: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let classified = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::irreps::classify_crystal_kpoint(
                         &**c,
@@ -1744,7 +1779,7 @@ impl PyPeriodicResult {
                         degeneracy_tol,
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         crystal_band_irreps_to_py(py, &classified)
     }
@@ -1761,7 +1796,7 @@ impl PyPeriodicResult {
     ) -> PyResult<Bound<'py, PyDict>> {
         let setup = self.resolve_setup(py)?;
         let classified = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::irreps::classify_crystal_at(
                         &**c,
@@ -1773,7 +1808,7 @@ impl PyPeriodicResult {
                     )
                     .map(|(classified, _, _)| classified)
                 })
-            })
+            }))
             .map_err(error)?;
         crystal_band_irreps_to_py(py, &classified)
     }
@@ -1789,7 +1824,7 @@ impl PyPeriodicResult {
         degeneracy_tol: f64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let sel = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::irreps::crystal_dipole_selection(
                         &**c,
@@ -1799,7 +1834,7 @@ impl PyPeriodicResult {
                         degeneracy_tol,
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         dipole_selection_to_py(py, &sel)
     }
@@ -1816,7 +1851,7 @@ impl PyPeriodicResult {
     ) -> PyResult<Bound<'py, PyDict>> {
         let setup = self.resolve_setup(py)?;
         let sel = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::irreps::crystal_dipole_selection_at(
                         &**c,
@@ -1827,7 +1862,7 @@ impl PyPeriodicResult {
                         degeneracy_tol,
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         dipole_selection_to_py(py, &sel)
     }
@@ -1844,7 +1879,7 @@ impl PyPeriodicResult {
     ) -> PyResult<Vec<Bound<'py, PyDict>>> {
         let setup = self.resolve_setup(py)?;
         let steps = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::irreps::classify_kpath(
                         &**c,
@@ -1855,7 +1890,7 @@ impl PyPeriodicResult {
                         degeneracy_tol,
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         let mut out = Vec::with_capacity(steps.len());
         for step in steps {
@@ -1939,7 +1974,7 @@ impl PyPeriodicResult {
             "periodic partial charges",
         )?;
         let out = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::analysis::partial_charges(
                         &**c,
@@ -1951,7 +1986,7 @@ impl PyPeriodicResult {
                         interpolate,
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         crate::arrays::partial_charges_dict(py, out)
     }
@@ -1971,7 +2006,7 @@ impl PyPeriodicResult {
             "periodic hirshfeld volume ratios",
         )?;
         let out = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::analysis::hirshfeld_volume_ratios(
                         &**c,
@@ -1981,7 +2016,7 @@ impl PyPeriodicResult {
                         valence_charges.as_deref(),
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         Ok(numpy::PyArray1::from_vec(py, out))
     }
@@ -2001,7 +2036,7 @@ impl PyPeriodicResult {
             "periodic magnetic moments",
         )?;
         let out = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(self.inner.context(), || {
                 with_solved!(&self.inner, (R, c, r) => {
                     mandacaru_periodic::analysis::magnetic_moments(
                         &**c,
@@ -2011,7 +2046,7 @@ impl PyPeriodicResult {
                         valence_charges.as_deref(),
                     )
                 })
-            })
+            }))
             .map_err(error)?;
         Ok(numpy::PyArray1::from_vec(py, out))
     }
@@ -2025,7 +2060,7 @@ impl PyPeriodicResult {
     ) -> PyResult<mandacaru_models::mbd::AimParameters> {
         let (numbers_u8, positions, valence_charges) =
             self.resolve_atom_setup(py, None, None, None, "periodic MBD-NL polarizabilities")?;
-        py.detach(|| {
+        py.detach(crate::cancel::pooled(self.inner.context(), || {
             with_solved!(&self.inner, (R, c, r) => {
                 mandacaru_periodic::analysis::mbd_nl_aim_parameters(
                     &**c,
@@ -2036,7 +2071,7 @@ impl PyPeriodicResult {
                     n_freq,
                 )
             })
-        })
+        }))
         .map_err(error)
     }
 }
@@ -2057,7 +2092,7 @@ pub(crate) fn project_fatbands<'py>(
     let n_orb = *shape.last().unwrap();
     let out_shape = &shape[..shape.len() - 1];
     let flat: Vec<f64> = weights.as_array().iter().copied().collect();
-    let summed = mandacaru_periodic::fatbands::project_fatbands(&flat, n_orb, &mask)
-        .map_err(error)?;
+    let summed =
+        mandacaru_periodic::fatbands::project_fatbands(&flat, n_orb, &mask).map_err(error)?;
     array(py, out_shape, summed)
 }

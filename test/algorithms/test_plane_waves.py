@@ -111,9 +111,7 @@ ANALYSES = [
     ("get_anomalous_hall", ()), ("get_anomalous_hall_conductivity", ()), ("get_born_effective_charges", ()),
     ("get_piezoelectric_tensor", ()), ("get_excitations", ()), ("get_dipole_moment", ()), ("get_real_time", ()),
     ("get_dielectric_function", ()), ("get_gw", ()), ("get_gw_bands", (None,)), ("get_gw_dos", (None, [0.0])),
-    ("get_xas", ([0.0],)), ("get_eels_spectrum", ([0.1, 0.0, 0.0],)), ("get_fermi_level", ()),
-    ("get_number_of_spins", ()), ("get_spin_polarized", ()), ("get_number_of_bands", ()), ("get_eigenvalues", ()),
-    ("get_occupation_numbers", ()), ("get_ibz_k_points", ()), ("get_k_point_weights", ()),
+    ("get_xas", ([0.0],)), ("get_eels_spectrum", ([0.1, 0.0, 0.0],)),
     ("get_spectral_function", ()), ("symmetry", ()), ("irreducible_zone", ()), ("symmetry_constraint", ()),
     ("get_bz_k_points", ()), ("get_fatbands", ()), ("get_band_unfolding", ()),
     ("get_unfolded_spectral_function", (None, [0.0])), ("interpolate_unfolded_spectral_function", (None, None, None)),
@@ -129,6 +127,13 @@ class TestTheAnalysesOfAnOrbitalCrystal:
         with pytest.raises(ValueError, match="not available for basis planewave"):
             member = getattr(calc, name)
             member(*args) if callable(member) else None
+
+    @pytest.mark.parametrize("name", ["get_fermi_level", "get_number_of_spins", "get_spin_polarized", "get_number_of_bands",
+                                      "get_eigenvalues", "get_occupation_numbers", "get_ibz_k_points", "get_k_point_weights"])
+    def test_the_level_readouts_ask_for_a_run_first(self, name):
+        # They exist for plane waves (``TestTheLevels`` reads them after a run).
+        with pytest.raises(RuntimeError, match="run a calculation"):
+            getattr(calculator(), name)()
 
     def test_the_kpoints_property_raises_too(self):
         with pytest.raises(ValueError, match="not available for basis planewave"):
@@ -523,7 +528,7 @@ class TestTheFamily:
 
     def test_another_family_raises_naming_it(self):
         with pytest.raises(ValueError, match="family"):
-            Mandacaru(method="dft", basis={"name": "planewave", "cutoff_energy": 300.0, "family": "HAO"})
+            Mandacaru(method="dft", basis={"name": "planewave", "cutoff_energy": 300.0, "family": "NAO-AE"})
 
 
 class TestTheHubbardCorrection:

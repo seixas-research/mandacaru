@@ -14,7 +14,18 @@
 use super::confinement::{orbital, ChannelData, Orbital, Prepared};
 use super::record::PawDataset;
 use mandacaru_basis::filter;
-use mandacaru_math::{Buffer, Context, Error, Level, Result};
+use mandacaru_math::{storage::Precision, Buffer, Context, Error, Level, Real, Result};
+use nalgebra::ComplexField;
+
+/// The dataset's float64 numbers in the arithmetic of the run, each rounded once.
+fn convert<R: Real>(values: &[f64]) -> Vec<R> {
+    values.iter().map(|&x| R::constant(x)).collect()
+}
+
+/// Numbers of the run's arithmetic in the float64 a [`Shell`] and the run log store them in.
+fn widen<R: Real>(values: &[R]) -> Vec<f64> {
+    values.iter().map(|x| x.report()).collect()
+}
 
 /// The default energy shift (eV) and confining wall `(amplitude Ha, r_i / r_c)` of the basis.
 pub const DEFAULT_ENERGY_SHIFT: f64 = 0.02;
@@ -331,25 +342,25 @@ pub struct Report {
 }
 
 /// A shell before its Fourier filter: its labels and the values the filter takes.
-struct Unfiltered {
+struct Unfiltered<R> {
     n: usize,
     l: usize,
     zeta: usize,
     polarization: bool,
-    values: Buffer<f64>,
+    values: Buffer<R>,
 }
 
 /// What one task of the confinement region returns.
-enum Part {
+enum Part<R> {
     /// A basis state: its confined orbital (if the recipe confines), the radial it splits and its
     /// zetas.
     State {
-        confined: Option<Orbital>,
-        radial: Vec<f64>,
-        zetas: Vec<Buffer<f64>>,
+        confined: Option<Orbital<R>>,
+        radial: Vec<R>,
+        zetas: Vec<Buffer<R>>,
     },
     /// The reference orbital the Gaussian polarization shell is sized from.
-    Reference(Orbital),
+    Reference(Orbital<R>),
 }
 
 /// `task(i)` for every `i` in `0..count`, the results in index order, on the context's workers:
@@ -377,13 +388,14 @@ fn tasks_within<T: Send>(
 /// An upper bound of the bytes the confinement of one orbital of `ds` holds at once: its two
 /// uniform grids (the nodes of the table's reach at the finest spacing) carry the potential,
 /// the projectors and the solver's vectors.
-fn confinement_bytes(ds: &PawDataset) -> usize {
-    let reach = ds.r.as_slice().last().copied().unwrap_or(0.);
-    let nodes = (reach / mandacaru_basis::confinement::SPACING).ceil() as usize + 2;
+fn confinement_bytes<R: Real>(ds: &PawDataset) -> usize {
+    let reach = R::constant(ds.r.as_slice().last().copied().unwrap_or(0.));
+    let spacing = R::constant(mandacaru_basis::confinement::SPACING);
+    let nodes = (reach / spacing).report().ceil() as usize + 2;
     let rank = ds.channels.values().map(|c| c.projectors.len()).max();
     nodes
         .saturating_mul(rank.unwrap_or(0) + 16)
-        .saturating_mul(2 * size_of::<f64>())
+        .saturating_mul(2 * size_of::<R>())
 }
 
 /// What a finished basis is stored under: the content digest of the dataset (its physics, not its
@@ -394,6 +406,7 @@ struct StoreKey {
     dataset: String,
     recipe: String,
     width: usize,
+    precision: Precision,
 }
 
 /// The finished bases kept for the next call that asks for the same one, oldest first. A basis
@@ -429,14 +442,26 @@ fn shells_bytes((shells, _): &(Vec<Shell>, Report)) -> usize {
 /// from a bounded store instead of being built again ([`StoreKey`]): the values are the ones the
 /// build returned, bit for bit. A context with a budget below [`STORE_MIN_BUDGET`] builds.
 pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<Shell>, Report)> {
+    species_in::<f64>(ctx, ds, recipe)
+}
+
+/// [`species`] in the arithmetic of `R`: the dataset's numbers are rounded once into `R`, the
+/// orbitals, zetas, filter and diffuse shells are formed there, and the shells hold those
+/// values (stored in float64, which holds every `R` exactly).
+pub fn species_in<R: Real>(
+    ctx: &Context,
+    ds: &PawDataset,
+    recipe: &Recipe,
+) -> Result<(Vec<Shell>, Report)> {
     recipe.check()?;
     if ctx.memory_limit() < STORE_MIN_BUDGET {
-        return build_species(ctx, ds, recipe);
+        return build_species::<R>(ctx, ds, recipe);
     }
     let key = StoreKey {
         dataset: ds.content_sha256(ctx)?,
         recipe: format!("{recipe:?}"),
         width: ctx.lanes(Level::Threads, usize::MAX),
+        precision: R::PRECISION,
     };
     {
         let store = STORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -444,7 +469,7 @@ pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<S
             return Ok(found.clone());
         }
     }
-    let built = build_species(ctx, ds, recipe)?;
+    let built = build_species::<R>(ctx, ds, recipe)?;
     let bytes = shells_bytes(&built);
     if bytes <= STORE_BYTES {
         let mut store = STORE.lock().unwrap_or_else(|e| e.into_inner());
@@ -460,10 +485,15 @@ pub fn species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<S
     Ok(built)
 }
 
-fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec<Shell>, Report)> {
+fn build_species<R: Real>(
+    ctx: &Context,
+    ds: &PawDataset,
+    recipe: &Recipe,
+) -> Result<(Vec<Shell>, Report)> {
     recipe.check()?;
-    let r = ds.r.as_slice();
-    let states = basis_states(ctx, ds)?;
+    let table = convert::<R>(ds.r.as_slice());
+    let r = table.as_slice();
+    let states = basis_states_in::<R>(ctx, ds)?;
     let tails = recipe.tail_norms.as_deref();
     let mut report = Report::default();
     let mut valence = std::collections::BTreeMap::new();
@@ -498,63 +528,69 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
     let reference_job = gaussian_target(recipe, &valence, outer_l).and_then(|(_, base)| base);
     let confinement = ctx.stage("basis confinement");
     let tasks = states.len() + usize::from(reference_job.is_some());
-    let mut parts = tasks_within(ctx, tasks, confinement_bytes(ds), |i| -> Result<Part> {
-        let Some(&BasisState {
-            l,
-            state,
-            semicore,
-            empty,
-            ..
-        }) = states.get(i)
-        else {
-            let (l, state) = reference_job.expect("a task beyond the states is the reference");
-            return confined_orbital(
-                ctx,
-                ds,
+    let mut parts = tasks_within(
+        ctx,
+        tasks,
+        confinement_bytes::<R>(ds),
+        |i| -> Result<Part<R>> {
+            let Some(&BasisState {
                 l,
                 state,
-                POLARIZATION_REFERENCE_SHIFT,
-                DEFAULT_WALL,
-            )
-            .map(Part::Reference);
-        };
-        let (confined, radial) = match recipe.energy_shift {
-            Some(shift) => {
-                let confined = confined_orbital(ctx, ds, l, state, shift, recipe.wall)?;
-                let radial = confined.radial.clone();
-                (Some(confined), radial)
-            }
-            None if empty => (None, empty_channel_radial(ctx, ds, l)?),
-            None => (
-                None,
-                ds.channels[&l]
-                    .pseudo_waves
-                    .get(state)
-                    .ok_or_else(|| invalid("occupied state has no pseudo wave"))?
-                    .as_slice()
-                    .to_vec(),
-            ),
-        };
-        let count = if semicore {
-            recipe.semicore_zetas
-        } else {
-            recipe.zetas
-        };
-        let zetas = mandacaru_basis::radial::zeta_values(
-            ctx,
-            r,
-            &radial,
-            l as usize,
-            count,
-            recipe.split_norm,
-            tails,
-        )?;
-        Ok(Part::State {
-            confined,
-            radial,
-            zetas,
-        })
-    })?;
+                semicore,
+                empty,
+                ..
+            }) = states.get(i)
+            else {
+                let (l, state) = reference_job.expect("a task beyond the states is the reference");
+                return confined_orbital(
+                    ctx,
+                    ds,
+                    l,
+                    state,
+                    POLARIZATION_REFERENCE_SHIFT,
+                    DEFAULT_WALL,
+                )
+                .map(Part::Reference);
+            };
+            let (confined, radial) = match recipe.energy_shift {
+                Some(shift) => {
+                    let confined = confined_orbital(ctx, ds, l, state, shift, recipe.wall)?;
+                    let radial = confined.radial.clone();
+                    (Some(confined), radial)
+                }
+                None if empty => (None, empty_channel_radial(ctx, ds, l)?),
+                None => (
+                    None,
+                    convert(
+                        ds.channels[&l]
+                            .pseudo_waves
+                            .get(state)
+                            .ok_or_else(|| invalid("occupied state has no pseudo wave"))?
+                            .as_slice(),
+                    ),
+                ),
+            };
+            let count = if semicore {
+                recipe.semicore_zetas
+            } else {
+                recipe.zetas
+            };
+            let zetas = mandacaru_basis::radial::zeta_values(
+                ctx,
+                r,
+                &radial,
+                l as usize,
+                count,
+                recipe.split_norm,
+                tails,
+            )?;
+            Ok(Part::State {
+                confined,
+                radial,
+                zetas,
+            })
+        },
+    )?;
     drop(confinement);
     let reference = match (reference_job, parts.pop()) {
         (Some(_), Some(Part::Reference(orbital))) => Some(orbital),
@@ -585,7 +621,12 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
                 n: basis_state.n,
                 l: lu,
                 state: basis_state.state,
-                orbital: confined,
+                orbital: Orbital {
+                    r_c: confined.r_c.report(),
+                    energy: confined.energy.report(),
+                    free_energy: confined.free_energy.report(),
+                    radial: widen(&confined.radial),
+                },
             });
         }
         if !basis_state.semicore {
@@ -625,7 +666,7 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
     )?;
     let mut shells = band_limit(ctx, r, recipe.cutoff, unfiltered)?;
     if let Some((channels, sizing)) = &recipe.diffuse {
-        add_diffuse(
+        add_diffuse::<R>(
             ctx,
             ds,
             recipe,
@@ -642,11 +683,11 @@ fn build_species(ctx: &Context, ds: &PawDataset, recipe: &Recipe) -> Result<(Vec
 /// order given. One filter at a time: each runs its transforms on all the context's workers
 /// (`filter::filter` splits the wave-vectors and the radii over them), which a task per shell
 /// would not do for a basis of fewer shells than workers.
-fn band_limit(
+fn band_limit<R: Real>(
     ctx: &Context,
-    r: &[f64],
+    r: &[R],
     cutoff: Option<f64>,
-    unfiltered: Vec<Unfiltered>,
+    unfiltered: Vec<Unfiltered<R>>,
 ) -> Result<Vec<Shell>> {
     let _stage = ctx.stage("basis filters");
     let options = filter::Options::default();
@@ -667,8 +708,8 @@ fn band_limit(
             zeta: shell.zeta,
             polarization: shell.polarization,
             diffuse: false,
-            r: r.to_vec(),
-            values,
+            r: widen(r),
+            values: widen(&values),
         })
         .collect())
 }
@@ -718,21 +759,22 @@ fn polarization_channel(
 }
 
 /// The polarization shells of the recipe, appended unfiltered to `shells`.
-fn polarize(
+fn polarize<R: Real>(
     ctx: &Context,
     ds: &PawDataset,
     recipe: &Recipe,
     (valence, cutoffs, first_radials, reference, (s_only, outer_l)): (
         &std::collections::BTreeMap<u32, usize>,
-        &std::collections::BTreeMap<(u32, usize), f64>,
-        &std::collections::BTreeMap<u32, Vec<f64>>,
-        Option<Orbital>,
+        &std::collections::BTreeMap<(u32, usize), R>,
+        &std::collections::BTreeMap<u32, Vec<R>>,
+        Option<Orbital<R>>,
         (bool, u32),
     ),
-    shells: &mut Vec<Unfiltered>,
+    shells: &mut Vec<Unfiltered<R>>,
     report: &mut Report,
 ) -> Result<()> {
-    let r = ds.r.as_slice();
+    let table = convert::<R>(ds.r.as_slice());
+    let r = table.as_slice();
     let tails = recipe.tail_norms.as_deref();
     if recipe.polarizations == 0 {
         return Ok(());
@@ -784,10 +826,11 @@ fn polarize(
     let reference = reference
         .expect("the reference orbital was formed beside the states")
         .r_c;
-    let r_char = recipe
-        .character_fraction
-        .unwrap_or_else(|| default_character_fraction(&ds.symbol))
-        * reference;
+    let r_char = R::constant(
+        recipe
+            .character_fraction
+            .unwrap_or_else(|| default_character_fraction(&ds.symbol)),
+    ) * reference;
     let shape = mandacaru_basis::pao::polarization_radial(r, l as usize, r_cut, r_char)?;
     let zetas = mandacaru_basis::radial::zeta_values_by_fraction(
         ctx,
@@ -810,7 +853,7 @@ fn polarize(
     }
     let orbital_zeta = recipe
         .orbital_zeta
-        .unwrap_or(s_only && reference <= ORBITAL_ZETA_MAX_REFERENCE_RADIUS);
+        .unwrap_or(s_only && reference <= R::constant(ORBITAL_ZETA_MAX_REFERENCE_RADIUS));
     if orbital_zeta {
         let outer = first_radials
             .get(&base.0)
@@ -826,9 +869,9 @@ fn polarize(
     report.polarization = Some(GaussianShell {
         l: l as usize,
         base_l: base.0 as usize,
-        r_cut,
-        r_char,
-        reference_radius: reference,
+        r_cut: r_cut.report(),
+        r_char: r_char.report(),
+        reference_radius: reference.report(),
         orbital_zeta,
     });
     Ok(())
@@ -837,7 +880,7 @@ fn polarize(
 /// The diffuse shells of the element, after its ordinary ones: sized from the free-atom valence rms
 /// radius of each channel (the stored bound wave of each valence state, the outermost of a channel;
 /// an empty channel's bound level), or of the outermost valence orbital for a channel without one.
-fn add_diffuse(
+fn add_diffuse<R: Real>(
     ctx: &Context,
     ds: &PawDataset,
     recipe: &Recipe,
@@ -846,33 +889,34 @@ fn add_diffuse(
     shells: &mut Vec<Shell>,
     report: &mut Report,
 ) -> Result<()> {
-    let r = ds.r.as_slice();
-    let mut reference = std::collections::BTreeMap::<usize, f64>::new();
+    let table = convert::<R>(ds.r.as_slice());
+    let r = table.as_slice();
+    let mut reference = std::collections::BTreeMap::<usize, R>::new();
     for BasisState {
         l,
         state,
         semicore,
         empty,
         ..
-    } in basis_states(ctx, ds)?
+    } in basis_states_in::<R>(ctx, ds)?
     {
         if semicore {
             continue;
         }
         let radial = if empty {
-            empty_channel_radial(ctx, ds, l)?
+            empty_channel_radial::<R>(ctx, ds, l)?
         } else {
-            ds.channels[&l].pseudo_waves[state].as_slice().to_vec()
+            convert(ds.channels[&l].pseudo_waves[state].as_slice())
         };
         let rms = mandacaru_basis::diffuse::rms(r, &radial);
-        let entry = reference.entry(l as usize).or_insert(0.);
+        let entry = reference.entry(l as usize).or_insert(R::ZERO);
         if rms > *entry {
             *entry = rms;
         }
     }
     let (&outermost, _) = reference
         .iter()
-        .max_by(|a, b| a.1.total_cmp(b.1))
+        .max_by(|a, b| a.1.total_order(*b.1))
         .ok_or_else(|| {
             invalid(format!(
                 "{} has no valence orbital to size diffuse shells from",
@@ -887,7 +931,7 @@ fn add_diffuse(
             .collect(),
         Some(list) => list.to_vec(),
     };
-    let info: Vec<(usize, usize, f64)> = wanted
+    let info: Vec<(usize, usize, R)> = wanted
         .iter()
         .map(|&l| {
             let source = if reference.contains_key(&l) {
@@ -898,9 +942,15 @@ fn add_diffuse(
             (l, source, reference[&source])
         })
         .collect();
-    let existing: Vec<(usize, usize, &[f64], &[f64])> = shells
+    // The shells' values are numbers of `R` stored in float64: they return to `R` exactly.
+    let held: Vec<(Vec<R>, Vec<R>)> = shells
         .iter()
-        .map(|s| (s.n, s.l, s.r.as_slice(), s.values.as_slice()))
+        .map(|s| (convert(&s.r), convert(&s.values)))
+        .collect();
+    let existing: Vec<(usize, usize, &[R], &[R])> = shells
+        .iter()
+        .zip(&held)
+        .map(|(s, (grid, values))| (s.n, s.l, grid.as_slice(), values.as_slice()))
         .collect();
     let (tables, rows) = mandacaru_basis::diffuse::build_tables(
         ctx,
@@ -919,8 +969,8 @@ fn add_diffuse(
             zeta: 1,
             polarization: false,
             diffuse: true,
-            r: grid,
-            values,
+            r: widen(&grid),
+            values: widen(&values),
         });
     }
     report.diffuse = rows;
@@ -943,6 +993,11 @@ pub struct BasisState {
 /// The basis states: every occupied reference state, then the bound level of every empty channel
 /// that has one (Li and Be keep their p channel for scattering only).
 pub fn basis_states(ctx: &Context, ds: &PawDataset) -> Result<Vec<BasisState>> {
+    basis_states_in::<f64>(ctx, ds)
+}
+
+/// [`basis_states`] with the empty channels' levels found in the arithmetic of `R`.
+pub fn basis_states_in<R: Real>(ctx: &Context, ds: &PawDataset) -> Result<Vec<BasisState>> {
     let mut states = Vec::new();
     let state_of = |l: u32, state: usize, level: Option<f64>| {
         let n = ds.channels[&l].n as usize + state;
@@ -973,12 +1028,12 @@ pub fn basis_states(ctx: &Context, ds: &PawDataset) -> Result<Vec<BasisState>> {
         })
         .map(|(&l, _)| l)
         .collect();
-    let levels = tasks_within(ctx, empty.len(), confinement_bytes(ds), |i| {
-        empty_channel_level(ctx, ds, empty[i])
+    let levels = tasks_within(ctx, empty.len(), confinement_bytes::<R>(ds), |i| {
+        empty_channel_level::<R>(ctx, ds, empty[i])
     })?;
     for (&l, level) in empty.iter().zip(levels) {
-        if level < -1e-3 {
-            states.push(state_of(l, 0, Some(level)));
+        if level < R::constant(-1e-3) {
+            states.push(state_of(l, 0, Some(level.report())));
         }
     }
     Ok(states)
@@ -990,35 +1045,55 @@ fn is_semicore(ds: &PawDataset, n: usize, l: u32) -> bool {
         .any(|shell| shell.len() >= 2 && shell[0] == n as i64 && shell[1] == l as i64)
 }
 
-fn channel_data<'a>(
-    ds: &'a PawDataset,
-    l: u32,
-    wave: &'a [f64],
-    projectors: &'a [f64],
-) -> ChannelData<'a> {
-    let channel = &ds.channels[&l];
-    ChannelData {
-        table: ds.r.as_slice(),
-        local: ds.v_local_screened.as_slice(),
-        projectors,
-        rank: channel.projectors.len(),
-        coupling: channel.coupling_screened.data(),
-        overlap: channel.overlap_correction.data(),
-        wave,
-        l: l as usize,
-        r_cut: channel.r_cut,
+/// The arrays of one channel in the arithmetic of the run.
+struct ChannelArrays<R> {
+    table: Vec<R>,
+    local: Vec<R>,
+    projectors: Vec<R>,
+    coupling: Vec<R>,
+    overlap: Vec<R>,
+    wave: Vec<R>,
+    rank: usize,
+    l: usize,
+    r_cut: R,
+}
+
+impl<R: Real> ChannelArrays<R> {
+    fn new(ds: &PawDataset, l: u32, wave: &[f64]) -> Self {
+        let channel = &ds.channels[&l];
+        Self {
+            table: convert(ds.r.as_slice()),
+            local: convert(ds.v_local_screened.as_slice()),
+            projectors: channel
+                .projectors
+                .iter()
+                .flat_map(|p| p.as_slice().iter().map(|&x| R::constant(x)))
+                .collect(),
+            coupling: convert(channel.coupling_screened.data()),
+            overlap: convert(channel.overlap_correction.data()),
+            wave: convert(wave),
+            rank: channel.projectors.len(),
+            l: l as usize,
+            r_cut: R::constant(channel.r_cut),
+        }
+    }
+
+    fn data(&self) -> ChannelData<'_, R> {
+        ChannelData {
+            table: &self.table,
+            local: &self.local,
+            projectors: &self.projectors,
+            rank: self.rank,
+            coupling: &self.coupling,
+            overlap: &self.overlap,
+            wave: &self.wave,
+            l: self.l,
+            r_cut: self.r_cut,
+        }
     }
 }
 
-fn flat_projectors(ds: &PawDataset, l: u32) -> Vec<f64> {
-    ds.channels[&l]
-        .projectors
-        .iter()
-        .flat_map(|p| p.as_slice().iter().copied())
-        .collect()
-}
-
-fn spectrum_box(data: &ChannelData) -> Result<f64> {
+fn spectrum_box<R: Real>(data: &ChannelData<'_, R>) -> Result<R> {
     let (lo, hi) = super::diagnose::spectrum::EXTENT_BOUNDS;
     super::checks::spectrum_extent(
         data.table,
@@ -1030,48 +1105,50 @@ fn spectrum_box(data: &ChannelData) -> Result<f64> {
 }
 
 /// The lowest level (Hartree) of an empty channel in the box of the spectrum rule.
-pub fn empty_channel_level(ctx: &Context, ds: &PawDataset, l: u32) -> Result<f64> {
+pub fn empty_channel_level<R: Real>(ctx: &Context, ds: &PawDataset, l: u32) -> Result<R> {
     let wave = ds.channels[&l]
         .pseudo_waves
         .first()
         .ok_or_else(|| invalid("empty channel has no reference pseudo wave"))?;
-    let projectors = flat_projectors(ds, l);
-    let data = channel_data(ds, l, wave.as_slice(), &projectors);
-    let extent = spectrum_box(&data)?;
-    super::pao::bound_level(ctx, data, extent)
+    let arrays = ChannelArrays::<R>::new(ds, l, wave.as_slice());
+    let extent = spectrum_box(&arrays.data())?;
+    super::pao::bound_level(ctx, arrays.data(), extent)
 }
 
 /// The lowest eigenstate of an empty channel, `R(r)` on the dataset's table.
-pub fn empty_channel_radial(ctx: &Context, ds: &PawDataset, l: u32) -> Result<Vec<f64>> {
+pub fn empty_channel_radial<R: Real>(ctx: &Context, ds: &PawDataset, l: u32) -> Result<Vec<R>> {
     let wave = ds.channels[&l]
         .pseudo_waves
         .first()
         .ok_or_else(|| invalid("empty channel has no reference pseudo wave"))?;
-    let projectors = flat_projectors(ds, l);
-    let data = channel_data(ds, l, wave.as_slice(), &projectors);
-    let extent = spectrum_box(&data)?;
-    Ok(super::pao::bound_radial(ctx, data, extent)?.0)
+    let arrays = ChannelArrays::<R>::new(ds, l, wave.as_slice());
+    let extent = spectrum_box(&arrays.data())?;
+    Ok(super::pao::bound_radial(ctx, arrays.data(), extent)?.0)
 }
 
 /// The orbital of channel `l`, `state`, confined so that its level rises by `shift` eV in `wall`.
-pub fn confined_orbital(
+pub fn confined_orbital<R: Real>(
     ctx: &Context,
     ds: &PawDataset,
     l: u32,
     state: usize,
     shift: f64,
     (amplitude, inner_fraction): (f64, f64),
-) -> Result<Orbital> {
+) -> Result<Orbital<R>> {
     let wave = ds.channels[&l]
         .pseudo_waves
         .get(state)
         .ok_or_else(|| invalid("occupied state has no corresponding pseudo wave"))?;
-    let projectors = flat_projectors(ds, l);
-    let prepared = Prepared::new(ctx, channel_data(ds, l, wave.as_slice(), &projectors))?;
+    let arrays = ChannelArrays::<R>::new(ds, l, wave.as_slice());
+    let prepared = Prepared::new(ctx, arrays.data())?;
     let wall = mandacaru_basis::confinement::Potential {
         amplitude,
         inner_fraction,
     };
-    orbital(ctx, &prepared, shift, &wall, state, None)?
-        .map_err(|reach| invalid(format!("orbital does not fit table at reach {reach}")))
+    orbital(ctx, &prepared, shift, &wall, state, None)?.map_err(|reach| {
+        invalid(format!(
+            "orbital does not fit table at reach {}",
+            reach.report()
+        ))
+    })
 }

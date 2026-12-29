@@ -96,8 +96,6 @@ class Session:
     @staticmethod
     def excited_state_options(value: dict[str, Any] | None) -> dict[str, ExcitedStateTarget]: ...
     @staticmethod
-    def rotated_density(context: Context, psi: NDArray[np.float64], x: NDArray[np.float64] | None, v: NDArray[np.complex128] | None, d: NDArray[np.float64]) -> NDArray[np.float64]: ...
-    @staticmethod
     def molecular_excitations(mean_field: MeanField, *, num_states: int, approximation: str = "tda", spin: str | None = None, kernel: str = "adiabatic", tolerance: float = 1e-5, max_iterations: int = 200) -> MolecularExcitations: ...
     @staticmethod
     def crystal_excitations(result: PeriodicResult, *, num_states: int = 5, approximation: str = "tda", spin: str | None = None, kernel: str | None = None, tolerance: float = 1e-5, max_iterations: int = 200, atomic_units: bool = False, bands: tuple[int, int] | None = None, scissor: float = 0.0, cutoff: float | None = None, symmetry: bool = True, kpts: tuple[int, int, int] | None = None) -> dict[str, Any]: ...
@@ -248,7 +246,7 @@ class Context:
     def fit_edit_proposal(self, data: str, *, group_by: str = "molecule", l2: float = 1e-2, moves: Sequence[str] = ..., precision: str = "float64") -> str: ...
     def active_space_dimension(self, qubits: int, num_particles: Sequence[int] | None = None) -> int: ...
     def expressibility_kl(self, fidelities: NDArray[np.float64], bins: int, dimension: int) -> float: ...
-    def basis_size(self, geometry: Geometry, *, basis_spec: str = '{"name":"HAO"}') -> int: ...
+    def basis_size(self, geometry: Geometry, *, basis_spec: str) -> int: ...
     def spin_mixed(self, operator: PauliOperator, n_spatial_orbitals: int, num_particles: Sequence[int], *, mapping: str = "jordan_wigner") -> bool:
         """Whether ``operator`` conserves the electron count but not the alpha and beta counts separately (a spinor Hamiltonian, which ``quantum_problem`` builds as a spinor problem)."""
     def quantum_problem(self, operator: PauliOperator, n_spatial_orbitals: int, num_particles: Sequence[int], *, mapping: str = "jordan_wigner", sector: bool = True, symmetry_sector: bool = False, include_singles: bool = True, sparse: bool = False, pool: str = "fermionic", precision: str = "float64", taper: bool = False, register_free: bool = False) -> QuantumProblem: ...
@@ -278,8 +276,8 @@ class Context:
         """Label positions of each submission of whole commuting bases, ``max_bases`` to a submission (``execution::basis_chunks``)."""
     def batch_size(self, requests: Sequence[Sequence[str]]) -> tuple[int, int]:
         """``(strings, bases)`` of a batch of measurement requests, one circuit each (``execution::batch_size``)."""
-    def state_expectations(self, labels: Sequence[str], state: NDArray[np.complex128]) -> list[float]:
-        """``<psi|P|psi>`` of each string on a whole-register state (``execution::state_expectations``)."""
+    def state_expectations(self, labels: Sequence[str], state: NDArray[np.complex64] | NDArray[np.complex128]) -> list[float]:
+        """``<psi|P|psi>`` of each string on a whole-register state (``measurement::state_expectations``), computed in the state's precision."""
     def compile_circuit(self, num_qubits: int, occupied: Sequence[int], generators: Sequence[Sequence[tuple[str, float, float]]], parameters: Sequence[float]) -> list[tuple[str, int, int | None, float | None]]: ...
     def measurement_cost(self, bases: int, *, max_bases_per_job: int | None = None, job_per_basis: bool = False, shots: int = 0, noise_factors: int = 1, randomizations: int = 1, shots_per_randomization: int = 0) -> tuple[int, int]:
         """``(jobs, shots)`` one measurement of ``bases`` qubit-wise-commuting bases costs (``execution::measurement_cost``)."""
@@ -351,9 +349,9 @@ class Context:
     def ewald(self, positions_bohr: NDArray[np.float64], charges: NDArray[np.float64], cell_bohr: NDArray[np.float64], *, accuracy: float = 1e-12, eta: float | None = None, points_bohr: NDArray[np.float64] | None = None, softening_bohr: float = 0.) -> dict: ...
     def wilson_loop(self, links: NDArray[np.complex128], *, tolerance: float = 1e-10) -> tuple[float, float]:
         """``(gamma, smallest)``: the Berry phase ``-sum arg det U`` on (-pi, pi] of a closed string of links ``(n_links, n, n)`` (each polar-unitarized) and their smallest singular value; a link below ``tolerance`` raises ``ValueError`` (``periodic::berry::links::string_phase``)."""
-    def sample_basis(self, geometry: Geometry, coordinates: NDArray[np.float64], *, basis_spec: str = '{"name":"HAO"}') -> NDArray[np.float64]: ...
-    def molecular_integrals(self, geometry: Geometry, *, basis_spec: str = '{"name":"HAO"}', spacing_bohr: float = ..., grid: SpatialGrid | None = None, kinetic: str = "spectral", cholesky_tolerance: float | None = None, precision: str = "float64") -> MolecularIntegrals: ...
-    def molecular_integrals_f32(self, geometry: Geometry, *, basis_spec: str = '{"name":"HAO"}', spacing_bohr: float = ..., grid: SpatialGrid | None = None, kinetic: str = "spectral", cholesky_tolerance: float | None = None) -> MolecularIntegralsF32: ...
+    def sample_basis(self, geometry: Geometry, coordinates: NDArray[np.float64], *, basis_spec: str) -> NDArray[np.float64]: ...
+    def molecular_integrals(self, geometry: Geometry, *, basis_spec: str, spacing_bohr: float = ..., grid: SpatialGrid | None = None, kinetic: str = "spectral", cholesky_tolerance: float | None = None, precision: str = "float64") -> MolecularIntegrals: ...
+    def molecular_integrals_f32(self, geometry: Geometry, *, basis_spec: str, spacing_bohr: float = ..., grid: SpatialGrid | None = None, kinetic: str = "spectral", cholesky_tolerance: float | None = None) -> MolecularIntegralsF32: ...
     def paw_molecular_integrals(self, geometry: Geometry, grid: SpatialGrid, metadata: str, arrays: dict[str, np.ndarray], *, kinetic: str = "spectral", cholesky_tolerance: float = ..., precision: str = "float64", consume: bool = False) -> MolecularIntegrals: ...
     def solve_atom(self, atomic_number: int, *, points: int = 4000, r_max: float = 25., max_iterations: int = 200, tolerance: float = 1e-6, mixing: float = .3, configuration: Sequence[tuple[int, int, float]] | None = None, confinement: NDArray[np.float64] | None = None, functional: str = "lda", relativity: str = "none") -> dict: ...
     def relaxed_configuration(self, atomic_number: int, *, functional: str = "lda", relativity: str = "none", r_max: float = 25., points: int | None = None) -> list[tuple[int, int, float]]: ...
@@ -449,9 +447,9 @@ class MolecularExcitations:
         """``(weights, occupied, empty)`` of ``root`` in spin channel ``channel``: columns in the nonorthogonal atomic basis, descending weight. A spinor reference (one channel; another ``channel`` raises ``ValueError``) gives complex hole and particle spinors of ``2m`` rows, spin-up block first."""
     def transition_density(self, root: int, channel: int = 0) -> NDArray[np.float64] | NDArray[np.float32] | NDArray[np.complex128]:
         """The symmetrized transition density matrix of ``root`` in spin channel ``channel`` in the nonorthogonal atomic basis. A spinor reference (one channel; another ``channel`` raises ``ValueError``) gives the complex ``2m x 2m`` matrix ``<0| psi+_s' psi_s |n>``, spin-up block first."""
-    def transition_field(self, root: int, channel: int | None = None, grid: SpatialGrid | None = None, component: str = "real") -> dict[str, Any]:
+    def transition_field(self, root: int, channel: int | None = None, grid: SpatialGrid | None = None, component: str = "real", grid_spacing: float | None = None) -> dict[str, Any]:
         """The transition density of ``root`` sampled on ``grid`` (default the integration grid; ``Excitations::transition_field``): ``channel=None`` the charge transition density, whose dipole with the PAW one-center part is the root's transition dipole (a closed-shell triplet raises ``ValueError``), a channel index its spatial factor. ``data`` (the grid's shape, e/Bohr^3), ``integral``, ``norm``, ``moment_bohr``, ``augmentation_charge``, ``augmentation_dipole_bohr``, ``grid``, ``numbers``, ``positions``, ``charges``. On a spinor reference (``Excitations::spinor_transition_field``) ``channel`` is the Pauli component (``None`` or 0 the charge, 1 to 3 the magnetization along x, y, z) and ``component`` the ``"real"`` or ``"imag"`` part; a real reference takes ``"real"`` only (``"imag"`` raises ``ValueError``)."""
-    def natural_transition_orbital_field(self, root: int, index: int = 0, kind: str = "occupied", channel: int = 0, grid: SpatialGrid | None = None, component: str = "auto", spin_component: int | None = None) -> dict[str, Any]:
+    def natural_transition_orbital_field(self, root: int, index: int = 0, kind: str = "occupied", channel: int = 0, grid: SpatialGrid | None = None, component: str = "auto", spin_component: int | None = None, grid_spacing: float | None = None) -> dict[str, Any]:
         """Sample an occupied or empty natural transition orbital of `root` on `grid`."""
 class ExcitedStateTarget:
     """A parsed ``excited_state=`` request and the state it followed at the previous geometry of a scan (``track="overlap"``)."""
@@ -475,20 +473,34 @@ def dipole_one_body(position_integrals: NDArray[np.complex128], field: Sequence[
     """``(h, constant)`` of ``V = -E . mu``: ``h_pq = E . <p|r|q>`` (alpha and beta blocks with ``spatial_orbitals``) and ``-E . mu_nuc``; non-Hermitian or non-finite integrals raise (``fermion_terms::dipole_one_body``)."""
 def require_normalized_state(state: NDArray[np.complex64] | NDArray[np.complex128]) -> None: ...
 def periodic_quantum_finite_difference_forces(context: Context, geometry: Geometry, magnetic_moments: Sequence[float], mesh: Sequence[int], *, method: str, basis_spec: str, spacing_bohr: float, cholesky_tolerance: float | None, precision: str, charge: int, n_electrons: int | None, crystal_orbitals: str, active_space: str | None, representation: str, truncation: float | None, scf_options: dict[str, Any], problem_options: dict[str, Any], hva: dict[str, Any] | None, solve_options: dict[str, Any]) -> dict[str, Any]:
-    """The central-difference crystal force of a quantum method on the HAO supercell, run by the engine from one request (``engine::session::periodic_quantum``): each primitive atom moves by plus and minus the engine's step along each axis, and each displaced energy per cell is a full calculation (supercell integrals, Hartree-Fock reference, model, problem, ansatz, solve) with the calculator's options; ``scf_options``, ``problem_options``, ``hva`` and ``solve_options`` are the dictionaries the calculator passes to those stages. An architecture search, a shot-based problem, an executor, a resume, a checkpoint, carried parameters and an excited state are refused by name. Returns ``{"energies_plus_ha", "energies_minus_ha"}`` (``(N, 3)``, Hartree per cell), ``"forces_ha_per_bohr"`` (``(N, 3)``), ``"scheme"``, ``"step_bohr"`` and ``"warnings"`` (what the displaced solves reported that a calculation warns about, each naming its displacement)."""
+    """The central-difference crystal force of a quantum method on a Gaussian supercell, run by the engine from one request (``engine::session::periodic_quantum``): each primitive atom moves by plus and minus the engine's step along each axis, and each displaced energy per cell is a full calculation (supercell integrals, Hartree-Fock reference, model, problem, ansatz, solve) with the calculator's options; ``scf_options``, ``problem_options``, ``hva`` and ``solve_options`` are the dictionaries the calculator passes to those stages. An architecture search, a shot-based problem, an executor, a resume, a checkpoint, carried parameters and an excited state are refused by name. Returns ``{"energies_plus_ha", "energies_minus_ha"}`` (``(N, 3)``, Hartree per cell), ``"forces_ha_per_bohr"`` (``(N, 3)``), ``"scheme"``, ``"step_bohr"`` and ``"warnings"`` (what the displaced solves reported that a calculation warns about, each naming its displacement)."""
 def supercell_integrals(context: Context, primitive: Geometry, mesh: Sequence[int], *, basis_spec: str, spacing_bohr: float, cholesky_tolerance: float | None = None, precision: str = "float64") -> MolecularIntegrals:
     """The Born-von Karman supercell Hamiltonian of the Gamma-centered ``mesh`` of ``primitive``: commensurate periodic grid, image-summed orbitals, Ewald electrostatics, Madelung term."""
 def paw_supercell_integrals(context: Context, request_json: str, dataset_paths: Sequence[str], mesh: Sequence[int], *, cholesky_tolerance: float | None = None) -> MolecularIntegrals:
     """The PAW-LCAO supercell Hamiltonian of the Gamma-centered ``mesh`` of the crystal of a setup request (as ``Context.periodic_problem_from_request`` takes it; the crystal is set up at Gamma with one spin channel, no mesh reduction and no charge): the crystal's bare one-body operator with the molecular Hartree-Fock one-center operator, its overlap folded from the per-k blocks, the PAW pair Coulomb integrals of the Lowdin functions with the periodic kernel (pivoted Cholesky, read by columns), the ion-ion energy and the Madelung term."""
-def bloch_supercell(integrals: MolecularIntegrals) -> dict[str, Any]:
+class BlochReference:
+    """What the unfolded bands and the spectral function read of the supercell solution of a ``NAO-AE`` crystal."""
+
+    def highest_occupied_ev(self) -> float:
+        """The highest occupied level of the supercell solution in eV."""
+
+def bloch_check_options(explicit_grid: bool, kinetic: str) -> None:
+    """``ValueError`` for an explicit grid or a kinetic operator other than the spectral one on a periodic supercell."""
+def nao_ae_three_periodic(request: dict[str, Any], what: str) -> dict[str, Any]:
+    """The crystal request without ``pbc``; a chain or a layer raises ``NotImplementedError`` naming ``what``."""
+def nao_ae_warm_start_key(request: dict[str, Any]) -> tuple[Any, ...]:
+    """The entries of a crystal request that must agree for one run's state to start the next one."""
+def nao_ae_gradient_request(request: dict[str, Any], embedding: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """The keyword arguments of ``nao_ae_crystal_quantum_gradient`` out of the crystal request; with ``embedding``, its options and the SCF settings too."""
+def bloch_supercell(integrals: MolecularIntegrals | BlochReference) -> dict[str, Any]:
     """``{"mesh", "n_cells", "kpoints", "madelung_ha", "n_primitive", "orbital_cell", "primitive_orbital", "primitive_atom", "primitive_l"}``; ``ValueError`` for integrals that are not a supercell."""
-def bloch_bands(mean_field: MeanField, kpoints: Sequence[Sequence[float]]) -> dict[str, NDArray[np.float64]]:
+def bloch_bands(mean_field: MeanField | BlochReference, kpoints: Sequence[Sequence[float]]) -> dict[str, NDArray[np.float64]]:
     """Unfolded mean-field bands: ``{"eigenvalues": (spins, nk, bands), "weights": (spins, nk, bands, n)}`` (Hartree; weights band-major); ``bands`` is ``n``, or ``2n`` in the one channel of a spinor (spin-orbit) reference, each band's weight summed over its two spin components."""
-def bloch_correlated_bands(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex64] | NDArray[np.complex128], kpoints: Sequence[Sequence[float]], *, krylov: int = 200) -> dict[str, Any]:
+def bloch_correlated_bands(mean_field: MeanField | BlochReference, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex64] | NDArray[np.complex128], kpoints: Sequence[Sequence[float]], *, krylov: int = 200) -> dict[str, Any]:
     """Correlated quasiparticle bands interpolated from the commensurate mesh onto ``kpoints`` via Wigner-Seitz Fourier interpolation of ``E^QP(k_mesh) - eps^MF(k_mesh)`` added to unfolded ``eps^MF(k)`` (Hartree), formed in the precision of the problem (its ``state`` has that precision's complex dtype): ``{"eigenvalues": (spins, nk, bands) (float32 at float32), "chemical_potential_ha", "removal_edge_ha", "addition_edge_ha"}`` (the scalars are Python floats)."""
-def bloch_spectral_function(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex64] | NDArray[np.complex128], kpoints: Sequence[Sequence[float]], *, eta_ha: float, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
+def bloch_spectral_function(mean_field: MeanField | BlochReference, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex64] | NDArray[np.complex128], kpoints: Sequence[Sequence[float]], *, eta_ha: float, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
     """Lehmann poles of ``A(k, omega)`` at mesh points, summed in the precision of the problem (its ``state`` has that precision's complex dtype, a state of the other dtype raises ``TypeError``; the arrays below are ``float32`` at float32, scalars are Python floats): flat ``energies``/``weights``/``k``/``orbital``/``spin``/``addition``; ``dominant_energy``, ``dominant_weight``, ``sum_rule`` ``(nk, n, 2)``; ``axis_ha`` (the given one, or ``points`` spanning the poles) and ``values`` ``(nk, axis)``, the Lorentzian trace in 1/Ha; ``ground_energy_ha``, ``removal_edge_ha``, ``addition_edge_ha``, ``chemical_potential_ha`` (their midpoint), ``gap_ha`` (their difference), ``kpoints``, ``n_primitive``."""
-def bloch_path_spectral_function(mean_field: MeanField, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex64] | NDArray[np.complex128], cell: NDArray[np.float64], pbc: Sequence[bool], *, eta_ha: float, path: str | None = None, path_points: Sequence[tuple[str, Sequence[float]]] | None = None, irreducible: bool = False, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
+def bloch_path_spectral_function(mean_field: MeanField | BlochReference, model: MolecularModel, problem: QuantumProblem, state: NDArray[np.complex64] | NDArray[np.complex128], cell: NDArray[np.float64], pbc: Sequence[bool], *, eta_ha: float, path: str | None = None, path_points: Sequence[tuple[str, Sequence[float]]] | None = None, irreducible: bool = False, axis_ha: NDArray[np.float64] | None = None, points: int = 2001, krylov: int = 200) -> dict[str, Any]:
     """``bloch_spectral_function`` along a band path: one row per mesh point on the path (``kpoints`` are the path's points), plus ``kpath`` (the ``band_path`` dict) and ``audit`` (``None``, or ``representative``, ``image``, ``star_size``, ``residual``, ``symmetric`` of the irreducible reduction). ``cell`` rows are in the length unit of the returned ``kpath`` distances (inverse)."""
 def band_path(context: Context, cell: NDArray[np.float64], pbc: Sequence[bool], size: Sequence[int], *, gamma: bool = False, path: str | None = None, points: Sequence[tuple[str, Sequence[float]]] | None = None) -> dict[str, Any]:
     """The mesh points of the ``size`` mesh on a band path (named labels or explicit points): ``convention``, ``kpoints`` ``(n, 3)`` fractional, ``mesh_index``, ``distances`` ``(n,)`` (inverse of the cell's unit, ``2 pi`` included), ``labels``, ``label_distances``, ``missing`` and ``complete``. Raises ``ValueError`` for a ``size`` with more than one point along an axis ``pbc`` marks not periodic."""
@@ -632,9 +644,9 @@ DEFAULT_SPLIT_NORM: float
 """The split norm of ``zeta_split="last_zeta"`` (``paw::basis_recipe::DEFAULT_SPLIT_NORM``)."""
 DEFAULT_TAIL_NORMS: tuple[float, float, float]
 """The tail norms of ``zeta_split="first_zeta"`` (``paw::basis_recipe::DEFAULT_TAIL_NORMS``)."""
-def paw_basis(context: Context, payload: str, tables: dict[str, NDArray], recipe_json: str) -> dict[str, Any]: ...
+def paw_basis(context: Context, payload: str, tables: dict[str, NDArray], recipe_json: str, precision: str = "float64") -> dict[str, Any]: ...
 def paw_diffuse_box(integrals: MolecularIntegrals, cuts: Sequence[Sequence[float]]) -> dict[str, Any] | None: ...
-def paw_basis_states(context: Context, payload: str, tables: dict[str, NDArray]) -> list[tuple[int, int, int, bool, bool, float | None]]: ...
+def paw_basis_states(context: Context, payload: str, tables: dict[str, NDArray], precision: str = "float64") -> list[tuple[int, int, int, bool, bool, float | None]]: ...
 def isosurface_triangles(shape: tuple[int, int, int], values: NDArray[np.float64], x: NDArray[np.float64], y: NDArray[np.float64], z: NDArray[np.float64], level: float) -> NDArray[np.float64]: ...
 def enclosing_level(weights: NDArray[np.float64], fraction: float) -> float: ...
 def weighted_cloud(weights: NDArray[np.float64], nodes: NDArray[np.float64], step: NDArray[np.float64], count: int, seed: int) -> tuple[NDArray[np.uint64], NDArray[np.float64]]: ...
@@ -672,9 +684,9 @@ def paw_reciprocal(context: Context, payload: str, tables: dict[str, NDArray[np.
     """How hard a record is for a plane-wave basis: per projector and per grid spacing (Bohr), the wave vector and kinetic energy above which less than each tolerance of the norm is left."""
 def plane_wave_ground_state(context: Context, request_json: str, dataset_paths: Sequence[str], cutoff_hartree: float, *, bands: int | None = None, fit_grid: bool = False, max_iterations: int = 60, tolerance: float = 1e-7, density_tolerance: float = 1e-5, smearing: str = "fermi-dirac", width_ha: float = 0.003674932217565499, mixing: float = 0.25, history: int = 7, forces: bool = False, stress: bool = False, eigensolver: str = "davidson", path_kpoints: Sequence[Sequence[float]] | None = None, density: bool = False, orbital: tuple[int, int, int] | None = None, save_state: str | None = None, load_state: str | None = None, isolated: bool = False, exxdiv_treatment: str = "none") -> dict[str, Any]:
     """The plane-wave PAW ground state of the crystal of a setup request (the request ``Context.periodic_problem_from_request`` takes, whole mesh without symmetry), up to the kinetic energy ``cutoff_hartree``: ``energy_hartree``, ``free_energy_hartree``, ``extrapolated_energy_hartree``, ``fermi_hartree``, ``converged``, ``iterations``, ``magnetic_moment`` (electrons; zero without ``spin``), ``spins``, ``plane_waves`` (per k-point), ``eigenvalues_hartree`` and ``occupations`` (spins x k-points x bands, spin-major, as the orbital crystal's; the occupations hold the level degeneracy, two for a filled level of a run without spin), ``levels`` (a :class:`PlaneWaveLevels`: the same arrays in the readouts of the ASE getters), ``terms_hartree`` (one-body, electrostatic, exchange-correlation, constant), ``hubbard_energy_hartree`` (the DFT+U energy, already in ``energy_hartree``; zero without ``hubbard_u``), ``sphere_linearization`` (``None`` when the PAW spheres' one-center Hartree and exchange-correlation are exact, else the reason one stays at the datasets' linearization: a meta-GGA, a hybrid, nonlocal correlation, or a spinor run), ``history`` (energy and density residual of every iteration), ``worst_residual``, ``weights`` and ``kpoints_fractional``, and with ``forces=True`` ``forces_hartree_bohr`` (atoms x 3, the Hellmann-Feynman force on every atom at the converged state) and with ``stress=True`` ``stress_hartree_bohr3`` (3 x 3, ``sigma = (g + g^T) / (2 Omega)`` with ``g = dF / d eps`` of the free energy at the fixed set of plane waves; the slope of the energy at a fixed cutoff differs from it by the basis-change stress) with ``stress_cutoff_ev``, the cutoff from which that difference is below 0.1 GPa for silicon, and ``stress_below_cutoff`` (the request's cutoff is lower). ``fit_grid`` replaces the request's grid by the smallest that holds the products of the waves of the cutoff. The solve runs at the request's precision; ``spinor`` (whether the levels are spinors), ``grid_step_bohr`` (3 x 3, one step vector per row), ``electrons`` (the valence electrons of the cell) and with ``density=True`` ``density`` (the smooth density of the occupied states summed over the spin channels, flat in grid order with ``x`` slowest, electrons per Bohr^3), ``density_integral``, ``density_norm`` and ``augmentation_charge`` (the electrons the PAW spheres hold: the valence electrons less the integral), with ``orbital=(spin, k-point, band)`` the density of that one state, normalized in the overlap metric, as ``orbital_density`` (a spinor state's is the sum of its two components), ``orbital_integral``, ``orbital_norm`` and ``orbital_augmentation``, with ``save_state`` (a path) the converged state written to it (a spinor's included) and with ``isolated=True`` the cell holds one cluster (a molecule) alone: the Coulomb kernel of the Hartree potential, the Gaussian ions, the compensation terms and the forces is truncated at half the shortest lattice translation (a Gamma-only mesh, no stress, no path; the charge must lie within a quarter of the shortest translation of the cell centre), and with ``load_state`` the self-consistency started from the state in that file (a file of another crystal, cutoff, precision, dataset or option set raises), and with ``path_kpoints`` (fractional points) ``bands_hartree`` (rows spin-major per path point: the non-self-consistent levels of the converged Hamiltonian there, a spinor's from its two-component operator and a meta-GGA's with the kinetic-energy density of the solve), ``band_shells`` (the ``(atom, l)`` channels) and ``band_weights`` (rows x bands x channels: the charge of each state, in electrons, inside the augmentation sphere of each channel: ``sum <psi|p_i> <phi_i|phi_j>_sphere <p_j|psi>`` with the all-electron partial waves; non-negative, and the channels of an atom sum to at most one); ``eigensolver`` is ``"davidson"``, ``"rmm-diis"`` or ``"mixed"`` (the dense ``"direct"`` raises); what is not built raises by name; ``exxdiv_treatment`` (``"none"`` or ``"gygi-baldereschi"``) treats the ``Q = 0`` term of the exchange kernel of a screened hybrid (``hse06``: energies, forces, stress and band path from the whole k mesh, a spinor's included) and is ignored by every other functional."""
-def nao_ae_crystal(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, functional: str = "lda", mesh: Sequence[int] = (1, 1, 1), smearing_ha: float = 0.0, tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, moments: Sequence[float] | None = None, ghosts: Sequence[int] = (), forces: bool = False, stress: bool = False, prepare_derivatives: bool = False, precision: str = "float64", unrestricted: bool = False, gamma: bool = True, project_translation: bool = False, symmetry: bool = False, free_moment: bool = False, path_kpoints: Sequence[Sequence[float]] | None = None, field_shape: Sequence[int] | None = None, spin_orbit: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, hubbard_u: str | None = None, ghf: bool = False, save_state: str | os.PathLike[str] | None = None, load_state: str | os.PathLike[str] | None = None, guess_state: CrystalState | None = None, solvent_json: str | None = None, multigrid_scf: str = "auto", atomic_units: bool = True) -> dict[str, Any]:
-    """The all-electron ``NAO-AE`` ground state of a crystal on the atom-centered grid (positions and cell, one lattice vector per row, in Bohr; ``spec_json`` the basis recipe; ``hubbard_u`` the JSON text of the validated ``hubbard_u`` mapping: the Loewdin-orthonormalized first radial function of each named channel is the correlated shell, with ``hubbard_energy_hartree`` (already in ``energy_hartree``) and ``hubbard`` (per shell: ``atom``, ``symbol``, ``l``, ``u_hartree``, ``j_hartree`` and ``occupations``, one row-major real-harmonic matrix per spin channel) in the result):``energy_hartree`` (the free energy when ``smearing_ha`` > 0), its terms, ``converged``, ``iterations``, ``grid_electrons``, ``fermi_hartree``, ``eigenvalues_hartree`` (k-points x bands), ``kpoints_fractional`` and ``weights``, and with ``forces=True`` ``forces_hartree_bohr`` (atoms x 3) and with ``stress=True`` ``stress_hartree_bohr3`` (3 x 3, tensile positive); semilocal functionals only; ``moments`` (the initial magnetic moment of every atom) asks, when any is nonzero, for the collinear spin-polarized solution with their total fixed as ``N_up - N_down``; ``None`` or all zero is the restricted one (``unrestricted=True`` asks for the spin-polarized one at zero moment); unequal starts bias the first iterations toward each atom's own spin (an antiferromagnetic start); ``gamma=False`` shifts the axes of an even mesh by half a spacing (Monkhorst-Pack); ``project_translation=True`` removes the mean force; ``symmetry=True`` solves the irreducible k-points of the crystal's space group on a grid invariant under it (the levels are those of the whole list; ``ibz_kpoints_fractional`` and ``ibz_weights`` hold the irreducible points and the weights of their stars); ``free_moment=True`` runs the collinear spin-polarized solution with free spin populations (one Fermi level for both channels, needs ``smearing_ha`` > 0; the nonzero ``moments`` only start it) and ``magnetic_moment`` then holds the self-consistent total; ``mulliken_charges``, ``mulliken_spin`` (per-atom up minus down gross populations; empty without two spin channels) and ``atomic_charges`` (Becke cell partition with the atomic-size adjustment) hold the per-atom charges; ``path_kpoints`` (fractional points, no derivatives) adds ``bands_hartree`` (spins x path points x bands): the non-self-consistent levels of the converged Hamiltonian there (a hybrid functional raises); ``field_shape`` (three grid counts along the cell vectors, no derivatives or path) adds ``field_density`` (the density of the converged state, electrons per Bohr^3, C order over the fractional grid i/n of the cell, spin-summed) and, for a spin-polarized crystal, ``field_spin_density`` (up minus down); ``spin_orbit=True`` (the ZORA spin-orbit term of a ``relativity="scalar"`` basis) or ``moment_vectors`` (one start moment 3-vector per atom) solve the spinor (noncollinear) crystal, semilocal functionals only: the double group of the space group reduces a non-magnetic state to the irreducible k-points, the magnetic space group of the moment vectors a magnetic one (``symmetry=True``), with forces and stress."""
-def nao_ae_crystal_hubbard_response(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, hubbard_u: str, alpha_hartree: float, *, functional: str = "lda", mesh: Sequence[int] = (1, 1, 1), smearing_ha: float | None = None, tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, moments: Sequence[float] | None = None, unrestricted: bool = False, free_moment: bool = False, spin_orbit: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, precision: str = "float64", gamma: bool = True, symmetry: bool = False, energy_scale: float = 1.0, unit: str = "Ha", self_consistent: bool = False) -> list[dict[str, Any]]:
+def nao_ae_crystal(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, functional: str = "lda", mesh: Sequence[int] = (1, 1, 1), smearing_ha: float = 0.0, tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, moments: Sequence[float] | None = None, ghosts: Sequence[int] = (), forces: bool = False, stress: bool = False, prepare_derivatives: bool = False, precision: str = "float64", unrestricted: bool = False, gamma: bool = True, project_translation: bool = False, symmetry: bool = False, free_moment: bool = False, path_kpoints: Sequence[Sequence[float]] | None = None, field_shape: Sequence[int] | None = None, spin_orbit: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, hubbard_u: str | None = None, ghf: bool = False, save_state: str | os.PathLike[str] | None = None, load_state: str | os.PathLike[str] | None = None, guess_state: CrystalState | None = None, solvent_json: str | None = None, multigrid_scf: str = "auto", atomic_units: bool = True, pbc: Sequence[bool] = (True, True, True), excited_state: ExcitedStateTarget | None = None) -> dict[str, Any]:
+    """The all-electron ``NAO-AE`` ground state of a crystal on the atom-centered grid (positions and cell, one lattice vector per row, in Bohr; ``spec_json`` the basis recipe; ``hubbard_u`` the JSON text of the validated ``hubbard_u`` mapping: the Loewdin-orthonormalized first radial function of each named channel is the correlated shell, with ``hubbard_energy_hartree`` (already in ``energy_hartree``) and ``hubbard`` (per shell: ``atom``, ``symbol``, ``l``, ``u_hartree``, ``j_hartree`` and ``occupations``, one row-major real-harmonic matrix per spin channel) in the result):``energy_hartree`` (the free energy when ``smearing_ha`` > 0), its terms, ``converged``, ``n_iterations``, ``grid_electrons``, ``fermi_hartree``, ``eigenvalues_hartree`` (k-points x bands), ``kpoints_fractional`` and ``weights``, and with ``forces=True`` ``forces_hartree_bohr`` (atoms x 3) and with ``stress=True`` ``stress_hartree_bohr3`` (3 x 3, tensile positive); semilocal functionals only; ``moments`` (the initial magnetic moment of every atom) asks, when any is nonzero, for the collinear spin-polarized solution with their total fixed as ``N_up - N_down``; ``None`` or all zero is the restricted one (``unrestricted=True`` asks for the spin-polarized one at zero moment); unequal starts bias the first iterations toward each atom's own spin (an antiferromagnetic start); ``gamma=False`` shifts the axes of an even mesh by half a spacing (Monkhorst-Pack); ``project_translation=True`` removes the mean force; ``symmetry=True`` solves the irreducible k-points of the crystal's space group on a grid invariant under it (the levels are those of the whole list; ``ibz_kpoints_fractional`` and ``ibz_weights`` hold the irreducible points and the weights of their stars); ``free_moment=True`` runs the collinear spin-polarized solution with free spin populations (one Fermi level for both channels, needs ``smearing_ha`` > 0; the nonzero ``moments`` only start it) and ``magnetic_moment`` then holds the self-consistent total; ``mulliken_charges``, ``mulliken_spin`` (per-atom up minus down gross populations; empty without two spin channels) and ``atomic_charges`` (Becke cell partition with the atomic-size adjustment) hold the per-atom charges; ``path_kpoints`` (fractional points, no derivatives) adds ``bands_hartree`` (spins x path points x bands): the non-self-consistent levels of the converged Hamiltonian there (a hybrid functional raises); ``field_shape`` (three grid counts along the cell vectors, no derivatives or path) adds ``field_density`` (the density of the converged state, electrons per Bohr^3, C order over the fractional grid i/n of the cell, spin-summed) and, for a spin-polarized crystal, ``field_spin_density`` (up minus down); ``spin_orbit=True`` (the ZORA spin-orbit term of a ``relativity="scalar"`` basis) or ``moment_vectors`` (one start moment 3-vector per atom) solve the spinor (noncollinear) crystal, semilocal functionals only: the double group of the space group reduces a non-magnetic state to the irreducible k-points, the magnetic space group of the moment vectors a magnetic one (``symmetry=True``), with forces and stress. A converged run without a path or field also returns ``crystal_state`` (a :class:`CrystalState`: the derivatives, volumetric fields and analyses of that state without another SCF), and ``guess_state`` starts the SCF from the Fock matrices of an earlier one (a state of another size starts cold)."""
+def nao_ae_crystal_hubbard_response(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, hubbard_u: str, alpha_hartree: float, *, functional: str = "lda", mesh: Sequence[int] = (1, 1, 1), smearing_ha: float | None = None, tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, moments: Sequence[float] | None = None, unrestricted: bool = False, free_moment: bool = False, spin_orbit: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, precision: str = "float64", gamma: bool = True, symmetry: bool = False, energy_scale: float = 1.0, unit: str = "Ha", self_consistent: bool = False, pbc: Sequence[bool] = (True, True, True)) -> list[dict[str, Any]]:
     """The linear-response U of the shells of a NAO-AE crystal in the state ``nao_ae_crystal`` solves with the same options: per element symbol, l, shells, chi0, chi (1/Hartree per shell), u_hartree and analytic (chi is the coupled-perturbed response where it covers the state, else the central difference of two runs shifted by ``alpha_hartree``); a smeared state carries the Fermi-surface term of a metal."""
 
 def nao_ae_reference_functional(spec_json: str, xc: str) -> str:
@@ -684,14 +696,14 @@ def nao_ae_crystal_excitations(context: Context, numbers: Sequence[int], positio
     """The q = 0 excitations (and, with ``dielectric``, the dielectric function) of the NAO-AE crystal ``nao_ae_crystal`` solves with the same options: ``{"excitations": ..., "dielectric": ...}``."""
 def nao_ae_crystal_real_time(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, direction: str | Sequence[float] | None = None, strength: float = 0.002, time_step: float = 0.005, duration: float = 40.0, atomic_units: bool = False, kernel: str = "adiabatic", functional: str = "lda", mesh: Sequence[int] = (1, 1, 1), smearing_ha: float | None = None, smearing: str = "fermi-dirac", exxdiv_treatment: str = "none", tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, moments: Sequence[float] | None = None, ghosts: Sequence[int] = (), precision: str = "float64", unrestricted: bool = False, gamma: bool = True, project_translation: bool = False, symmetry: bool = False, free_moment: bool = False, spin_orbit: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, hubbard_u: str | None = None, ghf: bool = False, kick: str = "density", gauge: str | None = None, propagator: str = "etrs", corrector_tolerance: float = 1e-6, max_energy_drift: float | None = 0.05, kpts: Sequence[int] | None = None) -> dict[str, Any]:
     """The velocity-gauge real-time propagation of a NAO-AE crystal after a vector-potential kick on its whole k mesh (the dictionary of ``RealTime``)."""
-def nao_ae_crystal_refusals(options: dict[str, Any], method: str, smearing: str, pbc: Sequence[bool], moments: Sequence[float]) -> None:
+def nao_ae_crystal_refusals(options: dict[str, Any], method: str, smearing: str, pbc: Sequence[bool], moments: Sequence[float], noncollinear: bool) -> None:
     """Raise ``NotImplementedError`` naming every option of the constructor (``options``) that a ``NAO-AE`` crystal does not build and that is not at its default."""
-def nao_ae_crystal_model(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), precision: str = "float64", gamma: bool = True) -> tuple[MolecularModel, float, int]:
+def nao_ae_crystal_model(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), precision: str = "float64", gamma: bool = True, pbc: Sequence[bool] = (True, True, True), spin_orbit: bool = False, factorization: tuple[str | None, float] | None = None) -> tuple[MolecularModel, float, int, BlochReference | None, FiniteSizeData | None]:
     """The second-quantized model of every orbital of the Hartree-Fock solution of a ``NAO-AE`` crystal at Gamma (a k mesh is folded into its supercell; positions and cell in Bohr), for ``native_model=`` of a quantum method, the Hartree-Fock energy of that supercell (Hartree) and the number of primitive cells it holds. The one-body part is the kinetic energy plus the periodic nuclear attraction, the two-body part the periodic Coulomb integrals of the orbital pairs (the zero-average lattice map), the constant the Ewald ion-ion energy plus the isolated-hole term ``v_M N / 2``."""
-def nao_ae_crystal_embedded_model(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, embedding: dict[str, Any], *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), precision: str = "float64", gamma: bool = True) -> tuple[MolecularModel, float, int, dict[str, Any]]:
+def nao_ae_crystal_embedded_model(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, embedding: dict[str, Any], *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), precision: str = "float64", gamma: bool = True, pbc: Sequence[bool] = (True, True, True), spin_orbit: bool = False, hubbard_u: str | None = None, solvent_json: str | None = None) -> tuple[MolecularModel, float, int, dict[str, Any]]:
     """The active subsystem of a projection-based embedding in the Kohn-Sham solution of a ``NAO-AE`` crystal at Gamma (a k mesh is folded into its supercell; positions and cell in Bohr): the model of the ``embedding`` option's ``active_atoms`` of the cell (every copy of them; the environment is Kohn-Sham with its ``xc``; options the route does not build raise ``NotImplementedError`` naming them), the Kohn-Sham energy of that supercell (Hartree), the number of primitive cells and the report of the partition (``active_orbitals``, ``environment_orbitals``, ``energy_total_hartree``, ``energy_active_hartree``, ``constant_hartree``, ``weights``)."""
-def nao_ae_crystal_quantum_gradient(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, model: MolecularModel, problem: QuantumProblem, state: NDArray[Any], *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), gamma: bool = True, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None, stress: bool = False) -> dict[str, Any]:
-    """The analytic force of a variational ``state`` of the Hartree-Fock model of a ``NAO-AE`` crystal at Gamma (positions and cell in Bohr): ``forces_hartree_bohr`` per atom of the cell (the mean over the copies of the folded supercell), ``energy_ha``, ``reference_stationarity``, ``scheme`` and the stationarity keys of the molecular ``quantum_gradient``. The densities of the state are relaxed for the response of the Hartree-Fock orbitals (one coupled-perturbed solve) and differentiated on the atom-centered grid; a model that mixes exactly degenerate orbitals or carries a rotation, a factorization or Bloch orbitals raises."""
+def nao_ae_crystal_quantum_gradient(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, model: MolecularModel, problem: QuantumProblem, state: NDArray[Any], *, mesh: Sequence[int] = (1, 1, 1), tolerance: float = 1e-8, max_iterations: int = 60, charge: float = 0.0, ghosts: Sequence[int] = (), gamma: bool = True, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None, stress: bool = False, pbc: Sequence[bool] = (True, True, True), embedding: Mapping[str, Any] | None = None, spin_orbit: bool = False, hubbard_u: str | None = None, solvent_json: str | None = None) -> dict[str, Any]:
+    """With ``embedding``, the force of the embedded model of the crystal (its Kohn-Sham environment, localization and canonical orbitals are differentiated too). The analytic force of a variational ``state`` of the Hartree-Fock model of a ``NAO-AE`` crystal at Gamma (positions and cell in Bohr): ``forces_hartree_bohr`` per atom of the cell (the mean over the copies of the folded supercell), ``energy_ha``, ``reference_stationarity``, ``scheme`` and the stationarity keys of the molecular ``quantum_gradient``. The densities of the state are relaxed for the response of the Hartree-Fock orbitals (one coupled-perturbed solve) and differentiated on the atom-centered grid; a model that mixes exactly degenerate orbitals or carries a rotation, a factorization or Bloch orbitals raises."""
 def plane_wave_cutoff(cutoff_energy: float) -> float:
     """The cutoff ``cutoff_energy`` (eV) of a plane-wave basis in Hartree; a value that is not a positive finite number of eV (a bool, a string, zero, NaN) raises ``ValueError`` naming ``cutoff_energy``."""
 def plane_wave_basis(basis: object, grid_given: bool) -> dict[str, Any] | None:
@@ -1076,6 +1088,8 @@ def run_log_ansatz(
     exponential that has none, the product of the same generators a device runs. It is not
     compiled with ``profile=False``, above 12 qubits with ``profile=None``, or for a pool with no
     gate circuit; the line then says why."""
+def run_log_verification(raw: dict[str, Any]) -> dict[str, str]:
+    """The ``symmetry_verification`` line of the summary; empty without verification."""
 def run_log_search_summary(raw: dict[str, Any], final_energy: float, unit: str) -> dict[str, str]:
     """The lines a search adds to the summary: its final energy, acceptance per move, architectures
     and replica exchanges."""
@@ -1128,7 +1142,7 @@ def radial_filter(context: Context, r: NDArray[np.float64], values: NDArray[np.f
 def confinement_potential(r: NDArray[np.float64], r_c: float, amplitude: float, inner_fraction: float) -> NDArray[np.float64]: ...
 def confinement_energy(context: Context, r: NDArray[np.float64], local: NDArray[np.float64], projectors: NDArray[np.float64], coupling: NDArray[np.float64], overlap: NDArray[np.float64], wave: NDArray[np.float64], l: int, r_cut: float, r_c: float, amplitude: float, inner_fraction: float, state: int = 0) -> float: ...
 def confinement_eigenstate(context: Context, r: NDArray[np.float64], local: NDArray[np.float64], projectors: NDArray[np.float64], coupling: NDArray[np.float64], overlap: NDArray[np.float64], wave: NDArray[np.float64], l: int, r_cut: float, r_c: float, amplitude: float, inner_fraction: float, state: int = 0) -> tuple[NDArray[np.float64], NDArray[np.float64], float]: ...
-def confinement_free_energy(context: Context, r: NDArray[np.float64], local: NDArray[np.float64], projectors: NDArray[np.float64], coupling: NDArray[np.float64], overlap: NDArray[np.float64], wave: NDArray[np.float64], l: int, r_cut: float, state: int = 0) -> float: ...
+def confinement_free_energy(context: Context, r: NDArray[np.float64], local: NDArray[np.float64], projectors: NDArray[np.float64], coupling: NDArray[np.float64], overlap: NDArray[np.float64], wave: NDArray[np.float64], l: int, r_cut: float, state: int = 0, precision: str = "float64") -> float: ...
 def confinement_radius(context: Context, r: NDArray[np.float64], local: NDArray[np.float64], projectors: NDArray[np.float64], coupling: NDArray[np.float64], overlap: NDArray[np.float64], wave: NDArray[np.float64], l: int, r_cut: float, shift_ev: float, amplitude: float, inner_fraction: float, tightest: bool = False, state: int = 0, free_energy: float | None = None) -> tuple[int, float]: ...
 def confinement_orbital(context: Context, r: NDArray[np.float64], local: NDArray[np.float64], projectors: NDArray[np.float64], coupling: NDArray[np.float64], overlap: NDArray[np.float64], wave: NDArray[np.float64], l: int, r_cut: float, shift_ev: float, amplitude: float, inner_fraction: float, state: int = 0, free_energy: float | None = None) -> tuple[int, float, float, float, NDArray[np.float64]]: ...
 def pao_quasi_gaussian(r: NDArray[np.float64], alpha: float, r_cut: float) -> NDArray[np.float64]: ...
@@ -1244,8 +1258,8 @@ class RdmMeasurement:
         """The values ``assemble`` takes: the ``observables``, then the product strings the in-basis covariances need, in the indices ``requests`` gives."""
     def requests(self) -> list[tuple[list[tuple[str, float]], list[tuple[str, int]]]]:
         """One ``(rotations, observables)`` per qubit-wise commuting basis: the ``(label, angle)`` rotations (``exp(i angle P)``) to append after the ansatz, and the ``Z``-only strings read after them with the index in ``observables`` of the string each measures."""
-    def assemble(self, values: Sequence[float], errors: Sequence[float] | None = None, shots: int | None = None) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]:
-        """``(one, two, one_error, two_error)`` from the ``measured`` values in request index order; with ``shots`` the errors include the covariances of strings read in one basis on the same shots."""
+    def assemble(self, values: Sequence[float], errors: Sequence[float] | None = None, shots: int | None = None) -> tuple[NDArray[np.floating], NDArray[np.floating], NDArray[np.floating] | None, NDArray[np.floating] | None]:
+        """``(one, two, one_error, two_error)`` from the ``measured`` values in request index order; with ``shots`` the errors include the covariances of strings read in one basis on the same shots. Assembled in the problem's precision (float32 arrays for a float32 problem)."""
 
 class QuantumProblem:
     def search(self, *, max_steps: int = 200, max_length: int = 20, move_weights: Sequence[float] = ..., temperatures: Sequence[float] = ..., schedule: str = "geometric", length_penalty: float = 0., proposal_temperature: float = .1, position_temperature: float = .5, proposal: str = "gradient", warm_start: bool = True, replace_start: str = "zero", screen_insertions: int = 0, record: bool = False, seed: int = 0, optimizer: str = "BFGS", max_iterations: int = 300, max_evaluations: int = 5000, tolerance: float | None = 1e-9, track_best: bool = True, initial_indices: Sequence[int] | None = None, initial_parameters: Sequence[float] | None = None, proposal_model: str | None = None, transfer_steps: int | None = None, replicas: int = 1, replica_spacing: float = 2.0, carry_hessian: bool = False, memoize_warm: bool = False, early_reject: bool = False, strip_zero_operators: bool = False, transfer_annealing: tuple[Sequence[float], str] | None = None, sparse_kernels: bool = True, screen_hamiltonian_terms: int | None = None, executor: object | None = None, shots: int = 0, resume_json: str | None = None) -> QuantumResult: ...
@@ -1333,9 +1347,11 @@ class QuantumProblem:
     def circuit(self, indices: Sequence[int], parameters: Sequence[float]) -> tuple[list[str], list[float]]:
         """The (labels, angles) of the ansatz circuit (``quantum::execution::circuit_rotations``)."""
     def device_hessian_plan(self, indices: Sequence[int], parameters: Sequence[float], *, sampled: bool = False) -> tuple[int, int, int]: ...
-    def device_hessian(self, indices: Sequence[int], parameters: Sequence[float], executor: Callable[[list], dict], *, gradient_floor: float | None = None) -> dict: ...
+    def device_hessian(self, indices: Sequence[int], parameters: Sequence[float], executor: Callable[[list], dict], *, gradient_floor: float | None = None) -> dict:
+        """The measured energy, gradient, Hessian, ``z`` and ``z_covariance``, the arrays in the problem's precision."""
     def shifted_circuits(self, indices: Sequence[int], parameters: Sequence[float], z: Sequence[float]) -> list[tuple[list[str], list[float], int, float]]: ...
-    def rdms(self, state: NDArray[np.complex64] | NDArray[np.complex128], *, two_body: bool = True) -> tuple[NDArray[np.complex128], NDArray[np.complex128] | None]: ...
+    def rdms(self, state: NDArray[np.complex64] | NDArray[np.complex128], *, two_body: bool = True) -> tuple[NDArray[np.complex64] | NDArray[np.complex128], NDArray[np.complex64] | NDArray[np.complex128] | None]:
+        """Spin-orbital density matrices of ``state``, in the problem's precision (complex64 at float32)."""
     def spin_squared(self, state: NDArray[np.complex64] | NDArray[np.complex128]) -> float: ...
     def pool_curvatures(self, state: NDArray[np.complex64] | NDArray[np.complex128]) -> NDArray[np.float64]: ...
     def transition_rdms(self, bra: NDArray[np.complex64] | NDArray[np.complex128], ket: NDArray[np.complex64] | NDArray[np.complex128]) -> tuple[NDArray[np.complex128], NDArray[np.complex128]]: ...
@@ -1371,6 +1387,9 @@ class SpatialGrid:
     def coordinates(self) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
     def flat_coordinates(self) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
 
+def sampled_grid(integrals: MolecularIntegrals | None, grid: SpatialGrid | None = None, grid_spacing: float | None = None) -> SpatialGrid | None:
+    """The grid of a sampled output: ``grid``, or one of ``grid_spacing`` Angstrom; ``None`` asks for the default."""
+
 class MolecularIntegrals:
     def at_geometry(self, geometry: Geometry) -> MolecularIntegrals: ...
     @property
@@ -1387,15 +1406,15 @@ class MolecularIntegrals:
     def snapshot(self, *, include_samples: bool = False, include_hamiltonian: bool = False) -> dict: ...
     def particles(self, *, charge: int = 0, magnetic_moments: Sequence[float] = (), n_electrons: int | None = None) -> list[int]:
         """``[alpha, beta]`` electrons from the charge (or an explicit count) and the initial magnetic moment of each atom, summed in Rust (``MolecularIntegrals::particles_from_moments``)."""
-    def mean_field(self, method: str, num_particles: Sequence[int], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, charge: int = 0, n_electrons: int | None = None, excited_state: ExcitedStateTarget | None = None, checkpoint: str | None = None, checkpoint_every: int | None = None, resume: str | None = None) -> MeanField:
+    def mean_field(self, method: str, num_particles: Sequence[int], *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, moment_vectors: Sequence[Sequence[float]] | None = None, charge: int = 0, n_electrons: int | None = None, excited_state: ExcitedStateTarget | None = None, checkpoint: str | None = None, checkpoint_every: int | None = None, resume: str | None = None, multigrid_scf: str = "auto") -> MeanField:
         """Hartree-Fock; ``symmetrize`` projects the density onto the molecule's point group at every iteration (``rhf`` and ``uhf``, each spin density by the same operations; ``ghf``, a supercell, a PAW molecule, or a grid that does not keep the group raises by name); ``moment_vectors`` seeds a ``"ghf"`` noncollinear spinor start; ``excited_state`` makes ``snapshot()`` and ``gradient()`` one CIS or TDHF excited state's."""
 
     def kohn_sham(self, functional: str, num_particles: Sequence[int], *, unrestricted: bool = False, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str = "fermi-dirac", width: float = 1e-4, excited_state: ExcitedStateTarget | None = None, multigrid_scf: str = "auto") -> MeanField:
         """Kohn-Sham DFT (``symmetrize=True`` projects the density onto the molecule's point group at every iteration; a hybrid functional, a PAW molecule or a grid that does not keep the group raises by name); ``excited_state`` (``excited_state_options``) makes ``snapshot()`` (``excitation``, ``free_energy``, the ``excited_state`` facts) and ``gradient()`` the excited state's."""
     def kohn_sham_mp2(self, reference: MeanField, *, scale: float = 1.0) -> dict[str, float]: ...
-    def spinor_kohn_sham(self, functional: str, electrons: int, *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
+    def spinor_kohn_sham(self, functional: str, electrons: int, *, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None, multigrid_scf: str = "auto") -> MeanField:
         """Spinor Kohn-Sham, a spin-orbit dataset's term included; ``smearing="fermi-dirac"`` fills the spinors with Fermi-Dirac occupations of ``width`` Hartree (the reference of ``hubbard_response``), another smearing raises ``NotImplementedError``; with ``excited_state`` the state solves that excited state of the reference (its energy, and its gradient when asked: a closed shell, or a magnetized reference with ``"lda"`` or ``"pbe"`` and no spin-orbit term; a magnetized reference with a spin-orbit term, or a fully polarized one (no minority spin) with ``"pbe"``, raises ``NotImplementedError`` by name)."""
-    def spinor_kohn_sham_noncollinear(self, functional: str, moments: Sequence[Sequence[float]], *, charge: int = 0, n_electrons: int | None = None, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None) -> MeanField:
+    def spinor_kohn_sham_noncollinear(self, functional: str, moments: Sequence[Sequence[float]], *, charge: int = 0, n_electrons: int | None = None, max_iterations: int = 300, tolerance: float = 1e-9, diis: bool = True, guesses: int = 3, symmetrize: bool = False, smearing: str | None = None, width: float = 1e-4, excited_state: ExcitedStateTarget | None = None, multigrid_scf: str = "auto") -> MeanField:
         """Spinor Kohn-Sham from one initial moment vector per atom (Bohr magneton); ``smearing`` and ``excited_state`` as for ``spinor_kohn_sham``."""
 
 class MolecularHandover:
@@ -1435,8 +1454,9 @@ class MeanField:
         """As ``quantum_gradient`` for a Rayleigh-Ritz root of a weighted subspace ensemble. The polish continues the ensemble (``"gradient_*"`` are those of ``sum_j w_j g_j``, ``"ensemble_change"`` is its energy change) and the force is that of the polished root: the eigenstate of the polished span with the largest overlap with ``eigenstate`` (``"energy_change"`` is that root's change, first order in the move and of either sign)."""
     def quantum_subspace_stress(self, problem: QuantumProblem, model: MolecularModel, weights: Sequence[float], eigenstate: NDArray[np.complex128], *, indices: Sequence[int] | None = None, parameters: NDArray[np.float64] | None = None, product_form: bool = False, gradient_floor: float | None = None) -> dict:
         """As ``quantum_stress`` for a Rayleigh-Ritz root of a weighted subspace ensemble on a PAW-LCAO supercell."""
-    def device_gradient(self, model: MolecularModel, one: NDArray[np.float64], two: NDArray[np.float64], one_error: NDArray[np.float64] | None = None, two_error: NDArray[np.float64] | None = None, *, z: NDArray[np.float64] | None = None, z_covariance: NDArray[np.float64] | None = None, shifted: Sequence[tuple[int, float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]] = (), internal: bool = False) -> dict: ...
-    def device_stress(self, model: MolecularModel, one: NDArray[np.float64], two: NDArray[np.float64], one_error: NDArray[np.float64] | None = None, two_error: NDArray[np.float64] | None = None, *, z: NDArray[np.float64] | None = None, z_covariance: NDArray[np.float64] | None = None, shifted: Sequence[tuple[int, float, NDArray[np.float64], NDArray[np.float64], NDArray[np.float64] | None, NDArray[np.float64] | None]] = ()) -> dict: ...
+    def device_gradient(self, model: MolecularModel, one: NDArray[np.floating], two: NDArray[np.floating], one_error: NDArray[np.floating] | None = None, two_error: NDArray[np.floating] | None = None, *, z: NDArray[np.floating] | None = None, z_covariance: NDArray[np.floating] | None = None, shifted: Sequence[tuple[int, float, NDArray[np.floating], NDArray[np.floating], NDArray[np.floating] | None, NDArray[np.floating] | None]] = (), internal: bool = False) -> dict:
+        """The arrays are float32 or float64, taken in the calculation's scalar."""
+    def device_stress(self, model: MolecularModel, one: NDArray[np.floating], two: NDArray[np.floating], one_error: NDArray[np.floating] | None = None, two_error: NDArray[np.floating] | None = None, *, z: NDArray[np.floating] | None = None, z_covariance: NDArray[np.floating] | None = None, shifted: Sequence[tuple[int, float, NDArray[np.floating], NDArray[np.floating], NDArray[np.floating] | None, NDArray[np.floating] | None]] = ()) -> dict: ...
     def observables(self, *, gamma: NDArray[np.complex128] | None = None, active: Sequence[int] | None = None, frozen: Sequence[int] = (), model: MolecularModel | None = None, grid: SpatialGrid | None = None, quantity: str | None = None, index: int = 0, component: str = "auto") -> dict:
         """The natural-orbital analysis and, with ``quantity``, one sampled field on ``grid`` (the integration grid by default). ``"kinetic_energy_density"`` (Hartree per cubic Bohr) and ``"elf"`` are the fields of the mean-field orbitals themselves (``molecular::observables::kinetic``): a ``gamma``, or an ``index``, ``component``, ``active`` or ``frozen`` that selects something, raises ``ValueError``, a two-component reference ``NotImplementedError``; the ELF's ``integral`` is NaN (not a quantity). The dict of a sampled field holds its ``units`` (``"e/Bohr^3"``, ``"Bohr^-3/2"``, ``"Ha/Bohr^3"`` or ``"dimensionless"``)."""
     def partial_charges(self, method: str = "bader", *, gamma: NDArray[np.complex128] | None = None, active: Sequence[int] | None = None, frozen: Sequence[int] = (), model: MolecularModel | None = None, grid: SpatialGrid | None = None, interpolate: bool = True) -> dict[str, Any]: ...
@@ -1460,8 +1480,11 @@ class MeanField:
     @property
     def converged(self) -> bool: ...
     @property
+    def raised_thresholds(self) -> dict[str, str]:
+        """The run-log lines for the thresholds float32 raised above the ones asked for, empty in float64 (``MeanField::raised_labels``)."""
+    @property
     def occupation(self) -> str:
-        """``"aufbau"``, ``"fractional (Fermi-Dirac, width W Ha, -TS X Ha)"`` or ``"not aufbau (inversion X Ha)"`` (``MeanField::occupation_label``)."""
+        """``"aufbau"``,``"fractional (Fermi-Dirac, width W Ha, -TS X Ha)"`` or ``"not aufbau (inversion X Ha)"`` (``MeanField::occupation_label``)."""
     @property
     def hubbard_energy(self) -> float | None: ...
     @property
@@ -1522,6 +1545,11 @@ class MolecularModel:
     @property
     def time_reversal(self) -> bool: ...
     def reduce(self, frozen: Sequence[int], active: Sequence[int]) -> MolecularModel: ...
+    @property
+    def unframed_levels(self) -> list[tuple[float, int]]:
+        """``(energy in Hartree, degeneracy)`` of the levels of a crystal's model whose orbitals keep the eigensolver's frame."""
+    def double_factorized(self, truncation: float) -> MolecularModel:
+        """The model with its two-body part double factorized at ``truncation`` Hartree, from the Cholesky factors of its own real tensor."""
     def active_space(self, specification: str) -> MolecularModel:
         """The model restricted to the active space (the JSON of the ``active_space`` option) chosen
         among its own orbitals, the frozen core folded in; a selection that needs a reference raises."""
@@ -1676,10 +1704,10 @@ class PeriodicResult:
         """Raises ``NotImplementedError``: a crystal has no dipole moment (its polarization is ``get_polarization``)."""
     def observables(self, **options: Any) -> None:
         """Raises ``NotImplementedError``: a crystal has no sampled volumetric field (density, natural orbital, kinetic energy density, ELF); the options are the molecular reference's and are not read."""
-    def forces(self) -> NDArray[np.float64]:
-        """The analytic force ``-dF/dtau`` of the converged crystal, ``(n_atoms, 3)``, Hartree/Bohr. Raises ``NotImplementedError`` naming the cause for a crystal the engine does not differentiate."""
+    def forces(self) -> NDArray[np.float64] | NDArray[np.float32]:
+        """The analytic force ``-dF/dtau`` of the converged crystal, ``(n_atoms, 3)``, Hartree/Bohr, in the crystal's precision. Raises ``NotImplementedError`` naming the cause for a crystal the engine does not differentiate."""
     def stress(self) -> dict[str, Any]:
-        """The analytic stress at the crystal's pins: ``sigma`` (Hartree/Bohr^3, ``(g + g^T) / (2 Omega)``), ``gradient`` (``g_ab = dF/d eps_ab``, Hartree, symmetrized and averaged over the point group of the mesh) as ``(3, 3)`` arrays and ``volume`` (Bohr^3). Raises ``NotImplementedError`` naming the cause."""
+        """The analytic stress at the crystal's pins: ``sigma`` (Hartree/Bohr^3, ``(g + g^T) / (2 Omega)``), ``gradient`` (``g_ab = dF/d eps_ab``, Hartree, symmetrized and averaged over the point group of the mesh) as ``(3, 3)`` arrays of the crystal's precision and ``volume`` (Bohr^3). Raises ``NotImplementedError`` naming the cause."""
     def hubbard_response(self, *, alphas: Sequence[float] | None = None, self_consistent: bool = False, damping: float = 0.5, max_iterations: int = 10, tolerance_ha: float | None = None, kernel: str = "spin-summed", spread_tolerance_ha: float | None = None, energy_scale: float = 1.0, unit: str = "Ha") -> HubbardResponse: ...
     def wannier(self, request_json: str, *, max_iterations: int = 2000, tolerance: float = 1e-10, step: float = .5) -> WannierResult:
         """Localized Wannier functions of the converged crystal (``periodic::wannier::setup::Wannier::build``). ``request_json`` holds ``size``, ``trials``, ``n_functions``, ``windows`` (Hartree), ``bands``, ``localization`` (``"spread"`` or ``"populations"``), ``populations`` (``"mulliken"`` or ``"lowdin"``) and ``exponent`` (2 or 4); any other key raises ``ValueError`` (the atom centers and PAW channels are the setup's). The minimization stops when the gradient norm is below 1e-6 and the last step changed the objective by less than ``tolerance``; a saddle check (a small rotation and a new descent, up to three successive escapes) must then confirm the point, or ``converged`` is false. ``step`` scales the first trial step of each line search."""
@@ -1779,17 +1807,17 @@ class Downfolded:
     @property
     def warnings(self) -> list[str]: ...
     @property
-    def kohn_sham(self) -> NDArray[np.complex128]: ...
+    def kohn_sham(self) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
     @property
-    def density_matrix(self) -> NDArray[np.complex128]: ...
+    def density_matrix(self) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
     @property
-    def double_counting(self) -> NDArray[np.complex128]: ...
+    def double_counting(self) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
     @property
-    def natural_occupations(self) -> NDArray[np.float64]: ...
+    def natural_occupations(self) -> NDArray[np.float64] | NDArray[np.float32]: ...
     @property
-    def natural_rotation(self) -> NDArray[np.complex128]: ...
-    def one_body(self, basis: str) -> NDArray[np.complex128]: ...
-    def two_body(self, basis: str) -> NDArray[np.complex128]: ...
+    def natural_rotation(self) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
+    def one_body(self, basis: str) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
+    def two_body(self, basis: str) -> NDArray[np.complex128] | NDArray[np.complex64]: ...
 
 def crystal_symmetry(
     geometry: Geometry,
@@ -1887,122 +1915,13 @@ class SymmetryConstraint:
     def repeat(self, m: Any, n: int) -> None:
         """Raises ``NotImplementedError``."""
 
-def kzk_a0() -> float: ...
-def kzk_effective_length(volume: float) -> float: ...
-def kzk_rs_at(electrons: float, length: float) -> float: ...
-def kzk_pz_correlation_rydberg(rs: Any) -> Any: ...
-def kzk_g(rs: Any) -> Any: ...
-def kzk_dg(rs: Any) -> Any: ...
-def kzk_fs_exchange(rs: Any, length: float) -> Any: ...
-def kzk_fs_correlation(rs: Any, length: float) -> Any: ...
-def kzk_fs_exchange_correlation(rs: Any, length: float) -> Any: ...
-def kzk_infinite_exchange_correlation(rs: Any) -> Any: ...
-def kzk_intermediate_cubic(length: float) -> tuple[float, float, float, float]: ...
-def kzk_leading_term_cancellation(rs: NDArray[np.float64], length: float) -> float: ...
+class FiniteSizeData:
+    """What the finite-size corrections of a ``NAO-AE`` crystal read (opaque)."""
 
-def kzk_correction(
-    density: NDArray[np.float64],
-    dv: float,
-    cell: NDArray[np.float64],
-    n_cells: int = 1,
-    floor: float = 1e-12,
-    max_vacuum_fraction: float | None = None,
-    energy_per_cell: float | None = None,
-) -> dict[str, Any]: ...
-
-def ccmh_extrapolate(
-    k_shells: NDArray[np.float64],
-    s_shells: NDArray[np.float64],
-    volume: float,
-    n_cells: int = 1,
-    n_electrons: float | None = None,
-    energy_per_cell: float | None = None,
-) -> dict[str, Any]: ...
-
-def ccmh_shells(
-    magnitudes: NDArray[np.float64],
-    values: NDArray[np.float64],
-    count: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
-
-def ccmh_reciprocal_vectors(
-    cell: NDArray[np.float64],
-    limit: int,
-) -> tuple[NDArray[np.int64], NDArray[np.float64]]: ...
-
-def compute_structure_factor(
-    context: Context,
-    psi: NDArray[np.float64],
-    shape: Sequence[int],
-    dv: float,
-    cell: NDArray[np.float64],
-    limit: int,
-    a_matrix: NDArray[np.complex128],
-    d_matrix: NDArray[np.float64],
-    gamma_matrix: NDArray[np.float64],
-) -> dict[str, Any]: ...
-
-def voxel_self_potential(step: NDArray[np.float64]) -> float: ...
-
-def wigner_seitz_kernel(
-    shape: Sequence[int],
-    step: NDArray[np.float64],
-    shells: int = 2,
-    context: Context | None = None,
-) -> NDArray[np.float64]: ...
-
-def cell_volume(cell: NDArray[np.float64]) -> float: ...
-
-def periodic_poisson_setup(
-    shape: Sequence[int],
-    step: NDArray[np.float64],
-) -> dict[str, Any]: ...
-
-def truncated_coulomb_setup(
-    shape: Sequence[int],
-    step: NDArray[np.float64],
-    shells: int = 2,
-    context: Context | None = None,
-) -> dict[str, Any]: ...
-
-def poisson_solve_stack(
-    kernel: NDArray[np.float64],
-    shape: Sequence[int],
-    rho_stack: NDArray[np.float64],
-    dv: float,
-) -> NDArray[np.float64]: ...
-
-def mpc_correction(
-    eri_periodic: NDArray[np.float64],
-    eri_truncated: NDArray[np.float64],
-    d: NDArray[np.float64],
-    gamma: NDArray[np.float64],
-    volume: float,
-    n_cells: int = 1,
-    energy_per_cell: float | None = None,
-) -> dict[str, Any]: ...
-
-def spatial_rdms(
-    gamma: NDArray[np.float64],
-    gamma2: NDArray[np.float64] | None,
-    n_orbitals: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]: ...
-def spinor_spatial_rdms(
-    gamma: NDArray[np.complex128],
-    gamma2: NDArray[np.complex128] | None,
-    mo_coefficients: NDArray[np.complex128],
-    n_orbitals: int,
-) -> tuple[NDArray[np.float64], NDArray[np.float64] | None]: ...
-
-def compute_pair_densities(
-    psi: NDArray[np.float64],
-) -> NDArray[np.float64]: ...
-
-def orbital_rotation(m: int, x: NDArray[np.float64] | None, v: NDArray[np.complex128] | None) -> NDArray[np.complex128]:
-    """``A = X V`` as a complex ``(M, M)`` matrix, either factor absent for the identity (``two_body::orbital_rotation``)."""
-def pair_two_body(context: Context, rho: NDArray[np.float64], phi: NDArray[np.float64], dv: float, x: NDArray[np.float64] | None, v: NDArray[np.float64] | None, m: int) -> NDArray[np.float64]:
-    """The ``(M, M, M, M)`` two-body tensor of a periodic cell (physicists' order) from its pair densities ``rho`` and their potentials ``phi``, both ``(M^2, points)``: their grid product times ``dv``, rotated by ``x`` (Loewdin) and ``v`` (molecular orbitals) when given (``periodic::finite_size::two_body``)."""
-
+def nao_ae_finite_size(context: Context, data: FiniteSizeData, model: MolecularModel, scheme: str, rdm1: NDArray[np.complex64] | NDArray[np.complex128], rdm2: NDArray[np.complex64] | NDArray[np.complex128], n_cells: int, energy_per_cell: float, shells: int | None = None) -> dict[str, Any]:
+    """The finite-size correction (``"mpc"``, ``"ccmh"``, ``"kzk"``) of a state of the model of a ``NAO-AE`` crystal, from its spin-orbital density matrices; computed in the precision of the model, energies in Hartree."""
+def supercell_finite_size(reference: MeanField, spinor: bool, scheme: str, rdm1: NDArray[np.complex64] | NDArray[np.complex128], rdm2: NDArray[np.complex64] | NDArray[np.complex128], n_cells: int, energy_per_cell: float, shells: int | None = None) -> dict[str, Any]:
+    """The same on the integrals of a real-space supercell reference."""
 
 
 def relativity_potential_derivatives(r: NDArray[np.float64], potential: NDArray[np.float64], atomic_number: float = 0.0) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
@@ -2102,6 +2021,12 @@ def reversed_wire(n_qubits: int, k: int) -> int:
     """The wire of qubit ``k`` in an SDK that numbers its wires from the other end, ``n_qubits - 1 - k``; an index past the register raises (``execution::reversed_wire``)."""
 def equal_chunks(total: int, parts: int) -> list[tuple[int, int]]:
     """The ``[start, end)`` bounds of ``parts`` consecutive chunks of ``total // parts`` items each; no parts give none (``execution::equal_chunks``)."""
+def readout_rotation(basis: str) -> list[tuple[str, int]]:
+    """The gate stream ``(gate, qubit)`` that rotates each qubit into the eigenbasis of its letter in ``basis`` (``measurement::readout_rotation``)."""
+def budget_overrun(owner: str, used: tuple[int, int], over: Sequence[tuple[str, int, int]]) -> str:
+    """The refusal of a submission past the run budget (``measurement::budget_overrun``)."""
+def shared_prefix(circuits: Sequence[tuple[Sequence[Any], Any]]) -> int:
+    """How many leading generators, with their angles, every circuit ``(generators, angles)`` of a batch shares; zero when sharing saves nothing (``measurement::shared_prefix``)."""
 def qpe_unitary(lo: float, hi: float) -> tuple[float, float]:
     """``(shift, time)`` of the QPE unitary of the window ``[lo, hi]``: ``(-lo, -2 pi / (hi - lo))`` (``dynamics::qpe_unitary``)."""
 def qpe_layout(evaluation: int, system: int) -> tuple[int, list[int]]:
@@ -2127,18 +2052,18 @@ def nao_ae_crystal_born_charges(context: Context, numbers: Sequence[int], positi
 def nao_ae_crystal_elastic(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, functional: str = "lda", mesh: Sequence[int] = (2, 2, 2), method: str = "stress_strain", convention: str = "lagrangian", strains: Sequence[float] = (0.005,), use_symmetry: bool = True, relax_ions: bool = False, force_tolerance: float = 1e-4, max_relax_steps: int = 30, **kwargs: Any) -> dict[str, Any]: ...
 def nao_ae_crystal_ir_raman(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, functional: str = "lda", mesh: Sequence[int] = (2, 2, 2), displacement: float = 0.01, berry_mesh: Sequence[int] | None = None, dielectric_kernel: str = "independent", dielectric_tda: bool = False, compute_raman: bool = True, nac: bool = False, q_direction: Sequence[float] = (0.0, 0.0, 1.0), impose_asr: bool = True, use_translational_invariance: bool = True, masses_amu: Sequence[float] | None = None, **kwargs: Any) -> dict[str, Any]: ...
 def nao_ae_crystal_phonon_dispersion(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, supercell: Sequence[int] = (3, 3, 1), supercell_kmesh: Sequence[int] = (1, 1, 1), displacement: float = 0.02, impose_asr: bool = True, q_points: Sequence[Sequence[float]] = (), masses_amu: Sequence[float] | None = None, **kwargs: Any) -> dict[str, Any]: ...
-def nao_ae_crystal_double_resonance_raman(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, supercell: Sequence[int] = (3, 3, 1), supercell_kmesh: Sequence[int] = (1, 1, 1), displacement: float = 0.02, coarse_kmesh: Sequence[int] = (6, 6, 1), dense_kmesh: Sequence[int] = (24, 24, 1), q_mesh: Sequence[int] = (12, 12, 1), laser_energies_ev: Sequence[float] = (2.33,), **kwargs: Any) -> dict[str, Any]: ...
+def nao_ae_crystal_double_resonance_raman(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, supercell: Sequence[int] = (3, 3, 1), supercell_kmesh: Sequence[int] = (1, 1, 1), displacement: float = 0.02, coarse_kmesh: Sequence[int] = (6, 6, 1), dense_kmesh: Sequence[int] = (24, 24, 1), q_mesh: Sequence[int] = (12, 12, 1), laser_energies_ev: Sequence[float] = (2.33,), displacement_directions: Sequence[int] | None = None, **kwargs: Any) -> dict[str, Any]: ...
 def apply_nac_spectroscopy(force_constants: Sequence[Sequence[float]], masses_amu: Sequence[float], born_charges: Sequence[Sequence[Sequence[float]]], dielectric_inf: Sequence[Sequence[float]], volume_bohr3: float, *, dalpha_dr_au: Sequence[Any] | None = None, q_direction: Sequence[float] | None = None) -> dict[str, Any]: ...
 def broaden_vibrational_spectrum(positions_cm1: Sequence[float], intensities: Sequence[float], grid_cm1: Sequence[float], *, width_cm1: float = 15.0, broadening: str = "lorentzian", min_freq_cm1: float = 1.0) -> NDArray[np.float64]: ...
-def nao_ae_crystal_dfpt_phonons(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, q_mesh: Sequence[int] = (2, 2, 2), q_path: Sequence[Sequence[float]] = (), dfpt_tolerance: float = 1e-7, dfpt_max_iterations: int = 80, impose_asr: bool = True, masses_amu: Sequence[float] | None = None, compute_vdos: bool = True, vdos_q_mesh: Sequence[int] = (8, 8, 8), vdos_method: str = "gaussian", vdos_width_cm1: float = 10.0, vdos_n_points: int = 400, vdos_f_min_cm1: float = 0.0, vdos_f_max_cm1: float = 0.0, temperatures_k: Sequence[float] = (100.0, 300.0), **kwargs: Any) -> dict[str, Any]: ...
-def nao_ae_crystal_vdos(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, source: str = "dfpt", q_mesh: Sequence[int] = (2, 2, 2), supercell: Sequence[int] = (2, 2, 2), supercell_kmesh: Sequence[int] = (1, 1, 1), displacement: float = 0.02, vdos_q_mesh: Sequence[int] = (8, 8, 8), method: str = "gaussian", width_cm1: float = 10.0, n_points: int = 400, f_min_cm1: float = 0.0, f_max_cm1: float = 0.0, temperatures_k: Sequence[float] = (100.0, 300.0), impose_asr: bool = True, masses_amu: Sequence[float] | None = None, dfpt_tolerance: float = 1e-7, dfpt_max_iterations: int = 80, **kwargs: Any) -> dict[str, Any]: ...
-def vdos_from_ifc(force_constants: dict[str, Any], *, q_mesh: Sequence[int] = (8, 8, 8), method: str = "gaussian", width_cm1: float = 10.0, n_points: int = 400, f_min_cm1: float = 0.0, f_max_cm1: float = 0.0, temperatures_k: Sequence[float] = (100.0, 300.0)) -> dict[str, Any]: ...
+def nao_ae_crystal_dfpt_phonons(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, q_mesh: Sequence[int] = (2, 2, 2), q_path: Sequence[Sequence[float]] = (), dfpt_tolerance: float = 1e-7, dfpt_max_iterations: int = 80, impose_asr: bool = True, masses_amu: Sequence[float] | None = None, compute_vdos: bool = True, vdos_q_mesh: Sequence[int] = (8, 8, 8), vdos_method: str = "gaussian", vdos_width_cm1: float = 10.0, vdos_n_points: int = 400, vdos_f_min_cm1: float = float("nan"), vdos_f_max_cm1: float = float("nan"), temperatures_k: Sequence[float] = (100.0, 300.0), **kwargs: Any) -> dict[str, Any]: ...
+def nao_ae_crystal_vdos(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, source: str = "dfpt", q_mesh: Sequence[int] = (2, 2, 2), supercell: Sequence[int] = (2, 2, 2), supercell_kmesh: Sequence[int] = (1, 1, 1), displacement: float = 0.02, vdos_q_mesh: Sequence[int] = (8, 8, 8), method: str = "gaussian", width_cm1: float = 10.0, n_points: int = 400, f_min_cm1: float = float("nan"), f_max_cm1: float = float("nan"), temperatures_k: Sequence[float] = (100.0, 300.0), impose_asr: bool = True, masses_amu: Sequence[float] | None = None, dfpt_tolerance: float = 1e-7, dfpt_max_iterations: int = 80, **kwargs: Any) -> dict[str, Any]: ...
+def vdos_from_ifc(force_constants: dict[str, Any], *, q_mesh: Sequence[int] = (8, 8, 8), method: str = "gaussian", width_cm1: float = 10.0, n_points: int = 400, f_min_cm1: float = float("nan"), f_max_cm1: float = float("nan"), temperatures_k: Sequence[float] = (100.0, 300.0)) -> dict[str, Any]: ...
 def ifc_dynamical_modes(force_constants: dict[str, Any], q_frac: Sequence[float]) -> dict[str, Any]: ...
-def normal_mode_trajectory(periodic: bool, cell_bohr: Sequence[Sequence[float]], numbers: Sequence[int], positions_bohr: Sequence[Sequence[float]], mode_index: int, frequency_cm1: float, eigenvector_re: Sequence[float], *, eigenvector_im: Sequence[float] | None = None, masses_amu: Sequence[float] | None = None, q_frac: Sequence[float] = (0.0, 0.0, 0.0), amplitude_angstrom: float = 0.2, n_frames: int = 24, supercell: Sequence[int] = (1, 1, 1), initial_phase_rad: float = 0.0) -> dict[str, Any]: ...
-def normal_mode_static_vectors(periodic: bool, cell_bohr: Sequence[Sequence[float]], numbers: Sequence[int], positions_bohr: Sequence[Sequence[float]], mode_index: int, frequency_cm1: float, eigenvector_re: Sequence[float], *, eigenvector_im: Sequence[float] | None = None, masses_amu: Sequence[float] | None = None, q_frac: Sequence[float] = (0.0, 0.0, 0.0), amplitude_angstrom: float = 0.2, supercell: Sequence[int] = (1, 1, 1), phase_rad: float = 0.0, vector_scale: str = "displacement") -> dict[str, Any]: ...
+def normal_mode_trajectory(periodic: bool, cell_bohr: Sequence[Sequence[float]], numbers: Sequence[int], positions_bohr: Sequence[Sequence[float]], mode_index: int, frequency_cm1: float, eigenvector_re: Sequence[float], *, eigenvector_im: Sequence[float] | None = None, masses_amu: Sequence[float] | None = None, q_frac: Sequence[float] = (0.0, 0.0, 0.0), amplitude_angstrom: float = 0.2, n_frames: int = 24, supercell: Sequence[int] = (1, 1, 1), initial_phase_rad: float = 0.0, precision: str = "float64") -> dict[str, Any]: ...
+def normal_mode_static_vectors(periodic: bool, cell_bohr: Sequence[Sequence[float]], numbers: Sequence[int], positions_bohr: Sequence[Sequence[float]], mode_index: int, frequency_cm1: float, eigenvector_re: Sequence[float], *, eigenvector_im: Sequence[float] | None = None, masses_amu: Sequence[float] | None = None, q_frac: Sequence[float] = (0.0, 0.0, 0.0), amplitude_angstrom: float = 0.2, supercell: Sequence[int] = (1, 1, 1), phase_rad: float = 0.0, vector_scale: str = "displacement", precision: str = "float64") -> dict[str, Any]: ...
 def nao_ae_crystal_superconductivity(context: Context, numbers: Sequence[int], positions: Sequence[Sequence[float]], cell: Sequence[Sequence[float]], spec_json: str, *, q_mesh: Sequence[int] = (2, 2, 2), q_path: Sequence[Sequence[float]] = (), vdos_q_mesh: Sequence[int] = (8, 8, 8), vdos_method: str = "gaussian", vdos_width_cm1: float = 10.0, dfpt_tolerance: float = 1e-6, dfpt_max_iterations: int = 80, impose_asr: bool = True, masses_amu: Sequence[float] | None = None, elec_smearing_ev: float = 0.25, phonon_smearing_mev: float = 1.5, min_phonon_mev: float = 0.5, n_freq: int = 400, mu_star: float = 0.10, cutoff_factor: float = 10.0, max_matsubara: int = 512, eliashberg_tolerance: float = 1e-6, eliashberg_max_iterations: int = 300, n_temp_points: int = 12, compute_real_axis: bool = True, real_axis_points: int = 200, real_axis_broadening_mev: float = 0.02, fermi_velocity_ang_fs: float | None = None, fermi_bandwidth_ev: float | None = None, **kwargs: Any) -> dict[str, Any]: ...
-def solve_eliashberg_a2f(frequencies_mev: Sequence[float], a2f: Sequence[float], *, dos_ef_per_spin_ev: float = 1.0, mu_star: float = 0.10, cutoff_factor: float = 10.0, max_matsubara: int = 512, tolerance: float = 1e-6, max_iterations: int = 300, n_temp_points: int = 12, compute_real_axis: bool = True, real_axis_points: int = 200, real_axis_broadening_mev: float = 0.02, debye_temperature_k: float | None = None, cell_volume_bohr3: float | None = None, fermi_velocity_ang_fs: float | None = None, fermi_bandwidth_ev: float | None = None) -> dict[str, Any]: ...
-def approximate_bcs_parameters(dos_ef_per_spin_ev: float, lambda_: float, mu_star: float, debye_temperature_k: float, *, cell_volume_bohr3: float | None = None, fermi_velocity_ang_fs: float | None = None, fermi_bandwidth_ev: float | None = None) -> dict[str, Any]: ...
+def solve_eliashberg_a2f(frequencies_mev: Sequence[float], a2f: Sequence[float], *, dos_ef_per_spin_ev: float = 1.0, mu_star: float = 0.10, cutoff_factor: float = 10.0, max_matsubara: int = 512, tolerance: float = 1e-6, max_iterations: int = 300, n_temp_points: int = 12, compute_real_axis: bool = True, real_axis_points: int = 200, real_axis_broadening_mev: float = 0.02, debye_temperature_k: float | None = None, cell_volume_bohr3: float | None = None, fermi_velocity_ang_fs: float | None = None, fermi_bandwidth_ev: float | None = None, precision: str = "float64") -> dict[str, Any]: ...
+def approximate_bcs_parameters(dos_ef_per_spin_ev: float, lambda_: float, mu_star: float, debye_temperature_k: float, *, cell_volume_bohr3: float | None = None, fermi_velocity_ang_fs: float | None = None, fermi_bandwidth_ev: float | None = None, precision: str = "float64") -> dict[str, Any]: ...
 
 
 

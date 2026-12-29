@@ -4,7 +4,7 @@
 //! (`MeanField::adapted_orbitals`). Every cluster has two electrons or four, so the closed-shell
 //! reference is nondegenerate and the virtual multiplets are whole.
 //!
-//! The file closes with the aligned HAO water (all-electron, built in `point_group_support`): its
+//! The file closes with the aligned water (all-electron, built in `point_group_support`): its
 //! sampled operators keep both mirrors on the 0.35 Angstrom grid, and its closed-shell state keeps
 //! them on the 0.20 Angstrom grid. The state of the 0.35 Angstrom grid (the one the tapering test
 //! used before) breaks both mirrors and keeps only C2; that is a fact of the SCF state, measured
@@ -565,7 +565,7 @@ fn the_sampled_operators_of_aligned_water_keep_both_mirrors_on_the_coarse_grid()
 
 #[test]
 fn aligned_water_keeps_c2v_through_the_scf_on_a_resolved_grid() {
-    // At 0.20 Angstrom the closed-shell state of the aligned HAO water is C2v: its Fock
+    // At 0.20 Angstrom the closed-shell state of the aligned water is C2v: its Fock
     // matrix and density are invariant under every operation, every orbital has an irrep, and the
     // one-body block of the active space (frozen oxygen 1s, six active orbitals) couples only
     // orbitals of one irrep. At 0.35 Angstrom the same state breaks both mirrors and keeps C2.

@@ -305,7 +305,7 @@ class OccupiedState:
     level: float | None = None
 
 
-def basis_states(pp) -> list[OccupiedState]:
+def basis_states(pp, precision: str = "float64") -> list[OccupiedState]:
     """The states the basis of dataset ``pp`` is built on, from the engine's recipe
     (``paw::basis_recipe``): every occupied reference state (two in a semicore channel) and the
     bound level of every empty channel that has one, below -1e-3 Ha (calcium's 3d binds at
@@ -314,7 +314,7 @@ def basis_states(pp) -> list[OccupiedState]:
     from .record import record_of
     return [OccupiedState(int(l), int(index), int(n), bool(semicore), bool(empty), level)
             for l, index, n, semicore, empty, level
-            in _native.paw_basis_states(_context(), *record_of(pp))]
+            in _native.paw_basis_states(_context(), *record_of(pp), precision)]
 
 
 def valence_electrons(symbols, potentials) -> float:

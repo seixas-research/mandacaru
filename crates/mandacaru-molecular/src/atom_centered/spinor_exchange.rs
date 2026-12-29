@@ -43,6 +43,8 @@ pub fn spinor_exchange_gradient<R: GridReal>(
     let np = sweep.points.len();
     let whole = wedge.is_none();
     let (owner, w0, slopes) = sweep.partition(engine);
+    // As in the collinear exchange sweep: float32 drops the owner atom's own terms.
+    let cancel_own = std::mem::size_of::<R>() == 4;
     let c0 = -R::constant(fraction);
     let half = R::constant(0.5);
     let mut pulay = vec![R::ZERO; 3 * atoms];
@@ -117,12 +119,20 @@ pub fn spinor_exchange_gradient<R: GridReal>(
                                     + chi[p][(i, g)] * dchi[q][a][(j, g)]);
                         }
                         let mut field = R::ZERO;
-                        for atom_field in &fields {
-                            field += atom_field[g][a];
-                        }
-                        moved[g][a] += cc * (mean[g] * slope + half * r * field);
                         for (b, atom_field) in fields.iter().enumerate() {
-                            grid_term[3 * b + a] -= cc * half * w * r * atom_field[g][a];
+                            if !(cancel_own && b == owner[g]) {
+                                field += atom_field[g][a];
+                            }
+                        }
+                        moved[g][a] += if cancel_own {
+                            cc * half * r * field
+                        } else {
+                            cc * (mean[g] * slope + half * r * field)
+                        };
+                        for (b, atom_field) in fields.iter().enumerate() {
+                            if !(cancel_own && b == owner[g]) {
+                                grid_term[3 * b + a] -= cc * half * w * r * atom_field[g][a];
+                            }
                         }
                     }
                 }
@@ -132,6 +142,18 @@ pub fn spinor_exchange_gradient<R: GridReal>(
     // The orbitals move with their atoms: dE = 2 c0 sum_c sum_i int w T^c_i dchi^c_i, dchi^c_i =
     // -sum_a X^c_ai grad phi_a . dR.
     for c in 0..4 {
+        if cancel_own {
+            super::exchange::own_free_motion(
+                basis,
+                &sweep,
+                &owner,
+                &real_product(&components[c], &t[c]),
+                R::constant(2.) * c0,
+                &mut moved,
+                &mut pulay,
+            );
+            continue;
+        }
         let mut weighted = std::mem::replace(&mut t[c], DMatrix::<R>::zeros(0, 0));
         for (g, mut column) in weighted.column_iter_mut().enumerate() {
             column *= sweep.weight[g];

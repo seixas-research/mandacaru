@@ -1,7 +1,7 @@
 //! The integrals of an all-electron numerical-orbital basis (`NAO-AE`): the overlap, kinetic and
 //! nuclear-attraction matrices and, later, the Hartree, exchange-correlation and two-electron
-//! terms come from the atom-centered engine, not from the uniform grid. The uniform grid stays
-//! for what it can show (orbital and density samples for volumetric output).
+//! terms come from the atom-centered engine. No uniform grid is built or sampled for them; the
+//! grid of the request is kept as the default of the sampled output.
 use super::*;
 use crate::atom_centered::{Engine, Level};
 
@@ -45,25 +45,18 @@ pub struct ScaledZora<R> {
 }
 
 impl<R: MolecularReal> MolecularIntegrals<R> {
-    /// The integrals of an isolated all-electron `NAO-AE` molecule in the scalar `R`, with
-    /// `samples` the orbital samples on the uniform grid (kept for volumetric output only).
+    /// The integrals of an isolated all-electron `NAO-AE` molecule in the scalar `R`. `grid` is
+    /// the default grid of the sampled output; nothing is sampled on it, and `samples` is
+    /// dropped.
     pub(super) fn build_atomic(
         ctx: &Context,
         (geometry, grid, basis): (Geometry, SpatialGrid, Basis),
-        samples: RealSamples,
         (kinetic, cholesky): (&str, Option<f64>),
     ) -> Result<Self> {
         if kinetic != "spectral" && kinetic != "fd" {
             return Err(invalid("kinetic must be spectral or fd"));
         }
         let m = basis.orbitals.len();
-        let g = grid.index.points();
-        if samples.len() != product(&[m, g])? {
-            return Err(invalid("orbital samples must match the basis and grid"));
-        }
-        let stored = R::view(&samples).ok_or_else(|| {
-            invalid("the orbital samples are not stored in the calculation's scalar")
-        })?;
         let width = std::mem::size_of::<R>();
         let matrices = ctx.reserve(product(&[m, m, width, 12])?)?;
         let engine = engine_in::<R>(ctx, &basis, &geometry)?;
@@ -108,29 +101,6 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 one.as_mut_slice()[a * m + b] = half * (h[(a, b)] + h[(b, a)]);
             }
         }
-        // The orthonormal rows of the uniform-grid samples, by blocks of points.
-        let mut orthonormal_samples = RealSamples::zeros(ctx, R::precision(), product(&[m, g])?)?;
-        {
-            let rows = R::view_mut(&mut orthonormal_samples).ok_or_else(|| {
-                invalid("the orthonormal samples are not stored in the calculation's scalar")
-            })?;
-            let stride = POINT_BLOCK.min(g);
-            for start in (0..g).step_by(stride) {
-                let count = stride.min(g - start);
-                let mut raw = DMatrix::<R>::zeros(count, m);
-                for a in 0..m {
-                    for k in 0..count {
-                        raw[(k, a)] = stored[a * g + start + k];
-                    }
-                }
-                let block = mandacaru_math::gemm::real_product(&raw, &lowdin);
-                for p in 0..m {
-                    for k in 0..count {
-                        rows[p * g + start + k] = block[(k, p)];
-                    }
-                }
-            }
-        }
         let cholesky_tolerance = cholesky.unwrap_or(DEFAULT_CHOLESKY_TOLERANCE_HA);
         if !cholesky_tolerance.is_finite() || cholesky_tolerance <= 0. {
             return Err(invalid("Cholesky tolerance must be finite and positive"));
@@ -159,10 +129,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         Ok(Self {
             context: ctx.clone(),
             geometry,
-            grid,
+            grid: super::quadrature::no_grid()?,
+            output: Some(grid),
             basis,
-            samples: Arc::new(samples),
-            orthonormal_samples: Arc::new(orthonormal_samples),
+            samples: Arc::new(RealSamples::zeros(ctx, R::precision(), 0)?),
+            orthonormal_samples: Arc::new(RealSamples::zeros(ctx, R::precision(), 0)?),
             overlap,
             kinetic: kinetic_matrix,
             potential,

@@ -1,4 +1,6 @@
-//! The double-group labels of the roots of a spinor reference.
+//! The labels of the roots of a spinor reference in the Abelian double subgroup of the molecule.
+//! An excitation is a product of two spinors, so the turn by `2 pi` cancels: its irrep is a
+//! single-group (vector) irrep of the subgroup (`A`, `B`, `A'`, `A''`, ...), of real characters.
 //!
 //! A root `s = (X, Y)` of the response is a change `dD = sum X_ia |a><i| + Y_ia |i><a|` of the
 //! density; an operation `g` of an Abelian subgroup of the double group turns it into `U dD U^+`,
@@ -8,7 +10,7 @@
 //! the operations act on by the unitary matrices `H_g[a, b] = h(s_a, g s_b)` (`h` the
 //! indefinite product the states are orthonormal in); their eigenvectors, found jointly through a
 //! generic Hermitian combination of the commuting `H_g`, are the states of one irrep each, with
-//! the character `+-i` (a half turn or a mirror) or `+-1` (the inversion) as the eigenvalue. A
+//! the character `+-1` of every generator as the eigenvalue. A
 //! state is labeled when it is an eigenvector of every generator to [`IRREP_PURITY`]; the caller
 //! turns each group into those eigenvectors (a unitary combination of the states of a group of
 //! equal roots is the same root space, so every sum over the group is unchanged).
@@ -141,13 +143,7 @@ pub(super) fn adapt<R: MolecularReal>(
             let mut bits = 0usize;
             let mut worst = R::ZERO;
             for (g, h) in rotated.iter().enumerate() {
-                let eigenvalue = h[(j, j)];
-                let sign = if generators.double_valued[g] {
-                    eigenvalue.im
-                } else {
-                    eigenvalue.re
-                };
-                if sign < R::ZERO {
+                if h[(j, j)].re < R::ZERO {
                     bits |= 1 << g;
                 }
                 let kept: R = (0..k).map(|l| h[(l, j)].norm_sqr()).sum();

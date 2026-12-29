@@ -10,9 +10,7 @@ use super::spinor::XcFields;
 use crate::invalid;
 use mandacaru_math::{gemm::real_product, Result};
 use mandacaru_models::grid_xc::GridReal;
-use mandacaru_models::noncollinear_meta::{
-    self, MetaFields, MetaPartials, R2scanRelativistic, K,
-};
+use mandacaru_models::noncollinear_meta::{self, MetaFields, MetaPartials, R2scanRelativistic, K};
 use nalgebra::DMatrix;
 
 /// The entries of the upper triangle of a symmetric 20 x 20 matrix.

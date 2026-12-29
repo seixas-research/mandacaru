@@ -10,8 +10,9 @@
 use super::{RealTime, Request};
 use crate::atom_centered::periodic::bloch::Cx;
 use crate::atom_centered::periodic::solid::{
+    fock::{average_scalar, average_vector},
     hermitian,
-    spinor::{assemble, blkdiag},
+    spinor::{assemble, average_axial, blkdiag},
     Matrix, Options, Solid, SpinorState,
 };
 use crate::atom_centered::spinor::xc_point_fields_weighted;
@@ -44,6 +45,7 @@ impl<R: MolecularReal> Solid<R> {
         let gradient = definition.semilocal.gradient();
         let (omega, exact) = definition.screened_exchange.unwrap_or((0., 0.));
         if exact > 0.
+            && !self.exact_on_mesh()
             && (self.kpoints.len() != 1 || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12))
         {
             return Err(invalid(
@@ -135,7 +137,16 @@ impl<R: MolecularReal> Solid<R> {
         }
         let one = vec![R::ONE; n];
         let pass = |c: &[Matrix<R>]| -> Result<Vec<Matrix<R>>> {
-            let (rho, slope, _) = self.spinor_density(c, &occupations, gradient, false);
+            let (mut rho, mut slope, _) = self.spinor_density(c, &occupations, gradient, false);
+            // The irreducible points of the little group of the field: the densities of the
+            // whole mesh are their group averages (a field may polarize the spins).
+            if let Some(sym) = self.sym.as_ref() {
+                average_scalar(sym, &mut rho[0]);
+                if gradient {
+                    average_vector(sym, &mut slope[0]);
+                }
+                average_axial(sym, &mut rho, &mut slope, gradient);
+            }
             let (a, b) = (
                 self.es.hartree(&self.grid, &rho[0])?,
                 self.es.hartree_adjoint(&self.grid, &rho[0])?,
@@ -208,6 +219,7 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
+            let j = self.field_average(j, e);
             std::array::from_fn(|a| (-(j[a] + a0 * e[a] * electrons) * inverse_volume).report())
         };
         let norm_error = |c: &[Matrix<R>]| -> f64 {

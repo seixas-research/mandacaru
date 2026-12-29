@@ -2,7 +2,7 @@
 //! process, bit for bit, at 1, 2, 3 and 4 simulated ranks, each rank holds only its block of
 //! them, a rank that fails releases the others with its error, and a case the split does not run
 //! is refused by name.
-use crate::molecular_ranks_support::{bits, chain, digest, group};
+use crate::molecular_ranks_support::{bits, chain, chain_on, digest, group};
 use mandacaru_communications::{InProcess, Ranks, Transport};
 use mandacaru_math::{Context, Error};
 use mandacaru_molecular::ScfOptions;
@@ -139,16 +139,20 @@ struct Run {
     leftover: usize,
 }
 
-/// Four hydrogen atoms with six empty shells each, on `ranks` ranks of `budget` bytes: the
+/// Six hydrogen atoms with six empty shells each, on `ranks` ranks of `budget` bytes: the
 /// vectors are large enough that what a rank holds when the blocks travel is its high-water
 /// mark.
 fn run_at(ranks: usize, budget: usize) -> Vec<Run> {
+    // Without the device: its staging buffers are a transient of the products that would raise
+    // the high-water mark above what a rank is refused at.
     InProcess::new(ranks, budget)
         .unwrap()
         .with_ranks_per_node(1)
         .unwrap()
+        .without_device()
         .run(|rank| {
-            let integrals = chain(rank.context(), 4, 6);
+            // The coarse grid keeps the transform's workspace below the blocks.
+            let integrals = chain_on(rank.context(), 6, 6, 0.9);
             let before = rank.context().memory_used();
             let outcome = integrals.cholesky_on(Ranks::on(rank)).map(|shared| {
                 let n = shared.m() * (shared.m() + 1) / 2;
@@ -178,7 +182,16 @@ fn the_blocks_in_flight_are_reserved_before_they_are_sent_and_refused_alike_on_e
     // ranks, each receives its own blocks and sends the other's twice over (the message and its
     // copy).
     let smallest = *incoming.iter().min().unwrap();
-    let tight = peaks.iter().min().unwrap() - smallest / 4;
+    // The factors grow into the room there is, so the high-water mark of a smaller budget is
+    // itself smaller: the budget is brought down until the blocks no longer fit under it.
+    let mut tight = peaks.iter().min().unwrap() - smallest / 4;
+    for _ in 0..16 {
+        let runs = run_at(2, tight);
+        if runs.iter().any(|r| r.outcome.is_err()) {
+            break;
+        }
+        tight = runs.iter().map(|r| r.peak).min().unwrap() - smallest / 4;
+    }
     let asked = |rank: usize| incoming[rank] + 2 * incoming[1 - rank];
     // What each rank held when it was refused, plus the room it asked for: the most it may hold.
     let mut reservation = Vec::new();

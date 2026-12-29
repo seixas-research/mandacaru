@@ -29,6 +29,7 @@
 //! density change ([`MolecularSpheres::changes`], [`MolecularSpheres::spinor_changes`]): the
 //! response kernel and the third-order term of the excited-state Lagrangian.
 use crate::{
+    paw::{Setup, XcSpheres},
     real::MolecularReal,
     terms::{MolecularFields, Molecule},
 };
@@ -36,10 +37,14 @@ use mandacaru_math::{Context, Result};
 use mandacaru_models::term::{Energies, EnergySlot, EnergyTerm, Matrices, MatrixSlot};
 use mandacaru_paw::onecenter_xc::{Hessian, PauliTapes};
 use mandacaru_paw::{
-    atom_terms::AtomTerms, data::Species, onecenter_dataset::exact_terms_refusal,
+    atom_terms::AtomTerms,
+    data::Species,
+    onecenter_dataset::exact_terms_refusal,
     onecenter_terms::vanderbilt_inverse_in,
     onecenter_xc::{hybrid_pbe_base, linearization_reason},
-    pair_tables::layout, record::PawDataset,
+    pair_tables::layout,
+    record::PawDataset,
+    screened_polarization::{vector::VectorTerms, Polarization},
 };
 use mandacaru_periodic::{real::PeriodicReal, sphere_xc::XcRemainder};
 use nalgebra::DMatrix;
@@ -176,13 +181,46 @@ impl<R: PeriodicReal> Built<R> {
 pub trait SphereScalar: PeriodicReal {
     #[doc(hidden)]
     fn cache(xc: &SpeciesXc) -> &Mutex<Vec<(String, Arc<Built<Self>>)>>;
+
+    /// The noncollinear sphere polarization and its operators in this scalar (reached only
+    /// here, as the point functionals' scalar trait stays out of [`PeriodicReal`]).
+    #[doc(hidden)]
+    fn vector_gradient(
+        polarization: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<Self>; 4],
+    ) -> Result<VectorTerms<Self>>;
+
+    /// The one-center response spheres formed in this scalar.
+    #[doc(hidden)]
+    fn xc_spheres(setup: &Setup, functional: &str) -> Result<XcSpheres>;
 }
 impl SphereScalar for f64 {
+    fn xc_spheres(setup: &Setup, functional: &str) -> Result<XcSpheres> {
+        setup.xc_spheres_in::<f64>(functional)
+    }
     fn cache(xc: &SpeciesXc) -> &Mutex<Vec<(String, Arc<Built<f64>>)>> {
         &xc.built64
     }
+    fn vector_gradient(
+        polarization: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<f64>; 4],
+    ) -> Result<VectorTerms<f64>> {
+        polarization.evaluate_vector_gradient(ctx, q)
+    }
 }
 impl SphereScalar for f32 {
+    fn xc_spheres(setup: &Setup, functional: &str) -> Result<XcSpheres> {
+        setup.xc_spheres_in::<f32>(functional)
+    }
+    fn vector_gradient(
+        polarization: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<f32>; 4],
+    ) -> Result<VectorTerms<f32>> {
+        polarization.evaluate_vector_gradient(ctx, q)
+    }
     fn cache(xc: &SpeciesXc) -> &Mutex<Vec<(String, Arc<Built<f32>>)>> {
         &xc.built32
     }
@@ -551,6 +589,34 @@ impl MolecularSpheres {
             xc,
             operators,
         })
+    }
+
+    /// The spheres' Hartree remainder `(1/2) sum_k w_k (Tr[G_k d] - x0_k)^2` of the whole density
+    /// `d` in the orthonormal frame, as the leaves `(w_k, G_k = Q F_k Q^T, x0_k = Tr[F_k D0])`:
+    /// the form an operator Hamiltonian takes (a pair term, a one-body operator and a constant).
+    /// An atom whose dataset keeps the linear term has none, as in [`Self::evaluate`].
+    pub(crate) fn hartree_leaves<R: MolecularReal>(&self) -> Vec<(R, DMatrix<R>, R)> {
+        let mut leaves = Vec::new();
+        let half = R::constant(0.5);
+        for (atom, sphere) in self.atoms.iter().enumerate() {
+            let species = &sphere.species;
+            if species.refusal().is_some() {
+                continue;
+            }
+            let q = self.frame::<R>(atom);
+            let reference = species.reference.map(R::constant);
+            for (factor, &weight) in species.factors.iter().zip(&species.weights) {
+                let factor = factor.map(R::constant);
+                let g = &q * &factor * q.transpose();
+                let g = (&g + g.transpose()) * half;
+                let x0 = factor
+                    .iter()
+                    .zip(reference.iter())
+                    .fold(R::ZERO, |sum, (f, d)| sum + *f * *d);
+                leaves.push((R::constant(weight), g, x0));
+            }
+        }
+        leaves
     }
 
     /// The projected matrices `Q^T d Q` of atom `atom` from the real parts of the orthonormal-frame

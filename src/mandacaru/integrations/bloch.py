@@ -4,7 +4,7 @@
 methods marked periodic in ``mandacaru-engine/src/methods.rs``; ``subspace-vqe`` and
 ``subspace-adapt-vqe`` are not) on a structure with a periodic axis solve the
 Born-von Karman supercell of a Gamma-centered ``kpts`` mesh (Gamma alone by default), on the
-hydrogen-like or Gaussian basis (``molecular::periodic``) or on PAW-LCAO, built from the crystal
+Gaussian basis (``molecular::periodic``), NAO-AE or PAW-LCAO, the last built from the crystal
 setup (``molecular::periodic::paw``); the Hamiltonian, the unfolded mean-field bands, the spectral
 function and the tetrahedron density of states are computed in Rust (``molecular::spectral``,
 ``periodic::tetrahedron``). This module validates options, hands arrays across and wraps the
@@ -21,18 +21,11 @@ import numpy as np
 from .. import _native
 
 
-def _check_supercell_options(calculation):
-    if calculation._explicit_grid is not None:
-        raise ValueError("the periodic supercell builds its own grid, commensurate with the primitive cell: set grid_spacing instead of grid")
-    if calculation._kinetic != "spectral":
-        raise ValueError("the periodic supercell Hamiltonian uses the spectral kinetic operator, which is periodic on the cell: use kinetic='spectral'")
-
-
 def check_geometry(calculation, geometry):
     """Run-time checks of a quantum method on a periodic geometry; returns the mesh size."""
     if not calculation.capabilities.periodic:
         raise ValueError(f"method={calculation.method!r} has no periodic form: use vqe, adapt-vqe, vasqa, valsqa, subspace-vasqa or subspace-valsqa for a crystal")
-    _check_supercell_options(calculation)
+    _native.bloch_check_options(calculation._explicit_grid is not None, calculation._kinetic)
     if geometry.moment_vectors is not None and geometry.moment_vectors.any():
         raise NotImplementedError("noncollinear initial moments (one vector per atom) start the spinor crystal of method='dft' only: the supercell of a quantum method takes its electron counts from one moment per atom and its reference has no directed start; pass numbers or no moments")
     return tuple(_native.Session.supercell_mesh(calculation._kpts_spec, [bool(p) for p in geometry.pbc]))
@@ -65,7 +58,7 @@ def paw_supercell_integrals(calculation, geometry, size):
     atoms, (name, options) = atoms_from_geometry(geometry), resolve_basis(calculation._basis)
     family = pseudopotential_family(name)
     if family.name != "paw-lcao":
-        raise NotImplementedError(f"a {family.name.upper()} basis is not available for the periodic quantum methods yet: use basis='PAW-LCAO' or 'HAO'")
+        raise NotImplementedError(f"a {family.name.upper()} basis is not available for the periodic quantum methods yet: use basis='PAW-LCAO', 'NAO-AE' or a Gaussian basis")
     options = with_functional_set(family.name, options, calculation.xc)
     spinor = bool(spin_orbit_symbols(atoms, options, family.name))
     request, paths = setup_request(calculation, atoms, family, options, np.zeros(len(atoms)), spinor)
@@ -74,15 +67,15 @@ def paw_supercell_integrals(calculation, geometry, size):
     return _native.paw_supercell_integrals(calculation.context, json.dumps(request), paths, list(size), cholesky_tolerance=tolerance)
 
 
-def hao_supercell_options(calculation):
-    """The supercell Hamiltonian's options on the hydrogen-like (HAO) basis."""
+def supercell_options(calculation):
+    """The supercell Hamiltonian's options on a Gaussian basis."""
     return dict(basis_spec=json.dumps(calculation._basis_spec), precision=calculation._precision,
                 spacing_bohr=_native.length_to_bohr(float(calculation._grid_spacing), "angstrom"),
                 cholesky_tolerance=calculation._cholesky_tolerance)
 
 
-def hao_forces(calculation, geometry, result):
-    """The crystal force (eV/A) of a quantum method on the HAO supercell: the engine
+def supercell_forces(calculation, geometry, result):
+    """The crystal force (eV/A) of a quantum method on a Gaussian supercell: the engine
     reruns the calculation at the 6N displaced geometries from one request
     (``session::periodic_quantum``) and takes the central difference of the energies per cell;
     this hands it the options of each stage.
@@ -98,7 +91,7 @@ def hao_forces(calculation, geometry, result):
     raw = _native.periodic_quantum_finite_difference_forces(
         calculation.context, geometry.native(), [float(m) for m in geometry.magnetic_moments],
         _native.Session.supercell_mesh(calculation._kpts_spec, [bool(p) for p in geometry.pbc]),
-        method=calculation.method, **hao_supercell_options(calculation), charge=calculation._charge,
+        method=calculation.method, **supercell_options(calculation), charge=calculation._charge,
         n_electrons=calculation._n_electrons, crystal_orbitals=calculation._crystal_orbitals,
         active_space=None if calculation._active_spec is None else json.dumps(calculation._active_spec),
         representation=calculation._two_body_representation, truncation=calculation._two_body_truncation_ha,
@@ -114,21 +107,16 @@ def check_derivatives(calculation, properties):
     """Which derivatives of a quantum method on a crystal exist, refused before any work.
 
     On a PAW-LCAO supercell the forces are analytic (the Rust gradient of the
-    energy per cell). On the HAO basis they are central finite differences of the supercell energy
-    per cell, run by the engine from one request
+    energy per cell). On a Gaussian basis they are central finite differences of the supercell
+    energy per cell, run by the engine from one request
     (``session::periodic_quantum``); an architecture search is refused there, since its displaced
-    runs would be separate searches. The HAO energy is exactly
-    invariant under a rigid translation of the crystal (band-limited orbitals and a G-space ion
-    potential, ``molecular::periodic``: 1e-12 eV per cell), so the forces sum to zero, and a
-    displacement only changes phases, so the energy is smooth in the positions. The error of the
-    force is the grid convergence of the band-limited basis (H2 chain, bond derivative: -5.155,
-    -5.033, -5.321, -5.153, -5.036, -5.056 eV/A at grid_spacing 0.25, 0.2, 0.15, 0.125, 0.1,
-    0.075), not the step (-5.03257, -5.03272, -5.03333 eV/A at 1, 2, 4 mA). Stress on a PAW-LCAO
-    supercell is analytic (the Rust strain derivative of the energy per cell).
-    Stress on an HAO or Gaussian basis is refused: a strain moves the grid's wavevectors against
-    the band limit, and the set of plane waves kept changes discontinuously (jumps of 6 to 30 meV
-    per cell in the second difference of E under a 1 percent uniaxial strain, H2 chain at
-    grid_spacing 0.2 and 0.25).
+    runs would be separate searches. That energy is invariant under a rigid translation of the
+    crystal (band-limited orbitals and a G-space ion potential, ``molecular::periodic``), so the
+    forces sum to zero, and a displacement only changes phases, so the energy is smooth in the
+    positions; the error of the force is the grid convergence of the band-limited basis. Stress
+    on a PAW-LCAO supercell is analytic (the Rust strain derivative of the energy per cell).
+    Stress on a Gaussian basis is refused: a strain moves the grid's wavevectors against the
+    band limit, and the set of plane waves kept changes discontinuously.
     """
     if (calculation._basis_spec or {}).get("name") == "NAO-AE": from .nao_ae_forces import check; return check(calculation, properties)
     if "stress" in properties and calculation._basis_spec is not None:
@@ -136,15 +124,20 @@ def check_derivatives(calculation, properties):
     if "forces" in properties and calculation._basis_spec is not None:
         if calculation._execute_circuits:
             raise NotImplementedError(
-                "crystal forces on an HAO or Gaussian basis need the state vector (they difference "
+                "crystal forces on a Gaussian basis need the state vector (they difference "
                 "its energies); a circuit run (shots, a device, execute_circuits) has none")
         supplied = (("hamiltonian", calculation._supplied_hamiltonian), ("native_model", calculation._supplied_model), ("load_hamiltonian", calculation._load_hamiltonian))
         calculation._session.refuse_finite_difference_forces([n for n, v in supplied if v is not None])
 
 
+def source(calculation):
+    """What the Bloch views read: the reference of a NAO-AE crystal, else the supercell mean field."""
+    return getattr(calculation, "_nao_bloch", None) or calculation.native_reference
+
+
 def supercell(calculation):
     """The native description of the last supercell (mesh, k-points, orbital map)."""
-    integrals = getattr(calculation, "integrals", None)
+    integrals = getattr(calculation, "_nao_bloch", None) or getattr(calculation, "integrals", None)
     if integrals is None or calculation.result is None:
         raise RuntimeError("run a quantum calculation on a crystal first")
     try:
@@ -158,7 +151,7 @@ def supercell(calculation):
 
 def is_supercell(calculation):
     try:
-        return calculation.native_reference is not None and bool(supercell(calculation))
+        return source(calculation) is not None and bool(supercell(calculation))
     except (AttributeError, RuntimeError):
         return False
 
@@ -166,7 +159,7 @@ def is_supercell(calculation):
 def bands_at(calculation, fractional):
     """Unfolded mean-field eigenvalues (Hartree) and Lowdin weights at fractional k-points."""
     supercell(calculation)
-    raw = _native.bloch_bands(calculation.native_reference,
+    raw = _native.bloch_bands(source(calculation),
                               [list(map(float, k)) for k in fractional])
     return np.asarray(raw["eigenvalues"]), np.asarray(raw["weights"])
 
@@ -181,18 +174,19 @@ def _extract_bloch_state(calculation, *, krylov=200, root=0):
     raw = calculation.result._raw if calculation.result is not None else {}
     raw_state = raw["states"][root] if "states" in raw and root in range(len(raw["states"])) else (None if root else raw.get("state"))
     reference = getattr(calculation, "_bloch_reference", None)
-    if calculation.problem is None or raw_state is None or reference is None:
+    hamiltonian = calculation._supplied_model if getattr(calculation, "_nao_bloch", None) is not None else getattr(reference, "hamiltonian", None)
+    if calculation.problem is None or raw_state is None or hamiltonian is None:
         raise ValueError("invalid excited root, missing variational eigenstate, or missing Bloch reference")
     # The state keeps the dtype of the run (complex128 at float64, complex64 at float32): the
     # Lehmann sum runs in the precision of the problem and takes no other.
-    return cell, calculation.problem, reference, np.ascontiguousarray(raw_state)
+    return cell, calculation.problem, hamiltonian, np.ascontiguousarray(raw_state)
 
 
 def correlated_bands_at(calculation, fractional, *, krylov=200, root=0):
     """Correlated quasiparticle bands (Hartree) and chemical potential (Hartree) at fractional k-points."""
-    _cell, problem, reference, state = _extract_bloch_state(calculation, krylov=krylov, root=root)
+    _cell, problem, hamiltonian, state = _extract_bloch_state(calculation, krylov=krylov, root=root)
     raw = _native.bloch_correlated_bands(
-        calculation.native_reference, reference.hamiltonian, problem,
+        source(calculation), hamiltonian, problem,
         state, [list(map(float, k)) for k in fractional], krylov=krylov)
     return np.asarray(raw["eigenvalues"]), float(raw["chemical_potential_ha"])
 
@@ -211,18 +205,18 @@ def spectral_function(calculation, *, energies=None, eta=0.1, kpoints=None, kryl
         raise ValueError("give either kpoints or a band path, not both")
     if irreducible and path is None:
         raise ValueError("irreducible=True reduces the points of a band path: pass path=, e.g. path='GXMG'")
-    cell, problem, reference, state = _extract_bloch_state(calculation, krylov=krylov, root=root)
+    cell, problem, hamiltonian, state = _extract_bloch_state(calculation, krylov=krylov, root=root)
     eta_ha = _native.energy_to_hartree(float(eta), "eV")
     axis_ha = None if energies is None else _native.energy_to_hartree(np.ascontiguousarray(energies, dtype=float), "eV")
     if path is None:
         points = np.asarray(cell["kpoints"] if kpoints is None else kpoints, dtype=float)
         if points.ndim != 2 or points.shape[1] != 3:
             raise ValueError("kpoints must be a sequence of fractional (k1, k2, k3)")
-        raw = _native.bloch_spectral_function(calculation.native_reference, reference.hamiltonian, problem, state, [list(map(float, k)) for k in points], eta_ha=eta_ha, axis_ha=axis_ha, krylov=krylov)
+        raw = _native.bloch_spectral_function(source(calculation), hamiltonian, problem, state, [list(map(float, k)) for k in points], eta_ha=eta_ha, axis_ha=axis_ha, krylov=krylov)
     else:
         lattice, pbc = kspace.structure(calculation)
         text, explicit = kspace.path_arguments(path)
-        raw = _native.bloch_path_spectral_function(calculation.native_reference, reference.hamiltonian, problem, state, lattice, list(pbc), eta_ha=eta_ha, path=text, path_points=explicit, irreducible=bool(irreducible), axis_ha=axis_ha, krylov=krylov)
+        raw = _native.bloch_path_spectral_function(source(calculation), hamiltonian, problem, state, lattice, list(pbc), eta_ha=eta_ha, path=text, path_points=explicit, irreducible=bool(irreducible), axis_ha=axis_ha, krylov=krylov)
     kpath = None if path is None else KPath.from_native(raw["kpath"])
     audit = raw.get("audit")
     if kpath is not None and not kpath.complete:

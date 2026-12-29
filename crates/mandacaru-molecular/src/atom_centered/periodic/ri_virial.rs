@@ -11,7 +11,7 @@ use rayon::prelude::*;
 /// `sum_{P,images,g} -w psi_P(g) d_j chi_P^image(g) sep_l`, with `psi[P][g]` the potential of the
 /// fit's residual weight of the function `P` (`orbitals[P]`).
 pub(super) fn image_virial<R: MolecularReal>(
-    grid: &PeriodicGrid,
+    grid: &PeriodicGrid<R>,
     orbitals: &[Orbital],
     weight: &[R],
     psi: &[Vec<R>],
@@ -24,7 +24,7 @@ pub(super) fn image_virial<R: MolecularReal>(
 /// at lattice translation `n` (`phase = Some((psi_imaginary, f))`, the weight `psi` complex): the
 /// force on an image is `-Re[conj(psi_P(g)) e^{i phi} grad chi_P]`.
 pub(super) fn image_virial_phased<R: MolecularReal>(
-    grid: &PeriodicGrid,
+    grid: &PeriodicGrid<R>,
     orbitals: &[Orbital],
     weight: &[R],
     (psi, phase): (&[Vec<R>], Option<(&[Vec<R>], [f64; 3])>),
@@ -75,7 +75,7 @@ pub(super) fn image_virial_phased<R: MolecularReal>(
                             if d > radius[o] * radius[o] {
                                 continue;
                             }
-                            let gr = orbital.gradient_with_in(q.map(R::constant), &mut memo);
+                            let gr = orbital.gradient_from_in(q, &mut memo);
                             let scale = match phase {
                                 None => orbit * weight[g] * psi[o][g],
                                 Some((im, fraction)) => {

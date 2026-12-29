@@ -111,7 +111,7 @@ def hydrogen_chain():
 
 def test_embedding_on_a_gamma_supercell_embeds_one_cell_of_a_chain():
     atoms = hydrogen_chain()
-    atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.45, crystal_orbitals="real-space",
+    atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.45, crystal_orbitals="real-space",
                            kpts={"size": (3, 1, 1), "gamma": True}, ansatz="uccsd",
                            embedding={"active_atoms": [0, 1], "active_orbitals": 2},
                            optimizer={"method": "BFGS", "maxiter": 60})
@@ -153,7 +153,7 @@ def test_embedding_on_a_k_mesh_runs_in_the_supercell_of_the_mesh_by_default():
     # The k mesh is the Born-von Karman supercell: without `crystal_orbitals` the embedding runs
     # there, and the embedded model carries no crystal momentum (one site of the supercell).
     atoms = hydrogen_chain()
-    atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.45, kpts={"size": (3, 1, 1), "gamma": True}, ansatz="uccsd",
+    atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.45, kpts={"size": (3, 1, 1), "gamma": True}, ansatz="uccsd",
                            embedding={"active_atoms": [0, 1], "active_orbitals": 2}, optimizer={"method": "BFGS", "maxiter": 40})
     atoms.get_potential_energy()
     report = atoms.calc.result.embedding

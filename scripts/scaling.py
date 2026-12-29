@@ -220,23 +220,23 @@ CASES = (
          _molecule("CH4", "lda", "DZP", 0.2)),
     Case("ch4_paw_pbe", "CH4, PAW-LCAO DZP, PBE, grid 0.2 A, energy and forces", 45.0,
          _molecule("CH4", "pbe", "DZP", 0.2)),
-    Case("benzene_hao_rhf", "benzene, HAO, RHF (Cholesky from the grid), grid 0.18 A", 15.0, '''\
+    Case("benzene_nao_rhf", "benzene, NAO-AE SZ, RHF (atom-centered grid)", 15.0, '''\
 from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("C6H6")
 atoms.center(vacuum=2.5)
-calc = atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.18, txt="output.txt")
+calc = atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, txt="output.txt")
 with phase("energy"):
     atoms.get_potential_energy()
 '''),
-    Case("h2o_hao_rhf", "H2O, HAO, RHF (Cholesky from the grid), grid 0.2 A", 5.0, '''\
+    Case("h2o_nao_rhf", "H2O, NAO-AE DZP, RHF (atom-centered grid)", 5.0, '''\
 from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("H2O")
 atoms.center(vacuum=3.0)
-calc = atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.2, txt="output.txt")
+calc = atoms.calc = Mandacaru(method="rhf", basis="NAO-AE", txt="output.txt")
 with phase("energy"):
     atoms.get_potential_energy()
 '''),
@@ -272,13 +272,13 @@ calc = atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "si
 with phase("energy"):
     atoms.get_potential_energy()
 '''),
-    Case("adapt_vqe_h2o", "ADAPT-VQE, H2O, HAO, frozen core, fermionic pool, state vector (10 operators)", 50.0, '''\
+    Case("adapt_vqe_h2o", "ADAPT-VQE, H2O, NAO-AE SZ, frozen core, fermionic pool, state vector (10 operators)", 50.0, '''\
 from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("H2O")
 atoms.center(vacuum=3.0)
-calc = atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.2, pool="fermionic",
+calc = atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, pool="fermionic",
                               active_space={"frozen": "auto"}, max_iterations=20,
                               convergence={"gradient": 1e-5}, txt="output.txt")
 with phase("energy"):

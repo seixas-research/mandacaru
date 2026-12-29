@@ -51,6 +51,21 @@ def test_the_float32_roots_follow_the_float64_roots(casida):
     assert np.allclose(narrow.energies, casida.energies, atol=5e-3)
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_the_excited_state_of_a_cell_adds_its_root_and_pushes_a_stretched_bond_apart(precision):
+    basis = {**BASIS, "size": "SZ"}
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=[6.0 * BOHR] * 3, pbc=True)
+    atoms.center()
+    atoms.calc = Mandacaru(method="dft", xc="lda", precision=precision, basis=basis, kpts=(1, 1, 1))
+    ground = atoms.get_potential_energy()
+    root = atoms.calc.get_excitations(1, approximation="tda").energies[0]
+    atoms.calc = Mandacaru(method="dft", xc="lda", precision=precision, basis=basis, kpts=(1, 1, 1),
+                           excited_state={"root": 0, "spin": "singlet"})
+    assert abs(atoms.get_potential_energy() - ground - root) < (1e-4 if precision == "float64" else 5e-3)
+    forces = atoms.get_forces()
+    assert forces[1, 2] > 0.0 > forces[0, 2]
+
+
 def test_a_spin_orbit_crystal_runs_its_excitations_and_real_time_and_its_triplet_is_the_collinear_one():
     # The spin-orbit coupling of hydrogen is tiny: the lowest spinor roots are the collinear triplet
     # (three-fold, split by the coupling) and the singlet comes after them.
@@ -67,6 +82,23 @@ def test_a_spin_orbit_crystal_runs_its_excitations_and_real_time_and_its_triplet
     assert abs(roots[3] - singlet) < 2e-3
     run = atoms.calc.get_real_time(duration=0.5, time_step=0.1, direction="z", strength=1e-3)
     assert np.max(run.norm_error) < 1e-8
+
+
+@pytest.mark.parametrize("extra", [{}, {"hubbard_u": {"H": {"l": "s", "U": 4.0}}}], ids=["plain", "hubbard"])
+def test_the_excited_force_of_a_spin_orbit_cell_is_that_of_the_collinear_singlet(extra):
+    # The coupling of hydrogen is tiny, so the spinor roots are the three triplets and then the singlet.
+    basis = {**BASIS, "size": "SZ", "relativity": "scalar"}
+    found = []
+    for spin_orbit, root in ((False, 0), (True, 3)):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=[4.5 * BOHR] * 3, pbc=True)
+        atoms.center()
+        atoms.calc = Mandacaru(method="dft", xc="lda", basis={**basis, "spin_orbit": spin_orbit}, kpts=(1, 1, 1),
+                               excited_state={"root": root, "spin": "singlet"}, **extra)
+        found.append((atoms.get_potential_energy(), atoms.get_forces()))
+    (plain_energy, plain_forces), (energy, forces) = found
+    assert abs(energy - plain_energy) < 2e-3
+    assert np.allclose(forces, plain_forces, atol=5e-3)
+    assert abs(forces[1, 2]) > 0.05 and np.allclose(forces[1], -forces[0], atol=1e-4)
 
 
 def test_a_hubbard_shell_moves_the_roots_through_its_kernel_and_enters_the_real_time_step():

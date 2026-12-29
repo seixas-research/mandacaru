@@ -429,15 +429,12 @@ pub fn eigenvalue_range(ctx: &Context, l: usize, n: &[C64]) -> Result<(f64, f64)
             _ => h.im,
         }
     });
-    let eig = SymmetricEigen::try_new(embedded, 1e-15, 10_000)
+    let eig = SymmetricEigen::try_new(embedded.clone(), 1e-15, 10_000)
         .ok_or_else(|| invalid("occupation matrix eigenproblem did not converge"))?;
-    let lo = eig
-        .eigenvalues
-        .iter()
-        .cloned()
-        .fold(f64::INFINITY, f64::min);
-    let hi = eig
-        .eigenvalues
+    let (eigenvalues, _) =
+        mandacaru_math::linalg::verify_symmetric(embedded, eig.eigenvalues, eig.eigenvectors)?;
+    let lo = eigenvalues.iter().cloned().fold(f64::INFINITY, f64::min);
+    let hi = eigenvalues
         .iter()
         .cloned()
         .fold(f64::NEG_INFINITY, f64::max);

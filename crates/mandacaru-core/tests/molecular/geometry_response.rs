@@ -89,7 +89,7 @@ fn an_all_electron_variational_force_is_refused_by_name_and_orbital_matching_fol
             &context,
             geometry,
             grid,
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::GTO_MINIMAL,
             "spectral",
             Some(1e-12),
         )

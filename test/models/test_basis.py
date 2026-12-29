@@ -219,3 +219,9 @@ def test_the_nao_ae_wall_is_the_scaled_onset_and_width_and_their_sum():
         scaled_onset, scaled_width = onset * ANGSTROM_TO_BOHR, width * ANGSTROM_TO_BOHR
         assert _native.nao_ae_wall_radii(onset, width) == (
             scaled_onset, scaled_width, scaled_onset + scaled_width)
+
+
+@pytest.mark.parametrize("entry", ["PAW-LCAO", {"name": "PAW-LCAO", "size": "SZ"}])
+def test_a_paw_lcao_entry_of_a_per_element_basis_is_refused_by_name(entry):
+    with pytest.raises(ValueError, match="not accepted per element.*'NAO-AE' or a named Gaussian recipe"):
+        basis_specification({"O": entry, "*": "sto-3g"})

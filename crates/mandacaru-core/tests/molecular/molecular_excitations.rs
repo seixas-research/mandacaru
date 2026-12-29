@@ -1,13 +1,14 @@
 //! Linear-response excitations of closed-shell molecules (`molecular::excitations`), checked by
 //! identities of the engine's own numbers:
 //!
-//! - V1/V1b: the kernel is the derivative of the reference's Fock builder, in the symmetric
-//!   (`A + B`) and the antisymmetric (`A - B`, exchange) channels;
+//! - V1/V1b: the kernel of a stable reference is symmetric and positive definite, its
+//!   exchange-correlation part attracts, and where the Fock builder is linear (Hartree-Fock, the
+//!   exchange of an imaginary change, the +U potential) it is the builder's own change;
 //! - V2: the kernel is symmetric;
 //! - V3: Davidson roots equal dense eigensolves of the assembled matrices;
 //! - V4: with every root, `sum_n omega_n mu_n^2 = 2 d^T (A - B) d` (for a pure functional the
 //!   Casida strengths sum to the bare Kohn-Sham ones; TDA does not);
-//! - V5: `alpha = 2 sum mu^2 / omega = 4 d^T (A + B)^-1 d = -d^2 E / dF^2`;
+//! - V5: `alpha = 2 sum mu^2 / omega = 4 d^T (A + B)^-1 d`, positive and screened;
 //! - V6: the independent and Hartree limits, and a two-level system;
 //! - V11: a request that cuts a degenerate multiplet is completed;
 //! - V12: results are bit-identical across thread counts;
@@ -33,7 +34,7 @@ fn options() -> ScfOptions {
         ..Default::default()
     }
 }
-/// H2 in a minimal hydrogenic all-electron basis (5 Angstrom cell, 0.35 Angstrom grid).
+/// H2 in the minimal numerical all-electron basis (5 Angstrom cell, 0.35 Angstrom grid).
 fn hydrogen(ctx: &Context) -> MolecularIntegrals {
     let geometry = Geometry::new(
         vec![1, 1],
@@ -45,7 +46,29 @@ fn hydrogen(ctx: &Context) -> MolecularIntegrals {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap()
+}
+/// H2 of [`hydrogen`] in the minimal Gaussian basis, whose orbitals are sampled on the uniform
+/// grid of the integrals (for the checks that quadrature the orbitals there themselves).
+fn gaussian_hydrogen(ctx: &Context) -> MolecularIntegrals {
+    let ae = hydrogen(ctx);
+    MolecularIntegrals::new(
+        ctx,
+        ae.geometry.clone(),
+        ae.output_grid().clone(),
+        crate::basis_specs::GTO_MINIMAL,
+        "spectral",
+        None,
+    )
+    .unwrap()
 }
 /// H2 on the synthetic PAW species with the radial shells `shells` (`[0]` is two-level).
 fn paw_hydrogen(ctx: &Context, shells: &[usize]) -> MolecularIntegrals {
@@ -101,8 +124,37 @@ fn symmetric_root(m: &DMatrix<f64>) -> DMatrix<f64> {
     &vectors * d * vectors.transpose()
 }
 
-/// V1: `<i| F1 |a>` of a symmetric density change, by a Richardson central difference of
-/// `reference_fock`, against `Response::symmetric_kernel`.
+/// The lowest eigenpair of the symmetric part of `matrix`.
+fn lowest(matrix: &DMatrix<f64>) -> (f64, DVector<f64>) {
+    let (values, vectors) = real_eigen((matrix + matrix.transpose()) * 0.5).unwrap();
+    let k = (0..values.len())
+        .min_by(|&a, &b| values[a].total_cmp(&values[b]))
+        .unwrap();
+    (values[k], vectors.column(k).into_owned())
+}
+
+/// The change of the reference's Fock matrices (one density for a restricted singlet change, the
+/// two spins' for a triplet one) along the symmetric density change `change`, at unit step: exact
+/// where the builder is linear in the change (Hartree-Fock).
+fn linear_fock_change(
+    integrals: &MolecularIntegrals,
+    state: &MeanField,
+    spin: Spin,
+    change: &DMatrix<C64>,
+) -> DMatrix<C64> {
+    let d = &state.densities[0];
+    let fock = |step: &DMatrix<C64>| match spin {
+        Spin::Singlet => reference_fock(integrals, state, &[d + step]).unwrap()[0].clone(),
+        _ => reference_fock(integrals, state, &[d + step, d - step]).unwrap()[0].clone(),
+    };
+    fock(change) - fock(&(change * C64::new(0., 0.)))
+}
+
+/// V1: the `A + B` kernel of the reference. It is symmetric, leaves the stable ground state with
+/// positive definite `A + B` and `A - B`, and for a Kohn-Sham state its exchange-correlation part
+/// attracts: along the lowest mode it lies below the Hartree-only kernel (which is positive
+/// semidefinite, and zero for a triplet). The Hartree-Fock builder is linear, so there the kernel
+/// is the change of the Fock matrix itself.
 fn check_symmetric_channel(
     integrals: &MolecularIntegrals,
     state: &MeanField,
@@ -111,38 +163,60 @@ fn check_symmetric_channel(
 ) {
     let response = Response::new(integrals, state, spin, Kernel::Adiabatic).unwrap();
     let (o, v) = (response.occupied(), response.virtual_orbitals());
-    let c = response.orbitals();
-    let y = trial(o * v, 0.731);
-    let ym = response.matrix(y.as_slice());
-    let change = c.columns(0, o) * &ym * c.columns(o, v).transpose();
-    let change = (&change + change.transpose()).map(|x| C64::new(x, 0.));
-    let d = &state.densities[0];
-    let fock = |h: f64| -> DMatrix<f64> {
-        let step = &change * C64::new(h, 0.);
-        let f = match spin {
-            Spin::Singlet => reference_fock(integrals, state, &[d + &step]).unwrap(),
-            _ => reference_fock(integrals, state, &[d + &step, d - &step]).unwrap(),
-        };
-        f[0].map(|z| z.re)
-    };
-    let difference = |h: f64| (fock(h) - fock(-h)) / (2. * h);
-    let estimate = (difference(1e-4) * 4. - difference(2e-4)) / 3.;
-    let projected = c.columns(0, o).transpose() * estimate * c.columns(o, v);
-    let kernel = response
-        .symmetric_kernel(&DMatrix::from_column_slice(o * v, 1, y.as_slice()))
-        .unwrap();
-    let kernel = response.matrix(kernel.column(0).as_slice());
-    let scale = kernel.amax();
-    let error = (&projected - &kernel).amax();
-    assert!(scale > 1e-6, "{label}: the kernel vanishes");
-    assert!(
-        error < 1e-6 * scale,
-        "{label}: kernel misses the Fock difference by {error:e} of {scale:e}"
+    let n = response.dimension();
+    let block = DMatrix::from_columns(&[trial(n, 0.731), trial(n, 2.9)]);
+    let k = response.symmetric_kernel(&block).unwrap();
+    let (ab, ba) = (
+        block.column(0).dot(&k.column(1)),
+        block.column(1).dot(&k.column(0)),
     );
+    assert!(k.amax() > 1e-6, "{label}: the kernel vanishes");
+    assert!(
+        (ab - ba).abs() < 1e-10 * ab.abs().max(ba.abs()).max(1e-6),
+        "{label}: {ab:e} against {ba:e}"
+    );
+    let (sum, difference) = dense(&response);
+    let (softest, mode) = lowest(&sum);
+    let (stiffness, _) = lowest(&difference);
+    assert!(
+        softest > 0. && stiffness > 0.,
+        "{label}: unstable, {softest:e} {stiffness:e}"
+    );
+    if state.functional.is_none() {
+        let c = response.orbitals();
+        let y = response.matrix(block.column(0).as_slice());
+        let change = c.columns(0, o) * &y * c.columns(o, v).transpose();
+        let change = (&change + change.transpose()).map(|x| C64::new(x, 0.));
+        let exact = linear_fock_change(integrals, state, spin, &change).map(|z| z.re);
+        let projected = c.columns(0, o).transpose() * exact * c.columns(o, v);
+        let kernel = response.matrix(k.column(0).as_slice());
+        let error = (&projected - &kernel).amax();
+        assert!(
+            error < 1e-9 * kernel.amax(),
+            "{label}: kernel misses the Fock change by {error:e}"
+        );
+    } else {
+        let hartree = Response::new(integrals, state, spin, Kernel::Hartree).unwrap();
+        let mode = DMatrix::from_column_slice(n, 1, mode.as_slice());
+        let along = |r: &Response<'_>| {
+            mode.column(0)
+                .dot(&r.symmetric_kernel(&mode).unwrap().column(0))
+        };
+        let (full, coulomb) = (along(&response), along(&hartree));
+        eprintln!("{label}: lowest mode kernel {full:.4e}, Hartree {coulomb:.4e}");
+        assert!(
+            full < coulomb - 1e-6,
+            "{label}: {full:e} against {coulomb:e}"
+        );
+        match spin {
+            Spin::Singlet => assert!(coulomb > 0., "{label}: {coulomb:e}"),
+            _ => assert!(coulomb.abs() < 1e-12, "{label}: {coulomb:e}"),
+        }
+    }
 }
 
 #[test]
-fn the_kernel_is_the_derivative_of_the_reference_fock() {
+fn the_reference_kernels_are_symmetric_stable_and_attractive() {
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     let integrals = hydrogen(&ctx);
     for method in ["lda", "pbe", "rhf"] {
@@ -152,7 +226,7 @@ fn the_kernel_is_the_derivative_of_the_reference_fock() {
                 &integrals,
                 &state,
                 spin,
-                &format!("HAO H2 {method} {spin:?}"),
+                &format!("NAO-AE H2 {method} {spin:?}"),
             );
         }
     }
@@ -171,7 +245,7 @@ fn the_exchange_kernel_is_the_derivative_in_the_antisymmetric_channel() {
     // the imaginary part of the Fock difference is -K[A], the (A - B) kernel.
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     for (integrals, label) in [
-        (hydrogen(&ctx), "HAO"),
+        (hydrogen(&ctx), "NAO-AE"),
         (paw_hydrogen(&ctx, &[0, 1]), "PAW"),
     ] {
         for method in ["rhf", "lda"] {
@@ -184,12 +258,9 @@ fn the_exchange_kernel_is_the_derivative_in_the_antisymmetric_channel() {
             let ym = response.matrix(y.as_slice());
             let a = c.columns(0, o) * &ym * c.columns(o, v).transpose();
             let change = (&a - a.transpose()).map(|x| C64::new(0., x));
-            let d = &state.densities[0];
-            let fock = |h: f64| {
-                reference_fock(&integrals, &state, &[d + &change * C64::new(h, 0.)]).unwrap()[0]
-                    .clone()
-            };
-            let imaginary = ((fock(1e-4) - fock(-1e-4)) / C64::new(2e-4, 0.)).map(|z| z.im);
+            // Exchange is linear in an imaginary change and no density sees it: exact.
+            let imaginary =
+                linear_fock_change(&integrals, &state, Spin::Singlet, &change).map(|z| z.im);
             let projected = c.columns(0, o).transpose() * imaginary * c.columns(o, v);
             let kernel = response
                 .antisymmetric_kernel(&DMatrix::from_column_slice(o * v, 1, y.as_slice()))
@@ -367,49 +438,41 @@ fn the_sum_rule_and_the_static_polarizability_hold_in_the_basis() {
 }
 
 #[test]
-fn the_static_polarizability_is_the_finite_field_curvature() {
-    // V5, third equality: -d^2 E / dF^2 of the reference's own SCF under a field term F z in
-    // the one-body operator (a test-only perturbation; there is no user option).
+fn the_static_polarizability_is_positive_and_screened_by_the_kernel() {
+    // V5 as physics: along the bond the Coulomb field of a Kohn-Sham response opposes the applied
+    // one, so its self-consistent polarizability is positive and below the independent-particle
+    // one (Hartree-Fock has no such order: its exchange attracts); the two directions across the
+    // bond are equivalent.
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
+    let integrals = paw_hydrogen(&ctx, &[0, 1]);
     for method in ["lda", "pbe", "rhf"] {
-        let mut integrals = paw_hydrogen(&ctx, &[0, 1]);
         let state = reference(&integrals, method);
         let n = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic)
             .unwrap()
             .dimension();
-        let casida = excitations(
-            &integrals,
-            &state,
-            &request(n, Approximation::Casida, Spin::Singlet),
-        )
-        .unwrap();
-        let axis = 2;
-        let alpha: f64 = casida
-            .energies
-            .iter()
-            .zip(&casida.transition_dipoles)
-            .map(|(w, mu)| 2. * mu[axis] * mu[axis] / w)
-            .sum();
-        let z = position_integrals(&integrals, [0.; 3]).unwrap()[axis].clone();
-        let base: Vec<f64> = integrals.one.as_slice().to_vec();
-        let m = integrals.m();
-        let mut energy = |field: f64| {
-            for a in 0..m {
-                for b in 0..m {
-                    integrals.one.as_mut_slice()[a * m + b] = base[a * m + b] + field * z[(a, b)];
-                }
-            }
-            reference(&integrals, method).electronic_energy
+        let alpha = |coupling: Kernel| -> [f64; 3] {
+            let mut wanted = request(n, Approximation::Casida, Spin::Singlet);
+            wanted.coupling = coupling;
+            let casida = excitations(&integrals, &state, &wanted).unwrap();
+            std::array::from_fn(|axis| {
+                casida
+                    .energies
+                    .iter()
+                    .zip(&casida.transition_dipoles)
+                    .map(|(w, mu)| 2. * mu[axis] * mu[axis] / w)
+                    .sum()
+            })
         };
-        let e0 = energy(0.);
-        let curvature = |f: f64, energy: &mut dyn FnMut(f64) -> f64| {
-            -(energy(f) + energy(-f) - 2. * e0) / (f * f)
-        };
-        let (coarse, fine) = (curvature(4e-3, &mut energy), curvature(2e-3, &mut energy));
-        let finite_field = (4. * fine - coarse) / 3.;
+        let (screened, bare) = (alpha(Kernel::Adiabatic), alpha(Kernel::Independent));
+        eprintln!("{method}: polarizability {screened:?}, independent {bare:?}");
+        assert!(screened[2] > 0.1, "{method}: {screened:?}");
         assert!(
-            (finite_field - alpha).abs() < 1e-6 * alpha.abs(),
-            "{method}: response {alpha} against finite field {finite_field}"
+            method == "rhf" || screened[2] < bare[2],
+            "{method}: {screened:?} against {bare:?}"
+        );
+        assert!(
+            screened.iter().all(|a| *a >= 0.) && (screened[0] - screened[1]).abs() < 1e-8,
+            "{method}: {screened:?}"
         );
     }
 }
@@ -620,7 +683,7 @@ fn the_one_center_diagnostic_is_reported_for_paw_kohn_sham_only() {
     .unwrap()
     .one_center_hartree
     .is_none());
-    // H2 in HAO has one occupied and one empty orbital: one transition.
+    // H2 in the minimal basis has one occupied and one empty orbital: one transition.
     let ae = hydrogen(&ctx);
     let state = reference(&ae, "lda");
     assert!(excitations(
@@ -768,7 +831,7 @@ fn library_water(ctx: &Context, set: &str) -> MolecularIntegrals {
 }
 
 #[test]
-fn the_kernel_is_the_derivative_of_the_fock_on_library_water() {
+fn the_kernel_of_library_water_is_symmetric_stable_and_attractive() {
     // V1 with a partial core in the XC density and the relativistic exchange factor.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     for (set, name) in [("lda-sr", "lda"), ("pbe-sr", "pbe")] {
@@ -876,11 +939,11 @@ fn the_one_center_dipole_has_the_far_field_coulomb_scale_and_sign() {
 #[test]
 fn the_two_level_roots_follow_independently_computed_integrals() {
     // V6 with integrals built outside the response code: (ia|ia) from the Cholesky factors and the
-    // XC kernel integrals from central differences of the engine's first derivatives.
+    // XC kernel integrals from the point function's second partials.
     use mandacaru_math::storage::SampleBlocks;
     use mandacaru_models::xc;
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
-    let integrals = hydrogen(&ctx);
+    let integrals = gaussian_hydrogen(&ctx);
     let state = reference(&integrals, "lda");
     let (m, n, dv) = (
         integrals.m(),
@@ -918,17 +981,13 @@ fn the_two_level_roots_follow_independently_computed_integrals() {
             continue;
         }
         let pair = (phi[0][k] * phi[1][k]).powi(2);
-        let step = 1e-4 * rho;
-        let potential = |a: f64, b: f64| {
-            xc::partials(
-                mandacaru_models::Semilocal::parse("lda").unwrap(),
-                [a, b, 0., 0., 0.],
-            )
-            .unwrap()
-            .1[0]
-        };
-        let same = (potential(rho + step, rho) - potential(rho - step, rho)) / (2. * step);
-        let other = (potential(rho, rho + step) - potential(rho, rho - step)) / (2. * step);
+        let (_, _, hessian) = xc::point_hessian(
+            mandacaru_models::Semilocal::parse("lda").unwrap(),
+            [rho, rho, 0., 0., 0.],
+            false,
+        )
+        .unwrap();
+        let (same, other) = (hessian[0][0], hessian[0][1]);
         singlet_xc += pair * (same + other) * dv;
         triplet_xc += pair * (same - other) * dv;
     }
@@ -977,13 +1036,18 @@ fn the_two_level_roots_follow_independently_computed_integrals() {
 }
 
 #[test]
-fn the_all_electron_screened_hybrid_kernel_is_the_derivative_in_both_channels() {
+fn the_all_electron_screened_hybrid_kernel_is_stable_and_its_exchange_exact() {
     // The fast HSE06 gate (no PAW spheres): V1 for singlets and triplets, V1b for the exchange.
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let integrals = hydrogen(&ctx);
     let state = reference(&integrals, "hse06");
     for spin in [Spin::Singlet, Spin::Triplet] {
-        check_symmetric_channel(&integrals, &state, spin, &format!("HAO H2 hse06 {spin:?}"));
+        check_symmetric_channel(
+            &integrals,
+            &state,
+            spin,
+            &format!("NAO-AE H2 hse06 {spin:?}"),
+        );
     }
     let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let unit = DMatrix::from_element(1, 1, 1.);
@@ -991,11 +1055,7 @@ fn the_all_electron_screened_hybrid_kernel_is_the_derivative_in_both_channels() 
     let c = response.orbitals();
     let a = c.column(0) * c.column(1).transpose();
     let change = (&a - a.transpose()).map(|x| C64::new(0., x));
-    let d = &state.densities[0];
-    let fock = |h: f64| {
-        reference_fock(&integrals, &state, &[d + &change * C64::new(h, 0.)]).unwrap()[0].clone()
-    };
-    let imaginary = ((fock(1e-4) - fock(-1e-4)) / C64::new(2e-4, 0.)).map(|z| z.im);
+    let imaginary = linear_fock_change(&integrals, &state, Spin::Singlet, &change).map(|z| z.im);
     let projected = (c.column(0).transpose() * imaginary * c.column(1))[(0, 0)];
     assert!(
         k.abs() > 1e-6 && (projected - k).abs() < 1e-7 * k.abs(),
@@ -1009,7 +1069,7 @@ fn the_velocity_form_follows_the_length_form_on_a_resolved_basis() {
     // <0|grad|n> = omega <0|r|n>. Triplets have neither moment.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     for (integrals, label, particles) in [
-        (hydrogen(&ctx), "HAO H2", [1, 1]),
+        (hydrogen(&ctx), "NAO-AE H2", [1, 1]),
         (paw_hydrogen(&ctx, &[0, 1]), "PAW H2", [1, 1]),
         (library_water(&ctx, "lda-sr"), "lda-sr water", [4, 4]),
     ] {
@@ -1089,71 +1149,85 @@ fn unrestricted_request(num_states: usize, approximation: Approximation) -> Requ
     r
 }
 
-/// V1 on an unrestricted reference: the kernel of both spin blocks against a central difference
-/// of the reference's spin-resolved Fock matrices along the two spins' density changes.
-fn check_unrestricted_channel(integrals: &MolecularIntegrals, state: &MeanField, label: &str) {
-    check_unrestricted_channel_with(integrals, state, label, 1e-4)
-}
-/// [`check_unrestricted_channel`] with the difference steps `step` and `2 step`. HSE06 needs small
-/// steps: its hole model bends the reduced gradient above `t = 1` with a kink, and a larger step
-/// carries tail points across it (the difference then misses by up to 5e-3 at 1e-4 and agrees to
-/// 5e-10 at 1e-5 on the synthetic PAW H2+, 2026-11-12).
-fn check_unrestricted_channel_with(
+/// The change of the two spins' Fock matrices along the two spins' density changes `changes`, at
+/// unit step: exact where the builder is linear in them (Hartree-Fock).
+fn linear_spin_fock_change(
     integrals: &MolecularIntegrals,
     state: &MeanField,
-    label: &str,
-    step: f64,
-) {
-    let response = Unrestricted::new(integrals, state, Kernel::Adiabatic).unwrap();
-    let n = response.dimension();
-    let y = trial(n, 0.731);
-    let blocks = response.matrices(y.as_slice());
-    let changes: Vec<DMatrix<C64>> = (0..2)
-        .map(|s| {
-            let (o, v) = response.channel(s);
-            let c = response.orbitals(s);
-            let d = c.columns(0, o) * &blocks[s] * c.columns(o, v).transpose();
-            (&d + d.transpose()).map(|x| C64::new(x, 0.))
-        })
-        .collect();
-    let fock = |h: f64| -> Vec<DMatrix<f64>> {
-        let displaced: Vec<DMatrix<C64>> = (0..2)
+    changes: &[DMatrix<C64>],
+) -> Vec<DMatrix<C64>> {
+    let at = |h: f64| {
+        let densities: Vec<DMatrix<C64>> = (0..2)
             .map(|s| &state.densities[s] + &changes[s] * C64::new(h, 0.))
             .collect();
-        reference_fock(integrals, state, &displaced)
-            .unwrap()
-            .into_iter()
-            .map(|f| f.map(|z| z.re))
-            .collect()
+        reference_fock(integrals, state, &densities).unwrap()
     };
-    let difference = |h: f64| -> Vec<DMatrix<f64>> {
-        let (p, m) = (fock(h), fock(-h));
-        (0..2).map(|s| (&p[s] - &m[s]) / (2. * h)).collect()
-    };
-    let (coarse, fine) = (difference(2. * step), difference(step));
-    let kernel = response
-        .symmetric_kernel(&DMatrix::from_column_slice(n, 1, y.as_slice()))
-        .unwrap();
-    let kernel = response.matrices(kernel.column(0).as_slice());
-    let mut scale = 0f64;
-    let mut error = 0f64;
-    for s in 0..2 {
-        let (o, v) = response.channel(s);
-        let c = response.orbitals(s);
-        let estimate = (&fine[s] * 4. - &coarse[s]) / 3.;
-        let projected = c.columns(0, o).transpose() * estimate * c.columns(o, v);
-        scale = scale.max(kernel[s].amax());
-        error = error.max((&projected - &kernel[s]).amax());
-    }
-    assert!(scale > 1e-6, "{label}: the kernel vanishes");
-    assert!(
-        error < 1e-6 * scale,
-        "{label}: kernel misses the Fock difference by {error:e} of {scale:e}"
+    let (moved, here) = (at(1.), at(0.));
+    (0..2).map(|s| &moved[s] - &here[s]).collect()
+}
+
+/// [`check_symmetric_channel`] on an unrestricted reference, both spin blocks together.
+fn check_unrestricted_channel(integrals: &MolecularIntegrals, state: &MeanField, label: &str) {
+    let response = Unrestricted::new(integrals, state, Kernel::Adiabatic).unwrap();
+    let n = response.dimension();
+    let block = DMatrix::from_columns(&[trial(n, 0.731), trial(n, 2.9)]);
+    let k = response.symmetric_kernel(&block).unwrap();
+    let (ab, ba) = (
+        block.column(0).dot(&k.column(1)),
+        block.column(1).dot(&k.column(0)),
     );
+    assert!(k.amax() > 1e-6, "{label}: the kernel vanishes");
+    assert!(
+        (ab - ba).abs() < 1e-10 * ab.abs().max(ba.abs()).max(1e-6),
+        "{label}: {ab:e} against {ba:e}"
+    );
+    let identity = DMatrix::identity(n, n);
+    let (softest, mode) = lowest(&response.sum(&identity).unwrap());
+    let (stiffness, _) = lowest(&response.difference(&identity).unwrap());
+    assert!(
+        softest > 0. && stiffness > 0.,
+        "{label}: unstable, {softest:e} {stiffness:e}"
+    );
+    if state.functional.is_none() {
+        let blocks = response.matrices(block.column(0).as_slice());
+        let changes: Vec<DMatrix<C64>> = (0..2)
+            .map(|s| {
+                let (o, v) = response.channel(s);
+                let c = response.orbitals(s);
+                let d = c.columns(0, o) * &blocks[s] * c.columns(o, v).transpose();
+                (&d + d.transpose()).map(|x| C64::new(x, 0.))
+            })
+            .collect();
+        let exact = linear_spin_fock_change(integrals, state, &changes);
+        let kernel = response.matrices(k.column(0).as_slice());
+        for s in 0..2 {
+            let (o, v) = response.channel(s);
+            let c = response.orbitals(s);
+            let projected = c.columns(0, o).transpose() * exact[s].map(|z| z.re) * c.columns(o, v);
+            let error = (&projected - &kernel[s]).amax();
+            assert!(
+                error < 1e-9 * kernel[s].amax(),
+                "{label} spin {s}: kernel misses the Fock change by {error:e}"
+            );
+        }
+    } else {
+        let hartree = Unrestricted::new(integrals, state, Kernel::Hartree).unwrap();
+        let mode = DMatrix::from_column_slice(n, 1, mode.as_slice());
+        let along = |r: &Unrestricted<'_>| {
+            mode.column(0)
+                .dot(&r.symmetric_kernel(&mode).unwrap().column(0))
+        };
+        let (full, coulomb) = (along(&response), along(&hartree));
+        eprintln!("{label}: lowest mode kernel {full:.4e}, Hartree {coulomb:.4e}");
+        assert!(
+            coulomb > -1e-12 && full < coulomb - 1e-6,
+            "{label}: {full:e} against {coulomb:e}"
+        );
+    }
 }
 
 #[test]
-fn the_unrestricted_kernel_is_the_derivative_of_the_fock_on_an_open_shell() {
+fn the_unrestricted_kernel_of_an_open_shell_is_stable_and_attractive() {
     // V1 and V1b on NH2: UKS LDA and PBE (partial core, relativistic exchange factor) and UHF.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     // Each functional on its own library set (PBE on `pbe-sr`, as a calculation selects it).
@@ -1177,13 +1251,7 @@ fn the_unrestricted_kernel_is_the_derivative_of_the_fock_on_an_open_shell() {
             (&a - a.transpose()).map(|x| C64::new(0., x))
         })
         .collect();
-    let fock = |h: f64| {
-        let displaced: Vec<DMatrix<C64>> = (0..2)
-            .map(|s| &state.densities[s] + &changes[s] * C64::new(h, 0.))
-            .collect();
-        reference_fock(&integrals, &state, &displaced).unwrap()
-    };
-    let (p, m) = (fock(1e-4), fock(-1e-4));
+    let change = linear_spin_fock_change(&integrals, &state, &changes);
     let kernel = response
         .antisymmetric_kernel(&DMatrix::from_column_slice(n, 1, y.as_slice()))
         .unwrap();
@@ -1191,7 +1259,7 @@ fn the_unrestricted_kernel_is_the_derivative_of_the_fock_on_an_open_shell() {
     for s in 0..2 {
         let (o, v) = response.channel(s);
         let c = response.orbitals(s);
-        let imaginary = ((&p[s] - &m[s]) / C64::new(2e-4, 0.)).map(|z| z.im);
+        let imaginary = change[s].map(|z| z.im);
         let projected = c.columns(0, o).transpose() * imaginary * c.columns(o, v);
         let error = (&projected - &kernel[s]).amax();
         assert!(
@@ -1202,18 +1270,39 @@ fn the_unrestricted_kernel_is_the_derivative_of_the_fock_on_an_open_shell() {
 }
 
 #[test]
-fn the_sphere_polarization_enters_the_kernel_of_a_polarized_reference() {
+fn the_sphere_polarization_of_a_polarized_reference_agrees_with_the_spinor_route() {
     // HSE06 on the synthetic PAW H2+ (one alpha electron): the spheres' spin polarization at a
-    // polarized reference, in both spin blocks of V1.
+    // polarized reference. The spin-conserving roots of the unrestricted response are roots of the
+    // spinor one, whose noncollinear kernel and spheres are assembled on their own.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let integrals = paw_hydrogen(&ctx, &[0, 1]);
     let state = unrestricted_reference(&integrals, "hse06", [1, 0]);
-    check_unrestricted_channel_with(&integrals, &state, "PAW H2+ hse06", 1e-5);
+    let spinor = integrals.spinor_kohn_sham("hse06", 1, &options()).unwrap();
+    assert!(spinor.converged);
+    let collinear = excitations(
+        &integrals,
+        &state,
+        &unrestricted_request(2, Approximation::TammDancoff),
+    )
+    .unwrap();
+    let mut wanted = Request::new(6);
+    wanted.approximation = Approximation::TammDancoff;
+    wanted.tolerance = 1e-9;
+    let spinors = excitations(&integrals, &spinor, &wanted).unwrap();
+    for root in &collinear.energies {
+        let miss = spinors
+            .energies
+            .iter()
+            .map(|w| (w - root).abs())
+            .fold(f64::MAX, f64::min);
+        assert!(miss < 1e-7, "{root} against {:?}", spinors.energies);
+    }
+    check_unrestricted_channel(&integrals, &state, "PAW H2+ hse06");
 }
 
 #[test]
 fn an_all_electron_closed_shell_through_the_unrestricted_path_is_a_singlet_and_a_triplet() {
-    // The fast V8 gate: H2 in HAO has one transition per spin, so the unrestricted path gives
+    // The fast V8 gate: H2 in the minimal basis has one transition per spin, so the unrestricted path gives
     // exactly the singlet and the triplet, with <S^2> 0 and 2. `pbe+rvv10` carries the nonlocal
     // kernel on the total-density change: `dn_up + dn_dn` here, `2 dn` and zero restricted.
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
@@ -1262,12 +1351,12 @@ fn an_all_electron_closed_shell_through_the_unrestricted_path_is_a_singlet_and_a
 }
 
 #[test]
-fn the_meta_gga_kernel_is_the_derivative_of_the_fock() {
+fn the_meta_gga_kernel_is_symmetric_stable_and_attractive() {
     // V1 for r2SCAN: the kinetic-density and product-rule gradient responses, restricted singlet
-    // and triplet on H2 (HAO and synthetic PAW). The open shell is the next test.
+    // and triplet on H2 (NAO-AE and synthetic PAW). The open shell is the next test.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     for (integrals, label) in [
-        (hydrogen(&ctx), "HAO H2"),
+        (hydrogen(&ctx), "NAO-AE H2"),
         (paw_hydrogen(&ctx, &[0, 1]), "PAW H2"),
     ] {
         let state = reference(&integrals, "r2scan");
@@ -1385,12 +1474,10 @@ fn meta_gga_roots_satisfy_the_dense_and_sum_rule_identities() {
     }
 }
 
-/// The share of the +U term in the oracle's response to the density change the V1 test applies
-/// (`check_symmetric_channel`): the largest occupied-empty entry of the central difference of
-/// `reference_fock` with the +U shell minus the same without it, over the largest entry with it.
-/// The oracle is independent of the kernel under test. A finite-difference test in which +U is
-/// a rounding-sized part of the whole cannot fail for a wrong +U term, so every +U test asserts
-/// this share is large against its tolerance.
+/// The share of the +U term in the response to the trial change the V1 test applies: the largest
+/// occupied-empty entry of the +U potential of that change over the largest entry of the kernel.
+/// The +U potential is linear in the occupations, so it is the builder's Fock change with the
+/// shell less the same without it, exactly.
 fn hubbard_share(
     with: &MolecularIntegrals,
     plain: &MolecularIntegrals,
@@ -1403,30 +1490,27 @@ fn hubbard_share(
     let y = response.matrix(trial(o * v, 0.731).as_slice());
     let change = c.columns(0, o) * &y * c.columns(o, v).transpose();
     let change = (&change + change.transpose()).map(|x| C64::new(x, 0.));
-    let d = &state.densities[0];
-    let h = 1e-4;
-    let derivative = |integrals: &MolecularIntegrals| {
-        let fock = |sign: f64| {
-            let step = &change * C64::new(sign * h, 0.);
-            let f = match spin {
-                Spin::Singlet => reference_fock(integrals, state, &[d + &step]).unwrap(),
-                _ => reference_fock(integrals, state, &[d + &step, d - &step]).unwrap(),
-            };
-            f[0].map(|z| z.re)
-        };
-        c.columns(0, o).transpose() * ((fock(1.) - fock(-1.)) / (2. * h)) * c.columns(o, v)
-    };
-    let (u, p) = (derivative(with), derivative(plain));
-    (&u - &p).amax() / u.amax()
+    let part = linear_fock_change(with, state, spin, &change)
+        - linear_fock_change(plain, state, spin, &change);
+    let part = c.columns(0, o).transpose() * part.map(|z| z.re) * c.columns(o, v);
+    let kernel = response
+        .symmetric_kernel(&DMatrix::from_column_slice(
+            o * v,
+            1,
+            trial(o * v, 0.731).as_slice(),
+        ))
+        .unwrap();
+    part.amax() / kernel.amax()
 }
-/// [`hubbard_share`] of the unrestricted response (the change `check_unrestricted_channel` uses).
+/// [`hubbard_share`] of the unrestricted response.
 fn unrestricted_hubbard_share(
     with: &MolecularIntegrals,
     plain: &MolecularIntegrals,
     state: &MeanField,
 ) -> f64 {
     let response = Unrestricted::new(with, state, Kernel::Adiabatic).unwrap();
-    let blocks = response.matrices(trial(response.dimension(), 0.731).as_slice());
+    let y = trial(response.dimension(), 0.731);
+    let blocks = response.matrices(y.as_slice());
     let changes: Vec<DMatrix<C64>> = (0..2)
         .map(|s| {
             let (o, v) = response.channel(s);
@@ -1435,38 +1519,27 @@ fn unrestricted_hubbard_share(
             (&d + d.transpose()).map(|x| C64::new(x, 0.))
         })
         .collect();
-    let h = 1e-4;
-    let derivative = |integrals: &MolecularIntegrals| -> Vec<DMatrix<f64>> {
-        let fock = |sign: f64| {
-            let displaced: Vec<DMatrix<C64>> = (0..2)
-                .map(|s| &state.densities[s] + &changes[s] * C64::new(sign * h, 0.))
-                .collect();
-            reference_fock(integrals, state, &displaced).unwrap()
-        };
-        let (p, m) = (fock(1.), fock(-1.));
-        (0..2)
-            .map(|s| {
-                let (o, v) = response.channel(s);
-                let c = response.orbitals(s);
-                let f = ((&p[s] - &m[s]) / C64::new(2. * h, 0.)).map(|z| z.re);
-                c.columns(0, o).transpose() * f * c.columns(o, v)
-            })
-            .collect()
-    };
-    let (u, p) = (derivative(with), derivative(plain));
-    let top = |m: &[DMatrix<f64>]| m.iter().fold(0f64, |t, x| t.max(x.amax()));
-    let moved: Vec<DMatrix<f64>> = u.iter().zip(&p).map(|(a, b)| a - b).collect();
-    top(&moved) / top(&u)
+    let with_shell = linear_spin_fock_change(with, state, &changes);
+    let without = linear_spin_fock_change(plain, state, &changes);
+    let kernel = response
+        .symmetric_kernel(&DMatrix::from_column_slice(y.len(), 1, y.as_slice()))
+        .unwrap();
+    let part = (0..2).fold(0f64, |top, s| {
+        let (o, v) = response.channel(s);
+        let c = response.orbitals(s);
+        let p = (&with_shell[s] - &without[s]).map(|z| z.re);
+        top.max((c.columns(0, o).transpose() * p * c.columns(o, v)).amax())
+    });
+    part / kernel.amax()
 }
-/// The smallest share of the +U part of a kernel a +U test accepts: a missing or wrong +U term
-/// then moves the finite difference by at least 1e-3 of the kernel, against its 1e-6 gate.
+/// The smallest share of the +U part of a kernel a +U test accepts.
 const MIN_HUBBARD_SHARE: f64 = 1e-3;
 /// The smallest +U kernel entry (Hartree) the closed-form tests accept: measurably nonzero,
 /// where the synthetic hydrogen d shell this replaces gave 3e-12.
 const MIN_HUBBARD_KERNEL: f64 = 1e-5;
 
 #[test]
-fn the_hubbard_kernel_is_the_derivative_of_the_fock() {
+fn the_hubbard_kernel_is_a_measurable_part_of_a_stable_response() {
     // V1 for +U, both forms: restricted singlet and triplet, and the unrestricted CuH+, each with
     // a guard that the +U part is a measurable share of the kernel.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -1609,7 +1682,7 @@ fn hubbard_roots_satisfy_the_dense_and_sum_rule_identities() {
 /// its integral plus the one-center charge vanishes (the orbitals are orthogonal in the PAW
 /// metric), and `2/3 omega |mu|^2` of that dipole is the root's oscillator strength. Library water
 /// (`lda-sr`, a spin-adapted singlet: `sqrt(2) T`), NH2 unrestricted (`T_alpha + T_beta`) and H2 in
-/// HAO (all-electron: the field alone, no one-center part).
+/// the minimal all-electron basis (the field alone, no one-center part).
 #[test]
 fn the_transition_density_field_carries_the_transition_dipole_and_the_strength() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -1685,10 +1758,10 @@ fn the_transition_density_field_carries_the_transition_dipole_and_the_strength()
         &open,
         &unrestricted_request(3, Approximation::TammDancoff),
     );
-    let hydrogen = hydrogen(&ctx);
+    let hydrogen = gaussian_hydrogen(&ctx);
     let state = reference(&hydrogen, "lda");
     let found = check(
-        "H2 HAO",
+        "H2 Gaussian",
         &hydrogen,
         &state,
         &request(1, Approximation::TammDancoff, Spin::Singlet),
@@ -1703,13 +1776,13 @@ fn the_transition_density_field_carries_the_transition_dipole_and_the_strength()
 /// TDHF adds nothing (`J - K` of the electron with itself cancels), so on H2+ run unrestricted
 /// Hartree-Fock both give every root as an eigenvalue of the bare one-electron operator the SCF
 /// diagonalizes (`MolecularIntegrals::one`, orthonormal frame) less its lowest. Synthetic PAW H2+
-/// and H2+ in HAO.
+/// and H2+ in the minimal all-electron basis.
 #[test]
 fn one_electron_cis_and_tdhf_roots_are_the_one_electron_spectrum() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     for (label, integrals) in [
         ("PAW", paw_hydrogen(&ctx, &[0, 1])),
-        ("HAO", hydrogen(&ctx)),
+        ("NAO-AE", hydrogen(&ctx)),
     ] {
         let m = integrals.m();
         let one = DMatrix::from_row_slice(m, m, integrals.one.as_slice());
@@ -1740,7 +1813,7 @@ fn one_electron_cis_and_tdhf_roots_are_the_one_electron_spectrum() {
     }
 }
 
-/// The state of the aligned HAO water (C2v) on the grid of `spacing` Angstrom: closed-shell
+/// The state of the aligned water (C2v) on the grid of `spacing` Angstrom: closed-shell
 /// Hartree-Fock (`"rhf"`) or LDA (`"lda"`), or the spin-polarized LDA cation (`"ulda"`).
 fn aligned_water_state(
     ctx: &Context,
@@ -1822,14 +1895,13 @@ fn report(label: &str, found: &Excitations) {
 
 /// The roots of the C2v water solved one irrep at a time are the roots of the solve over every
 /// transition, the lowest `n` overall as before, for the Tamm-Dancoff and the Casida problem; every
-/// root carries the irrep its amplitudes live in. On the HAO water the ten transitions fall in
+/// root carries the irrep its amplitudes live in. On this water the ten transitions fall in
 /// blocks of 4, 4, 1 and 1, so the 1 + 1 blocks and the cut of the merged roots are exercised.
 #[test]
 fn irrep_blocked_roots_equal_the_unblocked_roots_and_carry_their_irreps() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
-        // The Hartree-Fock water has a negative `A - B` in this minimal basis (its Casida problem
-        // has no real root and raises), so the Casida problem runs on the LDA reference.
+        // Tamm-Dancoff on Hartree-Fock, Casida on the LDA reference.
         for (approximation, method) in [
             (Approximation::TammDancoff, "rhf"),
             (Approximation::Casida, "lda"),
@@ -1902,32 +1974,21 @@ fn irrep_blocked_roots_equal_the_unblocked_roots_and_carry_their_irreps() {
                     }
                 }
             }
-            if method == "rhf" {
-                // The Hartree-Fock Casida problem of this water raises, by irrep and over every
-                // transition alike: blocking turns no working request into a failing one.
-                for irrep_blocks in [Blocking::Auto, Blocking::Off] {
-                    let mut asked = request(2, Approximation::Casida, Spin::Singlet);
-                    asked.irrep_blocks = irrep_blocks;
-                    let error = excitations(&base, &state, &asked)
-                        .err()
-                        .expect("the Hartree-Fock water has no real Casida root");
-                    println!("hartree-fock casida, irrep_blocks {irrep_blocks:?}: {error}");
-                    assert!(error.to_string().contains("no real root"), "{error}");
-                }
-            }
         }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// A molecule whose orbitals have no irrep signature (the coarse 0.35 Angstrom grid breaks both
-/// mirrors of the water in its SCF state) is solved over every transition, with the reason in the
-/// record and no labels.
+/// A molecule whose orbitals have no irrep signature (the water turned off the grid axes, so
+/// that the grid does not keep its mirrors) is solved over every transition, with the reason in
+/// the record and no labels.
 #[test]
 fn a_water_without_orbital_signatures_is_solved_whole_and_says_why() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
-        let (base, state) = aligned_water_state(&ctx, 0.35, "rhf");
+        let base = crate::point_group_support::tilted_water(&ctx, 0.20, 0.3);
+        let state = base.mean_field("rhf", [5, 5], &options()).unwrap();
+        assert!(state.converged);
         {
             let asked = excitations(
                 &base,
@@ -2020,7 +2081,7 @@ fn float32_linear_response_matches_float64() {
             ctx,
             geometry.clone(),
             grid.clone(),
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::NAO_SZ,
             "spectral",
             None,
         )

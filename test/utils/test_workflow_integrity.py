@@ -167,8 +167,7 @@ def test_trace_does_not_contaminate_fresh_file_step_counter(tmp_path, capsys):
     h2.center()
     h2.calc = Mandacaru(
         method="rhf",
-        basis="HAO",
-        grid_spacing=0.55,
+        basis={"name": "NAO-AE", "size": "SZ"},
         txt=STDOUT,
         trace=True,
         parallelization={"threads": 1},
@@ -181,8 +180,7 @@ def test_trace_does_not_contaminate_fresh_file_step_counter(tmp_path, capsys):
     fresh = str(tmp_path / "fresh.txt")
     h2.calc = Mandacaru(
         method="rhf",
-        basis="HAO",
-        grid_spacing=0.55,
+        basis={"name": "NAO-AE", "size": "SZ"},
         txt=fresh,
         trace=True,
         parallelization={"threads": 1},

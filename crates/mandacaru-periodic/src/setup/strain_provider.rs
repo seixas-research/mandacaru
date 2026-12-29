@@ -462,7 +462,7 @@ impl<R: PeriodicReal> Strain<R> for StrainSetup<'_, R> {
                     let tau = if table.kinetic.is_some() {
                         density
                     } else {
-                        mandacaru_paw::fields::core_kinetic(ctx, &density)?
+                        mandacaru_paw::fields::core_kinetic_in::<R>(ctx, &density)?
                     };
                     Some((tau, average))
                 }

@@ -87,6 +87,10 @@ pub fn valence_l(z: u8) -> usize {
 
 /// The measured default of the threshold (see `docs/source/guide/nao_ae.md`).
 pub const DEFAULT_THRESHOLD: f64 = 1e-4;
+/// The default threshold of the localized fit (RI-LVL). A pair sees only the functions of its two
+/// atoms, so it needs the tight combinations that a threshold of 1e-4 drops: with that one N2 in SZ
+/// is 298 meV above the Cholesky route (Hartree-Fock, level 1), with this one 14 meV below it.
+pub const LOCAL_THRESHOLD: f64 = 1e-6;
 /// The default highest angular momentum.
 pub const DEFAULT_L_MAX: usize = 8;
 
@@ -186,10 +190,11 @@ impl Fit {
             Some("ri-lvl") => FitMethod::Local,
             _ => return Err(invalid("the density fit method must be ri-v or ri-lvl")),
         };
-        Ok(Some(Self {
-            method,
-            options: AuxiliaryOptions::from_spec(entry)?,
-        }))
+        let mut options = AuxiliaryOptions::from_spec(entry)?;
+        if method == FitMethod::Local && entry.get("threshold").is_none() {
+            options.threshold = LOCAL_THRESHOLD;
+        }
+        Ok(Some(Self { method, options }))
     }
 }
 
@@ -611,6 +616,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(local.method, FitMethod::Local);
+        assert_eq!(local.options.threshold, LOCAL_THRESHOLD);
+        let chosen = Fit::from_spec(&json!({"fit": {"method": "ri-lvl", "threshold": 1e-4}}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(chosen.options.threshold, DEFAULT_THRESHOLD);
         assert!(Fit::from_spec(&json!({"fit": {"method": "ri-x"}})).is_err());
     }
 

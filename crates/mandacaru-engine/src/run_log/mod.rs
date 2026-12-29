@@ -368,6 +368,9 @@ pub fn loaded_two_body_text(loaded: &LoadedTwoBody, unit: &str) -> Result<String
 pub struct Discretization {
     pub grid_spacing: f64,
     pub grid: GridShape,
+    /// The number of atom-centered integration points of an all-electron basis, which builds no
+    /// uniform grid: the requested spacing is then ignored and `grid` is not written.
+    pub atomic_points: Option<usize>,
     pub kinetic: Option<String>,
     pub two_body: Option<String>,
     pub kpoints: [usize; 3],
@@ -404,12 +407,28 @@ pub struct Electrons {
 pub fn electrons(e: &Electrons, unit: &str) -> Result<Fields> {
     let mut fields = Fields::new();
     if let Some(d) = &e.discretization {
-        push(
-            &mut fields,
-            "grid spacing",
-            format!("{} Angstrom (requested)", g(d.grid_spacing)),
-        );
-        push(&mut fields, "grid points", grid_text(&d.grid)?);
+        match d.atomic_points {
+            Some(points) => {
+                push(
+                    &mut fields,
+                    "grid spacing",
+                    "ignored (atom-centered integration)".to_string(),
+                );
+                push(
+                    &mut fields,
+                    "grid points",
+                    format!("{points} (atom-centered)"),
+                );
+            }
+            None => {
+                push(
+                    &mut fields,
+                    "grid spacing",
+                    format!("{} Angstrom (requested)", g(d.grid_spacing)),
+                );
+                push(&mut fields, "grid points", grid_text(&d.grid)?);
+            }
+        }
         if let Some(kinetic) = &d.kinetic {
             push(&mut fields, "kinetic operator", kinetic.clone());
         }
@@ -518,15 +537,23 @@ pub struct ScfOverrides {
     pub diis: Option<bool>,
 }
 
+/// What the SCF of a molecule did with the point group, each from the state's one record of it.
+#[derive(Clone, Copy, Debug)]
+pub enum Symmetrization<'a> {
+    /// The density was projected onto the group (`ProjectionGroup::describe`).
+    Projected(&'a str),
+    /// No projection: the grid sweeps ran on the group's wedge (`GroupSummary::describe`).
+    Wedge(&'a str),
+}
+
 /// The `[SCF SETUP]` block of a molecule: which SCF ran (`functional` for Kohn-Sham, else the
-/// Hartree-Fock `method`) and what it stops on. `projection` is the point group the SCF projected
-/// its density onto (`ProjectionGroup::describe` of the state, the one record of it), or `None`
-/// when it did not project.
+/// Hartree-Fock `method`) and what it stops on. `symmetrization` is `None` when the point group
+/// played no part.
 pub fn scf_setup(
     functional: Option<&str>,
     method: &str,
     overrides: &ScfOverrides,
-    projection: Option<&str>,
+    symmetrization: Option<Symmetrization>,
 ) -> Result<Fields> {
     let label = match functional {
         Some(functional) => format!("Kohn-Sham DFT ({functional})"),
@@ -562,12 +589,18 @@ pub fn scf_setup(
         "scf_acceleration",
         if diis { "DIIS" } else { "none" },
     );
-    // Written only when the SCF projected: a default run's block is unchanged.
-    if let Some(group) = projection {
+    if let Some(symmetrization) = symmetrization {
         push(
             &mut fields,
             "scf_symmetrization",
-            format!("density projected at every iteration onto the point group {group}"),
+            match symmetrization {
+                Symmetrization::Projected(group) => {
+                    format!("density projected at every iteration onto the point group {group}")
+                }
+                Symmetrization::Wedge(group) => {
+                    format!("no projection; grid sweeps on the wedge of the point group {group}")
+                }
+            },
         );
     }
     push(
@@ -1489,10 +1522,6 @@ pub struct OptimizerSetup {
     pub device: Option<String>,
     pub provider: Option<String>,
     pub shots: u64,
-    /// What post-selection on the Z2 symmetries did to the measured bit strings
-    /// (`mandacaru_quantum::verification::Report::text`), the one owner of the kept fraction;
-    /// `None` when the run asked for no verification.
-    pub symmetry_verification: Option<String>,
 }
 
 /// The text of the `pool_point_group` line: how many pool generators the point group dropped and
@@ -1587,9 +1616,6 @@ pub fn optimizer_setup(o: &OptimizerSetup, unit: &str) -> Result<Fields> {
             "0 (exact expectation values)".into()
         },
     );
-    if let Some(text) = &o.symmetry_verification {
-        push(&mut fields, "symmetry_verification", text.clone());
-    }
     Ok(fields)
 }
 

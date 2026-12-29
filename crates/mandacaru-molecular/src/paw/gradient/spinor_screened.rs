@@ -446,16 +446,18 @@ impl Setup {
                 }
             }
             let i = Complex::new(R::ZERO, R::ONE);
-            let pauli: [DMatrix<f64>; 4] = [
-                (&gamma[0][0] + &gamma[1][1]).map(|v| v.re.report()),
-                (&gamma[0][1] + &gamma[1][0]).map(|v| v.re.report()),
-                ((&gamma[0][1] - &gamma[1][0]) * i).map(|v| v.re.report()),
-                (&gamma[0][0] - &gamma[1][1]).map(|v| v.re.report()),
+            let pauli: [DMatrix<R>; 4] = [
+                (&gamma[0][0] + &gamma[1][1]).map(|v| v.re),
+                (&gamma[0][1] + &gamma[1][0]).map(|v| v.re),
+                ((&gamma[0][1] - &gamma[1][0]) * i).map(|v| v.re),
+                (&gamma[0][0] - &gamma[1][1]).map(|v| v.re),
             ];
-            let terms = atoms[species]
-                .polarization
-                .evaluate_vector_gradient(ctx, &pauli)?;
-            let [o0, o1, o2, o3] = terms.operators.map(|o| complex(&sym(&table::<R>(&o))));
+            let terms = <R as crate::sphere_terms::SphereScalar>::vector_gradient(
+                &atoms[species].polarization,
+                ctx,
+                &pauli,
+            )?;
+            let [o0, o1, o2, o3] = terms.operators.map(|o| complex(&sym(&o)));
             let h = [[&o0 + &o3, &o1 - &o2 * i], [&o1 + &o2 * i, &o0 - &o3]];
             polarization.push(
                 xa.iter()

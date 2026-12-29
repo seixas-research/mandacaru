@@ -352,35 +352,68 @@ pub(super) fn moment_gradient<R: MolecularReal>(
 ) -> Result<Vec<R>> {
     let ctx = &integrals.context;
     let m = integrals.m();
-    let points = integrals.grid.index.points();
-    let dv = R::constant(integrals.grid.index.dv());
+    let points = integrals.quadrature_points();
+    let dv = integrals.quadrature_measure();
     let (center, shares) = charge_centroid(integrals);
     let offset = |g: usize| {
-        let p = integrals.grid.point(g);
+        let p = integrals.quadrature_point(g);
         [p[0] - center[0], p[1] - center[1], p[2] - center[2]]
     };
     let field: Vec<f64> = (0..points).map(|g| operators(offset(g))[level]).collect();
-    let mut out = integrals.grid_operator_gradient(d, &field)?;
+    let mut out = match integrals.atomic.as_deref() {
+        Some(engine) => {
+            // `d tr(D W) / dR_A = -2 sum_{a in A, b} D_ab int (grad chi_a) chi_b w`, the
+            // operator fixed.
+            let weighted: Vec<R> = field
+                .iter()
+                .zip(&engine.grid.weight)
+                .map(|(f, w)| R::constant(*f) * *w)
+                .collect();
+            let c = d * crate::atom_centered::engine::column_scaled(&engine.phi, &weighted);
+            let mut out = vec![R::ZERO; 3 * integrals.geometry.numbers().len()];
+            for (a, orbital) in integrals.basis.orbitals.iter().enumerate() {
+                for axis in 0..3 {
+                    let value: R = (0..points)
+                        .map(|g| engine.dphi[axis][(a, g)] * c[(a, g)])
+                        .sum();
+                    out[3 * orbital.atom + axis] -= R::constant(2.) * value;
+                }
+            }
+            out
+        }
+        None => integrals.grid_operator_gradient(d, &field)?,
+    };
     // The centroid: d w(r - c) / dR_A = -grad w . Z_A / Z, against rho_D = sum D_ab chi_a chi_b.
-    let mut blocks = SampleBlocks::<R>::new_in(ctx, &integrals.samples, m, points)?;
-    let stride = blocks.stride();
-    let _work = ctx.reserve(product(&[stride, m + 4, std::mem::size_of::<R>()])?)?;
     let mut pull = [R::ZERO; 3];
-    for start in (0..points).step_by(stride) {
-        let count = blocks.load(start)?;
-        let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
-            blocks.values(),
-            nalgebra::Dyn(count),
-            nalgebra::Dyn(m),
-            nalgebra::Const::<1>,
-            nalgebra::Dyn(stride),
-        );
-        let weighted: DMatrix<R> = samples * d;
-        for i in 0..count {
-            let rho: R = (0..m).map(|a| weighted[(i, a)] * samples[(i, a)]).sum();
-            let grad = operator_gradient(level, offset(start + i));
-            for axis in 0..3 {
-                pull[axis] += rho * R::constant(grad[axis]) * dv;
+    let mut add = |i: usize, rho: R| {
+        let grad = operator_gradient(level, offset(i));
+        for axis in 0..3 {
+            pull[axis] += rho * R::constant(grad[axis]) * dv * integrals.quadrature_weight(i);
+        }
+    };
+    if let Some(engine) = integrals.atomic.as_deref() {
+        for (i, rho) in engine.density(d).into_iter().enumerate() {
+            add(i, rho);
+        }
+    } else {
+        let mut blocks = SampleBlocks::<R>::new_in(ctx, &integrals.samples, m, points)?;
+        let stride = blocks.stride();
+        let _work = ctx.reserve(product(&[stride, m + 4, std::mem::size_of::<R>()])?)?;
+        for start in (0..points).step_by(stride) {
+            let count = blocks.load(start)?;
+            let samples = nalgebra::DMatrixView::from_slice_with_strides_generic(
+                blocks.values(),
+                nalgebra::Dyn(count),
+                nalgebra::Dyn(m),
+                nalgebra::Const::<1>,
+                nalgebra::Dyn(stride),
+            );
+            let weighted: DMatrix<R> = samples * d;
+            for i in 0..count {
+                add(
+                    start + i,
+                    (0..m).map(|a| weighted[(i, a)] * samples[(i, a)]).sum(),
+                );
             }
         }
     }
@@ -392,6 +425,26 @@ pub(super) fn moment_gradient<R: MolecularReal>(
     Ok(out)
 }
 
+/// The part of an analytic derivative that the motion of the frame's operators themselves adds.
+pub enum ClusterFrame<R: MolecularReal = f64> {
+    /// A molecule: three per atom, Hartree per Bohr.
+    Molecule(Vec<R>),
+    /// A PAW-LCAO supercell: `(level, d)` with `tr(d dW_level)` the contribution (raw basis,
+    /// symmetric), contracted with the supercell's periodic operators by the derivative that reads
+    /// it (`periodic::frame`), for forces and for stress.
+    Supercell(Vec<(usize, DMatrix<R>)>),
+}
+
+impl<R: MolecularReal> ClusterFrame<R> {
+    /// The molecule's gradient; a supercell's terms raise.
+    pub fn molecule(&self) -> Result<&[R]> {
+        match self {
+            Self::Molecule(values) => Ok(values),
+            Self::Supercell(_) => Err(invalid("a supercell's frame response on a molecule")),
+        }
+    }
+}
+
 /// What the deterministic frame of the exactly degenerate clusters adds to an analytic force.
 pub struct FrameResponse<R: MolecularReal = f64> {
     /// Added to the antisymmetric generalized-Fock matrix `A = G - G^T` of the frame `V` on the
@@ -401,8 +454,8 @@ pub struct FrameResponse<R: MolecularReal = f64> {
     /// `M` of a contribution `sum M_mn dS_mn` (raw atomic-orbital basis): the Lowdin frame's motion
     /// inside the operators.
     pub overlap: DMatrix<R>,
-    /// The operators' own motion (three per atom).
-    pub explicit: Vec<R>,
+    /// The operators' own motion.
+    pub explicit: ClusterFrame<R>,
 }
 
 /// The response of the deterministic cluster frame ([`fix_cluster_gauge`]) of `reference` to a
@@ -421,7 +474,15 @@ pub fn frame_response<R: MolecularReal>(
     antisymmetric: &DMatrix<R>,
 ) -> Result<Option<FrameResponse<R>>> {
     let m = v.nrows();
-    if !reference.frame_covered(integrals) || v.ncols() != m || antisymmetric.shape() != (m, m) {
+    // A supercell cluster that no operator separated was left as the eigensolver returned it: it
+    // keeps the parallel-transport response alone (and `split_groups` still refuses to cut it).
+    // A Gaussian supercell has no analytic force (its forces are finite differences).
+    if !reference.frame_covered(integrals)
+        || (integrals.supercell.is_some() && integrals.paw_supercell.is_none())
+        || reference.frame_unresolved
+        || v.ncols() != m
+        || antisymmetric.shape() != (m, m)
+    {
         return Ok(None);
     }
     let (labels, domains) = reference.frame_labels()?;
@@ -433,7 +494,11 @@ pub fn frame_response<R: MolecularReal>(
     let mut response = FrameResponse {
         antisymmetric: DMatrix::zeros(m, m),
         overlap: DMatrix::zeros(m, m),
-        explicit: vec![R::ZERO; 3 * integrals.geometry.numbers().len()],
+        explicit: if integrals.paw_supercell.is_some() {
+            ClusterFrame::Supercell(Vec::new())
+        } else {
+            ClusterFrame::Molecule(vec![R::ZERO; 3 * integrals.geometry.numbers().len()])
+        },
     };
     // B_l: 1/2 A_ji / (w_i - w_j) on the pairs operator l separated (symmetric).
     let mut b = vec![DMatrix::<R>::zeros(m, m); moments.operators.len()];
@@ -489,10 +554,7 @@ pub fn frame_response<R: MolecularReal>(
         return Ok(None);
     }
     let in_cluster = |i: usize| found.iter().position(|c| c.contains(&i));
-    let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    let (values, u) = real_eigen((&s + s.transpose()) * R::constant(0.5))?;
-    let root: Vec<R> = values.iter().map(|x| x.root()).collect();
-    let half = &u * DMatrix::from_diagonal(&DVector::from_vec(root.clone())) * u.transpose();
+    let lowdin_frame = LowdinFrame::new(integrals)?;
     for (level, q) in moments.operators.iter().enumerate() {
         let bl = &b[level];
         if bl.iter().all(|x| *x == R::ZERO) {
@@ -513,8 +575,50 @@ pub fn frame_response<R: MolecularReal>(
         // sum B_ji dW_ji = tr(B' dW), B' = V B V^T, W = X W_ao X (orthonormal frame).
         let bp = v * bl * v.transpose();
         let w = v * q * v.transpose();
+        let (overlap, d) = lowdin_frame.operator_motion(integrals, &bp, &w);
+        response.overlap += overlap;
+        match &mut response.explicit {
+            ClusterFrame::Molecule(total) => {
+                for (t, g) in total.iter_mut().zip(moment_gradient(integrals, level, &d)?) {
+                    *t += g;
+                }
+            }
+            ClusterFrame::Supercell(terms) => terms.push((level, d)),
+        }
+    }
+    Ok(Some(response))
+}
+
+/// The eigendecomposition of the overlap behind the Lowdin frame `X = S^{-1/2}`.
+struct LowdinFrame<R: MolecularReal> {
+    u: DMatrix<R>,
+    root: Vec<R>,
+    half: DMatrix<R>,
+}
+
+impl<R: MolecularReal> LowdinFrame<R> {
+    fn new(integrals: &MolecularIntegrals<R>) -> Result<Self> {
+        let m = integrals.m();
+        let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
+        let (values, u) = real_eigen((&s + s.transpose()) * R::constant(0.5))?;
+        let root: Vec<R> = values.iter().map(|x| x.root()).collect();
+        let half = &u * DMatrix::from_diagonal(&DVector::from_vec(root.clone())) * u.transpose();
+        Ok(Self { u, root, half })
+    }
+
+    /// The pieces of a contribution `tr(bp dW)` of an operator `W = X W_ao X` (orthonormal
+    /// frame, `w` its matrix there, `bp` symmetric): `(M, d)` with `sum M_mn dS_mn` the Lowdin
+    /// frame's motion and `tr(d dW_ao)` the operator's own, raw atomic-orbital basis.
+    fn operator_motion(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        bp: &DMatrix<R>,
+        w: &DMatrix<R>,
+    ) -> (DMatrix<R>, DMatrix<R>) {
+        let (u, root) = (&self.u, &self.root);
+        let m = root.len();
         // The Lowdin frame: 2 tr(B' W S^{1/2} dX), dX = d S^{-1/2}.
-        let f = u.transpose() * (&bp * &w * &half) * &u;
+        let f = u.transpose() * (bp * w * &self.half) * u;
         let mut prime = DMatrix::<R>::zeros(m, m);
         for i in 0..m {
             for j in 0..m {
@@ -522,18 +626,345 @@ pub fn frame_response<R: MolecularReal>(
                     -R::constant(2.) * f[(j, i)] / (root[i] * root[j] * (root[i] + root[j]));
             }
         }
-        response.overlap += &u * ((&prime + prime.transpose()) * R::constant(0.5)) * u.transpose();
+        let overlap = u * ((&prime + prime.transpose()) * R::constant(0.5)) * u.transpose();
         // The operator itself: tr(X B' X dW_ao).
-        let d = &integrals.lowdin * &bp * integrals.lowdin.transpose();
-        for (t, g) in response.explicit.iter_mut().zip(moment_gradient(
-            integrals,
-            level,
-            &((&d + d.transpose()) * R::constant(0.5)),
-        )?) {
-            *t += g;
+        let d = &integrals.lowdin * bp * integrals.lowdin.transpose();
+        let d = (&d + d.transpose()) * R::constant(0.5);
+        (overlap, d)
+    }
+}
+
+/// The degenerate clusters of more than two spinors of a PAW-LCAO supercell, each split into the
+/// pairs (model columns) the supercell's operators tell apart, and the operators over the
+/// orthonormal frame.
+pub(crate) struct SpinorClusters<R: MolecularReal> {
+    /// Per cluster, the pairs or single spinors as model columns.
+    pub(crate) clusters: Vec<Vec<Vec<usize>>>,
+    /// Per cluster and pair, the level of the operator that told it from the others and its value.
+    levels: Vec<Vec<Vec<R>>>,
+}
+
+/// What the motion of the frame of a supercell spinor's clusters adds to a force: the Lowdin
+/// matrix `M` of `sum M_mn dS_mn` and the operators' terms (raw basis, charge channel).
+pub(crate) struct SpinorResponse<R: MolecularReal> {
+    pub(crate) overlap: DMatrix<R>,
+    pub(crate) explicit: Vec<(usize, DMatrix<R>)>,
+}
+
+/// `C^+ (I_2 x W) C` of spin-blocked columns `c` over the orthonormal functions.
+fn spin_blocked<R: MolecularReal>(c: &DMatrix<Complex<R>>, w: &DMatrix<R>) -> DMatrix<Complex<R>> {
+    let m = w.nrows();
+    let w = w.map(|x| Complex::new(x, R::ZERO));
+    let k = c.ncols();
+    let mut out = DMatrix::zeros(k, k);
+    for spin in 0..2 {
+        let block = c.rows(spin * m, m);
+        out += block.adjoint() * &w * block;
+    }
+    out
+}
+
+/// Whether the time reversal of spinor `first` lies in the span of `first` and `second` (a Kramers
+/// pair; a pair that is not one, e.g. of a magnetized crystal, keeps what the operators gave).
+fn spans_time_reversal<R: MolecularReal>(
+    orbitals: &DMatrix<Complex<R>>,
+    first: usize,
+    second: usize,
+) -> bool {
+    let m = orbitals.nrows() / 2;
+    let mut overlap = Complex::new(R::ZERO, R::ZERO);
+    for a in 0..m {
+        overlap -= orbitals[(a, second)].conj() * orbitals[(m + a, first)].conj();
+        overlap += orbitals[(m + a, second)].conj() * orbitals[(a, first)].conj();
+    }
+    overlap.re.hyp(overlap.im) > R::constant(0.999)
+}
+
+/// The supercell's operators over the orthonormal frame (`m x m` each).
+fn supercell_operators<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+) -> Result<(Vec<DMatrix<R>>, R)> {
+    let m = integrals.m();
+    let moments = lab_moments(integrals)(&DMatrix::identity(m, m), true)?;
+    Ok((moments.operators, moments.resolution))
+}
+
+/// The charge (spin-traced, real) part of `V M V^+` of a matrix over the model's spinors.
+fn charge_of<R: MolecularReal>(
+    v: &DMatrix<Complex<R>>,
+    matrix: &DMatrix<Complex<R>>,
+) -> DMatrix<R> {
+    let m = v.nrows() / 2;
+    let full = v * matrix * v.adjoint();
+    DMatrix::from_fn(m, m, |p, q| full[(p, q)].re + full[(m + p, m + q)].re)
+}
+
+impl<R: MolecularReal> MeanField<R> {
+    /// The degenerate clusters of more than two spinors (energies within the degeneracy
+    /// tolerance, per occupation domain), as spinor positions.
+    fn large_spinor_clusters(&self) -> Result<Vec<Vec<usize>>> {
+        let n = self.model_orbitals.ncols();
+        let electrons = self.particles[0] + self.particles[1];
+        if self.is_ensemble()
+            || self.aufbau_inversion.is_some()
+            || n % 2 != 0
+            || electrons > n
+            || self.energies.first().is_none_or(|e| e.len() != n)
+        {
+            return Ok(Vec::new());
+        }
+        let domains = vec![(0..electrons).collect(), (electrons..n).collect()];
+        Ok(clusters(&self.energies[0], &domains)?
+            .into_iter()
+            .filter(|c| c.len() > 2)
+            .collect())
+    }
+
+    /// The model column of reference spinor `s`: even spinors first, odd ones after.
+    fn spinor_column(&self, s: usize) -> usize {
+        let half = self.model_orbitals.ncols() / 2;
+        if s % 2 == 0 {
+            s / 2
+        } else {
+            half + s / 2
         }
     }
-    Ok(Some(response))
+
+    /// Put every cluster of more than two spinors of a PAW-LCAO supercell into the frame of the
+    /// supercell's operators: each operator in turn splits the space into its eigenspaces, the
+    /// Kramers pairs that remain are fixed by the spin projection ([`crate::kramers_frame::fix_pair`])
+    /// and placed on consecutive spinor positions in ascending operator order. A cluster that no
+    /// operator splits down to pairs stays as the SCF returned it (`frame_unresolved`).
+    pub(super) fn fix_supercell_spinor_frame(
+        &mut self,
+        integrals: &MolecularIntegrals<R>,
+    ) -> Result<()> {
+        let found = self.large_spinor_clusters()?;
+        if found.is_empty() {
+            return Ok(());
+        }
+        let (operators, resolution) = supercell_operators(integrals)?;
+        for cluster in found {
+            let columns: Vec<usize> = cluster.iter().map(|&s| self.spinor_column(s)).collect();
+            let k = columns.len();
+            let mut c = DMatrix::from_fn(self.model_orbitals.nrows(), k, |i, j| {
+                self.model_orbitals[(i, columns[j])]
+            });
+            let mut groups: Vec<Vec<usize>> = vec![(0..k).collect()];
+            for w in &operators {
+                let mut next = Vec::new();
+                for group in groups {
+                    if group.len() <= 2 {
+                        next.push(group);
+                        continue;
+                    }
+                    let block = DMatrix::from_fn(c.nrows(), group.len(), |i, j| c[(i, group[j])]);
+                    let q = spin_blocked(&block, w);
+                    let scale = q.iter().fold(R::ONE, |a, v| a.larger(v.re.hyp(v.im)));
+                    let gap = resolution * scale;
+                    let (values, u) = mandacaru_math::linalg::eigen(q)?;
+                    let rotated = &block * u;
+                    for (j, &slot) in group.iter().enumerate() {
+                        c.set_column(slot, &rotated.column(j));
+                    }
+                    let mut part = vec![group[0]];
+                    for j in 1..group.len() {
+                        if values[j] - values[j - 1] >= gap {
+                            next.push(std::mem::take(&mut part));
+                        }
+                        part.push(group[j]);
+                    }
+                    next.push(part);
+                }
+                groups = next;
+            }
+            if groups.iter().any(|g| g.len() > 2) {
+                self.frame_unresolved = true;
+                continue;
+            }
+            // Consecutive spinor positions, pair by pair.
+            let mut position = 0;
+            for group in &groups {
+                for (j, &slot) in group.iter().enumerate() {
+                    self.model_orbitals
+                        .set_column(columns[position + j], &c.column(slot));
+                }
+                if group.len() == 2
+                    && spans_time_reversal(
+                        &self.model_orbitals,
+                        columns[position],
+                        columns[position + 1],
+                    )
+                {
+                    let mut pair = [columns[position], columns[position + 1]];
+                    pair.sort_unstable();
+                    crate::kramers_frame::fix_pair(&mut self.model_orbitals, pair);
+                }
+                position += group.len();
+            }
+        }
+        Ok(())
+    }
+
+    /// The pairs of each large cluster of this spinor reference's frame and the operator values
+    /// that separate them, `None` where the frame was not resolved.
+    pub(crate) fn supercell_spinor_clusters(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+    ) -> Result<Option<SpinorClusters<R>>> {
+        if integrals.paw_supercell.is_none() || self.frame_unresolved {
+            return Ok(None);
+        }
+        let found = self.large_spinor_clusters()?;
+        if found.is_empty() {
+            return Ok(None);
+        }
+        let (operators, resolution) = supercell_operators(integrals)?;
+        let q: Vec<DMatrix<Complex<R>>> = operators
+            .iter()
+            .map(|w| spin_blocked(&self.model_orbitals, w))
+            .collect();
+        let mut out = SpinorClusters {
+            clusters: Vec::new(),
+            levels: Vec::new(),
+        };
+        for cluster in found {
+            let columns: Vec<usize> = cluster.iter().map(|&s| self.spinor_column(s)).collect();
+            let mut groups: Vec<(Vec<usize>, Vec<R>)> = vec![(columns, Vec::new())];
+            for q in &q {
+                let scale = groups.iter().fold(R::ONE, |a, (g, _)| {
+                    g.iter()
+                        .flat_map(|&i| g.iter().map(move |&j| (i, j)))
+                        .fold(a, |a, (i, j)| a.larger(q[(i, j)].re.hyp(q[(i, j)].im)))
+                });
+                let gap = resolution * scale;
+                let mut next = Vec::new();
+                for (group, values) in groups {
+                    if group.len() <= 2 {
+                        next.push((group, values));
+                        continue;
+                    }
+                    let mut order = group.clone();
+                    order.sort_by(|&i, &j| q[(i, i)].re.total_order(q[(j, j)].re));
+                    let mut parts: Vec<Vec<usize>> = vec![vec![order[0]]];
+                    for w in order.windows(2) {
+                        if q[(w[1], w[1])].re - q[(w[0], w[0])].re >= gap {
+                            parts.push(vec![w[1]]);
+                        } else if let Some(last) = parts.last_mut() {
+                            last.push(w[1]);
+                        }
+                    }
+                    for part in parts {
+                        let mut values = values.clone();
+                        values.push(q[(part[0], part[0])].re);
+                        next.push((part, values));
+                    }
+                }
+                groups = next;
+            }
+            if groups.iter().any(|(g, _)| g.len() > 2) {
+                return Ok(None);
+            }
+            out.clusters
+                .push(groups.iter().map(|(g, _)| g.clone()).collect());
+            out.levels
+                .push(groups.into_iter().map(|(_, v)| v).collect());
+        }
+        Ok(Some(out))
+    }
+}
+
+/// The response of the frame of [`MeanField::supercell_spinor_clusters`] for a variational state
+/// whose anti-Hermitian generalized Fock over the model's spinors was `original` and is now `g`
+/// (after the Kramers pairs' own frame condition): the rotations between the pairs of a cluster,
+/// fixed by the operators, are eliminated into `g`'s off-cluster elements, and the returned
+/// Lowdin matrix and operator terms carry what depends on the geometry.
+pub(crate) fn spinor_frame_response<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    v: &DMatrix<Complex<R>>,
+    found: &SpinorClusters<R>,
+    original: &DMatrix<Complex<R>>,
+    g: &mut DMatrix<Complex<R>>,
+) -> Result<SpinorResponse<R>> {
+    let n = v.ncols();
+    let m = v.nrows() / 2;
+    let (operators, _) = supercell_operators(integrals)?;
+    let lowdin_frame = LowdinFrame::new(integrals)?;
+    let cluster_of = |p: usize| {
+        found
+            .clusters
+            .iter()
+            .position(|c| c.iter().any(|pair| pair.contains(&p)))
+    };
+    // The level at which two pairs of a cluster were told apart, and their operator values.
+    let mut b: Vec<DMatrix<Complex<R>>> = vec![DMatrix::zeros(n, n); operators.len()];
+    let mut between = DMatrix::<Complex<R>>::zeros(n, n);
+    for (pairs, levels) in found.clusters.iter().zip(&found.levels) {
+        for (a, first) in pairs.iter().enumerate() {
+            for (c, second) in pairs.iter().enumerate() {
+                if a == c {
+                    continue;
+                }
+                let level = (0..levels[a].len().min(levels[c].len()))
+                    .find(|&l| levels[a][l] != levels[c][l])
+                    .ok_or_else(|| invalid("two pairs of a cluster share every operator value"))?;
+                let difference = levels[a][level] - levels[c][level];
+                for &p in first {
+                    for &q in second {
+                        b[level][(p, q)] = -g[(p, q)] / difference;
+                        between[(p, q)] = original[(p, q)];
+                    }
+                }
+            }
+        }
+    }
+    let mut overlap = DMatrix::<R>::zeros(m, m);
+    let mut explicit = Vec::new();
+    for (level, bl) in b.iter().enumerate() {
+        if bl.iter().all(|x| x.re == R::ZERO && x.im == R::ZERO) {
+            continue;
+        }
+        let q = spin_blocked(v, &operators[level]);
+        for i in 0..n {
+            let Some(ci) = cluster_of(i) else { continue };
+            for x in 0..n {
+                if cluster_of(x) == Some(ci) {
+                    continue;
+                }
+                let mut up = Complex::<R>::new(R::ZERO, R::ZERO);
+                let mut down = Complex::<R>::new(R::ZERO, R::ZERO);
+                for j in 0..n {
+                    up += q[(x, j)] * bl[(j, i)];
+                    down += bl[(i, j)] * q[(j, x)];
+                }
+                g[(x, i)] += up;
+                g[(i, x)] -= down;
+            }
+        }
+        let bp = charge_of(v, bl);
+        let bp = (&bp + bp.transpose()) * R::constant(0.5);
+        let (m_overlap, d) = lowdin_frame.operator_motion(integrals, &bp, &operators[level]);
+        overlap += m_overlap;
+        explicit.push((level, d));
+    }
+    // The Lowdin connection: between the pairs of a cluster it moves the frame by the gradient
+    // the state has there; the off-cluster rotations added above are orthonormal-frame ones.
+    let extra = DMatrix::from_fn(n, n, |p, q| {
+        let (a, c) = (cluster_of(p), cluster_of(q));
+        if a != c && (a.is_some() || c.is_some()) {
+            g[(p, q)] - original[(p, q)]
+        } else {
+            Complex::new(R::ZERO, R::ZERO)
+        }
+    });
+    let identity = DMatrix::<R>::identity(m, m);
+    let gauge = |matrix: &DMatrix<Complex<R>>| {
+        let charge = charge_of(v, matrix) * R::constant(2.);
+        crate::variational_gradient::lowdin_gauge(integrals, &identity, &charge)
+    };
+    overlap += gauge(&between)?;
+    overlap -= gauge(&extra)?;
+    Ok(SpinorResponse { overlap, explicit })
 }
 
 /// Three fixed generic polynomials under a Gaussian envelope: linear functionals of an orbital
@@ -612,6 +1043,12 @@ pub fn frame_moments<'a, R: MolecularReal>(
     }
     let center = center.map(R::narrow);
     move |orbitals, with_operators| {
+        // A supercell has no position operator: the lattice-periodic operators of its frame.
+        let periodic = if integrals.is_supercell() {
+            Some(crate::periodic::frame::CellFrame::new(integrals)?)
+        } else {
+            None
+        };
         let ctx = &integrals.context;
         let m = integrals.m();
         let k = orbitals.ncols();
@@ -620,13 +1057,15 @@ pub fn frame_moments<'a, R: MolecularReal>(
                 "cluster orbitals must be columns over the molecular basis",
             ));
         }
-        let points = integrals.grid.index.points();
-        let dv = R::constant(integrals.grid.index.dv());
+        let points = integrals.quadrature_points();
+        let dv = integrals.quadrature_measure();
         // The rows as the calculation's scalar where they are stored so; float32 rows under a
         // float64 calculation (the stored precision of the float32 entry route) are read in
         // blocks, widened as they are loaded.
-        let stack = R::view(&integrals.orthonormal_samples);
+        let atomic = integrals.atomic.is_some();
+        let stack = R::view(&integrals.orthonormal_samples).filter(|_| !atomic);
         let mut widened = match stack {
+            _ if atomic => None,
             Some(_) => None,
             None => Some(SampleBlocks::new(
                 ctx,
@@ -677,33 +1116,46 @@ pub fn frame_moments<'a, R: MolecularReal>(
                     );
                     samples.map(R::narrow) * orbitals
                 }
-                (None, None) => unreachable!("rows are viewed or widened"),
+                (None, None) => integrals.orthonormal_values(start, count) * orbitals,
             };
             for i in 0..count {
-                let p = integrals.grid.point(start + i);
-                let mut u = [
-                    R::narrow(p[0]) - center[0],
-                    R::narrow(p[1]) - center[1],
-                    R::narrow(p[2]) - center[2],
-                ];
-                if rotated {
-                    let v = axes.transpose() * nalgebra::Vector3::from(u);
-                    u = [v[0], v[1], v[2]];
-                }
-                let (o, f) = (
-                    if with_operators {
-                        operators(u)
-                    } else {
-                        [R::ZERO; 4]
-                    },
-                    functionals(u),
-                );
+                let p = integrals.quadrature_point(start + i);
+                let (o, f) = match &periodic {
+                    Some(cell) => (
+                        if with_operators {
+                            cell.operators(p)
+                        } else {
+                            [R::ZERO; 4]
+                        },
+                        cell.functionals(p),
+                    ),
+                    None => {
+                        let mut u = [
+                            R::narrow(p[0]) - center[0],
+                            R::narrow(p[1]) - center[1],
+                            R::narrow(p[2]) - center[2],
+                        ];
+                        if rotated {
+                            let v = axes.transpose() * nalgebra::Vector3::from(u);
+                            u = [v[0], v[1], v[2]];
+                        }
+                        (
+                            if with_operators {
+                                operators(u)
+                            } else {
+                                [R::ZERO; 4]
+                            },
+                            functionals(u),
+                        )
+                    }
+                };
+                let w = integrals.quadrature_weight(start + i);
                 for a in 0..4 {
-                    weights[a][i] = o[a];
+                    weights[a][i] = o[a] * w;
                 }
                 for a in 0..3 {
-                    linear[a][i] = f[a];
-                    functional_norms[a].add(f[a] * f[a]);
+                    linear[a][i] = f[a] * w;
+                    functional_norms[a].add(f[a] * f[a] * w);
                 }
             }
             for (sum, w) in operator_sums.iter_mut().zip(&weights) {
@@ -736,15 +1188,16 @@ pub fn frame_moments<'a, R: MolecularReal>(
 
 impl<R: MolecularReal> MeanField<R> {
     /// Whether the frame of this reference can be put into the deterministic frame of
-    /// [`fix_cluster_gauge`]: a collinear determinant of real orbitals on an isolated grid.
-    /// Spinors (every Kramers pair is a cluster, which needs a spin-aware operator), a periodic
-    /// grid (a position operator is undefined on it) and a state that is not a determinant
+    /// [`fix_cluster_gauge`]: a collinear determinant of real orbitals on an isolated grid (the
+    /// lab-frame moments) or on a PAW-LCAO or Gaussian supercell (the lattice-periodic operators of
+    /// `periodic::frame`, a position operator being undefined there). Spinors (a Kramers pair is
+    /// fixed by the spin projection, [`MeanField::fix_frame`]; a supercell's larger clusters by
+    /// the same operators), any other periodic grid and a state that is not a determinant
     /// (fractional or non-aufbau occupations) are not covered: their clusters stay as the SCF
     /// returned them.
     pub(super) fn frame_covered(&self, integrals: &MolecularIntegrals<R>) -> bool {
         self.method != SpinRep::Spinor
-            && !integrals.grid.periodic
-            && integrals.supercell.is_none()
+            && (integrals.is_supercell() || !integrals.grid.periodic)
             && !self.is_ensemble()
             && self.aufbau_inversion.is_none()
             && self
@@ -792,12 +1245,32 @@ impl<R: MolecularReal> MeanField<R> {
                     }
                 }
             }
+            if integrals.paw_supercell.is_some() {
+                self.fix_supercell_spinor_frame(integrals)?;
+            }
             return Ok(());
         }
         if !self.frame_covered(integrals) {
             return Ok(());
         }
         let (labels, domains) = self.frame_labels()?;
+        if integrals.is_supercell() {
+            // One cluster at a time, and nothing outside a cluster is touched (not even a sign). A
+            // cluster no operator separates stays the eigensolver's: the run goes on as before.
+            for cluster in clusters(&labels, &domains)? {
+                match fix_cluster_gauge(
+                    &mut self.model_orbitals,
+                    &labels,
+                    &[cluster],
+                    &mut lab_moments(integrals),
+                ) {
+                    Ok(_) => {}
+                    Err(mandacaru_math::Error::Unsupported(_)) => self.frame_unresolved = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(());
+        }
         // A cluster no operator resolves is not an error of the SCF, whose energy does not
         // depend on the frame: try the point-group-adapted frame first, and record the error only
         // if that also leaves the cluster unresolved. Any other failure is the SCF's.
@@ -895,7 +1368,7 @@ impl<R: MolecularReal> MeanField<R> {
                 "an adapted frame needs the point-group irreps, which are unavailable: {reason}"
             )));
         }
-        if !self.frame_covered(integrals) {
+        if !self.frame_covered(integrals) || integrals.is_supercell() {
             return Err(unsupported(
                 "an adapted frame is defined only where the deterministic cluster frame is: a \
                  collinear determinant of real orbitals on an isolated grid"
@@ -990,7 +1463,14 @@ impl<R: MolecularReal> MeanField<R> {
         integrals: &MolecularIntegrals<R>,
         model: &super::transform::Model<R>,
     ) -> Result<Vec<SplitGroup>> {
-        if self.frame_covered(integrals) || self.method == SpinRep::Spinor {
+        // A supercell's frame makes a cut through a cluster deterministic for its own canonical
+        // orbitals; a model in Bloch orbitals or in MP2 natural orbitals keeps the report (the
+        // force does not differentiate the motion of those frames).
+        let own_frame = !integrals.is_supercell()
+            || (!self.frame_unresolved
+                && model.bloch_orbitals.is_none()
+                && model.orbital_rotation.is_none());
+        if (self.frame_covered(integrals) && own_frame) || self.method == SpinRep::Spinor {
             return Ok(Vec::new());
         }
         let m = self.model_orbitals.ncols();

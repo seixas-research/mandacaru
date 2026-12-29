@@ -10,7 +10,8 @@ use mandacaru_math::{
 };
 use mandacaru_models::grid_xc::GridReal;
 use mandacaru_paw::screened_polarization::{
-    vector::VectorTerms, Kernel, Polarization, PolarizationTerms,
+    vector::{VectorKernel, VectorTerms},
+    Kernel, Polarization, PolarizationTerms,
 };
 use nalgebra::{DMatrix, DMatrixView};
 use num_complex::Complex;
@@ -51,6 +52,14 @@ pub trait PeriodicReal:
         ctx: &Context,
         dataset: &mandacaru_paw::record::PawDataset,
     ) -> Result<Vec<mandacaru_paw::reference_blocks::ReferenceBlocks<Self>>>;
+
+    /// The records a calculation with `functional` reads, a meta-GGA's sphere shift formed in this
+    /// scalar ([`mandacaru_paw::meta_sphere::spheres_for_in`]).
+    fn spheres_for(
+        ctx: &Context,
+        records: Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>,
+        functional: &str,
+    ) -> Result<Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>>;
 
     /// The species of a dataset with its reference atom's one-center terms formed in this scalar
     /// ([`mandacaru_paw::data::Species::from_dataset_in`]; the scalar trait of the point
@@ -271,6 +280,32 @@ pub trait PeriodicReal:
         components: &[DMatrix<Self>; 4],
     ) -> Result<VectorTerms<Self>>;
 
+    /// The kernel of one sphere's non-collinear remainder at the Pauli components `q`
+    /// ([`Polarization::vector_kernel`]), in this scalar.
+    fn polarization_vector_kernel(
+        sphere: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<Self>; 4],
+    ) -> Result<VectorKernel<Self>>;
+
+    /// The first-order change of one sphere's Pauli operators along `dq`
+    /// ([`Polarization::vector_linear_response`]), in this scalar.
+    fn polarization_vector_linear_response(
+        sphere: &Polarization,
+        ctx: &Context,
+        kernel: &VectorKernel<Self>,
+        dq: &[DMatrix<Self>; 4],
+    ) -> Result<[DMatrix<Self>; 4]>;
+
+    /// Half the second change of one sphere's Pauli operators
+    /// ([`Polarization::vector_second_change`]), in this scalar.
+    fn polarization_vector_second_change(
+        sphere: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<Self>; 4],
+        dq: &[DMatrix<Self>; 4],
+    ) -> Result<[DMatrix<Self>; 4]>;
+
     /// The spherical-average magnetization of a sphere relative to its charge
     /// ([`Polarization::magnetization_ratio`]), as the float64 number the gate compares.
     fn magnetization_ratio(sphere: &Polarization, components: &[DMatrix<Self>; 4]) -> Result<f64>;
@@ -320,6 +355,14 @@ impl PeriodicReal for f64 {
         dataset: &mandacaru_paw::record::PawDataset,
     ) -> Result<Vec<mandacaru_paw::reference_blocks::ReferenceBlocks<f64>>> {
         mandacaru_paw::reference_blocks::reference_blocks(ctx, dataset)
+    }
+
+    fn spheres_for(
+        ctx: &Context,
+        records: Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>,
+        functional: &str,
+    ) -> Result<Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>> {
+        mandacaru_paw::meta_sphere::spheres_for_in::<f64>(ctx, records, functional)
     }
 
     fn species(
@@ -562,6 +605,32 @@ impl PeriodicReal for f64 {
         sphere.evaluate_vector_gradient(ctx, components)
     }
 
+    fn polarization_vector_kernel(
+        sphere: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<f64>; 4],
+    ) -> Result<VectorKernel<f64>> {
+        sphere.vector_kernel(ctx, q)
+    }
+
+    fn polarization_vector_linear_response(
+        sphere: &Polarization,
+        ctx: &Context,
+        kernel: &VectorKernel<f64>,
+        dq: &[DMatrix<f64>; 4],
+    ) -> Result<[DMatrix<f64>; 4]> {
+        sphere.vector_linear_response(ctx, kernel, dq)
+    }
+
+    fn polarization_vector_second_change(
+        sphere: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<f64>; 4],
+        dq: &[DMatrix<f64>; 4],
+    ) -> Result<[DMatrix<f64>; 4]> {
+        sphere.vector_second_change(ctx, q, dq)
+    }
+
     fn magnetization_ratio(sphere: &Polarization, components: &[DMatrix<f64>; 4]) -> Result<f64> {
         sphere.magnetization_ratio(components)
     }
@@ -573,6 +642,14 @@ impl PeriodicReal for f32 {
         dataset: &mandacaru_paw::record::PawDataset,
     ) -> Result<Vec<mandacaru_paw::reference_blocks::ReferenceBlocks<f32>>> {
         mandacaru_paw::reference_blocks::reference_blocks(ctx, dataset)
+    }
+
+    fn spheres_for(
+        ctx: &Context,
+        records: Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>,
+        functional: &str,
+    ) -> Result<Vec<std::sync::Arc<mandacaru_paw::record::PawDataset>>> {
+        mandacaru_paw::meta_sphere::spheres_for_in::<f32>(ctx, records, functional)
     }
 
     fn species(
@@ -822,6 +899,32 @@ impl PeriodicReal for f32 {
         components: &[DMatrix<f32>; 4],
     ) -> Result<VectorTerms<f32>> {
         sphere.evaluate_vector_gradient(ctx, components)
+    }
+
+    fn polarization_vector_kernel(
+        sphere: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<f32>; 4],
+    ) -> Result<VectorKernel<f32>> {
+        sphere.vector_kernel(ctx, q)
+    }
+
+    fn polarization_vector_linear_response(
+        sphere: &Polarization,
+        ctx: &Context,
+        kernel: &VectorKernel<f32>,
+        dq: &[DMatrix<f32>; 4],
+    ) -> Result<[DMatrix<f32>; 4]> {
+        sphere.vector_linear_response(ctx, kernel, dq)
+    }
+
+    fn polarization_vector_second_change(
+        sphere: &Polarization,
+        ctx: &Context,
+        q: &[DMatrix<f32>; 4],
+        dq: &[DMatrix<f32>; 4],
+    ) -> Result<[DMatrix<f32>; 4]> {
+        sphere.vector_second_change(ctx, q, dq)
     }
 
     fn magnetization_ratio(sphere: &Polarization, components: &[DMatrix<f32>; 4]) -> Result<f64> {

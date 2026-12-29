@@ -41,7 +41,7 @@
 //!   ([`mandacaru_periodic::wannier::downfold::basis`]), factored by the pivoted Cholesky;
 //! - the constants are the crystal's ion-ion energy per cell (`eion + ion_constant`) times the
 //!   cells, and the Madelung term `1/2 N_e v_M` of the supercell (the exchange's `G = 0`, as on
-//!   the hydrogen-like supercell).
+//!   the all-electron supercell).
 //!
 //! The dataset coupling in `fixed(k)` is screened by the reference atom (Kohn-Sham); `h` takes
 //! the molecular PAW Hartree-Fock one-center operator in its place
@@ -61,7 +61,7 @@
 //! At `precision="float32"` the supercell's function stacks are stored in float32 (rounded once
 //! from the float64 sums its one-body blocks are formed from).
 use super::super::{integrals::Translations, invalid, MolecularIntegrals, SpatialGrid};
-use super::{madelung_constant, Supercell};
+use super::{madelung_constant_in, Supercell};
 use crate::real::MolecularReal;
 use mandacaru_basis::{Basis, Orbital, Radial};
 use mandacaru_math::archive::Scalar;
@@ -153,23 +153,32 @@ fn real_tolerance(setup: &PeriodicSetup) -> f64 {
 /// Where a Hamiltonian comes from ([`MolecularIntegrals::kind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HamiltonianKind {
-    /// An all-electron molecule (hydrogen-like or Gaussian orbitals, softened nuclei).
+    /// An all-electron molecule (numerical or Gaussian orbitals).
     AllElectronMolecule,
     /// A PAW-LCAO molecule (`molecular::paw`).
     PawMolecule,
-    /// The hydrogen-like atomic orbital supercell (`molecular::periodic`).
-    Hao,
+    /// The all-electron supercell of a Gaussian recipe on the uniform grid
+    /// (`molecular::periodic`).
+    AllElectronSupercell,
     /// The PAW-LCAO supercell of the crystal setup (this module).
     PawSupercell,
 }
 
 /// The unit phase `exp(i angle)` of an angle (a float64 geometric number, rounded once into `R`).
-fn unit_phase<R: Real>(angle: f64) -> Complex<R> {
-    let angle = R::constant(angle);
+fn unit_phase<R: Real>(angle: R) -> Complex<R> {
     Complex::new(
         nalgebra::ComplexField::cos(angle),
         nalgebra::ComplexField::sin(angle),
     )
+}
+
+/// `turns 2 pi k . (R - R')` in the scalar `R`: `k` (fractional), the two cells and `2 pi` each
+/// rounded once, the sum and the products formed in `R`.
+fn bloch_angle<R: Real>(turns: f64, k: [f64; 3], cell: [usize; 3], other: [usize; 3]) -> R {
+    let dot = (0..3).fold(-R::ZERO, |sum, a| {
+        sum + R::constant(k[a]) * (R::constant(cell[a] as f64) - R::constant(other[a] as f64))
+    });
+    R::constant(2. * turns) * R::constant(PI) * dot
 }
 
 /// The modulus of a complex number of the scalar `R`.
@@ -330,11 +339,9 @@ where
             let mut out = DMatrix::<Complex<R>>::zeros(count * m, count * columns);
             for (r, cell) in cells.iter().enumerate() {
                 for (s, other) in cells.iter().enumerate() {
-                    let shift: [f64; 3] = std::array::from_fn(|a| cell[a] as f64 - other[a] as f64);
                     let mut block = DMatrix::<Complex<R>>::zeros(m, columns);
                     for (index, k) in kpoints.iter().enumerate() {
-                        let angle = 2. * PI * (0..3).map(|a| k[a] * shift[a]).sum::<f64>();
-                        let phase = unit_phase::<R>(angle);
+                        let phase = unit_phase::<R>(bloch_angle(1., *k, *cell, *other));
                         block += blocks[index] * phase;
                     }
                     block /= Complex::new(R::constant(count as f64), R::ZERO);
@@ -456,10 +463,7 @@ impl<R: PeriodicReal> PawSupercell<R> {
         let origin = self.cells[0];
         let mut out = DMatrix::<Complex<R>>::zeros(self.m, columns);
         for (s, other) in self.cells.iter().enumerate() {
-            let shift: f64 = (0..3)
-                .map(|a| k[a] * (origin[a] as f64 - other[a] as f64))
-                .sum();
-            let phase = unit_phase::<R>(-2. * PI * shift);
+            let phase = unit_phase::<R>(bloch_angle(-1., k, origin, *other));
             for i in 0..self.m {
                 for j in 0..columns {
                     out[(i, j)] += block[(i, s * columns + j)].into() * phase;
@@ -513,10 +517,7 @@ fn fold_to_mesh<R: Real, T: Copy + Into<Complex<R>> + nalgebra::Scalar>(
             let mut block = DMatrix::<Complex<R>>::zeros(m, m);
             for (r, cell) in cells.iter().enumerate() {
                 for (s, other) in cells.iter().enumerate() {
-                    let shift: f64 = (0..3)
-                        .map(|a| k[a] * (cell[a] as f64 - other[a] as f64))
-                        .sum();
-                    let phase = unit_phase::<R>(-2. * PI * shift);
+                    let phase = unit_phase::<R>(bloch_angle(-1., *k, *cell, *other));
                     for i in 0..m {
                         for j in 0..m {
                             block[(i, j)] += phase * x[(r * m + i, s * m + j)].into();
@@ -909,17 +910,17 @@ where
 /// Hartree and symmetric `sigma_ab = (g_ab + g_ba) / (2 Omega_cell)` in Hartree / Bohr^3), reported
 /// in float64 (a Python-float interface; the sums are formed in the scalar of the calculation).
 #[derive(Clone, Debug)]
-pub struct SupercellStress {
-    pub sigma: [[f64; 3]; 3],
-    pub gradient: [[f64; 3]; 3],
-    pub volume: f64,
+pub struct SupercellStress<R: MolecularReal = f64> {
+    pub sigma: [[R; 3]; 3],
+    pub gradient: [[R; 3]; 3],
+    pub volume: R,
     pub scheme: &'static str,
-    pub terms: Vec<(&'static str, [[f64; 3]; 3])>,
+    pub terms: Vec<(&'static str, [[R; 3]; 3])>,
 }
 
-impl SupercellStress {
+impl<R: MolecularReal> SupercellStress<R> {
     /// ASE Voigt order `[xx, yy, zz, yz, xz, xy]` (Hartree / Bohr^3).
-    pub fn voigt(&self) -> [f64; 6] {
+    pub fn voigt(&self) -> [R; 6] {
         [
             self.sigma[0][0],
             self.sigma[1][1],
@@ -974,7 +975,7 @@ where
 pub(crate) fn fixed_density_stress<R: MolecularReal + Solvable>(
     integrals: &MolecularIntegrals<R>,
     densities: &crate::variational_gradient::FixedDensities<R>,
-) -> Result<SupercellStress>
+) -> Result<SupercellStress<R>>
 where
     Complex<R>: Scalar,
 {
@@ -986,7 +987,7 @@ pub(crate) fn fixed_density_stress_prepared<R: MolecularReal + Solvable>(
     integrals: &MolecularIntegrals<R>,
     prepared: &PreparedSupercell<R>,
     densities: &crate::variational_gradient::FixedDensities<R>,
-) -> Result<SupercellStress>
+) -> Result<SupercellStress<R>>
 where
     Complex<R>: Scalar,
 {
@@ -998,7 +999,7 @@ pub fn spinor_fixed_density_stress<R: MolecularReal + Solvable>(
     integrals: &MolecularIntegrals<R>,
     densities: &crate::variational_gradient::FixedDensities<R>,
     spin_orbit: &DMatrix<Complex<R>>,
-) -> Result<SupercellStress>
+) -> Result<SupercellStress<R>>
 where
     Complex<R>: Scalar,
 {
@@ -1023,12 +1024,6 @@ fn validate_fixed<'a, R: MolecularReal>(
     if prepared.mesh != source.mesh || prepared.spinor != source.setup.spinor {
         return Err(invalid(
             "a prepared fixed-density derivative belongs to another supercell: prepare it again for this one",
-        ));
-    }
-    if densities.cluster_frame.is_some() {
-        return Err(mandacaru_math::Error::Unsupported(
-            "the analytic derivative of a PAW-LCAO supercell has no frame response of a cut degenerate cluster: choose an active space that closes the cluster"
-                .into(),
         ));
     }
     let m = integrals.m();
@@ -1119,7 +1114,30 @@ where
             )?,
         )
     };
-    images_of(integrals, &one, two.as_ref())
+    let frame = match &densities.cluster_frame {
+        Some(crate::frame::ClusterFrame::Supercell(terms)) if !terms.is_empty() => Some(
+            super::frame::gradient(integrals, &frame_crystal(prepared, source), terms)?,
+        ),
+        Some(crate::frame::ClusterFrame::Molecule(_)) => {
+            return Err(invalid("a molecule's frame response on a supercell"))
+        }
+        _ => None,
+    };
+    images_of(integrals, &one, two.as_ref(), frame.as_deref())
+}
+
+fn frame_crystal<'a, R: MolecularReal>(
+    prepared: &'a PreparedSupercell<R>,
+    source: &'a super::super::integrals::PawSupercellSource<R>,
+) -> super::frame::FrameCrystal<'a, R> {
+    let mesh = &prepared.mesh_crystal;
+    super::frame::FrameCrystal {
+        crystal: &mesh.crystal,
+        mesh: prepared.mesh,
+        points: &mesh.crystal.points,
+        harmonics: &mesh.harmonics,
+        engine: &source.engine,
+    }
 }
 
 fn fixed_stress_with<R: MolecularReal + Solvable>(
@@ -1127,7 +1145,7 @@ fn fixed_stress_with<R: MolecularReal + Solvable>(
     prepared: &PreparedSupercell<R>,
     densities: &crate::variational_gradient::FixedDensities<R>,
     spin_orbit: Option<&DMatrix<Complex<R>>>,
-) -> Result<SupercellStress>
+) -> Result<SupercellStress<R>>
 where
     Complex<R>: Scalar,
 {
@@ -1166,22 +1184,213 @@ where
             )?,
         )
     };
-    finish_supercell_stress(integrals, prepared.mesh, source, &one, two.as_ref())
+    let frame = match &densities.cluster_frame {
+        Some(crate::frame::ClusterFrame::Supercell(terms)) if !terms.is_empty() => Some(
+            super::frame::strain(integrals, &frame_crystal(prepared, source), terms)?,
+        ),
+        Some(crate::frame::ClusterFrame::Molecule(_)) => {
+            return Err(invalid("a molecule's frame response on a supercell"))
+        }
+        _ => None,
+    };
+    let cluster = match &densities.cluster_frame {
+        Some(crate::frame::ClusterFrame::Supercell(terms)) => terms.as_slice(),
+        _ => &[],
+    };
+    let pins = pin_stress(
+        integrals,
+        &PinDensities {
+            one: &densities.one,
+            weighted: &densities.weighted,
+            frame: &densities.frame,
+            two: &densities.two,
+            spin_orbit,
+            cluster,
+        },
+    )?;
+    // The electrons of the state (a charged cell has other than the neutral count), `tr(P S)`.
+    let electrons = densities
+        .one
+        .iter()
+        .zip(integrals.overlap.as_slice())
+        .fold(R::ZERO, |sum, (p, s)| sum + *p * *s)
+        .report()
+        .round() as usize;
+    let extra = Extra { frame, pins };
+    finish_supercell_stress(
+        integrals,
+        prepared.mesh,
+        electrons,
+        &one,
+        two.as_ref(),
+        extra,
+    )
+}
+
+/// The terms of the stress that are not sums over the one-body and two-body derivatives.
+struct Extra<R> {
+    /// The cluster frame's operators (supercell total).
+    frame: Option<[[R; 3]; 3]>,
+    /// The pins that follow the grid (per cell).
+    pins: Option<[[R; 3]; 3]>,
+}
+
+/// What the strain derivative of the grid-following pins reads: raw-basis densities of the state.
+struct PinDensities<'a, R: MolecularReal> {
+    one: &'a DMatrix<R>,
+    weighted: &'a DMatrix<R>,
+    frame: &'a DMatrix<R>,
+    two: &'a [crate::variational_gradient::Form<R>],
+    spin_orbit: Option<&'a DMatrix<Complex<R>>>,
+    cluster: &'a [(usize, DMatrix<R>)],
+}
+
+/// The energy of the fixed densities `d`, `tr(P h) - tr(W S) + E2 + E_ions` (plus the cluster
+/// frame's `tr(d W_l)`), on the supercell of `setup`: its derivative with respect to a parameter
+/// of the basis is the energy's, since the state is stationary.
+fn fixed_density_energy<R: MolecularReal + Solvable>(
+    integrals: &MolecularIntegrals<R>,
+    setup: PeriodicSetup,
+    mesh: [usize; 3],
+    d: &PinDensities<'_, R>,
+) -> Result<R>
+where
+    Complex<R>: Scalar,
+{
+    let moved = build::<R>(
+        &integrals.context,
+        Arc::new(setup),
+        mesh,
+        Some(integrals.cholesky_tolerance()),
+    )?;
+    let m = moved.m();
+    let mut energy = moved.nuclear;
+    for p in 0..m {
+        for q in 0..m {
+            let k = p * m + q;
+            let h = moved.kinetic.as_slice()[k] + moved.potential.as_slice()[k];
+            energy += d.one[(p, q)] * h - d.weighted[(p, q)] * moved.overlap.as_slice()[k];
+        }
+    }
+    let source = moved
+        .paw_supercell
+        .as_ref()
+        .ok_or_else(|| invalid("the pin derivative needs the PAW-LCAO supercell source"))?;
+    if let Some(density) = d.spin_orbit {
+        // `tr(P h^SO)` in the orthonormal frame the supercell stores the term in:
+        // `P_orth = L^T S P S L` per spin block.
+        let h = source
+            .spin_orbit
+            .as_ref()
+            .ok_or_else(|| invalid("a spin-orbit supercell has no spin-orbit term"))?;
+        let s = DMatrix::from_row_slice(m, m, moved.overlap.as_slice());
+        let into = (&s * &moved.lowdin).map(|x| Complex::new(x, R::ZERO));
+        for spin in 0..2 {
+            for other in 0..2 {
+                let block = density.view((spin * m, other * m), (m, m));
+                let rotated = into.adjoint() * block * &into;
+                for p in 0..m {
+                    for q in 0..m {
+                        energy += (rotated[(p, q)] * h[(other * m + q, spin * m + p)]).re;
+                    }
+                }
+            }
+        }
+    }
+    if !d.two.is_empty() {
+        let prepared = PreparedSupercell::new(&moved)?;
+        let mesh_crystal = &prepared.mesh_crystal;
+        for value in mandacaru_periodic::wannier::downfold::basis::two_body_energies(
+            &mesh_crystal.crystal,
+            mesh,
+            &mesh_crystal.crystal.points,
+            &mesh_crystal.harmonics,
+            d.frame,
+            &FactoredForms(d.two),
+            &source.engine,
+        )? {
+            energy += value;
+        }
+    }
+    if !d.cluster.is_empty() {
+        energy += super::frame::value(&moved, d.cluster)?;
+    }
+    Ok(energy)
+}
+
+/// `dE_cell/d eps_ab` through the pins that follow the grid spacing `h = max_i |a_i| / N_i`
+/// (the basis filter at its Nyquist wave vector and the ion width): the central difference in
+/// `ln h` of [`fixed_density_energy`], times `d ln h / d eps_ab = n_a n_b` of the cell vector that
+/// sets `h` (their mean when several do, where the energy has a kink). `None` when every pin was
+/// requested.
+fn pin_stress<R: MolecularReal + Solvable>(
+    integrals: &MolecularIntegrals<R>,
+    d: &PinDensities<'_, R>,
+) -> Result<Option<[[R; 3]; 3]>>
+where
+    Complex<R>: Scalar,
+{
+    let source = integrals
+        .paw_supercell
+        .as_ref()
+        .ok_or_else(|| invalid("the pin derivative needs the PAW-LCAO supercell source"))?;
+    let (setup, mesh) = (source.setup.as_ref(), source.mesh);
+    if !setup.follows_grid() {
+        return Ok(None);
+    }
+    // About the cube root of the scalar's rounding.
+    let step = if R::EPS.report() < 1e-10 { 1e-4 } else { 1e-2 };
+    let at = |factor: f64| {
+        fixed_density_energy(
+            integrals,
+            setup.at_spacing_factor(&integrals.context, factor)?,
+            mesh,
+            d,
+        )
+    };
+    let difference = at(1. + step)? - at(1. - step)?;
+    let width = (1. + step).ln() - (1. - step).ln();
+    let cells = product(&mesh)? as f64;
+    let slope = difference / R::constant(width * cells);
+    // The cell vectors of the primitive cell that set the spacing.
+    let columns: Vec<(f64, [f64; 3])> = (0..3)
+        .map(|i| {
+            let v: [f64; 3] = std::array::from_fn(|a| setup.lattice[(a, i)]);
+            let length = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+            (
+                length / setup.pins.grid_shape[i] as f64,
+                v.map(|x| x / length),
+            )
+        })
+        .collect();
+    let spacing = columns.iter().fold(0f64, |h, c| h.max(c.0));
+    let setting: Vec<[f64; 3]> = columns
+        .iter()
+        .filter(|c| c.0 >= spacing * (1. - 1e-9))
+        .map(|c| c.1)
+        .collect();
+    let share = 1. / setting.len() as f64;
+    Ok(Some(std::array::from_fn(|a| {
+        std::array::from_fn(|b| {
+            slope * R::constant(share * setting.iter().map(|n| n[a] * n[b]).sum::<f64>())
+        })
+    })))
 }
 
 fn finish_supercell_stress<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     mesh: [usize; 3],
-    source: &super::super::integrals::PawSupercellSource<R>,
+    electrons: usize,
     one: &mandacaru_periodic::stress_terms::Breakdown,
     two: Option<&mandacaru_periodic::wannier::downfold::basis::TwoBodyStress<R>>,
-) -> Result<SupercellStress> {
+    extra: Extra<R>,
+) -> Result<SupercellStress<R>> {
     let cells = product(&mesh)? as f64;
     let cell = integrals.geometry.cell();
     let flat: [f64; 9] = std::array::from_fn(|i| cell[i / 3][i % 3]);
     let supercell_volume = nalgebra::Matrix3::from_row_slice(&flat).determinant().abs();
     let cell_volume = supercell_volume / cells;
-    let ewald = mandacaru_periodic::ewald::Ewald::new(
+    let ewald = mandacaru_periodic::ewald::EwaldIn::<R>::new(
         &integrals.context,
         &[[0.; 3]],
         &[1.],
@@ -1190,11 +1399,10 @@ fn finish_supercell_stress<R: MolecularReal>(
         None,
     )?
     .evaluate(&integrals.context)?;
-    let ne_cell = source.electrons as f64 / cells;
-    // The Madelung term is a geometric constant of the cell (the Ewald sum of one unit charge,
-    // float64), rounded once into the scalar of the calculation; every sum below is formed in it.
+    let ne_cell = R::constant(electrons as f64) / R::constant(cells);
+    // The Madelung term is a constant of the cell (the Ewald sum of one unit charge).
     let madelung: [[R; 3]; 3] = std::array::from_fn(|a| {
-        std::array::from_fn(|b| R::constant(ne_cell * supercell_volume * ewald.stress[a * 3 + b]))
+        std::array::from_fn(|b| ne_cell * R::constant(supercell_volume) * ewald.stress[a * 3 + b])
     });
     let count = R::constant(cells);
     let scale = |t: &[[R; 3]; 3]| -> [[R; 3]; 3] {
@@ -1231,23 +1439,34 @@ fn finish_supercell_stress<R: MolecularReal>(
             terms.push((name, scaled));
         }
     }
+    if let Some(frame) = extra.frame {
+        let scaled = scale(&frame);
+        for a in 0..3 {
+            for b in 0..3 {
+                gradient[a][b] += scaled[a][b];
+            }
+        }
+        terms.push(("frame", scaled));
+    }
+    if let Some(pins) = extra.pins {
+        for a in 0..3 {
+            for b in 0..3 {
+                gradient[a][b] += pins[a][b];
+            }
+        }
+        terms.push(("grid_pins", pins));
+    }
     terms.push(("madelung", madelung));
     let volume = R::constant(cell_volume);
     let sigma: [[R; 3]; 3] = std::array::from_fn(|a| {
         std::array::from_fn(|b| R::constant(0.5) * (gradient[a][b] + gradient[b][a]) / volume)
     });
-    let report = |t: &[[R; 3]; 3]| -> [[f64; 3]; 3] {
-        std::array::from_fn(|a| std::array::from_fn(|b| t[a][b].report()))
-    };
     Ok(SupercellStress {
-        sigma: report(&sigma),
-        gradient: report(&gradient),
-        volume: cell_volume,
+        sigma,
+        gradient,
+        volume,
         scheme: "analytic",
-        terms: terms
-            .into_iter()
-            .map(|(name, values)| (name, report(&values)))
-            .collect(),
+        terms,
     })
 }
 
@@ -1258,6 +1477,7 @@ fn images_of<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     one: &mandacaru_periodic::gradient::Breakdown,
     two: Option<&mandacaru_periodic::wannier::downfold::basis::TwoBodyGradient<R>>,
+    frame: Option<&[[R; 3]]>,
 ) -> Result<crate::forces::Gradient<R>> {
     let source = integrals
         .paw_supercell
@@ -1300,6 +1520,14 @@ fn images_of<R: MolecularReal>(
         }
         terms.push(("two_body/functions", images(&two.functions)?));
         terms.push(("two_body/shapes", images(&two.shapes)?));
+    }
+    if let Some(frame) = frame {
+        for (t, g) in total.iter_mut().zip(frame) {
+            for x in 0..3 {
+                t[x] += g[x];
+            }
+        }
+        terms.push(("frame", images(frame)?));
     }
     Ok(crate::forces::Gradient {
         hellmann_feynman: None,
@@ -1359,7 +1587,11 @@ pub fn require_gap<R: crate::real::MolecularReal>(state: &crate::MeanField<R>) -
             continue;
         }
         let gap = levels[occupied] - levels[occupied - 1];
-        if gap < crate::frame::degeneracy_tolerance::<R>() {
+        // A state held above an empty level has its occupied orbitals first and a negative gap;
+        // only a vanishing one leaves the response without a solution.
+        let inverted =
+            state.aufbau_inversion.is_some() && -gap >= crate::frame::degeneracy_tolerance::<R>();
+        if gap < crate::frame::degeneracy_tolerance::<R>() && !inverted {
             return Err(mandacaru_math::Error::Unsupported(format!(
                 "the Fermi level of the PAW-LCAO supercell's reference is degenerate (gap {gap:e} \
                  Ha in channel {s}): a metal on this mesh has no orbital response, so its analytic \
@@ -1579,7 +1811,7 @@ where
 pub fn mean_field_stress<R: MolecularReal + Solvable>(
     integrals: &MolecularIntegrals<R>,
     state: &crate::MeanField<R>,
-) -> Result<SupercellStress>
+) -> Result<SupercellStress<R>>
 where
     Complex<R>: Scalar,
 {
@@ -1593,18 +1825,19 @@ where
             "the analytic stress of a PAW-LCAO supercell",
         )?;
         let stress = mandacaru_periodic::response::Response::new(&pref.crystal)?
-            .stress(&pref.crystal, &pref.result)?;
+            .stress_in(&pref.crystal, &pref.result)?;
+        // The term table is held in float64 numbers, each one exactly a number of `R`.
         let terms = stress
             .breakdown
             .terms()
             .into_iter()
             .filter(|(_, values)| values.iter().flatten().any(|v| *v != 0.))
-            .map(|(name, values)| (name, *values))
+            .map(|(name, values)| (name, values.map(|row| row.map(R::constant))))
             .collect();
         return Ok(SupercellStress {
             sigma: stress.sigma,
             gradient: stress.gradient,
-            volume: stress.volume,
+            volume: R::constant(stress.volume),
             scheme: "analytic",
             terms,
         });
@@ -1797,13 +2030,13 @@ where
         &FactoredForms(&parts.two),
         &parts.source.engine,
     )?;
-    per_cell_gradient(integrals, &images_of(integrals, &one, Some(&pairs))?)
+    per_cell_gradient(integrals, &images_of(integrals, &one, Some(&pairs), None)?)
 }
 
 fn spinor_mean_field_stress<R: MolecularReal + Solvable>(
     integrals: &MolecularIntegrals<R>,
     state: &crate::MeanField<R>,
-) -> Result<SupercellStress>
+) -> Result<SupercellStress<R>>
 where
     Complex<R>: Scalar,
 {
@@ -1825,7 +2058,25 @@ where
         &FactoredForms(&parts.two),
         &parts.source.engine,
     )?;
-    finish_supercell_stress(integrals, mesh, parts.source, &one, Some(&pairs))
+    let electrons = state.particles[0] + state.particles[1];
+    let size = integrals.m();
+    let charge = |x: &DMatrix<Complex<R>>| {
+        DMatrix::from_fn(size, size, |p, q| x[(p, q)].re + x[(size + p, size + q)].re)
+    };
+    let (one_charge, weighted_charge) = (charge(&parts.density), charge(&parts.weighted));
+    let pins = pin_stress(
+        integrals,
+        &PinDensities {
+            one: &one_charge,
+            weighted: &weighted_charge,
+            frame: &parts.frame,
+            two: &parts.two,
+            spin_orbit: Some(&parts.density),
+            cluster: &[],
+        },
+    )?;
+    let extra = Extra { frame: None, pins };
+    finish_supercell_stress(integrals, mesh, electrons, &one, Some(&pairs), extra)
 }
 
 /// Refuses the scalar one-body derivative of a spin-orbit supercell by name: it contracts the
@@ -2140,7 +2391,11 @@ where
     }
     let basis = Basis::from_orbitals(ctx, orbitals)?;
     let translations = Arc::new(orbital_translations(&supercell, &basis)?);
-    let madelung = 0.5 * cells.electrons as f64 * madelung_constant(ctx, geometry.cell())?;
+    // The Madelung constant is a lattice (Ewald) sum of the geometry.
+    let madelung = (R::constant(0.5)
+        * R::constant(cells.electrons as f64)
+        * madelung_constant_in::<R>(ctx, geometry.cell())?)
+    .report();
     let field = &cells.one_body - &cells.fixed;
     // The spin-orbit term in the orthonormal frame, `(I_2 x L)^T h^SO (I_2 x L)`.
     let spin_orbit = cells.spin_orbit.as_ref().map(|term| {
@@ -2481,10 +2736,8 @@ where
             let f_k = &u_full.adjoint() * (&s_k * &*c_k * diag * c_k.adjoint() * &s_k) * &u_full;
             for (r, cell_r) in cells.iter().enumerate() {
                 for (r_prime, cell_rp) in cells.iter().enumerate() {
-                    let shift: f64 = (0..3)
-                        .map(|a| kpoints[k_idx][a] * (cell_r[a] as f64 - cell_rp[a] as f64))
-                        .sum();
-                    let phase = unit_phase::<R>(2. * PI * shift) / R::constant(nk as f64);
+                    let phase = unit_phase::<R>(bloch_angle(1., kpoints[k_idx], *cell_r, *cell_rp))
+                        / R::constant(nk as f64);
                     if spinor {
                         for a in 0..2 {
                             for b in 0..2 {

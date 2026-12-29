@@ -20,7 +20,7 @@
 //!   small gap and miscount silently, so intervals where a center moves by more than a quarter of
 //!   the largest gap are bisected until they do not, and beyond a depth cap the flow raises.
 use crate::invalid;
-use mandacaru_math::Result;
+use mandacaru_math::{raised_tolerance, Real, Result};
 use std::collections::BTreeMap;
 
 /// Two Kramers partners closer than this (a fraction of the cell) are one pair. Measured on bulk
@@ -29,7 +29,14 @@ use std::collections::BTreeMap;
 /// with link singular values of 0.45 and 0.67: the discretization of the loop, not noise of the states
 /// nor a badly conditioned link. 1e-4 leaves two orders of margin over 6-point strings; the splitting a
 /// time-reversal-breaking term gives was not measured, so a very weak one passes the check.
+/// This is the float64 value; [`kramers_tolerance`] gives the one of the run's precision.
 pub const KRAMERS_TOLERANCE: f64 = 1e-4;
+
+/// [`KRAMERS_TOLERANCE`] for centers computed at the precision `R`: unchanged at float64, about
+/// 1e-3 at float32, whose centers of bulk Bi2Te3 (SZP, 4x4x4 strings) split pairs by 2.4e-4.
+pub fn kramers_tolerance<R: Real>() -> f64 {
+    raised_tolerance::<R>(KRAMERS_TOLERANCE, 8192).report()
+}
 /// An interval is bisected where a center moves by more than this fraction of the largest gap.
 pub const MOVE_FRACTION: f64 = 0.25;
 
@@ -127,9 +134,10 @@ pub fn displacements(from: &[f64], to: &[f64]) -> Result<Vec<f64>> {
         .collect())
 }
 
-/// Every center of the set has a partner within [`KRAMERS_TOLERANCE`] (a time-reversal-invariant
-/// line): consecutive sorted centers pair up, starting at either of the two ways around the circle.
-pub fn check_kramers(centers: &[f64], at: f64) -> Result<()> {
+/// Every center of the set has a partner within `tolerance` ([`kramers_tolerance`]; a
+/// time-reversal-invariant line): consecutive sorted centers pair up, starting at either of the two
+/// ways around the circle.
+pub fn check_kramers(centers: &[f64], at: f64, tolerance: f64) -> Result<()> {
     let n = centers.len();
     if n == 0 || n % 2 == 1 {
         return Err(invalid(format!(
@@ -140,7 +148,7 @@ pub fn check_kramers(centers: &[f64], at: f64) -> Result<()> {
     let paired = |offset: usize| {
         (0..n / 2).all(|j| {
             let (a, b) = ((offset + 2 * j) % n, (offset + 2 * j + 1) % n);
-            circular(centers[b] - centers[a]).abs() <= KRAMERS_TOLERANCE
+            circular(centers[b] - centers[a]).abs() <= tolerance
         })
     };
     if paired(0) || paired(1) {
@@ -148,7 +156,7 @@ pub fn check_kramers(centers: &[f64], at: f64) -> Result<()> {
     }
     Err(invalid(format!(
         "not time-reversal invariant: the Wannier centers {centers:?} at k_perp = {at} do not form \
-         degenerate Kramers pairs (tolerance {KRAMERS_TOLERANCE})"
+         degenerate Kramers pairs (tolerance {tolerance:e})"
     )))
 }
 
@@ -195,8 +203,8 @@ pub fn winding(flow: &Flow) -> Result<i64> {
 }
 
 /// The Z2 index of a flow from `k_perp = 0` to `1/2`, both time-reversal-invariant lines
-/// (Kramers pairs, checked there).
-pub fn z2(flow: &Flow) -> Result<Z2> {
+/// (Kramers pairs, checked there to `tolerance`, [`kramers_tolerance`]).
+pub fn z2(flow: &Flow, tolerance: f64) -> Result<Z2> {
     flow_check(flow)?;
     let samples = flow.k.len();
     if flow.k[0].abs() > 1e-9 || (flow.k[samples - 1] - 0.5).abs() > 1e-9 {
@@ -204,8 +212,8 @@ pub fn z2(flow: &Flow) -> Result<Z2> {
             "a Z2 flow runs from k_perp = 0 to 1/2, the two time-reversal-invariant lines",
         ));
     }
-    check_kramers(&flow.centers[0], flow.k[0])?;
-    check_kramers(&flow.centers[samples - 1], flow.k[samples - 1])?;
+    check_kramers(&flow.centers[0], flow.k[0], tolerance)?;
+    check_kramers(&flow.centers[samples - 1], flow.k[samples - 1], tolerance)?;
     let (mut lines, mut gaps) = (Vec::with_capacity(samples), Vec::with_capacity(samples));
     for centers in &flow.centers {
         let (line, gap) = largest_gap(centers)?;

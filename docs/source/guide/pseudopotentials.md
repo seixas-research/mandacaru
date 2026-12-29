@@ -4,7 +4,7 @@
 A projector augmented-wave (PAW) dataset replaces an atom's frozen core and the
 singular $-Z/r$ potential by a smooth, valence-only problem, and a PAW-LCAO
 basis is the dataset's own smooth pseudo-atomic orbitals. In Mandacaru the
-family is a basis name, selected exactly like `"HAO"`:
+family is a basis name, selected exactly like `"NAO-AE"`:
 
 ```python
 from mandacaru import Mandacaru
@@ -292,7 +292,8 @@ Mandacaru(method="adapt-vqe",                    # also "vqe", "vasqa", "valsqa"
 - **Active space and frozen core.** The unit is a Kramers pair of consecutive spinors
   ([the spinor active space](#spinor-active-space)).
 - **Two-body model.** The double-factorized `two_body` is available for the energy; its
-  force is the dense force at `truncation` 0 and raises above it, and its
+  force is analytic at every `truncation` (at 0 it is the dense force; above it, the
+  derivative of the truncated operator at its kept set), and its
   `measurement_scheme="double-factorized"` measures the model's own leaves with complex
   Givens networks ([Scalability](scalability.md)).
 - **Forces.** `ghf` has an analytic force and `vqe` and `adapt-vqe` have the variational

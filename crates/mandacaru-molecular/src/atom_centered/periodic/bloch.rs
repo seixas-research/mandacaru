@@ -8,7 +8,7 @@ use super::{grid::PeriodicGrid, lattice::KPoint};
 use crate::atom_centered::engine::column_scaled;
 use mandacaru_basis::{Basis, Orbital, RadialMemo};
 use mandacaru_math::{
-    gemm::{real_product, real_product_in},
+    gemm::{quadrature_product, quadrature_product_in, real_product},
     Context, Result,
 };
 use mandacaru_models::grid_xc::GridReal;
@@ -37,17 +37,17 @@ impl<R: GridReal> Cx<R> {
     pub fn cross(a: &Cx<R>, b: &Cx<R>, f: &[R]) -> DMatrix<Complex<R>> {
         let m = a.re.nrows();
         let ar = column_scaled(&a.re, f);
-        let mut re = real_product(&ar, &b.re.transpose());
+        let mut re = quadrature_product(&ar, &b.re.transpose());
         let mut im = DMatrix::<R>::zeros(m, m);
         if let Some(bi) = &b.im {
-            im += real_product(&ar, &bi.transpose());
+            im += quadrature_product(&ar, &bi.transpose());
         }
         if let Some(ai) = &a.im {
             let ai = column_scaled(ai, f);
             if let Some(bi) = &b.im {
-                re += real_product(&ai, &bi.transpose());
+                re += quadrature_product(&ai, &bi.transpose());
             }
-            im -= real_product(&ai, &b.re.transpose());
+            im -= quadrature_product(&ai, &b.re.transpose());
         }
         DMatrix::from_fn(m, m, |i, j| Complex::new(re[(i, j)], im[(i, j)]))
     }
@@ -55,17 +55,17 @@ impl<R: GridReal> Cx<R> {
     pub fn cross_in(ctx: &Context, a: &Cx<R>, b: &Cx<R>, f: &[R]) -> DMatrix<Complex<R>> {
         let m = a.re.nrows();
         let ar = column_scaled(&a.re, f);
-        let mut re = real_product_in(ctx, &ar, &b.re.transpose());
+        let mut re = quadrature_product_in(ctx, &ar, &b.re.transpose());
         let mut im = DMatrix::<R>::zeros(m, m);
         if let Some(bi) = &b.im {
-            im += real_product_in(ctx, &ar, &bi.transpose());
+            im += quadrature_product_in(ctx, &ar, &bi.transpose());
         }
         if let Some(ai) = &a.im {
             let ai = column_scaled(ai, f);
             if let Some(bi) = &b.im {
-                re += real_product_in(ctx, &ai, &bi.transpose());
+                re += quadrature_product_in(ctx, &ai, &bi.transpose());
             }
-            im -= real_product_in(ctx, &ai, &b.re.transpose());
+            im -= quadrature_product_in(ctx, &ai, &b.re.transpose());
         }
         DMatrix::from_fn(m, m, |i, j| Complex::new(re[(i, j)], im[(i, j)]))
     }
@@ -170,7 +170,7 @@ fn is_complex(k: &KPoint) -> bool {
     k.fraction.iter().any(|v| v.abs() > 1e-12)
 }
 
-fn orbital_radius(orbital: &Orbital) -> f64 {
+pub(super) fn orbital_radius(orbital: &Orbital) -> f64 {
     match &orbital.radial {
         mandacaru_basis::Radial::Numerical(t) => t.radius(),
         mandacaru_basis::Radial::Tabulated(t) => t.knots.as_slice().last().copied().unwrap_or(0.),
@@ -210,7 +210,7 @@ pub struct BlochTable<R: GridReal> {
 }
 
 impl<R: GridReal> BlochTable<R> {
-    pub fn new(orbitals: &[Orbital], grid: &PeriodicGrid, kpoints: &[KPoint]) -> Self {
+    pub fn new(orbitals: &[Orbital], grid: &PeriodicGrid<R>, kpoints: &[KPoint]) -> Self {
         let atoms = grid.rules.len();
         let mut by_atom: Vec<Vec<usize>> = vec![vec![]; atoms];
         for (o, orbital) in orbitals.iter().enumerate() {
@@ -280,7 +280,7 @@ impl<R: GridReal> BlochTable<R> {
     /// Evaluates real-space orbitals once for every point index in `pts`.
     pub fn eval_real(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         pts: &[usize],
         need_gradient: bool,
     ) -> RealChunk<R> {
@@ -312,10 +312,9 @@ impl<R: GridReal> BlochTable<R> {
                                 id
                             })
                         });
-                        let qr = q.map(R::constant);
-                        let v = orbital.evaluate_with_in(qr, &mut memo);
+                        let v = orbital.evaluate_from_in(q, &mut memo);
                         let val = if need_gradient {
-                            let gr = orbital.gradient_with_in(qr, &mut memo);
+                            let gr = orbital.gradient_from_in(q, &mut memo);
                             [v, gr[0], gr[1], gr[2]]
                         } else {
                             [v, R::ZERO, R::ZERO, R::ZERO]
@@ -487,7 +486,7 @@ impl<R: GridReal> BlochTable<R> {
     /// Evaluates a single chunk `pts` for a single k-point `ik`.
     pub fn chunk(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         ik: usize,
         pts: &[usize],
         need_gradient: bool,
@@ -504,9 +503,29 @@ impl<R: GridReal> BlochTable<R> {
         buf
     }
 
+    /// The functions of k-point `ik` at the points of `grid`, any set of points: nothing is
+    /// cached.
+    pub(super) fn values_at(
+        &self,
+        ctx: &Context,
+        grid: &PeriodicGrid<R>,
+        ik: usize,
+    ) -> Result<Bloch<R>> {
+        build_single_k(
+            ctx,
+            &self.orbitals,
+            &self.by_atom,
+            &self.atom_centers,
+            &self.radius,
+            &self.largest,
+            grid,
+            &self.kpoints[ik],
+        )
+    }
+
     /// Materializes a full `m x n` [`Bloch`] for k-point `ik` on demand (cached when within
     /// budget or at Gamma). Used by Gamma-only hybrid/RI/response/realtime callers.
-    pub fn full(&self, ctx: &Context, grid: &PeriodicGrid, ik: usize) -> Arc<Bloch<R>> {
+    pub fn full(&self, ctx: &Context, grid: &PeriodicGrid<R>, ik: usize) -> Arc<Bloch<R>> {
         if self.cache_allowed {
             return Arc::clone(self.cache[ik].get_or_init(|| {
                 let built = build_single_k::<R>(
@@ -555,7 +574,7 @@ fn build_single_k<R: GridReal>(
     atom_centers: &[[f64; 3]],
     radius: &[f64],
     largest: &[f64],
-    grid: &PeriodicGrid,
+    grid: &PeriodicGrid<R>,
     k: &KPoint,
 ) -> Result<Bloch<R>> {
     let m = orbitals.len();
@@ -579,7 +598,7 @@ fn build_single_k_unreserved<R: GridReal>(
     atom_centers: &[[f64; 3]],
     radius: &[f64],
     largest: &[f64],
-    grid: &PeriodicGrid,
+    grid: &PeriodicGrid<R>,
     k: &KPoint,
 ) -> Bloch<R> {
     let m = orbitals.len();
@@ -656,9 +675,8 @@ fn build_single_k_unreserved<R: GridReal>(
                                         if d2 > radius[o] * radius[o] {
                                             continue;
                                         }
-                                        let qr = q.map(R::constant);
-                                        let v = orbital.evaluate_with_in(qr, &mut memo);
-                                        let gr = orbital.gradient_with_in(qr, &mut memo);
+                                        let v = orbital.evaluate_from_in(q, &mut memo);
+                                        let gr = orbital.gradient_from_in(q, &mut memo);
                                         let idx = base + o;
                                         vr[idx] += c * v;
                                         x0r[idx] += c * gr[0];
@@ -703,9 +721,8 @@ fn build_single_k_unreserved<R: GridReal>(
                                     if d2 > radius[o] * radius[o] {
                                         continue;
                                     }
-                                    let qr = q.map(R::constant);
-                                    let v = orbital.evaluate_with_in(qr, &mut memo);
-                                    let gr = orbital.gradient_with_in(qr, &mut memo);
+                                    let v = orbital.evaluate_from_in(q, &mut memo);
+                                    let gr = orbital.gradient_from_in(q, &mut memo);
                                     let idx = base + o;
                                     vr[idx] += v;
                                     x0r[idx] += gr[0];
@@ -734,7 +751,7 @@ fn build_single_k_unreserved<R: GridReal>(
 pub fn build<R: GridReal>(
     ctx: &Context,
     basis: &Basis,
-    grid: &PeriodicGrid,
+    grid: &PeriodicGrid<R>,
     kpoints: &[KPoint],
 ) -> Result<Vec<Bloch<R>>> {
     build_orbitals(ctx, &basis.orbitals, grid, kpoints)
@@ -745,7 +762,7 @@ pub fn build<R: GridReal>(
 pub fn build_orbitals<R: GridReal>(
     ctx: &Context,
     orbitals: &[Orbital],
-    grid: &PeriodicGrid,
+    grid: &PeriodicGrid<R>,
     kpoints: &[KPoint],
 ) -> Result<Vec<Bloch<R>>> {
     let m = orbitals.len();
@@ -789,7 +806,7 @@ pub fn build_orbitals<R: GridReal>(
 
 /// The atomic ZORA kernel `1 / (1 - V / 2c^2)` at every point, `V` the superposed free-atom
 /// potentials of the atoms and their lattice images (empty for a nonrelativistic basis).
-pub fn zora_kernel(basis: &Basis, grid: &PeriodicGrid) -> Vec<f64> {
+pub fn zora_kernel<R: GridReal>(basis: &Basis, grid: &PeriodicGrid<R>) -> Vec<f64> {
     if basis.zora.is_empty() {
         return vec![];
     }
@@ -815,7 +832,7 @@ pub fn zora_kernel(basis: &Basis, grid: &PeriodicGrid) -> Vec<f64> {
 /// The gradient of the superposed free-atom potential (atoms and lattice images) at every point
 /// (empty for a nonrelativistic basis): the field the spin-orbit operator `sigma . (grad K x p)`
 /// reads through `grad K = k^2 grad V / (4 c^2)`.
-pub fn zora_gradient(basis: &Basis, grid: &PeriodicGrid) -> Vec<[f64; 3]> {
+pub fn zora_gradient<R: GridReal>(basis: &Basis, grid: &PeriodicGrid<R>) -> Vec<[f64; 3]> {
     if basis.zora.is_empty() {
         return vec![];
     }

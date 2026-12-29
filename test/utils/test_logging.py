@@ -246,7 +246,7 @@ class TestSystemBlock:
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]],
                       cell=[6.0] * 3, **atoms_options)
         atoms.center()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.45,
                                pool="fermionic", max_iterations=1,
                                txt=out, trace=False, profile=False)
         atoms.get_potential_energy()
@@ -328,7 +328,7 @@ class TestElectronsBlock:
         out = str(tmp_path_factory.mktemp("electrons") / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=2,
                                convergence={"gradient": 1e-3}, txt=out)
         atoms.get_potential_energy()
@@ -343,9 +343,9 @@ class TestElectronsBlock:
         out, calc = run
         block = parse_output(out)["electrons"]
         assert "basis" not in block
-        assert block["grid spacing"] == "0.35 Angstrom (requested)"
-        # What the cell turned the request into: 6 Angstrom / 0.35 -> 17 steps.
-        assert block["grid points"].startswith("18 x 18 x 18 (spacing 0.35")
+        # NAO-AE is integrated on atom-centered points: the requested spacing is not used.
+        assert block["grid spacing"] == "ignored (atom-centered integration)"
+        assert block["grid points"].endswith("(atom-centered)")
         assert block["charge"] == "0"
         assert block["reference state"] == "hartree-fock"
         # The [ACTIVE SPACE] block owns the frozen core and the truncation,
@@ -392,7 +392,7 @@ class TestElectronsBlock:
         out = str(tmp_path / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35,
                                two_body={"method": "cholesky",
                                          "tolerance": 1e-6}, txt=out)
         atoms.get_potential_energy()
@@ -472,7 +472,7 @@ class TestBasisPrecisionLine:
         out = str(tmp_path / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.5,
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.5,
                                precision=precision, parallelization={"threads": 1},
                                txt=out)
         atoms.get_potential_energy()
@@ -607,13 +607,13 @@ class TestBasisBlock:
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
         atoms.calc = Mandacaru(method="adapt-vqe",
-                               basis={"name": "HAO", "virtual_orbitals": 1},
-                               grid_spacing=0.35, pool="fermionic", max_iterations=1,
+                               basis={"name": "NAO-AE", "size": "DZ"},
+                               pool="fermionic", max_iterations=1,
                                txt=out)
         atoms.get_potential_energy()
         block = parse_output(out)["basis"]
-        assert block["name"] == "HAO" and block["family"] == "all-electron"
-        assert "virtual_orbitals" in block["options"]
+        assert block["name"] == "NAO-AE" and block["family"] == "all-electron"
+        assert "n_zeta: 2" in block["options"]
         assert block["basis_functions"] == "4"
         assert 0.0 < float(block["s_min"]) <= 1.0
         assert block["functions"] == [
@@ -1232,7 +1232,7 @@ class TestStandardOutputIsTheASETable:
 
         atoms = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=2,
                                convergence={"gradient": 1e-3}, **options)
         atoms.get_potential_energy()
@@ -1284,7 +1284,10 @@ class TestStandardOutputIsTheASETable:
             end = body.find("[PERFORMANCE]")
             if end != -1:
                 body = body[:end]
-            return [line.rstrip() for line in body.splitlines() if line.strip()]
+            # The `time` column of a table is the clock when its row was written
+            # (docs/source/reference/run_log.md): masked, as the two runs are two runs.
+            return [re.sub(r"\b\d\d:\d\d:\d\d\b", "--:--:--", line.rstrip())
+                    for line in body.splitlines() if line.strip()]
 
         assert blocks(printed) == blocks(written)
 
@@ -1490,7 +1493,7 @@ class TestWhatTheNativeResultSays:
         out = str(tmp_path_factory.mktemp("native") / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35,
                                pool="fermionic", max_iterations=2,
                                convergence={"gradient": 1e-3}, txt=out)
         atoms.get_potential_energy()
@@ -1557,7 +1560,7 @@ class TestWhatTheNativeResultSays:
         out = str(tmp_path / "output.txt")
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.35, txt=out)
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35, txt=out)
         atoms.get_potential_energy()
         parsed = parse_output(out)
         for key in ("mapping", "reference state", "Z2 tapering", "Hamiltonian", "qubits"):
@@ -1571,7 +1574,7 @@ class TestAResumedRunLineage:
         state = str(tmp_path / "state.json")
         out = str(tmp_path / "output.txt")
         atoms = Atoms("LiH", positions=[[3, 3, 2.2], [3, 3, 3.8]], cell=[7.0] * 3)
-        options = dict(method="adapt-vqe", basis="HAO", grid_spacing=0.4, pool="fermionic",
+        options = dict(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4, pool="fermionic",
                        active_space={"frozen": "auto", "orbitals": 2}, profile=False)
         Mandacaru(checkpoint=state, max_iterations=1, **options).run(atoms)
         snapshot = _native.Context(threads=1).read_snapshot(
@@ -1593,7 +1596,7 @@ def transferred_search_log(tmp_path_factory):
     """
     out = str(tmp_path_factory.mktemp("transfer") / "output.txt")
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
-    with Mandacaru(method="vasqa", atoms=atoms, basis="HAO", pool="qeb", grid_spacing=.5,
+    with Mandacaru(method="vasqa", atoms=atoms, basis={"name": "NAO-AE", "size": "SZ"}, pool="qeb", grid_spacing=.5,
                    transfer=True, transfer_steps=2, max_steps=6, seed=7, record=False,
                    transfer_temperature={"initial": .02, "final": .005, "schedule": "logarithmic"},
                    parallelization={"threads": 1}, profile=False, txt=out, trace=False):
@@ -1657,7 +1660,7 @@ class TestASearchLineage:
     def test_a_run_without_transfer_writes_no_start_line(self, tmp_path):
         out = str(tmp_path / "output.txt")
         atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
-        with Mandacaru(method="vasqa", atoms=atoms, basis="HAO", pool="qeb", grid_spacing=.5,
+        with Mandacaru(method="vasqa", atoms=atoms, basis={"name": "NAO-AE", "size": "SZ"}, pool="qeb", grid_spacing=.5,
                        max_steps=2, seed=7, record=False, parallelization={"threads": 1},
                        profile=False, txt=out, trace=False):
             atoms.get_potential_energy()
@@ -1816,7 +1819,7 @@ class TestTheTableNamesTheSelectedOperator:
         out = str(tmp_path / "ceo.txt")
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
         atoms.center(vacuum=3.0)
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.4,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
                                pool="ceo", max_iterations=2,
                                txt=out, trace=False, profile=False)
         atoms.get_potential_energy()
@@ -1843,7 +1846,7 @@ def test_symmetry_log_section_reports_material_magnetic_and_double_group(tmp_pat
     mol_log = str(tmp_path / "h2o.txt")
     h2o = Atoms("OH2", positions=[[0, 0, 0], [0, 0.76, 0.59], [0, -0.76, 0.59]])
     h2o.center(vacuum=3.0)
-    h2o.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.45, txt=mol_log)
+    h2o.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.45, txt=mol_log)
     h2o.get_potential_energy()
     sym_mol = parse_output(mol_log)["symmetry"]
     assert sym_mol["system_kind"] == "molecule"
@@ -1858,7 +1861,7 @@ def test_symmetry_log_section_reports_material_magnetic_and_double_group(tmp_pat
     mag_log = str(tmp_path / "oh_mag.txt")
     oh = Atoms("OH", positions=[[0, 0, 0], [0, 0, 0.97]], magmoms=[1.0, 0.0])
     oh.center(vacuum=3.0)
-    oh.calc = Mandacaru(method="uhf", basis="HAO", grid_spacing=0.45, txt=mag_log)
+    oh.calc = Mandacaru(method="uhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.45, txt=mag_log)
     oh.get_potential_energy()
     sym_mag = parse_output(mag_log)["symmetry"]
     assert sym_mag["magnetic_symmetry"] == "present"
@@ -1963,7 +1966,7 @@ class TestLiveProgress:
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6.0] * 3)
         atoms.center()
         options = dict(trace=False, profile=False) | options
-        atoms.calc = Mandacaru(basis="HAO", grid_spacing=0.45, txt=out, **options)
+        atoms.calc = Mandacaru(basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.45, txt=out, **options)
         return atoms
 
     def test_every_row_is_on_disk_when_it_is_reported(self, tmp_path, monkeypatch):

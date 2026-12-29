@@ -144,7 +144,10 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     ) -> Result<Option<ImageMoments<R>>> {
         use crate::periodic::paw::HamiltonianKind;
         let kind = self.kind();
-        if !matches!(kind, HamiltonianKind::Hao | HamiltonianKind::PawSupercell) {
+        if !matches!(
+            kind,
+            HamiltonianKind::AllElectronSupercell | HamiltonianKind::PawSupercell
+        ) {
             return Ok(None);
         }
         let quadrupole = crate::periodic::exchange_quadrupole(self.geometry.cell())?;

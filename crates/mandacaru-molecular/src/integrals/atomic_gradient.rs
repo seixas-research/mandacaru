@@ -67,14 +67,46 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         };
         let name = state.functional.as_deref();
         let basis = &self.basis;
-        let (mut hf, mut pulay, mut grid_term) = gradient::gradient_with_field(
-            engine,
-            basis,
-            name,
-            &spins,
-            &weighted,
-            self.electric_field,
-        )?;
+        // A density-fitted Hartree-Fock state holds the fit's Coulomb energy, not that of the
+        // grid: its Coulomb derivative is the fit's. A Kohn-Sham state's Coulomb part is the
+        // grid's (only its exchange is fitted).
+        let (mut hf, mut pulay, mut grid_term) = if name.is_none() && self.fitted() {
+            let (hf, mut pulay, mut grid_term) = gradient::one_body_gradient_with_field(
+                engine,
+                basis,
+                &spins,
+                &weighted,
+                self.electric_field,
+            )?;
+            let mut total = spins[0].clone();
+            for spin in &spins[1..] {
+                total += spin;
+            }
+            if restricted {
+                total *= R::constant(2.);
+            }
+            let (coulomb_pulay, coulomb_grid) =
+                crate::atom_centered::ri_gradient::fitted_coulomb_gradient(
+                    &self.context,
+                    engine,
+                    basis,
+                    &[(R::ONE, total)],
+                )?;
+            for i in 0..pulay.len() {
+                pulay[i] += coulomb_pulay[i];
+                grid_term[i] += coulomb_grid[i];
+            }
+            (hf, pulay, grid_term)
+        } else {
+            gradient::gradient_with_field(
+                engine,
+                basis,
+                name,
+                &spins,
+                &weighted,
+                self.electric_field,
+            )?
+        };
         if let Some(solv) = &self.solvent {
             let mut total_ao = spins[0].clone();
             for s in &spins[1..] {
@@ -94,7 +126,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     .collect();
                 let empty_vec = [vec![], vec![], vec![]];
                 let (solv_pulay, mut solv_grid) = gradient::field_gradient(
-                    engine, basis, &spins, &v_atom, &empty_vec, &[], &eps_solv,
+                    engine,
+                    basis,
+                    &spins,
+                    &v_atom,
+                    &empty_vec,
+                    &[],
+                    &eps_solv,
                 )?;
                 // Moving-grid derivative of the fixed-space solvation potential: when owner atom
                 // shifts by dR, point r_g shifts through grad v_solv(r_g), contributing
@@ -257,13 +295,6 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             .atomic
             .as_ref()
             .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
-        if self.basis.fit.is_some() {
-            return Err(mandacaru_math::Error::Unsupported(
-                "analytic variational forces for NAO-AE with RI density fitting ('ri-v' / 'ri-lvl') \
-                 are not built: omit two_body density fitting for exact analytic variational forces"
-                    .into(),
-            ));
-        }
         let m = self.m();
         let atoms = self.geometry.numbers().len();
         let half = R::constant(0.5);
@@ -283,19 +314,42 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         if frame.nrows() != m {
             return Err(invalid("fixed densities must match the basis"));
         }
-        for form in &densities.two {
-            let x = &form.dense();
-            let ao = sym(&(frame * x * frame.transpose())) * half;
-            let (form_pulay, form_grid) = gradient::hartree_gradient(engine, &self.basis, &ao)?;
+        if self.fitted() {
+            // The model's integrals are the fit's: the forms are contracted with its derivative.
+            let forms: Vec<(R, DMatrix<R>)> = densities
+                .two
+                .iter()
+                .map(|form| {
+                    let x = &form.dense();
+                    (form.lambda, sym(&(frame * x * frame.transpose())))
+                })
+                .collect();
+            let (form_pulay, form_grid) =
+                crate::atom_centered::ri_gradient::fitted_coulomb_gradient(
+                    &self.context,
+                    engine,
+                    &self.basis,
+                    &forms,
+                )?;
             for i in 0..3 * atoms {
-                pulay[i] += form.lambda * form_pulay[i];
-                grid[i] += form.lambda * form_grid[i];
+                pulay[i] += form_pulay[i];
+                grid[i] += form_grid[i];
+            }
+        } else {
+            for form in &densities.two {
+                let x = &form.dense();
+                let ao = sym(&(frame * x * frame.transpose())) * half;
+                let (form_pulay, form_grid) = gradient::hartree_gradient(engine, &self.basis, &ao)?;
+                for i in 0..3 * atoms {
+                    pulay[i] += form.lambda * form_pulay[i];
+                    grid[i] += form.lambda * form_grid[i];
+                }
             }
         }
         self.add_nuclear_repulsion_gradient(&mut hf);
         self.add_electric_field_nuclear_gradient(&mut hf);
         if let Some(cluster) = &densities.cluster_frame {
-            for (g, c) in grid.iter_mut().zip(cluster) {
+            for (g, c) in grid.iter_mut().zip(cluster.molecule()?) {
                 *g += *c;
             }
         }
@@ -326,5 +380,138 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             stationarity: None,
             terms: vec![("grid", grid_buffer)],
         })
+    }
+
+    /// Whether the two-electron integrals of this all-electron molecule are a density fit, whose
+    /// derivative the gradients take ([`crate::atom_centered::ri_gradient`]).
+    pub(crate) fn fitted(&self) -> bool {
+        self.atomic.is_some() && self.basis.fit.is_some()
+    }
+
+    /// The `-tr[W dS]` term (three per atom, Hartree per Bohr) of the energy-weighted density
+    /// `weighted` alone on the atom-centered grid.
+    pub(crate) fn atomic_weighted_density_gradient(&self, weighted: &DMatrix<R>) -> Result<Vec<R>> {
+        let engine = self
+            .atomic
+            .as_ref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let m = self.m();
+        // Symmetrized and, as for the whole density, halved: the spin-summed matrix stands for
+        // two equal spins.
+        let weighted = (weighted + weighted.transpose()) * R::constant(0.25);
+        let (hellmann_feynman, pulay, grid) = gradient::one_body_gradient_with_field(
+            engine,
+            &self.basis,
+            std::slice::from_ref(&DMatrix::zeros(m, m)),
+            std::slice::from_ref(&weighted),
+            None,
+        )?;
+        Ok((0..3 * self.geometry.numbers().len())
+            .map(|i| hellmann_feynman[i] + pulay[i] + grid[i])
+            .collect())
+    }
+
+    /// The explicit derivative (three per atom, Hartree per Bohr) of the pivot-side differential
+    /// of a truncated double-factorized model on the atom-centered grid, and the matrix `M` (raw
+    /// atomic-orbital basis) of its Lowdin-frame term `sum M dS`
+    /// ([`MolecularIntegrals::pair_action_gradient`]).
+    pub(crate) fn atomic_pair_action_gradient(
+        &self,
+        action: &crate::cholesky_force::PairAction<'_, R>,
+    ) -> Result<(Vec<R>, DMatrix<R>)> {
+        let engine = self
+            .atomic
+            .as_ref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        if let Some(leaves) = &action.leaves {
+            // A density-fitted model: its leaves are the fit factors, differentiated themselves.
+            let (pulay, grid) = crate::atom_centered::ri_gradient::fitted_leaf_gradient(
+                &self.context,
+                engine,
+                &self.basis,
+                &self.lowdin,
+                leaves,
+            )?;
+            // No pivot orbitals of the frame: no overlap term of it either.
+            let m = self.m();
+            return Ok((
+                pulay.iter().zip(&grid).map(|(p, g)| *p + *g).collect(),
+                DMatrix::zeros(m, m),
+            ));
+        }
+        let parts = self.pair_forms(action)?;
+        let (m, atoms) = (self.m(), self.geometry.numbers().len());
+        let half = R::constant(0.5);
+        let ao = |x: &DMatrix<R>| {
+            let moved = &self.lowdin * x * self.lowdin.transpose();
+            (&moved + moved.transpose()) * half
+        };
+        let mut total = vec![R::ZERO; 3 * atoms];
+        // One derivative per form: the forms are first combined into as few as their symmetric
+        // pair space holds.
+        for (lambda, x) in &crate::cholesky_force::compressed_forms(&parts.forms, m)? {
+            // `hartree_gradient` of `X / 2` is the derivative of `(X|X) / 2`.
+            let (pulay, grid) = gradient::hartree_gradient(engine, &self.basis, &(ao(x) * half))?;
+            for i in 0..3 * atoms {
+                total[i] += *lambda * (pulay[i] + grid[i]);
+            }
+        }
+        let mut frame_gradient = DMatrix::<R>::zeros(m, m);
+        for (kappa, &(a, b)) in parts.kappas.iter().zip(&parts.pivots) {
+            let rho = engine.density(&ao(kappa));
+            let potential = engine.hartree_symmetric(&rho)?.1;
+            let acted = engine.matrix_of(&potential) * &self.lowdin;
+            for (column, partner) in [(a, b), (b, a)] {
+                for mu in 0..m {
+                    frame_gradient[(mu, column)] += acted[(mu, partner)];
+                }
+            }
+        }
+        let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
+        Ok((
+            total,
+            crate::cholesky_force::inverse_root_adjoint(&overlap, &frame_gradient)?,
+        ))
+    }
+
+    /// The spin-orbit part of the gradient of a relaxed spinor state on the atom-centered grid
+    /// (Hartree per Bohr, three per atom): `density` is the `2m x 2m` raw atomic-orbital density
+    /// operator, whose imaginary magnetization parts carry the term of a relativistic basis.
+    pub fn atomic_spin_orbit_gradient(
+        &self,
+        density: &DMatrix<num_complex::Complex<R>>,
+    ) -> Result<Vec<R>> {
+        let engine = self
+            .atomic
+            .as_ref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let (m, atoms) = (self.m(), self.geometry.numbers().len());
+        if density.shape() != (2 * m, 2 * m) {
+            return Err(invalid(
+                "a spinor density is 2m x 2m over the atomic orbitals",
+            ));
+        }
+        let half = R::constant(0.5);
+        let imaginary = (1..4)
+            .map(|c| {
+                let part = mandacaru_models::noncollinear::component(density, m, c).map(|v| v.im);
+                (&part - part.transpose()) * half
+            })
+            .collect();
+        let densities = crate::atom_centered::spinor_gradient::SpinorDensities {
+            pauli: vec![DMatrix::zeros(m, m); 4],
+            imaginary,
+            weighted: DMatrix::zeros(m, m),
+        };
+        let (hellmann_feynman, pulay, grid) = crate::atom_centered::spinor_gradient::spinor_terms(
+            engine,
+            &self.basis,
+            "hf",
+            &densities,
+            None,
+        )?;
+        Ok((0..3 * atoms)
+            .map(|i| hellmann_feynman[i] + pulay[i] + grid[i])
+            .collect())
     }
 }

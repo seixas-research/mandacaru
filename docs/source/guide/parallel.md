@@ -86,7 +86,11 @@ that asks for others raises `ValueError`.
 A group cannot have more ranks than the units it splits: more ranks than
 k-points raises for a crystal, and more ranks than the packed orbital pairs of
 the molecule raises for the Cholesky split (H2 has three, so a launch of four
-ranks is refused). A molecular run at `precision="float32"` is refused as well.
+ranks is refused). The molecular routes run at `precision="float32"` as they do
+at `"float64"`: the vectors or the amplitudes are split the same way. A float32
+Hartree-Fock run ends with the bits of one process; a float32 `vqe` or
+`adapt-vqe` run gives every rank the same numbers, which may differ from those of
+one process by float32 rounding.
 
 ### What is refused under more than one rank
 
@@ -115,7 +119,8 @@ The results do not depend on the number of ranks. The energy, the forces, the
 stress, the orbitals and the optimal parameters are bit for bit those of one
 process at every rank count, because every sum over the split units runs in one
 fixed order and never as a floating-point reduction of the library. Every rank
-returns the same numbers. A real launch has been compared at 2 and 4 ranks for
+returns the same numbers. The one exception is a float32 `vqe` or `adapt-vqe`
+run, which can differ from one process by float32 rounding. A real launch has been compared at 2 and 4 ranks for
 each route above, and the in-process ranks of the test suite at up to 7.
 
 Rank 0 alone writes the run folder: the `txt=` run log, volumetric files, the
@@ -207,7 +212,7 @@ atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "PAW-LCAO", "size"
   molecular Kohn-Sham route raise `NotImplementedError` when a checkpoint is
   asked.
 - Size, measured: the file of the molecular example in `examples/parallel`
-  (the H4 chain, HAO) is 3,997 bytes; the four-hydrogen chain of the checkpoint
+  (the H4 chain, `NAO-AE` `SZ`) is 8,143 bytes; the four-hydrogen chain of the checkpoint
   tests has 123,541 bytes, mostly the history of the loop. A two-atom carbon
   crystal on 4 k-points and two spins has 1,289,104 bytes, of which the mixer
   history is most and the eigenvectors 0.65 percent.

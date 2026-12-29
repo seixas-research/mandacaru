@@ -5,7 +5,7 @@
 //! a silent fallback to the whole solve fails it) and off. The counts are printed; the roots,
 //! their strengths and labels must agree between the two.
 use crate::paw_forces_support::synthetic::{integrals_with, solve, Method};
-use crate::point_group_support::{aligned_water, hao_molecule, CENTER};
+use crate::point_group_support::{aligned_water, gto_molecule, CENTER};
 
 use mandacaru_math::Context;
 use mandacaru_models::realtime::Kernel;
@@ -30,7 +30,7 @@ fn options() -> ScfOptions {
 fn ethylene(ctx: &Context, spacing_angstrom: f64) -> MolecularIntegrals {
     let (cc, hx, hy) = (0.6695, 1.2343, 0.9287);
     let at = |x: f64, y: f64| [CENTER + x, CENTER + y, CENTER];
-    hao_molecule(
+    gto_molecule(
         ctx,
         vec![6, 6, 1, 1, 1, 1],
         vec![
@@ -169,7 +169,7 @@ fn water_lda_work_by_irrep() {
 
 /// A planar H4 rectangle (D2h) on the synthetic PAW-LCAO set with s and p functions: 28
 /// transitions in the irreps of the subgroup, with the PAW compensation pairs in the kernel, for
-/// LDA and for PBE. The all-electron HAO water and ethylene have no PBE state in the test budget
+/// LDA and for PBE. The all-electron water and ethylene have no PBE state in the test budget
 /// (their gradient-corrected SCF takes tens of seconds and lands on an inverted occupation).
 #[test]
 fn h4_paw_work_by_irrep() {

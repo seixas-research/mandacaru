@@ -62,7 +62,10 @@ impl<'a, R: MolecularReal> DerivativeTerm<Forces<'a, R>> for Ions {
     ) -> Result<()> {
         pieces.push(
             "nuclear/ion_ion",
-            nuclear_gradient(system.integrals, system.corrections),
+            nuclear_gradient(system.integrals, system.corrections)
+                .into_iter()
+                .map(|v| v.report())
+                .collect(),
         )
     }
 }

@@ -469,7 +469,7 @@ impl PyQuantumProblem {
             check_untapered(problem)?;
             let resume_ckpt = resume_checkpoint(resume_json, problem, &options)?;
             let mut execution_error = None;
-            let result_or_err = crate::cancel::detach_cancellable(py, &problem.context, || {
+            let result_or_err = crate::cancel::detach_cancellable_here(py, &problem.context, || {
                 let model = load_model(&problem.context, proposal_model)?;
                 let init_idx = initial_indices.unwrap_or_default();
                 let init_params: Vec<_> = entered(&initial_parameters.unwrap_or_default());
@@ -505,8 +505,8 @@ impl PyQuantumProblem {
             check_untapered(problem)?;
             let resume_ckpt = resume_checkpoint(resume_json, problem, &options)?;
             let init_params: Vec<_> = entered(&initial_parameters.unwrap_or_default());
-            let result = py
-                .detach(|| {
+            let result = self
+                .detached(py, || {
                     let model = load_model(&problem.context, proposal_model)?;
                     let init_idx = initial_indices.unwrap_or_default();
                     if let Some(ckpt) = resume_ckpt.as_ref() {
@@ -594,8 +594,8 @@ impl PyQuantumProblem {
             check_untapered(problem)?;
             let resume_ckpt = resume_checkpoint(resume_json, problem, &options)?;
             let initial_parameters: Vec<_> = entered(&initial_parameters.unwrap_or_default());
-            let mut result = py
-                .detach(|| {
+            let mut result = self
+                .detached(py, || {
                     let model = load_model(&problem.context, proposal_model)?;
                     if let Some(ckpt) = resume_ckpt.as_ref() {
                         problem.resume_search_subspace(&options, &weights, ckpt, model.as_ref())
@@ -692,8 +692,10 @@ impl PyQuantumProblem {
                 }
                 None => None,
             };
+            let local = executor.is_none();
+            let route = (resume, executor.as_ref(), shots_and_verifier);
             let result = py
-                .detach(|| match (resume, executor.as_ref(), shots_and_verifier) {
+                .detach(crate::cancel::pooled_if(&problem.context, local, || match route {
                     (Some(snapshot), None, _) => {
                         snapshot.inner.resume_subspace(problem, &options, &weights)
                     }
@@ -723,7 +725,7 @@ impl PyQuantumProblem {
                         )
                     }
                     (None, _, _) => problem.solve_subspace(&options, &weights, initial.as_deref()),
-                })
+                }))
                 .map_err(|err| execution_error.unwrap_or_else(|| error(err)))?;
             out.set_item("energies_ha", reported(&result.energies))?;
             let parameters = reported(&result.parameters);
@@ -781,76 +783,34 @@ impl PyQuantumProblem {
         // executor without them refuses instead of measuring an exact-device Hessian.
         let shots: u64 = executor.bind(py).getattr("shots")?.extract()?;
         let verifier = crate::verification::of_executor(py, &executor, shots)?;
-        let (measured, solved) = with_problem!(&self.inner, problem => py
-            .detach(|| {
-                let parameters: Vec<_> = entered(&parameters);
-                let mut invoke = |requests: &[Request]| {
-                    call_executor(&problem.context, &executor, requests).map_err(|error| {
-                        execution_error = Some(error);
-                        mandacaru_math::Error::Kernel("circuit execution failed".into())
-                    })
-                };
-                let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
-                if let Some(verifier) = verifier {
-                    execution = execution.with_verifier(verifier);
-                }
-                let measured = execution.gradient_and_hessian(problem, &indices, &parameters)?;
-                let solved = mandacaru_quantum::lagrangian::measured_z(
-                    &measured.gradient,
-                    &measured.hessian,
-                    &measured.energies,
-                    &options,
-                )?;
-                Ok((measured, solved))
-            })
-            .map_err(|e| execution_error.take().unwrap_or_else(|| error(e)))?);
         let out = PyDict::new(py);
-        let n = measured.gradient.len();
-        out.set_item("energy", measured.energy)?;
-        out.set_item("gradient", array(py, &[n], measured.gradient.clone())?)?;
-        out.set_item(
-            "hessian",
-            array(
-                py,
-                &[n, n],
-                measured.hessian.transpose().iter().copied().collect(),
-            )?,
-        )?;
-        out.set_item("rotations", measured.rotations)?;
-        out.set_item("energy_evaluations", measured.energy_evaluations)?;
-        out.set_item("circuits", measured.circuits)?;
-        out.set_item(
-            "hessian_error_unavailable",
-            measured.error_unavailable.clone(),
-        )?;
-        out.set_item("gradient_norm", solved.gradient_norm)?;
-        match solved.solution {
-            None => out.set_item("z", py.None())?,
-            Some(solution) => {
-                out.set_item("z", array(py, &[n], solution.x.clone())?)?;
-                out.set_item("z_vector_norm", solved.z_norm)?;
-                out.set_item("hessian_cutoff", solution.cutoff)?;
-                out.set_item("hessian_lowest_curvature", solution.eigenvalues[0])?;
-                out.set_item("hessian_highest_curvature", solution.eigenvalues[n - 1])?;
-                out.set_item("z_vector_dropped", solution.dropped)?;
-                out.set_item("z_vector_dropped_gradient_norm", solution.dropped_rhs)?;
-                out.set_item(
-                    "hessian_lowest_curvature_error",
-                    solved.lowest_curvature_error,
-                )?;
-                out.set_item(
-                    "hessian_curvature_significance",
-                    solved.curvature_significance,
-                )?;
-                match &solved.z_covariance {
-                    None => out.set_item("z_covariance", py.None())?,
-                    Some(cov) => out.set_item(
-                        "z_covariance",
-                        array(py, &[n, n], cov.transpose().iter().copied().collect())?,
-                    )?,
-                }
-            }
-        }
+        with_problem!(&self.inner, problem => {
+            let (measured, solved) = py
+                .detach(|| {
+                    let parameters: Vec<_> = entered(&parameters);
+                    let mut invoke = |requests: &[Request]| {
+                        call_executor(&problem.context, &executor, requests).map_err(|error| {
+                            execution_error = Some(error);
+                            mandacaru_math::Error::Kernel("circuit execution failed".into())
+                        })
+                    };
+                    let mut execution = CircuitExecution::new(&mut invoke).with_shots(shots);
+                    if let Some(verifier) = verifier {
+                        execution = execution.with_verifier(verifier);
+                    }
+                    let measured =
+                        execution.gradient_and_hessian(problem, &indices, &parameters)?;
+                    let solved = mandacaru_quantum::lagrangian::measured_z(
+                        &measured.gradient,
+                        &measured.hessian,
+                        &measured.energies,
+                        &options,
+                    )?;
+                    Ok((measured, solved))
+                })
+                .map_err(|e| execution_error.take().unwrap_or_else(|| error(e)))?;
+            set_device_hessian(py, &out, measured, solved)?;
+        });
         Ok(out)
     }
 
@@ -1142,8 +1102,9 @@ where
         return super::helpers::shared_solution_dict(py, solved);
     }
     let mut callback_error = None;
+    let local = callback.is_none();
     let result = py
-        .detach(|| {
+        .detach(crate::cancel::pooled_if(&problem.context, local, || {
             let mut observer = |indices: &[usize], parameters: &[T], energy: T| {
                 Python::attach(|py| {
                     let invoke = || -> PyResult<()> {
@@ -1186,7 +1147,70 @@ where
                     initial_indices.as_deref(),
                 )
             }
-        })
+        }))
         .map_err(|e| callback_error.unwrap_or_else(|| error(e)))?;
     super::helpers::solution_dict(py, result)
+}
+
+/// The measured Hessian and its Z vector as the dictionary `device_hessian` returns: the arrays
+/// in the run's scalar, the single numbers as Python floats.
+fn set_device_hessian<T: Scalar + numpy::Element>(
+    py: Python<'_>,
+    out: &Bound<'_, PyDict>,
+    measured: mandacaru_quantum::execution::DeviceHessian<T>,
+    solved: mandacaru_quantum::lagrangian::MeasuredZ<T>,
+) -> PyResult<()> {
+    let n = measured.gradient.len();
+    out.set_item("energy", measured.energy.report())?;
+    out.set_item("gradient", array(py, &[n], measured.gradient.clone())?)?;
+    out.set_item(
+        "hessian",
+        array(
+            py,
+            &[n, n],
+            measured.hessian.transpose().iter().copied().collect(),
+        )?,
+    )?;
+    out.set_item("rotations", measured.rotations)?;
+    out.set_item("energy_evaluations", measured.energy_evaluations)?;
+    out.set_item("circuits", measured.circuits)?;
+    out.set_item(
+        "hessian_error_unavailable",
+        measured.error_unavailable.clone(),
+    )?;
+    out.set_item("gradient_norm", solved.gradient_norm.report())?;
+    match solved.solution {
+        None => out.set_item("z", py.None())?,
+        Some(solution) => {
+            out.set_item("z", array(py, &[n], solution.x.clone())?)?;
+            out.set_item("z_vector_norm", solved.z_norm.report())?;
+            out.set_item("hessian_cutoff", solution.cutoff.report())?;
+            out.set_item("hessian_lowest_curvature", solution.eigenvalues[0].report())?;
+            out.set_item(
+                "hessian_highest_curvature",
+                solution.eigenvalues[n - 1].report(),
+            )?;
+            out.set_item("z_vector_dropped", solution.dropped)?;
+            out.set_item(
+                "z_vector_dropped_gradient_norm",
+                solution.dropped_rhs.report(),
+            )?;
+            out.set_item(
+                "hessian_lowest_curvature_error",
+                solved.lowest_curvature_error.map(|v| v.report()),
+            )?;
+            out.set_item(
+                "hessian_curvature_significance",
+                solved.curvature_significance.map(|v| v.report()),
+            )?;
+            match &solved.z_covariance {
+                None => out.set_item("z_covariance", py.None())?,
+                Some(cov) => out.set_item(
+                    "z_covariance",
+                    array(py, &[n, n], cov.transpose().iter().copied().collect())?,
+                )?,
+            }
+        }
+    }
+    Ok(())
 }

@@ -141,8 +141,8 @@ fn a_compressed_bond_is_still_repelled_at_float32() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// Benzene (Angstrom, a 10 Angstrom cell) with the HAO basis: the ring radius of the carbons
-/// and of the hydrogens.
+/// Benzene (Angstrom, a 10 Angstrom cell) with the minimal Gaussian basis: the ring radius of
+/// the carbons and of the hydrogens.
 fn benzene() -> Geometry {
     let (carbon, hydrogen) = (1.397, 2.481);
     let mut numbers = Vec::new();
@@ -176,7 +176,7 @@ fn a_float32_benzene_runs_end_to_end_and_reports_its_energy_difference() {
             &ctx,
             geometry.clone(),
             grid.clone(),
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::GTO_MINIMAL,
             "spectral",
             None,
         )
@@ -190,7 +190,7 @@ fn a_float32_benzene_runs_end_to_end_and_reports_its_energy_difference() {
     let (e64, t64, peak64) = run::<f64>(&geometry, &grid);
     let (e32, t32, peak32) = run::<f32>(&geometry, &grid);
     println!(
-        "benzene HAO RHF: dE {:.3e} Ha, {t64:.2} s float64 (peak {} MB), {t32:.2} s float32 \
+        "benzene Gaussian RHF: dE {:.3e} Ha, {t64:.2} s float64 (peak {} MB), {t32:.2} s float32 \
          (peak {} MB)",
         (e32 - e64).abs(),
         peak64 >> 20,

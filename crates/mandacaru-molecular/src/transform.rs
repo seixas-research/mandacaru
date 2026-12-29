@@ -41,17 +41,6 @@ pub fn four<R: MolecularReal>(
     four_with(ctx, eri, coefficients, None)
 }
 
-/// The augmentation tables of a PAW setup are float64 data: a rotation `c` is widened exactly to
-/// meet them, and the block they give is rounded once into the scalar of the calculation.
-fn widened<R: MolecularReal>(c: &DMatrix<Complex<R>>) -> DMatrix<C64> {
-    c.map(|v| C64::new(v.re.report(), v.im.report()))
-}
-
-/// [`widened`]'s block rounded once into `R`.
-fn rounded<R: MolecularReal>(block: DMatrix<C64>) -> DMatrix<Complex<R>> {
-    block.map(|v| Complex::new(R::constant(v.re), R::constant(v.im)))
-}
-
 /// [`four`] of one orbital set (`coefficients` all over the `blocks.orbitals()` orbitals the
 /// selection describes), computing only the elements `blocks` allows ([`BlockRule`]: the
 /// crystal momentum of Bloch orbitals, or the irreps of a point group).
@@ -133,11 +122,10 @@ fn four_with<R: MolecularReal>(
     {
         let mut out = four_with(ctx, base, coefficients, blocks)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
-        let wide = coefficients.map(widened);
         for (weight, factor) in correction.iter() {
             let weight = R::constant(weight);
-            let left = rounded::<R>(factor.block(&wide[0], &wide[2]));
-            let right = rounded::<R>(factor.block(&wide[1], &wide[3]));
+            let left = R::pair_block(factor, coefficients[0], coefficients[2]);
+            let right = R::pair_block(factor, coefficients[1], coefficients[3]);
             accumulate(out.as_mut_slice(), sizes, blocks, |p, q, r, s| {
                 left[(p, r)] * weight * right[(q, s)]
             });
@@ -352,12 +340,11 @@ fn real_packed<R: MolecularReal>(
     {
         let mut out = real_packed(ctx, base, c, blocks, compact)?;
         let _work = ctx.reserve(product(&[n.max(m), n.max(m), 16, 8])?)?;
-        let wide = widened(c);
         for (weight, factor) in correction.iter() {
             let weight = R::constant(weight);
-            let left = rounded::<R>(factor.block(&wide, &wide));
+            let left = R::pair_block(factor, c, c);
             require_symmetric(&left, "an augmentation factor")?;
-            let right = rounded::<R>(factor.block(&wide, &wide));
+            let right = R::pair_block(factor, c, c);
             out.add_selected(rule, |p, q, r, s| {
                 (left[(p, r)] * weight * right[(q, s)]).re
             });
@@ -437,6 +424,10 @@ pub struct Model<R: MolecularReal = f64> {
     /// per point-group irrep ([`super::two_body::TwoBodyBlocking`]); `None` when it was not asked
     /// (symmetry off, a periodic supercell, a model that was not built from integrals).
     pub two_body_blocking: Option<super::two_body::TwoBodyBlocking>,
+    /// The degenerate levels `(energy in Hartree, degeneracy)` of a crystal's orbitals that no
+    /// operator resolves: their frame is the eigensolver's, so a truncated ansatz on them
+    /// depends on its choice. Empty for every other model.
+    pub unframed_levels: Vec<(f64, usize)>,
     _memory: Reservation,
 }
 pub struct OrbitalRotation<R: MolecularReal = f64> {
@@ -499,6 +490,7 @@ impl<R: MolecularReal> Model<R> {
             },
             exchange_madelung: to(self.exchange_madelung),
             two_body_blocking: self.two_body_blocking.clone(),
+            unframed_levels: self.unframed_levels.clone(),
             _memory: ctx.reserve(product(&[n.max(1), n.max(1), 64])?)?,
         })
     }
@@ -594,6 +586,7 @@ impl<R: MolecularReal> Model<R> {
             spinor_factorized: None,
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
+            unframed_levels: Vec::new(),
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
@@ -632,8 +625,53 @@ impl<R: MolecularReal> Model<R> {
             spinor_factorized: None,
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
+            unframed_levels: Vec::new(),
             _memory: ctx.reserve(product(&[m, m, 64])?)?,
         })
+    }
+    /// The same spin-restricted model with its two-body part double factorized at `truncation`
+    /// Hartree, from the Cholesky factors of its own real tensor (a crystal's model, whose
+    /// integrals are not factors of molecular orbitals).
+    pub fn double_factorize(&self, ctx: &Context, truncation: f64) -> Result<Self> {
+        if self.spinor {
+            return Err(invalid(
+                "a spinor model is factorized from its integrals, not from its tensor",
+            ));
+        }
+        let n = self.m;
+        let two = self.two_body("a double factorization of the model")?;
+        for p in 0..n {
+            for q in 0..n {
+                for r in 0..n {
+                    for s in 0..n {
+                        if two.get(p, q, r, s).im.mag() > R::IMAGINARY_TOLERANCE {
+                            return Err(invalid(
+                                "the double-factorized representation needs real orbitals",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let eri = super::double_factorized::pair_eri(ctx, n, |p, r, q, s| two.get(p, q, r, s).re)?;
+        let identity = DMatrix::<Complex<R>>::identity(n, n);
+        let factorized = super::double_factorized::DoubleFactorized::from_eri(
+            ctx, &eri, &identity, truncation, None,
+        )?;
+        let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
+        one.as_mut_slice().copy_from_slice(self.one.as_slice());
+        let mut out = Self::double_factorized(ctx, self.particles, one, factorized, self.constant)?;
+        out.orbital_indices = self.orbital_indices.clone();
+        out.frozen_indices = self.frozen_indices.clone();
+        out.orbital_rotation = self.orbital_rotation.clone();
+        out.bloch_orbitals = self.bloch_orbitals.clone();
+        out.orbital_symmetry_sets = self.orbital_symmetry_sets.clone();
+        out.crystal_point_symmetry = self.crystal_point_symmetry.clone();
+        out.orbital_irreps = self.orbital_irreps.clone();
+        out.frame_adapted = self.frame_adapted;
+        out.exchange_madelung = self.exchange_madelung;
+        out.unframed_levels = self.unframed_levels.clone();
+        Ok(out)
     }
     /// A spinor model whose two-body part is the double factorization `factorized` (no `(2m)^4`
     /// tensor is held); `one` is `n x n` over its `n = 2m` spinors.
@@ -671,6 +709,7 @@ impl<R: MolecularReal> Model<R> {
             spinor_factorized: Some(std::sync::Arc::new(factorized)),
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
+            unframed_levels: Vec::new(),
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
@@ -942,6 +981,7 @@ impl<R: MolecularReal> Model<R> {
         };
         result.orbital_irreps = self.orbital_irreps.clone();
         result.frame_adapted = self.frame_adapted;
+        result.unframed_levels = self.unframed_levels.clone();
         Ok(result)
     }
     /// Lightweight descriptor holding only orbital index sets on `0..m` for canonical CPHF relaxation.
@@ -965,6 +1005,7 @@ impl<R: MolecularReal> Model<R> {
             spinor_factorized: None,
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
+            unframed_levels: Vec::new(),
             _memory: ctx.reserve(64)?,
         })
     }

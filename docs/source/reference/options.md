@@ -160,12 +160,11 @@ bytes.
 
 ### `basis`
 
-*str or dict, default "HAO"*
+*str or dict, default "NAO-AE"*
 
 The basis. A name, a dict with a `"name"` key and options, or a
 mapping from element (symbol, atomic number or `"*"`) to such a name
-or dict, to mix bases per element. Names: `"HAO"` (hydrogenic atomic
-orbitals; the only option is `virtual_orbitals`), `"NAO-AE"` (all-electron numerical
+or dict, to mix bases per element. Names: `"NAO-AE"` (all-electron numerical
 orbitals; options `size` (as for `NAO`, default `"DZP"`),
 `diffuse` (number of diffuse shells for anions, default 0), `onset` and `width` in Angstrom,
 `scale`, `extra`, `linear_dependence_tol`, `tail_norm`,
@@ -207,6 +206,17 @@ Real-space grid spacing in Angstrom; must be positive and finite
 (`ValueError`). Used when no explicit `grid` is given. For the
 crystal route it sets the grid of the cell.
 
+It is **ignored for `NAO-AE`** (accepted, never an error; the run log says
+so): the integrals, energies, forces, charges, moments, response and
+excited states of that basis live on atom-centered grids, and no uniform
+grid is built for the calculation. Sampled fields are formed on a grid of
+their own, chosen by the `grid_spacing=` or `grid=` argument of the output
+method (`volumetric_field`, `write_cube`, `get_elf`,
+`get_kinetic_energy_density`, `partial_charges`, `get_ldos`, `Viewer3D`, the
+transition density and natural transition orbitals), by default 0.2
+Angstrom over the cell, or over a box padded by 4 Angstrom around a molecule
+without a cell. A `grid=` given to the constructor is that default.
+
 ### `precision`
 
 *{"float32", "float64"}, default "float64"*
@@ -214,33 +224,34 @@ crystal route it sets the grid of the cell.
 Storage precision of the large arrays; any other value raises
 `ValueError`. `"float64"` stores float64 reals and complex128
 complex numbers. `"float32"` stores float32 reals and complex64
-complex numbers for: the stored sampled orbitals (with the r2SCAN
-orbital gradients), the Bloch orbitals of a crystal and the state
-vector of every quantum method. These stay float64 under both
-values: the Poisson/FFT workspace, the Cholesky factors and the
-two-body model, the one-body, overlap and every other small matrix, the
-SCF and DIIS iteration, the Hamiltonian coefficients, and every sum
-over many float32 terms.
-Savings are not stated here: measure the context peak and the process RSS of
-your own system. Float32 changes the numbers at the level the
-accuracy gates measure, and a setting it cannot resolve raises
-`ValueError` naming the floor instead of running: an optimizer
-`tol` or an ADAPT `convergence["energy"]` below the energy floor
-(`FLOAT32_ENERGY_FLOOR_HA`) and an ADAPT `convergence["gradient"]`
-below the gradient floor (`FLOAT32_GRADIENT_FLOOR`) of the Rust
-extension; an optimizer `tol` left unset resolves to the energy floor
-(it is `1e-12` in float64) and is written in the optimization setup
-of the run log. Refused with
-`ValueError`: forces of a quantum method (the analytic variational
-force, with its orbital response and Z-vector correction, is
-implemented and gated in float64 only; the analytic forces of the
-classical methods, all-electron and PAW-LCAO, and the forces and stress of a crystal are
-allowed), `load_crystal` with a precision other than
-the one stored in the file, and `hamiltonian`,
-`load_hamiltonian` or `native_model` on a circuit device
-(`shots > 0` or a hardware device), which holds neither orbital
-samples nor a state vector. The precision is written once, in the
-`[BASIS]` block of the run log.
+complex numbers and runs the arithmetic on them in float32: the sampled
+and Bloch orbitals, the Poisson/FFT solves, the Cholesky factors and the
+two-body model, the sphere and projection tables, the orbital-on-grid and
+Gram products and the quantum state vector. The SCF and DIIS iteration,
+the Hamiltonian coefficients, the solvers' sums, the standard error of a
+sampled energy, the measured density matrices and the Hessian behind the
+forces on a circuit device are float32 too. Savings are not stated here:
+measure the context peak and the process RSS of your own system. Float32
+changes the numbers by rounding. The forces of quantum methods are
+computed under float32 too, and a tolerance float32 cannot reach does not
+raise.
+
+Some routes still compute in float64 under `"float32"`: PAW-LCAO
+molecules with complex (spin-orbit or noncollinear) orbitals, in the
+augmentation terms of their Fock and two-electron matrices; DFT-in-DFT
+embedding, in the model handed to the solver; molecular core-level
+spectra, in the core-hole SCF; a PAW-LCAO crystal's Wannier functions; and
+the stress of a crystal measured on a circuit device. NAO-AE DFPT (phonons,
+VDOS and superconductivity) runs at `"float32"` too, with float32 results.
+
+Refused with `ValueError`: `load_crystal` with a precision other than
+the one stored in the file. A supplied problem (`hamiltonian`,
+`load_hamiltonian` or `native_model`) runs at either precision on any
+device. On a circuit device the SDKs work in 64 bits: the angles and
+expectation values are Python floats and the Qiskit and Braket state
+vectors are `complex128`; at `"float32"` each is rounded once to
+float32 where it is read, and Cirq simulates in `complex64`. The
+precision is written once, in the `[BASIS]` block of the run log.
 
 ### `grid`
 
@@ -293,16 +304,30 @@ Per-calculator allocation, with keys `memory_limit_bytes` (default
 calculation keeps its bulk arrays, such as the Bloch orbital stacks,
 in a scratch folder on disk instead of memory: default 8 MiB, `0`
 offloads every one), `scratch_dir` (parent directory for both
-Python scratch and native archived arrays) and `device` (default `True`;
-`False` keeps every float32 kernel on the host, which the run log's
-`[PERFORMANCE]` `device` line then reports; a float32 kernel of a size above
-the device's measured break-even runs on the Metal device, and one below it on
-the host; the line counts both, and counts apart the work above the break-even that the
-device could not take (a shape the kernel does not handle, a memory budget that cannot hold
-its staging, a failed submission): the host runs the same calculation.
-The break-evens are `2^34` flops for a matrix product, `64^3` points for a transform or
-Poisson solve, `2^18` amplitudes for a state-vector rotation and `2^22` for an
-overlap. An unknown key raises
+Python scratch and native archived arrays) and `device` (default `True`).
+With `True`, a kernel that has a device route (matrix product, Gram tile, 3D
+transform, Poisson solve, state-vector rotation and overlap) runs on the GPU when
+its size is at or above the break-even, at both precisions: on Linux (CUDA) at
+`precision="float32"` and `"float64"`, on Apple silicon (Metal) at `"float32"`
+only, because that device has no float64 arithmetic, so float64 runs on the host
+there. Without a GPU the host runs the calculation. With `False` every kernel of
+both precisions runs on the host and the device is never opened. The break-evens
+are:
+
+| Kernel | Linux (CUDA) | macOS (Metal) |
+| --- | --- | --- |
+| matrix product, flops | 1 | `2^34` |
+| Gram tile, flops | 1 | `2^33` |
+| transform or Poisson solve, points | `128^3` | `64^3` |
+| rotation, amplitudes | 4 | `2^18` |
+| overlap, amplitudes | 4 | `2^22` |
+
+The run log's `[PERFORMANCE]` `device` line reports the route: it counts the
+kernels run on the device, those kept on the host below the break-even, and,
+apart, the work above it that the device could not take (a shape the kernel does
+not handle, a memory budget that cannot hold its staging, a failed submission),
+which the host runs as the same calculation. float32 results of the two routes
+differ by float32 rounding, float64 results by float64 rounding. An unknown key raises
 `TypeError`; `threads` raises `ValueError`, the processors being
 `parallelization`. A calculation that needs more memory than the limit
 raises `MemoryError` at `run()`. Not allowed together with
@@ -313,13 +338,20 @@ raises `MemoryError` at `run()`. Not allowed together with
 *str, optional*
 
 Exchange-correlation functional, one of `"lda"`, `"pbe"`,
-`"r2scan"`, `"hse06"`, `"pbe+rvv10"`, `"r2scan+rvv10"`; anything
-else raises `ValueError`. `None` means `"lda"`. Used by
+`"reg-pbe"`, `"rpbe"`, `"pbesol"`, `"r2scan"`, `"hse06"`, `"b3lyp"`,
+`"pbe0"`, `"b2plyp"`, `"pbe0-dh"`, `"hse06-dh"`, `"pbe+rvv10"`,
+`"r2scan+rvv10"`, `"hse06+rvv10"` (lower case; what each one supports
+is in [the functional table](methods.md)); anything
+else raises `ValueError`. `None` means `"lda"`. The double hybrids
+(`b2plyp`, `pbe0-dh`, `hse06-dh`) have no forces or stress. Used by
 `method="dft"` only; any other method given an `xc` raises
 `ValueError` (an `"rhf"` run with `xc="pbe"` is refused). It also
 chooses the default PAW-LCAO dataset folder (`pbe-sr` for PBE, HSE06
 and r2SCAN, `lda-sr` otherwise); a dataset generated with another
-functional triggers a warning. A crystal supports every one of them;
+functional triggers a warning. A PAW-LCAO crystal takes all of them
+except `reg-pbe` and the double hybrids, which raise
+`NotImplementedError`; for a `NAO-AE` crystal see
+[its guide](../guide/nao_ae.md). There
 `"hse06"` runs on the k mesh halved by time reversal alone (see
 `symmetry`), with or without spin-orbit coupling; its forces and
 stress are analytic (Rust).
@@ -332,8 +364,10 @@ unpolarized, spin-polarized and with spin-orbit coupling. With
 *str or bool, optional*
 
 Van der Waals dispersion correction, `"rvv10"`, `"ts"`
-(Tkatchenko-Scheffler method), or `"mbd"` (Many-Body Dispersion,
-`MBD@rsSCS`). For `"rvv10"`, it is appended to the exchange-correlation
+(Tkatchenko-Scheffler method), `"mbd"` (Many-Body Dispersion,
+`MBD@rsSCS`) or `"mbd-nl"` (many-body dispersion with polarizabilities
+from a nonlocal density functional, MBD-NL). The `mbd_*` options apply to
+both many-body schemes. For `"rvv10"`, it is appended to the exchange-correlation
 functional for supported functionals (e.g. `xc="r2scan", vdw="rvv10"`
 becomes `"r2scan+rvv10"`). Used by `method="dft"` only.
 
@@ -341,10 +375,10 @@ becomes `"r2scan+rvv10"`). Used by `method="dft"` only.
 
 *float, optional*
 
-Range-separation damping parameter $\beta$ for `vdw="mbd"`. Uses the
-functional's default when parametrized (`"pbe"`: `0.83`) and is
-required when `xc` has no default `mbd_beta`. Used by `method="dft"`
-only.
+Range-separation damping parameter $\beta$ for `vdw="mbd"` and
+`vdw="mbd-nl"`. Uses the functional's default when parametrized (`"pbe"`:
+`0.83` for `"mbd"`, `0.81` for `"mbd-nl"`) and is required when `xc` has
+no default for the scheme. Used by `method="dft"` only.
 
 ### `mbd_gradients`
 
@@ -455,7 +489,13 @@ has the wrong parity for the initial magnetic moment, raises
 Options of the molecular Hartree-Fock or Kohn-Sham SCF: `max_iterations`
 (default 300), `tolerance` (default 1e-9), `diis` (default
 `True`), `guesses` (default 3, how many staged starting guesses
-the SCF may try) and `symmetrize` (default `False`, below). An unknown key raises
+the SCF may try), `symmetrize` (default `False`, below) and `multigrid_scf`
+(default `"auto"`; the `NAO-AE` integration-grid strategy of a Kohn-Sham run:
+`"off"`, `"cascadic"` or `"vcycle"`, with `"auto"` the V-cycle at
+`integration_level` 2 and single-level below; see
+[the NAO-AE guide](#nao-ae-levels)). A run with nothing to coarsen (Hartree-Fock,
+`integration_level` 0, the reference of an excited state) takes `"cascadic"` or
+`"vcycle"` too: it runs on the target grid and the run log says why. An unknown key raises
 `TypeError` at `run()`. A crystal refuses it (`ValueError`); use
 `periodic_scf_options`.
 
@@ -463,11 +503,9 @@ the SCF may try) and `symmetrize` (default `False`, below). An unknown key raise
 iteration, $P \leftarrow \frac{1}{|G|}\sum_R U_R P U_R^{\dagger}$, with the exact group
 found at 1e-4 bohr (a nearly symmetric geometry can find only a subgroup and be projected
 less; the run log names the group and its order). It restricts the state, it does not clean noise: where the symmetric state is a
-saddle of the unconstrained problem the projected energy is higher. The HAO water on a
-0.35 Angstrom grid breaks both mirrors in the plain SCF (-44.153501 Ha, lowest stability
-root +0.205 Ha), and the projected state sits at -44.137097 Ha, 16.4 mHa higher, with a
-negative root (-0.119 Ha) along a mirror-breaking mode; on a 0.20 Angstrom grid, where the
-plain state is already symmetric, the energy moves by 1.4e-14 Ha. It is off by default
+saddle of the unconstrained problem the projected energy is higher. Where the
+plain state is already symmetric (water in the `NAO-AE` `SZ` basis) the energy does not
+move. It is off by default
 because it changes the state wherever the plain SCF left the group. The projected state
 converges when the density, its change and the commutator with the totally symmetric part
 of the Fock matrix are small, and its stability test runs on the totally symmetric
@@ -487,7 +525,8 @@ molecule) is refused too, naming the operation and its deviation from orthogonal
 (there is no point group to project onto; a molecule with no symmetry has nothing to
 restore), and so is a molecule whose point group the log writes as `unresolved` (its
 operations are not a group: [the run log](#run-log-symmetry)). The run log writes a `scf_symmetrization` line, naming the group and its order,
-only when the option is on ([the run log](#run-log-reference)).
+when the SCF uses the group; a `NAO-AE` Kohn-Sham molecule, which sweeps the wedge of its grid
+instead of projecting, says so there ([the run log](#run-log-reference)).
 
 ### `optimizer`
 
@@ -546,7 +585,7 @@ raise `ValueError`. It builds the Hamiltonian
 itself, so it cannot be combined with `active_space`, `hamiltonian`, `load_hamiltonian`,
 `native_model`, `n_spatial_orbitals` or `num_particles`. The diagnostics are
 `result.embedding`; a periodic calculation with `kpts` is embedded in the Born-von Karman supercell of
-its mesh (`NAO-AE`, `HAO`, or `PAW-LCAO`; `"mlwf"` is `PAW-LCAO`, at either precision)
+its mesh (`NAO-AE` or `PAW-LCAO`; `"mlwf"` is `PAW-LCAO`, at either precision)
 ([embedding](../guide/embedding.md)).
 
 ### `active_space`
@@ -927,25 +966,14 @@ What `"symmetry"` buys depends on what the Hamiltonian shows. The $Z_2$ parities
 are read off the Hamiltonian as the mapping wrote it, by the search `taper=True` uses:
 it ignores the roughly 1e-10 integral noise of a grid Hamiltonian (terms below 1e-8
 Hartree), drops the noise terms that break a symmetry it found, and reports them in
-`symmetry_sector["cut"]` and on the run log's `state_vector_backend` line. In the one
-test that builds molecules from their real integrals (the `HAO` basis, a 0.35 Angstrom
-grid), H2 goes from 4 determinants to 2, and water (frozen oxygen 1s, six active
-orbitals, four plus four electrons) finds the same three generators as `taper=True`
-(the two particle-number parities and a spatial one; the state of this 0.35 Angstrom
-water breaks both mirrors): 225 determinants become 117, 788 Hamiltonian terms are
-dropped (1-norm 5.6346e-9 Hartree; 1707 terms become 919), and the sector's lowest
-energy equals the tapered one, -35.116057796849 Ha. The pool of that water goes from 92
-generators to 48. The reduction on the larger molecules needs orbitals that
-carry the point-group classes: `active_space={"symmetry": True}` reports the irreps of
+`symmetry_sector["cut"]` and on the run log's `state_vector_backend` line. Measured on the
+`NAO-AE` `SZ` basis, H2 goes from 4 determinants to 2, and water (frozen oxygen 1s, six active
+orbitals, four plus four electrons) from 225 to 65, with no term dropped. An
+`active_space={"symmetry": True}` run reports the irreps of
 a molecule's active orbitals (the `orbital_irreps` line of the run log), and an `adapt-vqe`
-run with `sector="symmetry"` takes them as labels, with the characters that prune its pool.
-On the aligned `HAO` water of a 0.20 Angstrom grid that has them (frozen oxygen 1s, six
-active orbitals) the number sector's 225 determinants become 65, and the pool stays at the
-30 operators the point group left. A Hamiltonian that leaks across the characters is
-refused by name; that refusal was not exercised on a leaking molecule. The 0.35 Angstrom
-water above is not such a case: `symmetry=True` refuses it, because its SCF state puts an
-occupied and an empty orbital in one multiplet (the state `scf_options={"symmetrize":
-True}` gives that water has an irrep for every orbital). Tests on
+run with `sector="symmetry"` takes them as labels, with the characters that prune its pool:
+that water's pool goes from 92 generators to 30. A Hamiltonian that leaks across the characters is
+refused by name; that refusal was not exercised on a leaking molecule. Tests on
 model Hamiltonians whose orbitals carry the C2v classes count 225 states of the
 number sector against 65 (six orbitals, four plus four electrons) and 25 against 11
 (five orbitals, one plus one), each against an independent enumeration; those are
@@ -989,18 +1017,12 @@ names each generator (`"alpha parity"`, `"beta parity"`, `"total parity"` or
 `"spatial"`; the row reduction can fold a number parity into a spatial generator, which
 then reads `"spatial"`), `spatial` counts the independent spatial ones, and `cut` gives
 `tolerance`, `dropped` and `norm` in Hartree. A run whose dropped 1-norm exceeds 1e-6
-Hartree is refused by name. Measured with the `HAO` basis and Jordan-Wigner: H2
-(0.74 Angstrom, 0.35 Angstrom grid) goes from 4 qubits to 1. Water (frozen oxygen 1s,
-six active orbitals, aligned with the grid) depends on the grid: on a 0.20 Angstrom grid
-the state keeps C2v and the register goes from 12 to 8, the two number parities plus two
-spatial Z2s (the two mirrors), with no term dropped; on a 0.35 Angstrom grid the state
-breaks both mirrors and keeps C2, and it goes from 12 to 9, the two parities plus one
-spatial Z2, with 788 of the 1707 Pauli terms dropped (1-norm 5.63e-9 Hartree). There the
-self-consistent state breaks a symmetry its one-body operators keep (the reason is not
-established), and a spatial Z2 is found only when the mean-field orbitals carry it. The sector is the one that holds
-the reference determinant, not necessarily the one of the global ground state: on the
-0.20 Angstrom water the lowest state of the whole number sector (-39.9118 Ha) lies outside
-it, and the tapered register reaches -39.8403 Ha. Within the reference's sector the
+Hartree is refused by name. Measured with the `NAO-AE` `SZ` basis and Jordan-Wigner: H2
+(0.74 Angstrom) goes from 4 qubits to 1. Water (frozen oxygen 1s,
+six active orbitals) goes from 12 qubits to 8, the two number parities plus two
+spatial Z2s (the two mirrors), with no term dropped. A spatial Z2 is found only when the
+mean-field orbitals carry the symmetry. The sector is the one that holds
+the reference determinant, not necessarily the one of the global ground state. Within the reference's sector the
 energy equals the untapered one up to the dropped terms, which shift it by at most their
 1-norm, and the density
 matrices are read from the state lifted back to the fermionic register.
@@ -1157,7 +1179,8 @@ SDK provider instead of the native state-vector solver. `None`
 resolves to `True` when `backend_provider` names a non-Qiskit
 provider and to `False` otherwise. Circuit execution is on whatever
 this says when `shots > 0` or `device` is not `"AER_simulator"`,
-so `False` never overrides those. It removes forces; the
+so `False` never overrides those. Forces then come from measured
+density matrices (`vqe` and `adapt-vqe` only; see `shots`); the
 `"subspace-*"` methods raise `NotImplementedError` at `run()`,
 and `transfer` refuses it (`ValueError`). A non-boolean, non-`None` value raises
 `TypeError`; `True` on a classical method raises `ValueError`.
@@ -1207,8 +1230,12 @@ only when a circuit provider or device is configured; otherwise it is
 accepted silently and behaves as 0. A shot-based run keeps classical memory polynomial in
 the qubit count: its problem is built register-free, from Pauli operators only (no
 state vector, basis or matrix, up to 50 qubits), so the result has no state and
-density matrices, orbitals, forces, `sparse=True` and the subspace methods refuse
-it with an error naming the operation. `sector="symmetry"` is refused too
+density matrices, orbitals, `sparse=True` and the subspace methods refuse
+it with an error naming the operation. Forces are available for `vqe` and
+`adapt-vqe` on a molecule given as `atoms` (`PAW-LCAO` or `NAO-AE`): they are
+taken from density matrices measured on the device, with a statistical error in
+`force_details` ([how](#forces-variational)). `vasqa` and `valsqa` have no
+force on a circuit device, and a supplied Hamiltonian has none anywhere. `sector="symmetry"` is refused too
 (`ValueError`): it is a state-vector basis and this run builds none; `taper=True`
 is the way to spend symmetry on qubits. For ADAPT it measures the pool gradients on
 the device; a fixed-ansatz run with a derivative-free optimizer reports no final
@@ -1256,8 +1283,7 @@ Hamiltonian in qubit-wise commuting groups (`O(M^3)` bases).
 double factorization of the molecular integrals (`O(M)` bases):
 after a Givens network of the ansatz register, one computational-basis
 measurement answers for a whole squared one-body operator. The energy
-equals the commuting-group energy up to the leaf truncation (below
-`1e-11` Ha for H2 and LiH in the `HAO` basis; the run reports the
+equals the commuting-group energy up to the leaf truncation (the run reports the
 discarded tensor norm in `problem.factorized_measurement`); each basis is its own circuit, so an energy
 costs `L + 1` circuits and `(L + 1) x shots` shots, sent as one job by the
 Qiskit provider and as one task per basis on Braket, which
@@ -1299,7 +1325,7 @@ raises `ValueError`. It needs bit strings, so it is refused at construction when
 (`ValueError`: tapering removed the qubits the symmetries act on), and with a provider
 that returns no counts (`NotImplementedError`). Only the Braket provider returns counts;
 the Qiskit provider, and so every IBM device, returns expectation values. A value that is
-not a bool raises `TypeError`. The run log's `[OPTIMIZATION SETUP]` gains a
+not a bool raises `TypeError`. The run log's `[SUMMARY]` gains a
 `symmetry_verification` line with the fraction of shots kept
 ([the run log](#run-log-symmetry-verification)). What it does to a measured energy
 is in [the measurement cost guide](#symmetry-verification).
@@ -1640,6 +1666,9 @@ Options of the periodic SCF: `max_iterations` (default 300),
 `tolerance` (default 1e-7), `density_tolerance` (default 1e-5),
 `smearing`, `width_ha` (the width in Hartree), `mixing` (default
 0.25), `history` (default 7, the mixing history length) and `eigensolver`.
+A `NAO-AE` crystal also takes `multigrid_scf` (`"auto"`, `"off"`,
+`"cascadic"`, `"vcycle"`; an explicit mode runs, or the run log says why it
+could not; see [the NAO-AE guide](#nao-ae-levels)).
 An unknown key raises `TypeError` at `run()`. Ignored for molecules.
 
 ### `eigensolver`
@@ -1897,8 +1926,11 @@ The Stern-layer scale factor applied to the cavity's density thresholds for the 
 
 *sequence of 3 floats, optional*
 
-A static external electric field in V/Angstrom for a periodic `method="dft"`
-calculation. A calculation with a field cannot be saved with `save_state`.
+A static external electric field in V/Angstrom, for `method="dft"`, `"rhf"`,
+`"uhf"` and `"ghf"`: a molecule, or a periodic `method="dft"` calculation with
+a PAW-LCAO basis. A `NAO-AE` crystal raises `NotImplementedError`, and a quantum
+method raises `ValueError`. A periodic calculation with a field cannot be saved
+with `save_state`.
 
 ### `dipole_correction`
 
@@ -1988,7 +2020,7 @@ with or without `hubbard_u` (`"hse06"` with it raises), Hartree-Fock PAW-LCAO (`
 (a spin-orbit dataset or noncollinear initial moments) with `xc="lda"` or
 `"pbe"` (`spin` unset; the forces need a closed shell or a
 magnetized reference with no spin-orbit dataset: a magnetized reference
-with a spin-orbit dataset, or with `xc="pbe"` at full polarization (no
+with a spin-orbit dataset, or with `xc="r2scan"` at full polarization (no
 minority spin, such as H2+), raises `NotImplementedError` by name; `"casida"` where both spins flip, a
 reference with electrons of both spins such as H3, has no size limit); other references
 raise `NotImplementedError` by name, a crystal included (among them a spinor

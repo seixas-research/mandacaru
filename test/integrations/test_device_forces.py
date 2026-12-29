@@ -77,6 +77,22 @@ def test_on_an_exact_circuit_device_the_force_is_the_state_vector_force(taper, e
 
 
 
+def test_the_float32_device_force_is_the_float64_one_to_rounding(exact_h2):
+    """The measured Hessian, ``z``, density matrices and the force are float32; on an exact
+    device the force is the float64 one to the rounding of float32 energies."""
+    from mandacaru.integrations.circuits import CircuitExecutor
+
+    atoms = h2(execute_circuits=True, precision="float32")
+    calc = atoms.calc
+    indices = [int(i) for i in calc.result._raw["indices"]]
+    parameters = [float(t) for t in calc.result._raw["parameters"]]
+    measured = calc.result._problem.device_hessian(indices, parameters, CircuitExecutor(calc))
+    for key in ("gradient", "hessian", "z"):
+        assert measured[key].dtype == np.float32, key
+    force = atoms.get_forces()
+    assert np.max(np.abs(force - exact_h2.get_forces())) < 1e-2
+
+
 def _double_inflection(atoms):
     """The double excitation's angle where its own curvature vanishes (singles at zero). Its
     generator ``G`` has ``G^3 = -G`` on this register, so along it ``E = A + B cos 2t + C sin 2t``

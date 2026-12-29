@@ -174,6 +174,41 @@ fn a_k_mesh_of_a_chain_has_its_roots_among_those_of_the_supercell_at_gamma() {
 }
 
 #[test]
+fn a_shifted_hybrid_mesh_has_the_roots_of_every_momentum() {
+    // Two points along the chain shifted by half a spacing fold onto the doubled cell at its zone
+    // boundary: the mesh route (orbitals of the two points written as the supercell's) and the
+    // self-consistency of that supercell itself must give the same roots, both momenta included.
+    let mut p = chain(1, 2);
+    p.options.functional = "pbe0".into();
+    p.options.shifted = [false, false, true];
+    // One helium atom per cell (the supercell has two) with two functions and a tight wall: the
+    // supercell's exact exchange stays short.
+    p.numbers = vec![2];
+    p.positions = vec![[1.6, 1.6, 0.3]];
+    // A small cell: fewer plane waves in the exact exchange.
+    p.cell = [[3.2, 0., 0.], [0., 3.2, 0.], [0., 0., 2.6]];
+    p.spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into();
+    let started = std::time::Instant::now();
+    let mesh = respond(&p, Kernel::Adiabatic, true, false);
+    let first = started.elapsed().as_secs_f64();
+    p.options.fold_mesh = true;
+    let supercell = respond(&p, Kernel::Adiabatic, true, false);
+    println!(
+        "mesh {first:.1} s, supercell {:.1} s",
+        started.elapsed().as_secs_f64() - first
+    );
+    assert_eq!(mesh.transitions, supercell.transitions);
+    for (a, b) in mesh.roots.iter().zip(&supercell.roots).take(6) {
+        assert!(
+            (a.energy - b.energy).abs() < 2e-5,
+            "{} {}",
+            a.energy,
+            b.energy
+        );
+    }
+}
+
+#[test]
 fn the_real_time_spectrum_peaks_at_the_linear_response_pole() {
     let p = hydrogen(6., 0, "lda");
     let pole = respond(&p, Kernel::Adiabatic, false, false)
@@ -293,9 +328,16 @@ fn the_real_time_spectrum_of_a_hubbard_p_shell_with_a_current_peaks_at_its_respo
     let u = mandacaru_models::hubbard_request::Request::parse(r#"{"H": {"l": "p", "U": 8.0}}"#)
         .unwrap();
     let mut p = hydrogen(6., 0, "lda");
+    // Confined more tightly than the other tests: fewer lattice images, the same physics.
     p.spec = p
         .spec
-        .replace("\"n_polarization\":0", "\"n_polarization\":1");
+        .replace("\"n_polarization\":0", "\"n_polarization\":1")
+        .replace(
+            "\"onset\":4.0,\"width\":2.0,\"wall_radius\":6.0",
+            "\"onset\":2.6,\"width\":1.4,\"wall_radius\":4.0",
+        );
+    assert!(p.spec.contains("\"wall_radius\":4.0"));
+    p.options.tolerance = 1e-8;
     let free = respond(&p, Kernel::Adiabatic, false, false)
         .roots
         .iter()
@@ -598,4 +640,32 @@ fn float32_spinor_roots_follow_float64() {
             b.energy
         );
     }
+}
+
+fn refusal(problem: &Problem) -> String {
+    let ctx = Context::new(Some(2), 3 << 30).unwrap();
+    excitations::<f64>(&ctx, problem, &request(Kernel::Adiabatic, true, false))
+        .unwrap_err()
+        .to_string()
+}
+
+#[test]
+fn a_smeared_cell_with_partly_filled_bands_refuses_its_response_by_name() {
+    let mut smeared = hydrogen(6., 0, "lda");
+    smeared.options.smearing = 0.2;
+    let message = refusal(&smeared);
+    assert!(message.contains("needs whole occupied bands"), "{message}");
+}
+
+#[test]
+fn a_cell_without_empty_bands_refuses_its_response_by_name() {
+    // One zeta of helium: one band, filled.
+    let mut helium = hydrogen(6., 0, "lda");
+    helium.numbers = vec![2];
+    helium.positions = vec![[3., 3., 3.]];
+    let message = refusal(&helium);
+    assert!(
+        message.contains("no occupied or no empty bands"),
+        "{message}"
+    );
 }

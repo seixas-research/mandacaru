@@ -1,0 +1,84 @@
+\chapter{A first calculation}
+\label{ch:first}
+
+\section{Hydrogen with the ASE calculator}
+
+\opt{Mandacaru} is an ASE calculator. Give the molecule a cell with vacuum
+around it, attach the calculator and ask for the energy:
+
+\begin{python}
+from ase import Atoms
+from mandacaru import Mandacaru
+
+atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
+atoms.calc = Mandacaru(method="rhf", basis="NAO-AE", grid_spacing=0.35)
+
+energy = atoms.get_potential_energy()
+print(f"E = {energy:.4f} eV")
+print("converged:", atoms.calc.result.success)
+atoms.calc.close()
+\end{python}
+\begin{runoutput}
+E = -30.8107 eV
+converged: True
+\end{runoutput}
+
+What happens when you ask for the energy:
+
+\begin{enumerate}
+  \item The cell and \opt{grid\_spacing} (in \AA, default 0.2) define a uniform
+    real-space grid. \opt{NAO-AE} integrals are formed on an atom-centered grid,
+    and the uniform grid carries the volumetric output. PAW-LCAO and Gaussian
+    bases integrate on the uniform grid.
+  \item Basis functions, integrals and the self-consistent field run in the Rust
+    engine, in Hartree atomic units. Python converts to eV at the edge.
+  \item If the SCF does not converge, the calculator raises
+    \opt{RuntimeError}. Nothing is silently substituted.
+\end{enumerate}
+
+\begin{mdwarn}
+The default method is \opt{"adapt-vqe"}. A bare \opt{Mandacaru()} runs a
+variational quantum simulation, not Hartree--Fock.
+\end{mdwarn}
+
+\section{The result object}
+
+\opt{calc.run(atoms)} returns the result directly, and \opt{calc.result} keeps
+the last one. A context manager closes the calculator, which releases its native
+memory and scratch folder:
+
+\begin{python}
+with Mandacaru(method="dft", xc="pbe", basis="NAO-AE", grid_spacing=0.35,
+               parallelization={"threads": 2},
+               resources={"memory_limit_bytes": 512 * 1024**2}) as calc:
+    result = calc.run(atoms)
+    print(result.in_units("eV"), result.success, result.num_particles)
+\end{python}
+
+A calculation that needs more memory than \opt{memory\_limit\_bytes} (default
+32~GiB) raises \opt{MemoryError}.
+
+\section{Counting qubits before you run}
+
+\opt{estimate\_qubits} counts the basis functions of a geometry without
+computing any integral:
+
+\begin{python}
+from ase.build import molecule
+from mandacaru import estimate_qubits
+
+water = molecule("H2O")
+water.center(vacuum=3.0)
+for size in ("SZ", "DZP"):
+    estimate = estimate_qubits(water, basis={"name": "NAO-AE", "size": size})
+    print(size, estimate.n_spatial_orbitals, "orbitals,", estimate.n_qubits, "qubits")
+\end{python}
+\begin{runoutput}
+SZ 7 orbitals, 14 qubits
+DZP 24 orbitals, 48 qubits
+\end{runoutput}
+
+There is one qubit per spin orbital; \opt{mapping="parity\_reduced"} uses two
+fewer. The estimate is for the full basis: an active space makes the register
+smaller, and \opt{calc.n\_qubits} reports the size actually used. The function
+does not count PAW-LCAO bases.

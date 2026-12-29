@@ -460,7 +460,8 @@ fn production_dlpno_mp2_analytic_forces_match_finite_differences_rhf_and_uhf() {
     )
     .unwrap();
 
-    // 1. RHF H4 with frozen core, partial domains, pno_cutoff > 0.
+    // 1. RHF H4 with two correlated occupied orbitals, partial domains, pno_cutoff > 0: the
+    // couplings between pairs and the localization response enter the force only then.
     let (base_r, _) = molecule_in(
         &ctx,
         "lda-sr",
@@ -471,7 +472,7 @@ fn production_dlpno_mp2_analytic_forces_match_finite_differences_rhf_and_uhf() {
         DF0_SPACING,
         &dz,
     );
-    let spec_rhf = r#"{"orbitals": 3, "frozen": [0], "method": "dlpno-mp2", "full_domains": false, "pno_cutoff": 1e-6, "amplitude_tolerance": 1e-10}"#;
+    let spec_rhf = r#"{"orbitals": 4, "method": "dlpno-mp2", "full_domains": false, "pno_cutoff": 1e-3, "amplitude_tolerance": 1e-10}"#;
     let (_, analytic_r) =
         dlpno_energy_and_force(&base_r, Method::Hf("rhf"), [2, 2], spec_rhf, true);
     let analytic_r = analytic_r.unwrap();

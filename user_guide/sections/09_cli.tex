@@ -1,0 +1,99 @@
+\chapter{The command line}
+\label{ch:cli}
+
+The \opt{mandacaru} command runs one calculation and prints JSON. Each flag sets
+one constructor option; everything else keeps its Python default. For anything
+else, such as an optimizer, an active space or hardware, write a script.
+
+\section{Geometry files}
+
+The geometry needs a cell. A plain \file{.xyz} file has none and fails; use an
+extended XYZ file with \opt{Lattice="..."}, or a JSON geometry with
+\opt{numbers}, \opt{positions} and \opt{cell}. This \file{water.xyz} works:
+
+\begin{shell}
+3
+Lattice="6.0 0.0 0.0 0.0 6.0 0.0 0.0 0.0 6.0" Properties=species:S:1:pos:R:3 pbc="F F F"
+O 3.0000 3.0000 3.1193
+H 3.0000 3.7632 2.5228
+H 3.0000 2.2368 2.5228
+\end{shell}
+
+\begin{shell}
+mandacaru water.xyz --method rhf --basis NAO-AE
+\end{shell}
+\begin{runoutput}
+{
+  "energy_ev": -2069.5352131003992,
+  "converged": true,
+  "method": "rhf"
+}
+\end{runoutput}
+
+With forces, a JSON report file and a run log:
+
+\begin{shell}
+mandacaru water.xyz --method dft --xc pbe --basis NAO-AE --grid-spacing 0.25 --forces --output water.json --txt water.log
+\end{shell}
+\begin{runoutput}
+{
+  "energy_ev": -2078.4657027346943,
+  "converged": true,
+  "method": "dft",
+  "forces_ev_per_angstrom": [
+    [
+      -5.544389799495253e-15,
+      5.138096695744087e-13,
+      0.3313892437951439
+    ],
+    [
+      2.5992029223919517e-15,
+      0.18368482051940638,
+      -0.16569462189757195
+    ],
+    [
+      2.9451868771033014e-15,
+      -0.1836848205199202,
+      -0.16569462189757195
+    ]
+  ]
+}
+\end{runoutput}
+
+\section{Flags}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}llX@{}}
+\toprule
+Flag & Default & Sets \\
+\midrule
+\opt{--method} & \opt{dft} & the method \\
+\opt{--xc} & \opt{lda} & the functional of \opt{dft} \\
+\opt{--basis} & \opt{NAO-AE} & a basis name, without options \\
+\opt{--grid-spacing} & \opt{0.2} & grid spacing in \AA \\
+\opt{--precision} & \opt{float64} & \opt{float64} or \opt{float32} \\
+\opt{--parallelization} & automatic & \opt{kpts=K,bands=B,threads=T} \\
+\opt{--memory-mb} & \opt{32768} & memory budget in MiB \\
+\opt{--forces} & off & also compute forces \\
+\opt{--output} & none & write the JSON report to a file \\
+\opt{--txt} & none & write the run log \\
+\opt{--save-hamiltonian} & none & cache the qubit Hamiltonian \\
+\opt{--load-hamiltonian} & none & solve a cached Hamiltonian \\
+\opt{--load-crystal} & none & solve a cached crystal \\
+\opt{--crystal-orbitals} & not passed & \opt{k-space} or \opt{real-space} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{mdwarn}
+The command defaults to \opt{dft}, while \opt{Mandacaru()} defaults to
+\opt{adapt-vqe}: a quantum run from the shell needs \opt{--method}. There is no
+dry-run flag and no k-mesh flag.
+\end{mdwarn}
+
+\section{Many calculations}
+
+\opt{mandacaru farm MANIFEST --workers W} runs the calculations listed in a JSON
+or TOML manifest, each in its own process and folder, and writes a summary.
+\opt{--task I} runs one task for a scheduler's array job, and \opt{--gather}
+builds the summary afterwards.

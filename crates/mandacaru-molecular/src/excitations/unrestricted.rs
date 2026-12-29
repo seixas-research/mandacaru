@@ -91,6 +91,26 @@ pub struct Unrestricted<'a, R: MolecularReal = f64> {
 }
 
 impl<'a, R: MolecularReal> Unrestricted<'a, R> {
+    /// The kernel of the eigenvalue problem: a meta-GGA's transition densities are integrated on
+    /// the finer rule of [`super::engine_kernel::EngineKernel::transition`]. The operator built
+    /// without it is the orbital Hessian of the SCF, which the Z-vector solves with.
+    pub(super) fn refine_kernel(
+        &mut self,
+        integrals: &crate::MolecularIntegrals<R>,
+        reference: &crate::MeanField<R>,
+    ) -> mandacaru_math::Result<()> {
+        let (Some(_), Some(name)) = (&self.engine, reference.functional.as_deref()) else {
+            return Ok(());
+        };
+        let densities = &reference.densities;
+        if let Some(fine) =
+            super::engine_kernel::EngineKernel::transition(integrals, name, densities)?
+        {
+            self.engine = Some(fine);
+        }
+        Ok(())
+    }
+
     /// The operator of `reference` (a converged unrestricted Hartree-Fock or Kohn-Sham state of
     /// `integrals`, open shell or not) for `coupling`.
     pub fn new(

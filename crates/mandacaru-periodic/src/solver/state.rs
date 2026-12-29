@@ -21,8 +21,10 @@
 //! (smearing and its width, the exchange-divergence treatment, a fixed electron count). The
 //! options that only steer the iteration (mixing, tolerances, the iteration limit) are not in it.
 //!
-//! **Precision.** A float32 crystal's state is held widened (every value is exactly a float32),
-//! and the file holds four-byte numbers; reading it gives back the very values.
+//! **Precision.** A float32 crystal's state arrays are float32 in memory and four-byte numbers in
+//! the file; reading it gives back the very values. The energies, the k-points and the iteration
+//! record are written as the bit patterns of float64 numbers (each value of a float32 run is
+//! exactly a float32).
 //!
 //! **Reading.** The reader streams the file through its checksum first, compares the size of
 //! every section with what the crystal says it must be before reserving anything, and reserves
@@ -48,6 +50,10 @@ const SPIN_ORBIT: u64 = 2;
 const KINETIC: u64 = 4;
 const SOLVATED: u64 = 8;
 const KINETIC_POTENTIAL: u64 = 16;
+/// The file holds the sphere record (`sphere_*`), written whether or not the run had spheres.
+const SPHERE_RECORD: u64 = 32;
+/// The sections of the sphere record.
+const SPHERE_SECTIONS: usize = 5;
 
 fn identity<R: PeriodicReal>(c: &Crystal<R>, options: &Options) -> [(String, String); 4] {
     [
@@ -240,7 +246,8 @@ where
             | flag(result.spin_orbit_energy.is_some(), SPIN_ORBIT)
             | flag(result.kinetic_density.is_some(), KINETIC)
             | flag(result.kinetic_potential.is_some(), KINETIC_POTENTIAL)
-            | flag(result.solvation.is_some(), SOLVATED);
+            | flag(result.solvation.is_some(), SOLVATED)
+            | SPHERE_RECORD;
         let shape: Vec<u64> = [
             spins,
             nk,
@@ -256,11 +263,37 @@ where
         .map(|&v| v as u64)
         .chain([flags])
         .collect();
-        let sections = 14 + (tasks + 1) * (1 + usize::from(has_matrices));
+        let sections = 14 + SPHERE_SECTIONS + (tasks + 1) * (1 + usize::from(has_matrices));
+        // The sphere report: the blocks and operators the last spectrum was diagonalized with
+        // (the input state), which the output density matrices below do not reproduce.
+        let sphere = result.sphere.as_ref();
+        let operators = sphere.map_or(&[][..], |s| s.operators.as_slice());
+        let dual = sphere
+            .and_then(|s| s.dual_operators.as_deref())
+            .unwrap_or(&[]);
+        let sphere_shape = [
+            u64::from(sphere.is_some()),
+            operators.len() as u64,
+            operators.first().map_or(0, |m| m.nrows()) as u64,
+            dual.len() as u64,
+        ];
+        let sphere_state: Vec<R> =
+            flat_complex(sphere.iter().flat_map(|s| s.state.iter().flatten()));
+        let sphere_operators: Vec<R> = flat_complex(operators.iter().flat_map(|m| m.iter()));
+        let sphere_dual: Vec<R> = flat_complex(dual.iter().flat_map(|m| m.iter()));
+        let sphere_energies =
+            sphere.map_or_else(Vec::new, |s| vec![s.hartree.report(), s.xc.report()]);
         let kpoints: Vec<f64> = self
             .points
             .iter()
-            .flat_map(|p| [p.fractional[0], p.fractional[1], p.fractional[2], p.weight.report()])
+            .flat_map(|p| {
+                [
+                    p.fractional[0],
+                    p.fractional[1],
+                    p.fractional[2],
+                    p.weight.report(),
+                ]
+            })
             .collect();
         let scalars = [
             result.energy.report(),
@@ -316,6 +349,11 @@ where
             file.put_indices("history", &bits(&history))?;
             file.put_indices("solvation", &bits(&solvation))?;
             file.put_indices("blocking", &encode_blocking(&result.irrep_blocking))?;
+            file.put_indices("sphere_shape", &sphere_shape)?;
+            file.put_as("sphere_state", &sphere_state)?;
+            file.put_as("sphere_operators", &sphere_operators)?;
+            file.put_as("sphere_dual", &sphere_dual)?;
+            file.put_indices("sphere_energies", &bits(&sphere_energies))?;
             file.put_as("eigenvalues", &eigenvalues)?;
             file.put_as("occupations", &occupations)?;
             file.put_as("density", result.density.as_slice())?;
@@ -348,6 +386,71 @@ where
             Ok(())
         })?;
         Ok(())
+    }
+
+    /// The sphere report of a file's sphere record, `None` for a run without one. Every section
+    /// is checked against the shape this crystal's spheres have before it is read.
+    fn read_spheres(
+        &self,
+        reader: &mut Reader,
+    ) -> Result<Option<super::super::sphere_hartree::Report<R>>> {
+        let ctx = &self.context;
+        let bad = || invalid("the file holds sphere terms of another shape than this crystal's");
+        let shape = reader.get_indices("sphere_shape")?;
+        let [present, count, rows, dual] = shape[..] else {
+            return Err(bad());
+        };
+        if present == 0 {
+            return Ok(None);
+        }
+        let spheres = self.sphere_hartree()?.ok_or_else(bad)?;
+        let blocks = spheres.working().reference_blocks();
+        let (count, rows, dual) = (count as usize, rows as usize, dual as usize);
+        if count != self.sphere_channels()
+            || (rows != self.p && rows != 2 * self.p)
+            || (dual != 0 && dual != count)
+        {
+            return Err(bad());
+        }
+        let mut complex = |name: &str, len: usize| -> Result<Vec<Complex<R>>> {
+            if reader.len(name) != Some(product(&[2, len])?) {
+                return Err(bad());
+            }
+            let values = reader.get_as::<R>(name)?;
+            let _pairs = ctx.reserve(product(&[values.len(), 8])?)?;
+            Ok(unflat(&values))
+        };
+        let state = complex("sphere_state", blocks.iter().map(Vec::len).sum())?;
+        let mut rest = state.as_slice();
+        let state: Vec<Vec<Complex<R>>> = blocks
+            .iter()
+            .map(|block| {
+                let (head, tail) = rest.split_at(block.len());
+                rest = tail;
+                head.to_vec()
+            })
+            .collect();
+        let size = product(&[rows, rows])?;
+        let mut matrices = |name: &str, n: usize| -> Result<Vec<DMatrix<Complex<R>>>> {
+            Ok(complex(name, product(&[n, size])?)?
+                .chunks_exact(size.max(1))
+                .map(|m| DMatrix::from_column_slice(rows, rows, m))
+                .collect())
+        };
+        let operators = matrices("sphere_operators", count)?;
+        let dual_operators = matrices("sphere_dual", dual)?;
+        let energies = exact(ctx, reader, "sphere_energies")?;
+        let [hartree, xc] = energies[..] else {
+            return Err(bad());
+        };
+        Ok(Some(super::super::sphere_hartree::Report {
+            state,
+            operators,
+            dual_operators: (dual != 0).then_some(dual_operators),
+            hartree: R::constant(hartree),
+            xc: R::constant(xc),
+            p: self.p,
+        }))
     }
 
     /// The result saved in `path` for this crystal and these `options`: the SCF is not run. A
@@ -482,10 +585,7 @@ where
         let table = |reader: &mut Reader, name: &str| -> Result<Vec<Vec<R>>> {
             let flat = reader.get_as::<R>(name)?;
             let _copy = ctx.reserve(product(&[flat.len(), 8])?)?;
-            Ok(flat
-                .chunks_exact(bands.max(1))
-                .map(<[R]>::to_vec)
-                .collect())
+            Ok(flat.chunks_exact(bands.max(1)).map(<[R]>::to_vec).collect())
         };
         let eigenvalues = table(&mut reader, "eigenvalues")?;
         let occupations = table(&mut reader, "occupations")?;
@@ -495,14 +595,13 @@ where
             out.as_mut_slice().copy_from_slice(&values);
             Ok(out)
         };
-        let complex =
-            |reader: &mut Reader, name: &str, len: usize| -> Result<Buffer<Complex<R>>> {
-                let values = reader.get_as::<R>(name)?;
-                let _pairs = ctx.reserve(product(&[values.len(), 8])?)?;
-                let mut out = ctx.allocate::<Complex<R>>(len)?;
-                out.as_mut_slice().copy_from_slice(&unflat(&values));
-                Ok(out)
-            };
+        let complex = |reader: &mut Reader, name: &str, len: usize| -> Result<Buffer<Complex<R>>> {
+            let values = reader.get_as::<R>(name)?;
+            let _pairs = ctx.reserve(product(&[values.len(), 8])?)?;
+            let mut out = ctx.allocate::<Complex<R>>(len)?;
+            out.as_mut_slice().copy_from_slice(&unflat(&values));
+            Ok(out)
+        };
         let density = real(&mut reader, "density", field)?;
         let potential = real(&mut reader, "potential", field)?;
         let moments = complex(&mut reader, "moments", self.channels)?;
@@ -587,9 +686,21 @@ where
                     .saturating_add(product(&[2, tasks, std::mem::size_of::<Vec<f64>>()])?),
             )?,
         };
-        // The sphere terms are a function of the stored density matrices: the state carries no
-        // copy of them, so they are rebuilt here, and a result without them says why.
-        if let Some(spheres) = self.sphere_hartree()? {
+        // The sphere terms are those the live run diagonalized with, as stored. A file without
+        // the record (written before it existed) rebuilds them from its density matrices, which
+        // agrees with the live run to the SCF residual; a result without them says why.
+        if flags & SPHERE_RECORD != 0 {
+            result.sphere = self.read_spheres(&mut reader)?;
+            result.projector_operators = super::super::sphere_hartree::combined_operators(
+                self.spinor,
+                result.hubbard.as_ref(),
+                result.sphere.as_ref(),
+            );
+            if result.sphere.is_none() && self.sphere_hartree()?.is_some() {
+                result.sphere_linearization =
+                    Some("the SCF stopped before the sphere terms were switched on".to_string());
+            }
+        } else if let Some(spheres) = self.sphere_hartree()? {
             if has_matrices {
                 let working = spheres.working();
                 let mut blocks = working.blocks(&self.projected_on(

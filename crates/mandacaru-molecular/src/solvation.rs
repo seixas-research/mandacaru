@@ -12,9 +12,7 @@ use crate::invalid;
 use mandacaru_basis::{Basis, RadialMemo};
 use mandacaru_math::{fft::Fft3, Context, Result, SpatialGrid, C64};
 use mandacaru_models::grid_xc::GridReal;
-use mandacaru_periodic::solvation::{
-    solve_solvation_reaction_field, SolvationState, SolventModel,
-};
+use mandacaru_periodic::solvation::{solve_solvation_reaction_field, SolvationState, SolventModel};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use rayon::prelude::*;
 use std::f64::consts::PI;
@@ -172,6 +170,45 @@ impl PeriodicSpline3D {
         self.eval_value_and_grad(r).0
     }
 
+    /// The adjoint of the spline: the derivative, with respect to the grid values it
+    /// interpolates, of `sum_p weights[p] * value(points[p])`.
+    pub fn adjoint(
+        ctx: &Context,
+        shape: [usize; 3],
+        origin: [f64; 3],
+        cell_cols: Matrix3<f64>,
+        points: &[[f64; 3]],
+        weights: &[f64],
+    ) -> Result<Vec<f64>> {
+        let n = shape[0] * shape[1] * shape[2];
+        let inv_cell = cell_cols
+            .try_inverse()
+            .ok_or_else(|| invalid("singular cell matrix in PeriodicSpline3D"))?;
+        let mut deposit = vec![0.0; n];
+        for (r, &weight) in points.iter().zip(weights) {
+            let rel = Vector3::new(r[0] - origin[0], r[1] - origin[1], r[2] - origin[2]);
+            let frac = inv_cell * rel;
+            let mut w = [[0.0; 4]; 3];
+            let mut at = [[0usize; 4]; 3];
+            for d in 0..3 {
+                let u = frac[d].rem_euclid(1.0) * shape[d] as f64;
+                let i = u.floor() as isize;
+                w[d] = Self::weights_1d(u - i as f64).0;
+                at[d] = [0, 1, 2, 3].map(|a| (i + a - 1).rem_euclid(shape[d] as isize) as usize);
+            }
+            for a in 0..4 {
+                for b in 0..4 {
+                    for c in 0..4 {
+                        deposit[(at[0][a] * shape[1] + at[1][b]) * shape[2] + at[2][c]] +=
+                            weight * w[0][a] * w[1][b] * w[2][c];
+                    }
+                }
+            }
+        }
+        // The prefilter is a symmetric circulant: it is its own adjoint.
+        Ok(Self::new(ctx, shape, origin, cell_cols, &deposit)?.coeffs)
+    }
+
     /// Evaluate `(value, grad_cartesian)` at `r`, returning `(0.0, [0.0; 3])` if `r` lies outside
     /// the primary box `[origin, origin + cell)` (prevents periodic wrap-around onto isolated molecules).
     #[inline]
@@ -291,9 +328,7 @@ impl MolecularSolvation {
         let box_grid = SpatialGrid::new(
             shape,
             origin,
-            [
-                step[0], 0.0, 0.0, 0.0, step[1], 0.0, 0.0, 0.0, step[2],
-            ],
+            [step[0], 0.0, 0.0, 0.0, step[1], 0.0, 0.0, 0.0, step[2]],
             true,
         )?;
         let box_cell = Matrix3::from_diagonal(&Vector3::new(lengths[0], lengths[1], lengths[2]));
@@ -394,9 +429,8 @@ impl MolecularSolvation {
                             continue;
                         }
                         let c = engine.grid.centers[ia];
-                        let r2 = (p[0] - c[0]).powi(2)
-                            + (p[1] - c[1]).powi(2)
-                            + (p[2] - c[2]).powi(2);
+                        let r2 =
+                            (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
                         if r2 < 3.0 {
                             sum += (-ALPHA_CORE * r2).exp();
                         }
@@ -475,6 +509,7 @@ impl MolecularSolvation {
                 &grad_phi_vac,
                 net_charge,
                 start,
+                mandacaru_periodic::solvation::REACTION_TOLERANCE,
             )?;
             warm.clear();
             warm.extend_from_slice(&out.phi_pol);

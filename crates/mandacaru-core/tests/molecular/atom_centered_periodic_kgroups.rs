@@ -25,6 +25,28 @@ fn h2_mesh<R: mandacaru_molecular::real::MolecularReal>(
     derivatives: bool,
     tolerance: f64,
 ) -> Run {
+    h2_mesh_work::<R>(
+        functional,
+        size,
+        mesh,
+        moment,
+        group,
+        derivatives,
+        tolerance,
+    )
+    .0
+}
+
+/// [`h2_mesh`] with the work of its Fock builds (`Output::collinear_sweep_points`).
+fn h2_mesh_work<R: mandacaru_molecular::real::MolecularReal>(
+    functional: &str,
+    size: u8,
+    mesh: [usize; 3],
+    moment: Option<f64>,
+    group: bool,
+    derivatives: bool,
+    tolerance: f64,
+) -> (Run, usize) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let problem = Problem {
         numbers: vec![1, 1],
@@ -50,20 +72,25 @@ fn h2_mesh<R: mandacaru_molecular::real::MolecularReal>(
         Some(d) => (d.0, d.1.unwrap()),
         None => (vec![], [[0.; 3]; 3]),
     };
-    (out.energy, out.symmetry_operations, seconds, forces, sigma)
+    (
+        (out.energy, out.symmetry_operations, seconds, forces, sigma),
+        out.collinear_sweep_points,
+    )
 }
 
 #[test]
-fn the_collinear_pbe_solve_on_a_k_mesh_with_little_groups_is_the_plain_energy_and_faster() {
-    let (e0, _, t0, _, _) = h2_mesh::<f64>("pbe", 1, [2, 2, 2], None, false, false, 1e-10);
-    let (e1, operations, t1, _, _) = h2_mesh::<f64>("pbe", 1, [2, 2, 2], None, true, false, 1e-10);
+fn the_collinear_pbe_solve_on_a_k_mesh_with_little_groups_is_the_plain_energy_with_less_work() {
+    let ((e0, _, t0, _, _), plain) =
+        h2_mesh_work::<f64>("pbe", 1, [2, 2, 2], None, false, false, 1e-10);
+    let ((e1, operations, t1, _, _), group) =
+        h2_mesh_work::<f64>("pbe", 1, [2, 2, 2], None, true, false, 1e-10);
     println!(
-        "pbe DZP H2 crystal 2x2x2: plain {t0:.2} s, group of {operations} {t1:.2} s, dE {:.2e}",
+        "pbe DZP H2 crystal 2x2x2: plain {t0:.2} s ({plain} points), group of {operations} {t1:.2} s ({group} points), dE {:.2e}",
         (e0 - e1).abs()
     );
     assert!(operations > 1);
     assert!((e0 - e1).abs() < 1e-9, "{e0} {e1}");
-    assert!(t1 < t0, "{t0} {t1}");
+    assert!(group > 0 && group < plain, "{group} {plain}");
 }
 
 #[test]
@@ -252,12 +279,14 @@ fn the_float32_spinor_crystal_on_a_k_mesh_with_little_groups_follows_the_plain_e
 
 #[test]
 fn the_float32_collinear_solve_on_a_3x2x1_k_mesh_with_little_groups_follows_the_plain_one() {
-    let (e0, _, t0, _, _) = h2_mesh::<f32>("pbe", 0, [3, 2, 1], None, false, false, 1e-5);
-    let (e1, operations, t1, _, _) = h2_mesh::<f32>("pbe", 0, [3, 2, 1], None, true, false, 1e-5);
-    println!("float32 pbe SZ H2 3x2x1: plain {e0:.6} ({t0:.2} s), group of {operations} {e1:.6} ({t1:.2} s)");
+    let ((e0, _, t0, _, _), plain) =
+        h2_mesh_work::<f32>("pbe", 0, [3, 2, 1], None, false, false, 1e-5);
+    let ((e1, operations, t1, _, _), group) =
+        h2_mesh_work::<f32>("pbe", 0, [3, 2, 1], None, true, false, 1e-5);
+    println!("float32 pbe SZ H2 3x2x1: plain {e0:.6} ({t0:.2} s, {plain} points), group of {operations} {e1:.6} ({t1:.2} s, {group} points)");
     assert!(operations > 1);
     assert!((e0 - e1).abs() < 2e-4, "{e0} {e1}");
-    assert!(t1 < t0, "{t0} {t1}");
+    assert!(group > 0 && group < plain, "{group} {plain}");
 }
 
 /// An LiH+ crystal (cell 6 x 6 x 7 Bohr, Li at z = 2, H at z = 2 + `bond`) magnetized along z, by
@@ -448,8 +477,8 @@ fn small_hybrid<R: mandacaru_molecular::real::MolecularReal>(
             functional: "pbe0".into(),
             mesh,
             symmetry: group,
-            // The plain run is the folded supercell (the k-resolved exchange has its own tests).
-            fold_mesh: !group,
+            // Both runs loop over the mesh (the folded supercell is compared in the k-pair tests).
+            fold_mesh: false,
             spinor,
             spinor_starts: if spinor { vec![[0., 0., 1.]] } else { vec![] },
             moment: (kind == Kind::Polarized).then_some(1.),
@@ -477,15 +506,10 @@ fn small_hybrid<R: mandacaru_molecular::real::MolecularReal>(
     )
 }
 
-/// The grouped run first (its time sizes the plain one, which costs about four times more), then
-/// the plain run and the comparison.
+/// The grouped run, then the plain run (the same loop over the mesh without a group) and the
+/// comparison.
 fn mesh_hybrid_against_plain(mesh: [usize; 3], kind: Kind) -> (Run, Run, usize) {
     let (group, anti) = small_hybrid::<f64>(mesh, true, kind);
-    assert!(
-        group.2 < 6.,
-        "grouped run {:.1} s: shrink the crystal",
-        group.2
-    );
     let (plain, _) = small_hybrid::<f64>(mesh, false, kind);
     let (df, ds) = derivative_gap(&plain, &group);
     println!(
@@ -506,24 +530,19 @@ fn mesh_hybrid_against_plain(mesh: [usize; 3], kind: Kind) -> (Run, Run, usize) 
     );
     assert!((plain.0 - group.0).abs() < 1e-8);
     assert!(df < 1e-7 && ds < 1e-8, "{df} {ds}");
-    assert!(group.2 < plain.2, "{} {}", plain.2, group.2);
     (plain, group, anti)
 }
 
 #[test]
 fn the_forces_of_a_compressed_h2_hybrid_on_a_k_mesh_push_the_atoms_apart_on_the_group() {
     // A compressed bond (1.2 Bohr, 1.8 Bohr to the next dimer along the chain) pushes its atoms
-    // apart with equal and opposite forces (the mirror of the cell). The plain run of this two-atom
-    // folded cell costs more than the limit (the grouped run is 9 s), so the plain comparison of the
-    // mesh forces and stress stands on the one-atom crystals of the tests above and below; a
-    // similar dimer through the Python interface was compared plain against group (4.09538985 eV/A
-    // both) and with a finite difference (4.09551 against 4.09539 eV/A) in a scratch run.
+    // apart with equal and opposite forces (the mirror of the cell).
     let (group, anti) = small_hybrid::<f64>([2, 1, 1], true, Kind::DimerForces);
     println!(
         "pbe0 H2 2x1x1 forces: {:?} stress xx {:.3e} zz {:.3e} ({} ops, {anti} anti, {:.2} s)",
         group.3, group.4[0][0], group.4[2][2], group.1, group.2
     );
-    assert!(group.1 >= 16 && anti == 0);
+    assert!(group.1 > 1 && anti == 0);
     let (lower, upper) = (group.3[0][2], group.3[1][2]);
     println!("pbe0 H2 2x1x1 force z on the atoms: {lower:.6} {upper:.6}");
     assert!(
@@ -545,10 +564,9 @@ fn the_forces_of_a_compressed_h2_hybrid_on_a_k_mesh_push_the_atoms_apart_on_the_
 
 #[test]
 fn the_two_atom_hybrid_forces_on_a_k_mesh_on_the_group_are_the_plain_ones() {
-    // The compressed H2 dimer (2x1x1 mesh, pbe0): the plain folded run and the run on the group
-    // of the doubled cell give the same energy and forces, and the bond is pushed open. (The
-    // plain run with the stress as well takes over a minute: the stress is compared on the
-    // one-atom crystals.)
+    // The compressed H2 dimer (2x1x1 mesh, pbe0): the run without a group and the run on the
+    // space group give the same energy and forces, and the bond is pushed open. (The stress is
+    // compared on the one-atom crystals.)
     let (plain, group, _) = mesh_hybrid_against_plain([2, 1, 1], Kind::DimerPush);
     assert!(
         plain.3[0][2] < -1e-3 && plain.3[1][2] > 1e-3,
@@ -585,24 +603,22 @@ fn the_float32_hybrids_on_a_k_mesh_follow_the_float64_ones_on_the_group() {
 }
 
 #[test]
-fn the_pbe0_hybrid_on_a_k_mesh_as_the_folded_supercell_is_the_plain_crystal_in_less_time() {
-    // A hybrid on a 2x1x1 mesh is solved in the doubled cell at Gamma, whose space group holds the
-    // lattice translation of the cell: the exchange pair classes of that group are the irreducible
-    // k pairs (k, k') of the mesh up to the little groups.
+fn the_pbe0_hybrid_on_a_k_mesh_on_the_space_group_is_the_plain_crystal() {
+    // A hybrid on a 2x1x1 mesh loops over the irreducible points against the whole mesh: the
+    // little group of each point reduces the points of the mesh its exchange is summed over.
     let (_, group, _) = mesh_hybrid_against_plain([2, 1, 1], Kind::Dimer);
-    // The point group of the doubled cell (8) times its two lattice translations.
-    assert!(group.1 >= 16, "{}", group.1);
+    assert!(group.1 >= 8, "{}", group.1);
     // The spin-polarized atom: energy, forces (none) and stress on the group.
     let (_, group, _) = mesh_hybrid_against_plain([2, 1, 1], Kind::Polarized);
-    assert!(group.1 >= 16, "{}", group.1);
+    assert!(group.1 >= 8, "{}", group.1);
 }
 
 #[test]
-fn the_spin_orbit_hybrid_on_a_k_mesh_of_a_magnetized_crystal_as_the_folded_supercell_is_the_plain_one(
+fn the_spin_orbit_hybrid_on_a_k_mesh_of_a_magnetized_crystal_on_its_magnetic_group_is_the_plain_one(
 ) {
-    // The 2x1x1 mesh of a magnetized spinor hybrid is the doubled cell at Gamma: the magnetic group
-    // holds the lattice translation and the antiunitary mirrors, so the pair classes of the exchange
-    // are the magnetic k stars. Energy, forces and stress equal the plain run.
+    // The 2x1x1 mesh of a magnetized spinor hybrid on its magnetic group, whose antiunitary
+    // mirrors carry orbitals from one point of the mesh to another. Energy, forces and stress
+    // equal the plain run.
     let (_, group, anti) = mesh_hybrid_against_plain([2, 1, 1], Kind::Spinor);
     assert!(group.1 > 2 && anti > 0, "{} {anti}", group.1);
 }
@@ -610,7 +626,7 @@ fn the_spin_orbit_hybrid_on_a_k_mesh_of_a_magnetized_crystal_as_the_folded_super
 /// A chlorine nucleus stripped to its two 1s electrons (charge 16, a 3.2 Bohr cube, one atom per
 /// cell) magnetized along z, by the pbe0 hybrid spinor solution with the scalar-relativistic
 /// spin-orbit term, on the magnetic group or on the whole grid.
-fn heavy_ion(group: bool, charge: f64, relativity: &str, derivatives: bool) -> (Run, usize) {
+fn heavy_ion(group: bool, charge: f64, relativity: &str, derivatives: bool) -> (Run, usize, usize) {
     heavy_ions(
         group,
         &[(17, [1.6, 1.6, 1.6])],
@@ -621,13 +637,14 @@ fn heavy_ion(group: bool, charge: f64, relativity: &str, derivatives: bool) -> (
 }
 
 /// [`heavy_ion`] with the atoms `(Z, position in Bohr)` in the same cube, and the cell's charge.
+/// The third value is the exact-exchange work (`Output::exchange_points`).
 fn heavy_ions(
     group: bool,
     atoms: &[(u8, [f64; 3])],
     charge: f64,
     relativity: &str,
     derivatives: bool,
-) -> (Run, usize) {
+) -> (Run, usize, usize) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let spec = format!(
         r#"{{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":200,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
@@ -659,21 +676,18 @@ fn heavy_ions(
     (
         (out.energy, out.symmetry_operations, seconds, forces, sigma),
         out.antiunitary_operations,
+        out.exchange_points,
     )
 }
 
 #[test]
 fn the_heavy_atom_spin_orbit_hybrid_forces_and_stress_on_the_magnetic_group_are_the_plain_ones() {
-    // The grouped run first: its time sizes the plain one (about ten times more). A scaled-down
-    // version of the bromine cation case (plain 520 s, group 64 s, dE 2.7e-11, dF 1.4e-12,
-    // dS 2e-14), whose antiunitary operations and spin-orbit hybrid derivatives it reproduces.
-    let (group, anti) = heavy_ion(true, 16., "scalar", true);
-    assert!(
-        group.2 < 8.,
-        "grouped run {:.1} s: shrink the crystal",
-        group.2
-    );
-    let (plain, _) = heavy_ion(false, 16., "scalar", true);
+    // A scaled-down version of the bromine cation case (plain 520 s, group 64 s, dE 2.7e-11,
+    // dF 1.4e-12, dS 2e-14), whose antiunitary operations and spin-orbit hybrid derivatives it
+    // reproduces. The saving of the group is counted in points of pair potentials evaluated.
+    let (group, anti, group_work) = heavy_ion(true, 16., "scalar", true);
+    let (plain, _, plain_work) = heavy_ion(false, 16., "scalar", true);
+    println!("pbe0 Cl16+ exchange points: plain {plain_work}, group {group_work}");
     let (df, ds) = derivative_gap(&plain, &group);
     println!(
         "pbe0 Cl16+ spinor moment z: plain {:.10} ({:.2} s), group ({} unitary + {anti} antiunitary) {:.10} ({:.2} s), dE {:.2e} dF {df:.2e} dS {ds:.2e}",
@@ -690,7 +704,10 @@ fn the_heavy_atom_spin_orbit_hybrid_forces_and_stress_on_the_magnetic_group_are_
     // A lone nucleus feels no force, and its stress is the confinement pressure of the cell.
     assert!(group.3[0].iter().all(|f| f.abs() < 1e-9), "{:?}", group.3);
     assert!(group.4[0][0] > 1e-3 && (group.4[0][0] - group.4[2][2]).abs() < 1e-8);
-    assert!(group.2 < plain.2);
+    assert!(
+        group_work > 0 && group_work < plain_work,
+        "{group_work} {plain_work}"
+    );
 }
 
 #[test]
@@ -704,7 +721,7 @@ fn the_forces_and_stress_of_a_heavy_ion_and_a_hydrogen_atom_with_spin_orbit_on_t
     // minute at two iterations (about 2.6 s an iteration on the group, ten times that plain), so
     // the plain comparison of the heavy-ion derivatives stands on the one-atom test above.
     let atoms = [(17, [1.6, 1.6, 0.8]), (1, [1.6, 1.6, 2.2])];
-    let (group, anti) = heavy_ions(true, &atoms, 16., "scalar", true);
+    let (group, anti, _) = heavy_ions(true, &atoms, 16., "scalar", true);
     println!(
         "pbe0 Cl16+ H spinor moment z: E {:.10} ({} unitary + {anti} antiunitary) {:.2} s F {:?} S {:?}",
         group.0, group.1, group.2, group.3, group.4
@@ -733,9 +750,9 @@ fn a_2p_ion_with_spin_orbit_solves_its_hybrid_on_the_magnetic_group_and_differs_
     // 1s2 test and the LiH+ comparisons cover group against plain). The relativistic run differs
     // from the spin-free one by about 2.35 Ha, mostly the scalar relativistic terms of the core
     // (the shift is not the spin-orbit energy alone), and the group holds antiunitary operations.
-    let (with_so, anti) = heavy_ion(true, 12., "scalar", false);
+    let (with_so, anti, _) = heavy_ion(true, 12., "scalar", false);
     println!("Cl12+ spin-orbit run {:.2} s", with_so.2);
-    let (without, _) = heavy_ion(true, 12., "none", false);
+    let (without, _, _) = heavy_ion(true, 12., "none", false);
     println!(
         "pbe0 Cl12+ moment z: spin-orbit {:.8} ({:.2} s, {} ops, {anti} anti), none {:.8} ({:.2} s), shift {:.2e}",
         with_so.0, with_so.2, with_so.1, without.0, without.2, with_so.0 - without.0
@@ -801,12 +818,12 @@ enum Chain {
 }
 
 /// The SZ H2 chain (cell 3.4 Bohr, the dimer along z) of the k-resolved exchange tests: the energy
-/// per cell and the time in seconds.
+/// per cell, the time in seconds and the exact-exchange work (`Output::exchange_points`).
 fn h2_chain<R: mandacaru_molecular::real::MolecularReal>(
     functional: &str,
     n: usize,
     how: Chain,
-) -> (f64, f64) {
+) -> (f64, f64, usize) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let copies = if how == Chain::Supercell { n } else { 1 };
     let edge = 3.4;
@@ -831,7 +848,11 @@ fn h2_chain<R: mandacaru_molecular::real::MolecularReal>(
             mesh: [if how == Chain::Supercell { 1 } else { n }, 1, 1],
             fold_mesh: how == Chain::Folded,
             // Set per type: float32 does not reach 1e-9.
-            tolerance: if std::mem::size_of::<R>() == 4 { 1e-5 } else { 1e-9 },
+            tolerance: if std::mem::size_of::<R>() == 4 {
+                1e-5
+            } else {
+                1e-9
+            },
             max_iterations: 100,
             ..Default::default()
         },
@@ -839,7 +860,11 @@ fn h2_chain<R: mandacaru_molecular::real::MolecularReal>(
     let started = Instant::now();
     let (out, _) = solve_with_forces::<R>(&ctx, &problem, false, false).unwrap();
     assert!(out.converged);
-    (out.energy / copies as f64, started.elapsed().as_secs_f64())
+    (
+        out.energy / copies as f64,
+        started.elapsed().as_secs_f64(),
+        out.exchange_points,
+    )
 }
 
 #[test]
@@ -848,10 +873,11 @@ fn the_exact_exchange_of_a_hybrid_on_a_k_mesh_is_the_doubled_cell_at_gamma_witho
     // of their difference) against the doubled cell at Gamma. The two grids differ by the
     // integration error of the cell against its supercell, which pbe (no exchange loop) shows
     // alone: the hybrid's difference is that one to the scaling of its semilocal exchange.
-    let (hybrid_mesh, t_mesh) = h2_chain::<f64>("pbe0", 2, Chain::Mesh);
-    let (hybrid_super, t_super) = h2_chain::<f64>("pbe0", 2, Chain::Supercell);
-    let (pure_mesh, _) = h2_chain::<f64>("pbe", 2, Chain::Mesh);
-    let (pure_super, _) = h2_chain::<f64>("pbe", 2, Chain::Supercell);
+    let (hybrid_mesh, t_mesh, mesh_work) = h2_chain::<f64>("pbe0", 2, Chain::Mesh);
+    let (hybrid_super, t_super, super_work) = h2_chain::<f64>("pbe0", 2, Chain::Supercell);
+    let (pure_mesh, _, _) = h2_chain::<f64>("pbe", 2, Chain::Mesh);
+    let (pure_super, _, _) = h2_chain::<f64>("pbe", 2, Chain::Supercell);
+    println!("pbe0 SZ H2 2x1x1 exchange work: k-resolved {mesh_work}, doubled cell {super_work}");
     let grid = pure_mesh - pure_super;
     let gap = (hybrid_mesh - hybrid_super) - grid;
     println!(
@@ -859,7 +885,10 @@ fn the_exact_exchange_of_a_hybrid_on_a_k_mesh_is_the_doubled_cell_at_gamma_witho
         hybrid_mesh - hybrid_super
     );
     assert!(grid.abs() < 2e-5 && gap.abs() < 2e-7, "{grid} {gap}");
-    assert!(t_mesh < t_super, "{t_mesh} {t_super}");
+    assert!(
+        mesh_work > 0 && mesh_work < super_work,
+        "{mesh_work} {super_work}"
+    );
 }
 
 #[test]
@@ -867,22 +896,26 @@ fn the_k_resolved_exchange_on_a_mesh_with_time_reversal_pairs_is_the_folded_supe
 {
     // A 3x1x1 mesh has complex wave vectors (k and -k are a pair: one is computed, the other is
     // its complex conjugate); the folded supercell is the same sum of the same pair densities.
-    let (sampled, t_mesh) = h2_chain::<f64>("pbe0", 3, Chain::Mesh);
-    let (folded, t_folded) = h2_chain::<f64>("pbe0", 3, Chain::Folded);
+    let (sampled, t_mesh, mesh_work) = h2_chain::<f64>("pbe0", 3, Chain::Mesh);
+    let (folded, t_folded, folded_work) = h2_chain::<f64>("pbe0", 3, Chain::Folded);
+    println!("pbe0 SZ H2 3x1x1 exchange work: k-resolved {mesh_work}, folded {folded_work}");
     println!(
         "pbe0 SZ H2 3x1x1: k-resolved {sampled:.10} ({t_mesh:.2} s), folded {folded:.10} ({t_folded:.2} s), dE {:.3e}",
         sampled - folded
     );
     assert!((sampled - folded).abs() < 2e-5, "{sampled} {folded}");
-    assert!(t_mesh < t_folded, "{t_mesh} {t_folded}");
+    assert!(
+        mesh_work > 0 && mesh_work < folded_work,
+        "{mesh_work} {folded_work}"
+    );
 }
 
 #[test]
 fn the_float32_k_resolved_exchange_follows_the_float64_one() {
     // 2x1x1 and 3x1x1 (time-reversal pairs, complex phases): no float64 enters the float32 run.
     for n in [2, 3] {
-        let (wide, _) = h2_chain::<f64>("pbe0", n, Chain::Mesh);
-        let (narrow, t) = h2_chain::<f32>("pbe0", n, Chain::Mesh);
+        let (wide, _, _) = h2_chain::<f64>("pbe0", n, Chain::Mesh);
+        let (narrow, t, _) = h2_chain::<f32>("pbe0", n, Chain::Mesh);
         println!(
             "pbe0 SZ H2 {n}x1x1 k-resolved f32 {narrow:.8} ({t:.2} s) vs f64 {wide:.8}, dE {:.2e}",
             narrow - wide

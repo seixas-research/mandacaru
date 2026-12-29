@@ -33,7 +33,7 @@ EXCLUDED = ("the covariance between different RDM elements measured on the same 
 
 def _flat(rdm, errors=True):
     def flat(value):
-        return None if value is None else np.ascontiguousarray(value, dtype=float).ravel()
+        return None if value is None else np.ascontiguousarray(value).ravel()  # the run's dtype
     if not errors:
         return flat(rdm["one"]), flat(rdm["two"]), None, None
     return flat(rdm["one"]), flat(rdm["two"]), flat(rdm["one_error"]), flat(rdm["two_error"])

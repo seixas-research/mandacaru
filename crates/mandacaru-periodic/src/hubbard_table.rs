@@ -246,6 +246,17 @@ pub fn build(ctx: &Context, request: &Request, layout: &Layout<'_>) -> Result<Sp
 
 /// Build the same table while borrowing radial arrays from PAW records.
 pub fn build_paw(ctx: &Context, request: &Request, layout: &PawLayout<'_>) -> Result<Spec> {
+    build_paw_in::<f64>(ctx, request, layout)
+}
+
+/// [`build_paw`] with the shell weights, the reference electrons and the sphere fraction formed in
+/// the scalar `R` of the calculation from the record's numbers (each rounded once) and stored
+/// widened. At `f64` it is `build_paw`.
+pub fn build_paw_in<R: mandacaru_math::Real>(
+    ctx: &Context,
+    request: &Request,
+    layout: &PawLayout<'_>,
+) -> Result<Spec> {
     if layout.sources.len() != layout.species.len() {
         return Err(invalid(
             "hubbard_u: one dataset source per species is required",
@@ -306,12 +317,40 @@ pub fn build_paw(ctx: &Context, request: &Request, layout: &PawLayout<'_>) -> Re
                 )),
                 other => other,
             };
-            let weights =
-                shell::dataset_weights(ctx, channel, ds.r.as_slice(), Basis::parse(basis)?)
-                    .map_err(named)?;
-            let electrons =
-                shell::reference_electrons(channel.occupations.data()).map_err(named)?;
-            let frac = shell::dataset_sphere_fraction(ctx, channel, ds.r.as_slice()).ok();
+            let occupations = channel.occupations.data();
+            let mut electrons = shell::reference_electrons(occupations).map_err(named)?;
+            if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
+                let weights =
+                    shell::dataset_weights(ctx, channel, ds.r.as_slice(), Basis::parse(basis)?)
+                        .map_err(named)?;
+                let frac = shell::dataset_sphere_fraction(ctx, channel, ds.r.as_slice()).ok();
+                return Ok((weights, electrons, frac));
+            }
+            electrons = occupations
+                .iter()
+                .fold(R::ZERO, |sum, &f| sum + R::constant(f))
+                .report();
+            let waves: Vec<&[f64]> = channel.ae_waves.iter().map(|w| w.as_slice()).collect();
+            let vanderbilt = channel.vanderbilt.data();
+            let weights = shell::channel_weights_in::<R>(
+                ctx,
+                &waves,
+                vanderbilt,
+                channel.r_cut,
+                ds.r.as_slice(),
+                occupations,
+                Basis::parse(basis)?,
+            )
+            .map_err(named)?;
+            let frac = shell::channel_sphere_fraction_in::<R>(
+                ctx,
+                &waves,
+                vanderbilt,
+                channel.r_cut,
+                ds.r.as_slice(),
+                occupations,
+            )
+            .ok();
             Ok((weights, electrons, frac))
         },
     )

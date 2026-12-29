@@ -7,6 +7,12 @@ import pytest
 
 from mandacaru import Mandacaru, Viewer3D
 
+# A basis integrated on the calculation's uniform grid, one orbital per H: the fields are sampled
+# on that same grid, so their integrals are the orbital quadratures exactly. (All-electron
+# orbitals are integrated on an atom-centered grid, and a uniform view of their nuclear cusp
+# conserves charge only to the view's resolution.)
+BASIS = "STO-3G"
+
 
 def h2():
     return Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5] * 3)
@@ -15,7 +21,7 @@ def h2():
 def test_semilocal_fields_conserve_charge_and_do_not_construct_a_hamiltonian(tmp_path):
     atoms = h2()
     with Mandacaru(
-        method="dft", atoms=atoms, xc="pbe", grid_spacing=0.5, parallelization={"threads": 1}
+        method="dft", atoms=atoms, xc="pbe", basis=BASIS, grid_spacing=0.5, parallelization={"threads": 1}
     ) as calc:
         atoms.get_potential_energy()
         natural = calc.natural_orbitals()
@@ -48,7 +54,7 @@ def test_semilocal_fields_conserve_charge_and_do_not_construct_a_hamiltonian(tmp
 def test_complex_rdm_and_frozen_core_use_the_correct_orbital_conjugation():
     atoms = h2()
     with Mandacaru(
-        method="rhf", atoms=atoms, grid_spacing=0.5, parallelization={"threads": 1}
+        method="rhf", atoms=atoms, basis=BASIS, grid_spacing=0.5, parallelization={"threads": 1}
     ) as calc:
         atoms.get_potential_energy()
         c = np.array([1.0, 1j]) / np.sqrt(2.0)

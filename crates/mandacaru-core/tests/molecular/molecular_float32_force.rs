@@ -45,8 +45,11 @@ const SPINOR_HSE06_ULPS: f64 = 1536.;
 const SPINOR_HF_ULPS: f64 = 1024.;
 const FIXED_DENSITY_ULPS: f64 = 40.;
 /// Native float32 supercell engine (state converged to 1e-6): 3.545e-6 over 0.1740 (171 epsilons);
-/// the earlier 32 was the float64 engine's result rounded once.
-const SUPERCELL_ULPS: f64 = 256.;
+/// the earlier 32 was the float64 engine's result rounded once. The float32 setup generates its
+/// radial basis in float32: its confinement radius is float64's to about the radius tolerance
+/// (1e-4 Bohr), and the force moves 5.0e-5 of 0.199 Ha/Bohr (2100 epsilons; 7.6e-7 with the same
+/// basis on both sides).
+const SUPERCELL_ULPS: f64 = 4096.;
 
 /// `ulps` float32 epsilons times the force `scale`.
 fn bound(ulps: f64, scale: f64) -> f64 {
@@ -87,7 +90,7 @@ fn a_float32_all_electron_water_force_is_the_float64_force_to_float32_accuracy()
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let spec = r#"{"name":"HAO"}"#;
+        let spec = crate::basis_specs::GTO_MINIMAL;
         let wide =
             MolecularIntegrals::new(&ctx, geometry.clone(), grid.clone(), spec, "spectral", None)
                 .unwrap();
@@ -462,8 +465,9 @@ fn a_float32_molecule_on_a_paw_supercell_runs_and_its_stress_is_the_float64_stre
         let scale = largest(&s64);
         for (a, b) in s32.iter().zip(&s64) {
             assert!(a.is_finite());
+            // The comparison of the two precisions is the test's own arithmetic.
             assert!(
-                (a - b).abs() <= 1e-3 * scale,
+                (f64::from(*a) - b).abs() <= 1e-3 * scale,
                 "float32 stress {a:e} against float64 {b:e} (largest {scale:e})"
             );
         }

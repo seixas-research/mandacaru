@@ -103,8 +103,11 @@ const ANALYTIC_U_RELATIVE: f64 = 1.4e-5;
 const SUM_OVER_STATES_RELATIVE: f64 = 1e-10;
 
 /// The relative difference of the float32 analytic `U` from the float64 finite-difference one.
-/// Measured 2.3e-6 (19 epsilons) without a Hubbard term and 3.8e-7 (3 epsilons) with one; the
-/// bound is about four times the larger.
+/// With the v4 datasets the largest measured is 6.2e-6 (52 epsilons, no Hubbard term; 6.5e-8
+/// with `U = 4 eV`). It is conditioning times the float32 rounding (the overlap raises the
+/// rounding of the matrix elements, and `U = 1/chi0 - 1/chi` is a small difference of two large
+/// numbers), so the bound is not tighter than this; the reference also carries a few 1e-6 of its
+/// own finite difference.
 const FLOAT32_U_RELATIVE: f64 = 1e-5;
 
 fn relative(wide: f64, narrow: f64) -> f64 {

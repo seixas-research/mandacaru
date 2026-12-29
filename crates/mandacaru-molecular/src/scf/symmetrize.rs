@@ -308,7 +308,7 @@ impl<R: MolecularReal> DensityProjector<R> {
         let Some((projector, blocks)) =
             projector.and_then(|p| p.blocks.as_ref().map(|blocks| (p, blocks)))
         else {
-            return eigen(f);
+            return solve_fock(f, eigen);
         };
         let scale = f.iter().map(|v| v.re.hyp(v.im)).fold(R::ONE, R::larger);
         let coupling = blocks.between(&f) / scale;
@@ -319,9 +319,9 @@ impl<R: MolecularReal> DensityProjector<R> {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *worst = Some(worst.map_or(coupling, |seen| seen.larger(coupling)));
             drop(worst);
-            return eigen(f);
+            return solve_fock(f, eigen);
         }
-        blocks.diagonalize(&f)
+        solve_fock(f, |f| blocks.diagonalize(&f))
     }
 
     /// The group as a state records it at the end of the run: its blocking is whole, with the

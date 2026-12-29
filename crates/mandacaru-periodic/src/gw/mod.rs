@@ -737,7 +737,6 @@ pub(crate) fn unfold_w_blocks<R: PeriodicReal>(
         let ng = g.len();
         let mut g_idx = vec![0usize; ng];
         let mut phases = vec![Complex::new(R::ONE, R::ZERO); ng];
-        let mut misses = 0usize;
         for (i, &gv) in g.iter().enumerate() {
             let v = nalgebra::Vector3::new(
                 (gv[0] - map.g_shift[0]) as f64,
@@ -752,7 +751,6 @@ pub(crate) fn unfold_w_blocks<R: PeriodicReal>(
             ];
             let Some(&ri) = rep_lookup.get(&g_rep) else {
                 g_idx[i] = usize::MAX;
-                misses += 1;
                 continue;
             };
             g_idx[i] = ri;
@@ -783,12 +781,6 @@ pub(crate) fn unfold_w_blocks<R: PeriodicReal>(
                 }
                 screened[(i, j)] = phases[i] * val * phases[j].conj();
             }
-        }
-        if misses > 0 {
-            eprintln!(
-                "unfold_w_blocks t={t} rep={}: misses={misses}/{ng}",
-                map.rep
-            );
         }
         full.push(Block {
             steps,

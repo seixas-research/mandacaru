@@ -1,11 +1,11 @@
 //! The Fock matrix of a symmetrized SCF diagonalized irrep by irrep (`ScfOptions::symmetrize`,
-//! `molecular::scf::symmetrize`), on the aligned HAO water and the hydrogen molecule: the block
+//! `molecular::scf::symmetrize`), on the aligned water and the hydrogen molecule: the block
 //! dimensions the state records are the irrep counts the orbitals are measured to have, the orbital
 //! irreps and the energies are those of the plain SCF at a grid where it already keeps the group,
 //! and the blocked orbitals are exactly adapted. The blocked-against-whole comparison on the same
 //! operations is a unit test (`scf/symmetrize/tests.rs`), which can reach the unblocked path.
 use crate::point_group_support::{
-    aligned_water, defect, grid_operation, hao_molecule, irreps_of, real, CENTER, WATER_OPERATIONS,
+    aligned_water, defect, grid_operation, gto_molecule, irreps_of, real, CENTER, WATER_OPERATIONS,
 };
 
 use mandacaru_math::Context;
@@ -176,7 +176,7 @@ fn the_kohn_sham_fock_is_blocked_in_c2v_and_in_the_d2h_of_a_linear_molecule() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
         let water = aligned_water(&ctx, 0.20);
-        let hydrogen = hao_molecule(
+        let hydrogen = gto_molecule(
             &ctx,
             vec![1, 1],
             vec![
@@ -249,7 +249,7 @@ fn an_octahedron_is_blocked_in_the_subgroup_its_doublet_is_resolved_by() {
         .iter()
         .map(|p| [CENTER + p[0], CENTER + p[1], CENTER + p[2]])
         .collect();
-        let base = hao_molecule(&ctx, vec![1; 6], positions, 0.20);
+        let base = gto_molecule(&ctx, vec![1; 6], positions, 0.20);
         let state = base
             .mean_field(
                 "rhf",

@@ -81,8 +81,8 @@ pub const TAPER_TOLERANCE: f64 = 1e-12;
 
 /// The generator search of [`Taper::find`] ignores the Hamiltonian terms with `|c|` below this.
 ///
-/// Evidence (aligned HAO water, `grid_spacing` 0.35 Angstrom, 6 active orbitals, 12
-/// qubits): 788 of the 1707 Pauli terms lie below 1e-9 (down to 2.3e-14) and none lies between
+/// Evidence (aligned water on a uniform real-space grid, `grid_spacing` 0.35 Angstrom, 6 active
+/// orbitals, 12 qubits): 788 of the 1707 Pauli terms lie below 1e-9 (down to 2.3e-14) and none lies between
 /// 1e-9 and 1e-7, while the 919 physical terms are above it. The integrals a point group forbids
 /// leak at about 1e-10 between symmetry blocks, so any cut inside that gap separates noise from
 /// physics. 1e-8 is a decade below the physical side of the gap; 1e-12 (the deleted finder's)

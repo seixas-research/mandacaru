@@ -19,16 +19,16 @@ use std::f64::consts::PI;
 
 /// `a0 + a1 t + a2 t^2`.
 #[derive(Clone, Copy)]
-struct Ser<R>([R; 3]);
+pub(crate) struct Ser<R>(pub(crate) [R; 3]);
 
 impl<R: Real> Ser<R> {
-    fn constant(value: R) -> Self {
+    pub(crate) fn constant(value: R) -> Self {
         Self([value, R::ZERO, R::ZERO])
     }
-    fn scale(self, k: R) -> Self {
+    pub(crate) fn scale(self, k: R) -> Self {
         Self(self.0.map(|v| v * k))
     }
-    fn inverse(self) -> Self {
+    pub(crate) fn inverse(self) -> Self {
         let i0 = R::ONE / self.0[0];
         let i1 = -self.0[1] * i0 * i0;
         let i2 = -(self.0[1] * i1 + self.0[2] * i0) * i0;
@@ -120,15 +120,15 @@ fn saturation<R: Real>(q: Ser<R>, cut: f64) -> (Ser<R>, Ser<R>) {
 }
 
 /// The local quantities of [`super::nonlocal::locals`] along the curve.
-struct Local<R> {
-    t: Ser<R>,
-    h: Ser<R>,
-    dh_dn: Ser<R>,
-    dh_ds: Ser<R>,
-    dt_dn: Ser<R>,
+pub(crate) struct Local<R> {
+    pub(crate) t: Ser<R>,
+    pub(crate) h: Ser<R>,
+    pub(crate) dh_dn: Ser<R>,
+    pub(crate) dh_ds: Ser<R>,
+    pub(crate) dt_dn: Ser<R>,
 }
 
-fn local<R: Real>(n: Ser<R>, sigma: Ser<R>, b: f64) -> Local<R> {
+pub(crate) fn local<R: Real>(n: Ser<R>, sigma: Ser<R>, b: f64) -> Local<R> {
     let options = Options {
         b,
         ..Default::default()

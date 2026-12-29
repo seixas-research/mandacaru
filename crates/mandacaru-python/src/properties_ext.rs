@@ -4,9 +4,15 @@
 
 use super::nao_ae_crystal::problem_of;
 use super::{array, error, Array, PyContext};
+use mandacaru_molecular::atom_centered::periodic::driver::Problem;
 use mandacaru_molecular::atom_centered::periodic::{
-    berry::{born_effective_charges as periodic_born_charges, polarization as periodic_polarization, PeriodicBornRequest},
-    dr_raman::{double_resonance_raman, DefectModel, DoubleResonanceRequest},
+    berry::{
+        born_effective_charges as periodic_born_charges, polarization as periodic_polarization,
+        PeriodicBornRequest,
+    },
+    dr_raman::{
+        double_resonance_raman, DefectModel, DoubleResonanceRequest, DoubleResonanceResult,
+    },
     elastic::{elastic_constants, ElasticMethod, ElasticRequest, ElasticResult},
     phonon_dispersion::{phonon_dispersion_and_epc, PhononDispersionRequest},
     phonons::{periodic_ir_raman, PeriodicSpectroscopyRequest, PeriodicSpectroscopyResult},
@@ -14,6 +20,7 @@ use mandacaru_molecular::atom_centered::periodic::{
 };
 use mandacaru_molecular::born_charges::AcousticSumRule;
 use mandacaru_molecular::ldos::{LdosGrid, StmResult, WindowSmearing};
+use mandacaru_molecular::real::MolecularReal;
 use mandacaru_molecular::spectroscopy::{
     broaden_spectrum, ir_intensities, raman_activities, solve_normal_modes, Broadening, IrMode,
     NacParams, RamanMode, VibrationalModes,
@@ -45,16 +52,15 @@ pub(crate) fn parse_broadening(name: &str) -> PyResult<Broadening> {
     }
 }
 
-pub(crate) fn asr_dict<'py>(py: Python<'py>, asr: &AcousticSumRule) -> PyResult<Bound<'py, PyDict>> {
+pub(crate) fn asr_dict<'py>(
+    py: Python<'py>,
+    asr: &AcousticSumRule,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("residual", asr.residual)?;
     d.set_item(
         "mean",
-        array(
-            py,
-            &[3, 3],
-            asr.mean.iter().flatten().copied().collect(),
-        )?,
+        array(py, &[3, 3], asr.mean.iter().flatten().copied().collect())?,
     )?;
     d.set_item("warning", asr.warning.as_deref())?;
     Ok(d)
@@ -77,9 +83,18 @@ pub(crate) fn modes_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let n = modes.frequencies_cm1.len();
     let d = PyDict::new(py);
-    d.set_item("frequencies_ha", array(py, &[n], modes.frequencies_ha.clone())?)?;
-    d.set_item("frequencies_cm1", array(py, &[n], modes.frequencies_cm1.clone())?)?;
-    d.set_item("frequencies_thz", array(py, &[n], modes.frequencies_thz.clone())?)?;
+    d.set_item(
+        "frequencies_ha",
+        array(py, &[n], modes.frequencies_ha.clone())?,
+    )?;
+    d.set_item(
+        "frequencies_cm1",
+        array(py, &[n], modes.frequencies_cm1.clone())?,
+    )?;
+    d.set_item(
+        "frequencies_thz",
+        array(py, &[n], modes.frequencies_thz.clone())?,
+    )?;
     let eigs_flat: Vec<f64> = modes.eigenvectors.iter().flatten().copied().collect();
     d.set_item("eigenvectors", array(py, &[n, n], eigs_flat)?)?;
     d.set_item(
@@ -87,10 +102,7 @@ pub(crate) fn modes_dict<'py>(
         array(py, &[modes.masses_amu.len()], modes.masses_amu.clone())?,
     )?;
     d.set_item("nac_applied", modes.nac_applied)?;
-    d.set_item(
-        "q_direction",
-        modes.q_direction.map(|q| q.to_vec()),
-    )?;
+    d.set_item("q_direction", modes.q_direction.map(|q| q.to_vec()))?;
     Ok(d)
 }
 
@@ -110,7 +122,10 @@ pub(crate) fn ir_list<'py>(py: Python<'py>, ir: &[IrMode]) -> PyResult<Bound<'py
     Ok(list)
 }
 
-pub(crate) fn raman_list<'py>(py: Python<'py>, raman: &[RamanMode]) -> PyResult<Bound<'py, PyList>> {
+pub(crate) fn raman_list<'py>(
+    py: Python<'py>,
+    raman: &[RamanMode],
+) -> PyResult<Bound<'py, PyList>> {
     let list = PyList::empty(py);
     for m in raman {
         let d = PyDict::new(py);
@@ -315,7 +330,10 @@ fn periodic_spec_dict<'py>(
     if let Some(da) = &res.dalpha_dr_au {
         let flat: Vec<f64> = da
             .iter()
-            .flat_map(|a| a.iter().flat_map(|b| b.iter().flat_map(|c| c.iter().copied())))
+            .flat_map(|a| {
+                a.iter()
+                    .flat_map(|b| b.iter().flat_map(|c| c.iter().copied()))
+            })
             .collect();
         d.set_item("dalpha_dr_au", array(py, &[da.len(), 3, 3, 3], flat)?)?;
     } else {
@@ -492,7 +510,10 @@ fn nao_ae_crystal_born_charges<'py>(
     d.set_item("displacement", res.displacement)?;
     d.set_item("berry_mesh", res.berry_mesh.to_vec())?;
     d.set_item("volume_bohr3", res.volume)?;
-    d.set_item("polarization_au", array(py, &[3], res.polarization.to_vec())?)?;
+    d.set_item(
+        "polarization_au",
+        array(py, &[3], res.polarization.to_vec())?,
+    )?;
     d.set_item("perturbed_runs", res.perturbed_runs)?;
     Ok(d)
 }
@@ -584,6 +605,7 @@ fn nao_ae_crystal_elastic<'py>(
         relax_ions,
         force_tolerance,
         max_relax_steps,
+        directions: None,
     };
     let ctx = context.inner.clone();
     let res = crate::cancel::detach_cancellable(py, &ctx, || match precision {
@@ -853,23 +875,32 @@ fn nao_ae_crystal_phonon_dispersion<'py>(
         impose_asr,
         masses_amu,
         extract_epc: false,
+        directions: None,
     };
     let q_list = if q_points.is_empty() {
         vec![[0.0, 0.0, 0.0]]
     } else {
         q_points
     };
+    match precision {
+        "float64" => phonon_dispersion_dict::<f64>(py, ctx, &problem, &req, &q_list),
+        "float32" => phonon_dispersion_dict::<f32>(py, ctx, &problem, &req, &q_list),
+        other => Err(PyValueError::new_err(format!(
+            "precision must be 'float32' or 'float64', not {other:?}"
+        ))),
+    }
+}
+
+fn phonon_dispersion_dict<'py, R: MolecularReal + numpy::Element>(
+    py: Python<'py>,
+    ctx: &mandacaru_math::Context,
+    problem: &Problem,
+    req: &PhononDispersionRequest,
+    q_list: &[[f64; 3]],
+) -> PyResult<Bound<'py, PyDict>> {
     let (model, freqs) = crate::cancel::detach_cancellable(py, ctx, || {
-        let (model, _) = match precision {
-            "float64" => phonon_dispersion_and_epc::<f64>(ctx, &problem, &req)?,
-            "float32" => phonon_dispersion_and_epc::<f32>(ctx, &problem, &req)?,
-            other => {
-                return Err(mandacaru_math::Error::Invalid(format!(
-                    "precision must be 'float32' or 'float64', not {other:?}"
-                )))
-            }
-        };
-        let freqs = model.dispersion_cm1(&q_list)?;
+        let (model, _) = phonon_dispersion_and_epc::<R>(ctx, problem, req)?;
+        let freqs = model.dispersion_cm1(q_list)?;
         Ok((model, freqs))
     })?;
     let nq = q_list.len();
@@ -939,6 +970,7 @@ fn nao_ae_crystal_phonon_dispersion<'py>(
     defect_q_tf = 0.5,
     band_window_ev = 4.5,
     min_phonon_cm1 = 100.0,
+    displacement_directions = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_double_resonance_raman<'py>(
@@ -990,6 +1022,7 @@ fn nao_ae_crystal_double_resonance_raman<'py>(
     defect_q_tf: f64,
     band_window_ev: f64,
     min_phonon_cm1: f64,
+    displacement_directions: Option<Vec<usize>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     const EV_TO_HA: f64 = 1.0 / 27.211_386_245_988;
     let ctx = &context.inner;
@@ -1052,17 +1085,34 @@ fn nao_ae_crystal_double_resonance_raman<'py>(
         defect,
         band_window_ev,
         min_phonon_cm1,
+        displacement_directions,
     };
-    let out = crate::cancel::detach_cancellable(py, ctx, || match precision {
-        "float64" => double_resonance_raman::<f64>(ctx, &problem, &req),
-        "float32" => double_resonance_raman::<f32>(ctx, &problem, &req),
-        other => Err(mandacaru_math::Error::Invalid(format!(
+    match precision {
+        "float64" => double_resonance_dict(
+            py,
+            crate::cancel::detach_cancellable(py, ctx, || {
+                double_resonance_raman::<f64>(ctx, &problem, &req)
+            })?,
+        ),
+        "float32" => double_resonance_dict(
+            py,
+            crate::cancel::detach_cancellable(py, ctx, || {
+                double_resonance_raman::<f32>(ctx, &problem, &req)
+            })?,
+        ),
+        other => Err(PyValueError::new_err(format!(
             "precision must be 'float32' or 'float64', not {other:?}"
         ))),
-    })?;
+    }
+}
 
+/// The result of one run as Python objects, arrays in the run's precision.
+fn double_resonance_dict<R: MolecularReal + numpy::Element>(
+    py: Python<'_>,
+    out: DoubleResonanceResult<R>,
+) -> PyResult<Bound<'_, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("fermi_ev", out.fermi_ev)?;
+    d.set_item("fermi_ev", out.fermi_ev.report())?;
     d.set_item("supercell", out.supercell.to_vec())?;
     d.set_item("dense_kmesh", out.dense_kmesh.to_vec())?;
     d.set_item("q_mesh", out.q_mesh.to_vec())?;
@@ -1079,7 +1129,10 @@ fn nao_ae_crystal_double_resonance_raman<'py>(
         let sd = PyDict::new(py);
         let n = sp.raman_shift_cm1.len();
         sd.set_item("laser_energy_ev", sp.laser_energy_ev)?;
-        sd.set_item("raman_shift_cm1", array(py, &[n], sp.raman_shift_cm1.clone())?)?;
+        sd.set_item(
+            "raman_shift_cm1",
+            array(py, &[n], sp.raman_shift_cm1.clone())?,
+        )?;
         sd.set_item(
             "intensity_first_order",
             array(py, &[n], sp.intensity_first_order.clone())?,
@@ -1092,7 +1145,10 @@ fn nao_ae_crystal_double_resonance_raman<'py>(
             "intensity_two_phonon",
             array(py, &[n], sp.intensity_two_phonon.clone())?,
         )?;
-        sd.set_item("intensity_total", array(py, &[n], sp.intensity_total.clone())?)?;
+        sd.set_item(
+            "intensity_total",
+            array(py, &[n], sp.intensity_total.clone())?,
+        )?;
         list.append(sd)?;
     }
     d.set_item("spectra", list)?;

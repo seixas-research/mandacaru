@@ -12,12 +12,12 @@ BASIS = {"name": "NAO-AE", "size": "SZ", "integration_level": 0}
 
 
 def _water_molecule():
-    return Atoms("H2O", positions=[[0.0, 0.0, 0.0], [0.0, 0.757, 0.586], [0.0, -0.757, 0.586]])
+    return Atoms("OH2", positions=[[0.0, 0.0, 0.0], [0.0, 0.757, 0.586], [0.0, -0.757, 0.586]])
 
 
 def _water_periodic():
     atoms = Atoms(
-        "H2O",
+        "OH2",
         positions=[[2.6, 2.6, 2.6], [2.6, 3.357, 3.186], [2.6, 1.843, 3.186]],
         cell=[5.3, 5.3, 5.3],
         pbc=True,

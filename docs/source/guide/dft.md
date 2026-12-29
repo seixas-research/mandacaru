@@ -14,7 +14,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, .74]], cell=[5, 5, 5])
 atoms.center()
-atoms.calc = Mandacaru(method="dft", xc="r2scan", basis="HAO", grid_spacing=.35,
+atoms.calc = Mandacaru(method="dft", xc="r2scan", basis="NAO-AE", grid_spacing=.35,
                        parallelization={"threads": 2},
                        resources={"memory_limit_bytes": 512 * 1024**2})
 energy = atoms.get_potential_energy()   # eV, including nuclear repulsion
@@ -25,8 +25,8 @@ The functional is chosen by `xc` and defaults to `"lda"`. The calculation is
 restricted unless the electron counts differ or you pass `spin=True`
 (`unrestricted=True`); the spin state follows the initial magnetic moments, as in
 [Open-shell systems](open_shell.md). Converge both the basis and the grid before
-interpreting energy differences: `HAO` is a generated hydrogenic basis, not a
-claim of basis-set completeness. `scf_options` passes `max_iterations` (300),
+interpreting energy differences: a generated basis of one size is not a claim of
+basis-set completeness. `scf_options` passes `max_iterations` (300),
 `tolerance` (`1e-9`), `diis` (`True`) and `guesses` (3) to the SCF. A
 molecule needs a nonzero cell (or an explicit `grid`) on every basis: a zero cell
 raises `ValueError` ("molecular integration requires a nondegenerate cell or an

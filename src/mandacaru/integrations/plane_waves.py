@@ -221,10 +221,8 @@ def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), he
         log.write_basis(*basis_report(driver, geometry, result))
         log.write_block("SCF SETUP", {
             "functional": driver.xc,
-            "cutoff_energy_eV": driver._plane_waves["cutoff_energy"],
             "kpoints": len(solved["plane_waves"]),
             "spin_polarized": bool(driver._unrestricted),
-            "precision": driver._precision,
             "compute_device": driver.context.compute_device(),
         })
         if "SCF ITERATIONS" not in live_emitted and solved.get("scf_iterations"):

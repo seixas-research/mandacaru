@@ -23,7 +23,15 @@ fn hydrogen(ctx: &Context) -> MolecularIntegrals {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap()
 }
 
 fn check_origin(integrals: &MolecularIntegrals, label: &str) {
@@ -46,7 +54,7 @@ fn check_origin(integrals: &MolecularIntegrals, label: &str) {
 #[test]
 fn an_origin_shift_moves_the_all_electron_integrals_by_the_identity() {
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
-    check_origin(&hydrogen(&ctx), "HAO H2");
+    check_origin(&hydrogen(&ctx), "NAO-AE H2");
 }
 
 #[test]
@@ -108,7 +116,7 @@ fn check_antisymmetry(integrals: &MolecularIntegrals, label: &str, tolerance: f6
 #[test]
 fn the_gradient_integrals_are_antisymmetric() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
-    check_antisymmetry(&hydrogen(&ctx), "HAO H2", 1e-12);
+    check_antisymmetry(&hydrogen(&ctx), "NAO-AE H2", 1e-12);
     check_antisymmetry(
         &paw_molecular_support::integrals(&ctx, &paw_molecular_support::H2, "raw"),
         "synthetic PAW H2",

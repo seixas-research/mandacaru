@@ -29,8 +29,16 @@ fn the_relaxed_hartree_fock_determinant_has_the_force_of_the_hartree_fock_crysta
     let (scf, hf) = run::<f64>(&ctx, &problem, true, true).unwrap();
     let hf = hf.unwrap();
     let (hf, hf_stress) = (hf.forces, hf.stress);
-    let (forces, stress, energy, stationarity) =
-        quantum_forces::<f64>(&ctx, &problem, (&[0], &[1]), (&[0.], &[0.]), true).unwrap();
+    let (forces, stress, energy, stationarity) = quantum_forces::<f64>(
+        &ctx,
+        &problem,
+        (&[0], &[1]),
+        (&[0.], &[0.]),
+        None,
+        true,
+        None,
+    )
+    .unwrap();
     let stress = stress.unwrap();
     println!(
         "hf {hf:?} variational {forces:?} energy {energy} scf {} s {stationarity}",

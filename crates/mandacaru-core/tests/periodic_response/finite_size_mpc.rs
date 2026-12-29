@@ -15,7 +15,7 @@ use mandacaru_periodic::{finite_size::mpc_from_hole_energies, finite_size::verif
 fn mpc_from_hole_energies_is_the_hole_difference_plus_the_madelung_shift() {
     // (hole_model, hole_periodic, vM, N_e, volume), in Hartree and Bohr^3.
     for (hole_model, hole_periodic, v_m, n_electrons, volume) in [
-        (-0.3125, -0.1875, -0.28, 1.0, 1000.0),
+        (-0.3125_f64, -0.1875_f64, -0.28_f64, 1.0_f64, 1000.0_f64),
         (0.04, -0.015, -0.0875, 1.0, 2744.0),
         (-1.25, -0.5, -0.1, 8.0, 5832.0),
     ] {
@@ -31,7 +31,7 @@ fn mpc_from_hole_energies_is_the_hole_difference_plus_the_madelung_shift() {
         assert_eq!(res.corrected_energy_per_cell(-1.0), -1.0 + res.correction);
     }
     // Per primitive cell, the supercell total is divided by the number of cells.
-    let supercell = mpc_from_hole_energies(-0.3, -0.1, -0.28, 4.0, 4, 1000.0).unwrap();
+    let supercell = mpc_from_hole_energies(-0.3_f64, -0.1, -0.28, 4.0, 4, 1000.0).unwrap();
     assert!((supercell.correction_per_cell() - supercell.correction / 4.).abs() < 1e-15);
 }
 

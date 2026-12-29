@@ -1,14 +1,14 @@
 //! The irrep blocks of the Fock matrix (`IrrepBlocks`, `DensityProjector::diagonalize`): the gates
-//! on synthetic operations, the merge of the levels, and, on the aligned HAO water, that the SCF
-//! solved block by block reaches the state of the same SCF solved whole.
+//! on synthetic operations, the merge of the levels, and, on the aligned STO-3G water, that the
+//! SCF solved block by block reaches the state of the same SCF solved whole.
 use super::*;
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use nalgebra::{Matrix3, Rotation3, Vector3};
 
 const CENTER: f64 = 4.2;
 
-/// The aligned water (the molecule in the xz plane, the twofold axis along z), all-electron HAO at
-/// a grid of 0.20 Angstrom, where the plain state already keeps C2v.
+/// The aligned water (the molecule in the xz plane, the twofold axis along z), all-electron STO-3G
+/// at a grid of 0.20 Angstrom, where the plain state already keeps C2v.
 fn aligned_water(ctx: &Context) -> MolecularIntegrals {
     let geometry = Geometry::new(
         vec![8, 1, 1],
@@ -24,7 +24,8 @@ fn aligned_water(ctx: &Context) -> MolecularIntegrals {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.20 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    let spec = r#"{"name":"gaussian","recipe":{"core":[3],"valence":[3],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#;
+    MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None).unwrap()
 }
 
 /// The group `{E, sigma}` of one mirror, whose elements are `diag(1, 1, 1)` and `diag(1, 1, -1)`.

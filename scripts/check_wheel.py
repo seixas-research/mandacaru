@@ -44,7 +44,7 @@ with Mandacaru(method='dft',xc='pbe',grid_spacing=.5,parallelization={'threads':
     assert r.success and not r.scf.has_model and not c.integrals.has_eri
     molecular=r.optimal_energy
     assert np.isfinite(c.get_forces()).all()
-with Mandacaru(method='adapt-vqe',basis='HAO',grid_spacing=.35,trace=False,max_iterations=1,
+with Mandacaru(method='adapt-vqe',basis={'name':'NAO-AE','size':'SZ'},trace=False,max_iterations=1,
                save_hamiltonian='h2.parquet',parallelization={'threads':1}) as c:
     built=c.run(g).optimal_energy
 assert pathlib.Path('h2.parquet').read_bytes()[:4]==b'PAR1'

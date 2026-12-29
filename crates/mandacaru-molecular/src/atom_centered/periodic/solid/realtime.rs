@@ -289,6 +289,35 @@ impl<R: MolecularReal> Solid<R> {
             .collect())
     }
 
+    /// The current of the whole mesh from the sum `j` over the irreducible points of the little
+    /// group of the field `e`: the mean of its images under the operations that keep `e`.
+    pub(super) fn field_average(&self, j: [R; 3], e: [R; 3]) -> [R; 3] {
+        if self.sym.is_none() {
+            return j;
+        }
+        let turn = |s: &[[f64; 3]; 3], v: [R; 3]| -> [R; 3] {
+            std::array::from_fn(|a| (0..3).map(|b| R::constant(s[a][b]) * v[b]).sum::<R>())
+        };
+        let close = R::constant(1e-4);
+        let mut sum = [R::ZERO; 3];
+        let mut count = 0usize;
+        for op in &self.operations {
+            let turned = turn(&op.rotation, e);
+            if (0..3).all(|a| (turned[a] - e[a]).mag() < close) {
+                let image = turn(&op.rotation, j);
+                for a in 0..3 {
+                    sum[a] += image[a];
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return j;
+        }
+        let inverse = R::ONE / R::constant(count as f64);
+        sum.map(|v| v * inverse)
+    }
+
     /// Propagate the converged state under the step kick `A(t) = A0 theta(t) e`.
     pub fn real_time(
         &self,
@@ -316,6 +345,7 @@ impl<R: MolecularReal> Solid<R> {
         }
         let (omega, exact) = definition.screened_exchange.unwrap_or((0., 0.));
         if exact > 0.
+            && !self.exact_on_mesh()
             && (self.kpoints.len() != 1 || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12))
         {
             return Err(invalid(
@@ -418,7 +448,7 @@ impl<R: MolecularReal> Solid<R> {
             )?;
             // The fock pass applied the real shell potentials: a propagated density adds the
             // potentials of the imaginary part of its shell occupations.
-            let imaginary = self.hubbard_imaginary_potentials(c, &occupations, channels)?;
+            let imaginary = self.hubbard_imaginary_potentials(c, &occupations, channels, exact)?;
             Ok(pass
                 .next
                 .iter()
@@ -452,6 +482,7 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
+            let j = self.field_average(j, e);
             std::array::from_fn(|a| (-(j[a] + a_val * e[a] * electrons) * inverse_volume).report())
         };
         let norm_error = |c: &[Matrix<R>]| -> f64 {

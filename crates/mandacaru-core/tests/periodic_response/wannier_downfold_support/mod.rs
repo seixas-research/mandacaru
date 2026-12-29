@@ -632,5 +632,26 @@ pub fn supercell(
         }
     }
     assert_eq!(tiled.len(), q);
+    // ... and what else of the Hamiltonian the density sets: the potential on each atom's
+    // compensation charges and the operator of the PAW spheres, one copy of the primitive cell's
+    // per cell (atoms are listed cell by cell).
+    let primitive_moments = wannier.state.moment_potential.as_slice();
+    for (i, to) in state.moment_potential.as_mut_slice().iter_mut().enumerate() {
+        *to = primitive_moments[i % primitive_moments.len()];
+    }
+    let tile = |op: &nalgebra::DMatrix<C64>| {
+        let p = op.nrows();
+        nalgebra::DMatrix::from_fn(size * p, size * p, |i, j| {
+            if i / p == j / p {
+                op[(i % p, j % p)]
+            } else {
+                C64::new(0., 0.)
+            }
+        })
+    };
+    if let (Some(sphere), Some(primitive)) = (state.sphere.as_mut(), wannier.state.sphere.as_ref())
+    {
+        sphere.operators = primitive.operators.iter().map(tile).collect();
+    }
     (crystal, state)
 }

@@ -113,7 +113,7 @@ def test_the_float32_forces_and_stress_of_a_hubbard_crystal_follow_the_float64_o
     assert abs(out["float32"][1][2] - out["float64"][1][2]) < 2e-3 * abs(out["float64"][1][2]) + 1e-5
 
 
-def test_a_hybrid_hubbard_crystal_on_a_k_mesh_folds_into_its_supercell():
+def test_a_hybrid_hubbard_crystal_on_a_k_mesh_reports_its_energy_per_cell():
     # H2: each atom holds half an electron per spin in its one s function, so n(1 - n) is not zero
     energies = {}
     for name, u in (("plain", None), ("u", U)):

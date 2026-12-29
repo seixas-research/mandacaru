@@ -22,7 +22,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-OPTIONS = dict(method="vqe", basis="HAO", grid_spacing=0.35, trace=False,
+OPTIONS = dict(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False,
                optimizer={"method": "COBYLA", "maxiter": 40, "tol": 1e-6})
 
 
@@ -48,6 +48,15 @@ def test_on_an_exact_circuit_device_the_rdms_give_the_run_energy():
     assert np.allclose(one, one.T, atol=1e-12)
     assert np.trace(one) == pytest.approx(2.0, abs=1e-10)
     assert contracted_energy(calc, one, two) == pytest.approx(calc.result.in_units("Ha"), abs=1e-8)
+
+
+def test_a_float32_run_on_an_exact_device_measures_float32_rdms():
+    calc = h2(execute_circuits=True, precision="float32")
+    rdms = calc.measured_rdms()
+    one, two = rdms["one"], rdms["two"]
+    assert one.dtype == two.dtype == rdms["one_error"].dtype == np.float32
+    assert np.trace(one) == pytest.approx(2.0, abs=1e-5)
+    assert contracted_energy(calc, one, two) == pytest.approx(calc.result.in_units("Ha"), abs=1e-5)
 
 
 def test_a_tapered_register_measures_rdms_that_contract_to_the_run_energy():

@@ -1,7 +1,8 @@
 """Copper FCC crystal: ADAPT-VQE spectral function along the Gamma-L line, saved as a PNG.
 
 ADAPT-VQE runs on the Born-von Karman supercell of a 2x1x1 Gamma-centered mesh (2 cells), PAW-LCAO
-single-zeta basis (3s, 3p, 3d and 4s: 10 orbitals per cell, 20 orbitals = 40 qubits), CEO operator
+single-zeta basis with one zeta for the semicore (3s, 3p, 3d and 4s: 10 orbitals per cell,
+20 orbitals = 40 qubits; the default second semicore zeta would make 56 qubits), CEO operator
 pool and Cholesky two-body factors. There is no active space: `get_spectral_function` expands the
 Bloch operators over every supercell orbital. The filled 3s, 3p and 3d shells keep the particle
 sector small, so the run stays well under 2 GB (about 0.5 GB of resident memory, 1 minute).
@@ -35,7 +36,7 @@ cu = bulk("Cu", "fcc", a=3.61)
 cu.calc = Mandacaru(
     method="adapt-vqe",
     crystal_orbitals="real-space",
-    basis={"name": "PAW-LCAO", "size": "SZ"},
+    basis={"name": "PAW-LCAO", "size": "SZ", "semicore_zetas": 1},  # one zeta for 3s and 3p
     two_body="cholesky",
     pool="ceo",
     kpts={"size": (2, 1, 1), "gamma": True},

@@ -5,7 +5,7 @@ from mandacaru import Mandacaru
 atoms = molecule("H2O")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis="HAO",
+                       basis={"name": "NAO-AE", "size": "SZ"},
                        grid_spacing=0.30,
                        pool="fermionic",
                        active_space={"frozen": "auto"},

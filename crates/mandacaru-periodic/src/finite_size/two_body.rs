@@ -1,37 +1,40 @@
-//! The two-body tensor of a periodic cell from its pair densities and their potentials.
+//! The two-body tensor of a periodic cell from its pair densities and their potentials, and the
+//! spatial density matrices the finite-size schemes read.
 //!
 //! `raw[i, j] = sum_g rho_i(g) phi_j(g)` over the grid, every pair `i = (a, b)` of the `M` orbitals,
 //! then the chemists' tensor in physicists' order scaled by the volume element, optionally rotated
 //! by `X` (the Loewdin orthonormalization) and `V` (molecular orbitals): `out[p,q,r,s] = sum X[a,p]
 //! X[b,q] X[c,r] X[d,s] eri[a,b,c,d]`, then the same with `V`.
+use super::{lit, FiniteReal};
 use crate::invalid;
 use mandacaru_math::{product, Context, Result};
+use num_complex::Complex;
 
 /// The `(M, M, M, M)` tensor of `m` orbitals from `rho` and `phi`, each `(M^2, points)` row-major.
-pub fn pair_two_body(
+pub fn pair_two_body<R: FiniteReal>(
     ctx: &Context,
-    (rho, phi): (&[f64], &[f64]),
-    (points, dv, m): (usize, f64, usize),
-    (x, v): (Option<&[f64]>, Option<&[f64]>),
-) -> Result<Vec<f64>> {
+    (rho, phi): (&[R], &[R]),
+    (points, dv, m): (usize, R, usize),
+    (x, v): (Option<&[R]>, Option<&[R]>),
+) -> Result<Vec<R>> {
     let m2 = product(&[m, m])?;
-    if rho.len() != product(&[m2, points])? || phi.len() != rho.len() || !dv.is_finite() {
+    if rho.len() != product(&[m2, points])? || phi.len() != rho.len() || !dv.is_finite_value() {
         return Err(invalid(
             "the pair densities and potentials must both be (M^2, points)",
         ));
     }
     // The raw product, the tensor and the four rotation scratches.
-    let _memory = ctx.reserve(product(&[m2, m2, 6, std::mem::size_of::<f64>()])?)?;
-    let mut raw = vec![0.0_f64; m2 * m2];
+    let _memory = ctx.reserve(product(&[m2, m2, 6, std::mem::size_of::<R>()])?)?;
+    let mut raw = vec![R::ZERO; m2 * m2];
     for i in 0..m2 {
         let row = &rho[i * points..(i + 1) * points];
         for j in 0..m2 {
             let col = &phi[j * points..(j + 1) * points];
-            raw[i * m2 + j] = row.iter().zip(col).map(|(a, b)| a * b).sum();
+            raw[i * m2 + j] = row.iter().zip(col).map(|(a, b)| *a * *b).sum();
         }
     }
     let raw_slice = raw.as_slice();
-    let mut eri = vec![0.0_f64; m * m * m * m];
+    let mut eri = vec![R::ZERO; m * m * m * m];
     for a in 0..m {
         for b in 0..m {
             for c in 0..m {
@@ -45,186 +48,112 @@ pub fn pair_two_body(
         }
     }
 
-    // Transform with X if provided
     let mut cur = eri;
-    if let Some(x_mat) = x {
-        if x_mat.len() != m * m {
-            return Err(invalid("X must be (M, M)"));
+    for matrix in [x, v].into_iter().flatten() {
+        if matrix.len() != m * m {
+            return Err(invalid("X and V must be (M, M)"));
         }
-        let x_slice = x_mat;
-        // cur[p, q, r, s] = sum_{a,b,c,d} X[a, p] X[b, q] X[c, r] X[d, s] cur[a, b, c, d]
-        // 4 successive contractions
-        let mut t1 = vec![0.0_f64; m * m * m * m];
-        for a in 0..m {
-            for p in 0..m {
-                let x_ap = x_slice[a * m + p];
-                if x_ap == 0.0 {
-                    continue;
-                }
-                for b in 0..m {
-                    for c in 0..m {
-                        for d in 0..m {
-                            t1[((p * m + b) * m + c) * m + d] +=
-                                x_ap * cur[((a * m + b) * m + c) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        let mut t2 = vec![0.0_f64; m * m * m * m];
-        for b in 0..m {
-            for q in 0..m {
-                let x_bq = x_slice[b * m + q];
-                if x_bq == 0.0 {
-                    continue;
-                }
-                for p in 0..m {
-                    for c in 0..m {
-                        for d in 0..m {
-                            t2[((p * m + q) * m + c) * m + d] +=
-                                x_bq * t1[((p * m + b) * m + c) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        let mut t3 = vec![0.0_f64; m * m * m * m];
-        for c in 0..m {
-            for r in 0..m {
-                let x_cr = x_slice[c * m + r];
-                if x_cr == 0.0 {
-                    continue;
-                }
-                for p in 0..m {
-                    for q in 0..m {
-                        for d in 0..m {
-                            t3[((p * m + q) * m + r) * m + d] +=
-                                x_cr * t2[((p * m + q) * m + c) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        let mut t4 = vec![0.0_f64; m * m * m * m];
-        for d in 0..m {
-            for s in 0..m {
-                let x_ds = x_slice[d * m + s];
-                if x_ds == 0.0 {
-                    continue;
-                }
-                for p in 0..m {
-                    for q in 0..m {
-                        for r in 0..m {
-                            t4[((p * m + q) * m + r) * m + s] +=
-                                x_ds * t3[((p * m + q) * m + r) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        cur = t4;
+        cur = transform_four(&cur, matrix, m);
     }
-
-    // Transform with V if provided
-    if let Some(v_mat) = v {
-        if v_mat.len() != m * m {
-            return Err(invalid("V must be (M, M)"));
-        }
-        let v_slice = v_mat;
-        let mut t1 = vec![0.0_f64; m * m * m * m];
-        for a in 0..m {
-            for p in 0..m {
-                let v_ap = v_slice[a * m + p];
-                if v_ap == 0.0 {
-                    continue;
-                }
-                for b in 0..m {
-                    for c in 0..m {
-                        for d in 0..m {
-                            t1[((p * m + b) * m + c) * m + d] +=
-                                v_ap * cur[((a * m + b) * m + c) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        let mut t2 = vec![0.0_f64; m * m * m * m];
-        for b in 0..m {
-            for q in 0..m {
-                let v_bq = v_slice[b * m + q];
-                if v_bq == 0.0 {
-                    continue;
-                }
-                for p in 0..m {
-                    for c in 0..m {
-                        for d in 0..m {
-                            t2[((p * m + q) * m + c) * m + d] +=
-                                v_bq * t1[((p * m + b) * m + c) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        let mut t3 = vec![0.0_f64; m * m * m * m];
-        for c in 0..m {
-            for r in 0..m {
-                let v_cr = v_slice[c * m + r];
-                if v_cr == 0.0 {
-                    continue;
-                }
-                for p in 0..m {
-                    for q in 0..m {
-                        for d in 0..m {
-                            t3[((p * m + q) * m + r) * m + d] +=
-                                v_cr * t2[((p * m + q) * m + c) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        let mut t4 = vec![0.0_f64; m * m * m * m];
-        for d in 0..m {
-            for s in 0..m {
-                let v_ds = v_slice[d * m + s];
-                if v_ds == 0.0 {
-                    continue;
-                }
-                for p in 0..m {
-                    for q in 0..m {
-                        for r in 0..m {
-                            t4[((p * m + q) * m + r) * m + s] +=
-                                v_ds * t3[((p * m + q) * m + r) * m + d];
-                        }
-                    }
-                }
-            }
-        }
-        cur = t4;
-    }
-
     Ok(cur)
+}
+
+/// `out[p,q,r,s] = sum X[a,p] X[b,q] X[c,r] X[d,s] t[a,b,c,d]`, four successive contractions.
+fn transform_four<R: FiniteReal>(cur: &[R], x: &[R], m: usize) -> Vec<R> {
+    let mut t1 = vec![R::ZERO; m * m * m * m];
+    for a in 0..m {
+        for p in 0..m {
+            let x_ap = x[a * m + p];
+            if x_ap == R::ZERO {
+                continue;
+            }
+            for b in 0..m {
+                for c in 0..m {
+                    for d in 0..m {
+                        t1[((p * m + b) * m + c) * m + d] +=
+                            x_ap * cur[((a * m + b) * m + c) * m + d];
+                    }
+                }
+            }
+        }
+    }
+    let mut t2 = vec![R::ZERO; m * m * m * m];
+    for b in 0..m {
+        for q in 0..m {
+            let x_bq = x[b * m + q];
+            if x_bq == R::ZERO {
+                continue;
+            }
+            for p in 0..m {
+                for c in 0..m {
+                    for d in 0..m {
+                        t2[((p * m + q) * m + c) * m + d] +=
+                            x_bq * t1[((p * m + b) * m + c) * m + d];
+                    }
+                }
+            }
+        }
+    }
+    let mut t3 = vec![R::ZERO; m * m * m * m];
+    for c in 0..m {
+        for r in 0..m {
+            let x_cr = x[c * m + r];
+            if x_cr == R::ZERO {
+                continue;
+            }
+            for p in 0..m {
+                for q in 0..m {
+                    for d in 0..m {
+                        t3[((p * m + q) * m + r) * m + d] +=
+                            x_cr * t2[((p * m + q) * m + c) * m + d];
+                    }
+                }
+            }
+        }
+    }
+    let mut t4 = vec![R::ZERO; m * m * m * m];
+    for d in 0..m {
+        for s in 0..m {
+            let x_ds = x[d * m + s];
+            if x_ds == R::ZERO {
+                continue;
+            }
+            for p in 0..m {
+                for q in 0..m {
+                    for r in 0..m {
+                        t4[((p * m + q) * m + r) * m + s] +=
+                            x_ds * t3[((p * m + q) * m + r) * m + d];
+                    }
+                }
+            }
+        }
+    }
+    t4
 }
 
 /// `A = X V` as a complex `(M, M)` row-major matrix: `X` the real Loewdin orthonormalization and
 /// `V` the molecular orbitals, either absent for the identity.
-pub fn orbital_rotation(
+pub fn orbital_rotation<R: FiniteReal>(
     m: usize,
-    x: Option<&[f64]>,
-    v: Option<&[num_complex::Complex64]>,
-) -> Result<Vec<num_complex::Complex64>> {
-    use num_complex::Complex64 as C64;
+    x: Option<&[R]>,
+    v: Option<&[Complex<R>]>,
+) -> Result<Vec<Complex<R>>> {
     let mm = product(&[m, m])?;
     if x.is_some_and(|x| x.len() != mm) || v.is_some_and(|v| v.len() != mm) {
         return Err(invalid("the orbital rotations must be (M, M)"));
     }
-    let mut a: Vec<C64> = match x {
-        Some(x) => x.iter().map(|&value| C64::new(value, 0.)).collect(),
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let mut a: Vec<Complex<R>> = match x {
+        Some(x) => x
+            .iter()
+            .map(|&value| Complex::new(value, R::ZERO))
+            .collect(),
         None => (0..mm)
-            .map(|k| C64::new(if k / m == k % m { 1. } else { 0. }, 0.))
+            .map(|k| Complex::new(if k / m == k % m { R::ONE } else { R::ZERO }, R::ZERO))
             .collect(),
     };
     if let Some(v) = v {
-        let mut out = vec![C64::new(0., 0.); mm];
+        let mut out = vec![zero; mm];
         for i in 0..m {
             for k in 0..m {
                 let left = a[i * m + k];
@@ -241,44 +170,54 @@ pub fn orbital_rotation(
 /// `rho(g) = Re sum_pq D_pq conj(phi_p(g)) phi_q(g)` with `phi = A^T psi`: the density of the state
 /// whose one-body density matrix is `D` in the orbitals `A` of the real functions `psi`
 /// (`(M, points)` row-major).
-pub fn rotated_density(
+pub fn rotated_density<R: FiniteReal>(
     ctx: &Context,
-    psi: &[f64],
+    psi: &[R],
     points: usize,
-    a: &[num_complex::Complex64],
-    d: &[f64],
+    a: &[Complex<R>],
+    d: &[R],
     m: usize,
-) -> Result<Vec<f64>> {
-    use num_complex::Complex64 as C64;
+) -> Result<Vec<R>> {
     let mm = product(&[m, m])?;
     if psi.len() != product(&[m, points])? || a.len() != mm || d.len() != mm {
         return Err(invalid("psi is (M, points), A and D are (M, M)"));
     }
     let _memory = ctx.reserve(
-        product(&[m, points, std::mem::size_of::<C64>()])?
-            .checked_add(product(&[points, std::mem::size_of::<f64>()])?)
+        product(&[m, points, std::mem::size_of::<Complex<R>>()])?
+            .checked_add(product(&[points, std::mem::size_of::<R>()])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
-    let mut phi = vec![C64::new(0., 0.); m * points];
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let mut phi = vec![zero; m * points];
     for p in 0..m {
         for mu in 0..m {
             let coefficient = a[mu * m + p];
-            if coefficient == C64::new(0., 0.) {
+            if coefficient == zero {
                 continue;
             }
             for (out, &value) in phi[p * points..(p + 1) * points]
                 .iter_mut()
                 .zip(&psi[mu * points..(mu + 1) * points])
             {
-                *out += coefficient * value;
+                *out += coefficient.scale(value);
             }
         }
     }
-    let mut density = vec![0.; points];
+    Ok(orbital_density(&phi, points, d, m))
+}
+
+/// `rho(g) = Re sum_pq D_pq conj(phi_p(g)) phi_q(g)` of the orbitals `phi` (`(M, points)`).
+pub fn orbital_density<R: FiniteReal>(
+    phi: &[Complex<R>],
+    points: usize,
+    d: &[R],
+    m: usize,
+) -> Vec<R> {
+    let mut density = vec![R::ZERO; points];
     for p in 0..m {
         for q in 0..m {
             let weight = d[p * m + q];
-            if weight == 0. {
+            if weight == R::ZERO {
                 continue;
             }
             for g in 0..points {
@@ -286,30 +225,30 @@ pub fn rotated_density(
             }
         }
     }
-    Ok(density)
+    density
 }
 
 /// The spin-summed spatial density matrices of spin-orbital ones (`2M`, alpha modes first): `D_pq =
 /// g_pq + g_{p+M,q+M}` and, given the `(2M)^4` two-body one, `Gamma = aaaa + abab + baba + bbbb`.
-pub fn spatial_rdms(
-    gamma: &[f64],
-    gamma2: Option<&[f64]>,
+pub fn spatial_rdms<R: FiniteReal>(
+    gamma: &[R],
+    gamma2: Option<&[R]>,
     m: usize,
-) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
+) -> Result<(Vec<R>, Option<Vec<R>>)> {
     let dim = 2 * m;
     if gamma.len() != dim * dim || gamma2.is_some_and(|g| g.len() != dim.pow(4)) {
         return Err(invalid(
             "the spin-orbital density matrices must be (2M, 2M) and (2M)^4",
         ));
     }
-    let mut d = vec![0.0_f64; m * m];
+    let mut d = vec![R::ZERO; m * m];
     for p in 0..m {
         for q in 0..m {
             d[p * m + q] = gamma[p * dim + q] + gamma[(p + m) * dim + (q + m)];
         }
     }
     let g = gamma2.map(|g2| {
-        let mut g = vec![0.0_f64; m * m * m * m];
+        let mut g = vec![R::ZERO; m * m * m * m];
         for p in 0..m {
             for q in 0..m {
                 for r in 0..m {
@@ -330,13 +269,12 @@ pub fn spatial_rdms(
 /// Transform spinor-MO density matrices (`(2M, 2M)` and optional `(2M)^4`) into the
 /// spin-summed Loewdin-orthonormalized spatial basis (`(M, M)` and optional `M^4`) using
 /// the spinor MO coefficients `v` (`(2M, 2M)` row-major, alpha rows first then beta rows).
-pub fn spinor_spatial_rdms(
-    gamma: &[num_complex::Complex64],
-    gamma2: Option<&[num_complex::Complex64]>,
-    v: &[num_complex::Complex64],
+pub fn spinor_spatial_rdms<R: FiniteReal>(
+    gamma: &[Complex<R>],
+    gamma2: Option<&[Complex<R>]>,
+    v: &[Complex<R>],
     m: usize,
-) -> Result<(Vec<f64>, Option<Vec<f64>>)> {
-    use num_complex::Complex64 as C64;
+) -> Result<(Vec<R>, Option<Vec<R>>)> {
     let dim = 2 * m;
     if gamma.len() != dim * dim
         || v.len() != dim * dim
@@ -346,17 +284,19 @@ pub fn spinor_spatial_rdms(
             "spinor density matrices and coefficients must have dimension 2M",
         ));
     }
-    // D_{mu, nu} = Re sum_{p,q} gamma_{p,q} (V_{alpha, mu, p}^* V_{alpha, nu, q} + V_{beta, mu, p}^* V_{beta, nu, q})
-    //            = Re sum_s (V_s * gamma * V_s^dagger)_{mu, nu}
-    let mut d = vec![0.0_f64; m * m];
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    // D_{mu, nu} = Re sum_{p,q} gamma_{p,q} (V_{alpha, mu, p}^* V_{alpha, nu, q} + V_{beta, mu, p}^* V_{beta, nu, q}),
+    // `gamma_{p,q} = <a_p^+ a_q>`: the orbital of the created index is conjugated, as in the pair
+    // matrix of `gamma2` below.
+    let mut d = vec![R::ZERO; m * m];
     for spin in 0..2 {
         let off = spin * m;
-        // tmp_{mu, q} = sum_p V_{s, mu, p} * gamma_{p, q}
-        let mut tmp = vec![C64::new(0., 0.); m * dim];
+        // tmp_{mu, q} = sum_p V_{s, mu, p}^* * gamma_{p, q}
+        let mut tmp = vec![zero; m * dim];
         for mu in 0..m {
             for p in 0..dim {
-                let v_mp = v[(off + mu) * dim + p];
-                if v_mp == C64::new(0., 0.) {
+                let v_mp = v[(off + mu) * dim + p].conj();
+                if v_mp == zero {
                     continue;
                 }
                 for q in 0..dim {
@@ -364,12 +304,12 @@ pub fn spinor_spatial_rdms(
                 }
             }
         }
-        // D_{mu, nu} += Re sum_q tmp_{mu, q} * V_{s, nu, q}^*
+        // D_{mu, nu} += Re sum_q tmp_{mu, q} * V_{s, nu, q}
         for mu in 0..m {
             for nu in 0..m {
-                let mut sum = C64::new(0., 0.);
+                let mut sum = zero;
                 for q in 0..dim {
-                    sum += tmp[mu * dim + q] * v[(off + nu) * dim + q].conj();
+                    sum += tmp[mu * dim + q] * v[(off + nu) * dim + q];
                 }
                 d[mu * m + nu] += sum.re;
             }
@@ -380,7 +320,7 @@ pub fn spinor_spatial_rdms(
         // Pair-transformation matrix T[(mu, lambda), (p, r)] = V_{a,mu,p}^* V_{a,lambda,r} + V_{b,mu,p}^* V_{b,lambda,r}.
         let mm = m * m;
         let dd = dim * dim;
-        let mut t = vec![C64::new(0., 0.); mm * dd];
+        let mut t = vec![zero; mm * dd];
         for mu in 0..m {
             for lambda in 0..m {
                 let ml = mu * m + lambda;
@@ -396,12 +336,12 @@ pub fn spinor_spatial_rdms(
         }
         // First contraction over electron 1 `(p, r) -> (mu, lambda)`:
         // half[ml, q, s] = sum_{p, r} T[ml, p, r] * g2[p, q, r, s]
-        let mut half = vec![C64::new(0., 0.); mm * dd];
+        let mut half = vec![zero; mm * dd];
         for ml in 0..mm {
             for p in 0..dim {
                 for r in 0..dim {
                     let w = t[ml * dd + p * dim + r];
-                    if w == C64::new(0., 0.) {
+                    if w == zero {
                         continue;
                     }
                     for q in 0..dim {
@@ -415,14 +355,14 @@ pub fn spinor_spatial_rdms(
         }
         // Second contraction over electron 2 `(q, s) -> (nu, sigma)`:
         // out[mu, nu, lambda, sigma] = Re sum_{q, s} half[ml, q, s] * T[ns, q, s]
-        let mut out = vec![0.0_f64; mm * mm];
+        let mut out = vec![R::ZERO; mm * mm];
         for mu in 0..m {
             for lambda in 0..m {
                 let ml = mu * m + lambda;
                 for nu in 0..m {
                     for sigma in 0..m {
                         let ns = nu * m + sigma;
-                        let mut sum = C64::new(0., 0.);
+                        let mut sum = zero;
                         for qs in 0..dd {
                             sum += half[ml * dd + qs] * t[ns * dd + qs];
                         }
@@ -436,9 +376,84 @@ pub fn spinor_spatial_rdms(
     Ok((d, g))
 }
 
+/// The density matrices of an active-space state in the whole orbital set of `m` orbitals: the
+/// frozen orbitals `core` doubly occupied, the active block at `active`, and, with `rotation`
+/// (`(m, m)` row-major, columns the rotated orbitals `core`/`active` index), turned back into the
+/// unrotated orbitals. The frozen electrons are uncorrelated, so every element of `Gamma` with a
+/// frozen index is `D_pr D_qs - D_ps D_qr / 2`.
+pub fn expand_active_rdms<R: FiniteReal>(
+    m: usize,
+    (core, active): (&[usize], &[usize]),
+    (d_active, gamma_active): (&[R], &[R]),
+    rotation: Option<&[R]>,
+) -> Result<(Vec<R>, Vec<R>)> {
+    let n = active.len();
+    if d_active.len() != n * n
+        || gamma_active.len() != n.pow(4)
+        || core.iter().chain(active).any(|&p| p >= m)
+        || rotation.is_some_and(|u| u.len() != m * m)
+    {
+        return Err(invalid(
+            "the active density matrices do not match the orbital partition",
+        ));
+    }
+    let mut d = vec![R::ZERO; m * m];
+    for &p in core {
+        d[p * m + p] = lit(2.0);
+    }
+    for (i, &p) in active.iter().enumerate() {
+        for (j, &q) in active.iter().enumerate() {
+            d[p * m + q] = d_active[i * n + j];
+        }
+    }
+    let half: R = lit(0.5);
+    let mut slot = vec![None; m];
+    for (i, &p) in active.iter().enumerate() {
+        slot[p] = Some(i);
+    }
+    let mut g = vec![R::ZERO; m.pow(4)];
+    for p in 0..m {
+        for q in 0..m {
+            for r in 0..m {
+                for s in 0..m {
+                    g[((p * m + q) * m + r) * m + s] = match (slot[p], slot[q], slot[r], slot[s]) {
+                        (Some(a), Some(b), Some(c), Some(e)) => {
+                            gamma_active[((a * n + b) * n + c) * n + e]
+                        }
+                        _ => d[p * m + r] * d[q * m + s] - half * d[p * m + s] * d[q * m + r],
+                    };
+                }
+            }
+        }
+    }
+    if let Some(u) = rotation {
+        // D' = U D U^T and Gamma'_abcd = U_ap U_bq U_cr U_ds Gamma_pqrs: `transform_four` sums
+        // the first index of its matrix, so it takes the transpose.
+        let mut transposed = vec![R::ZERO; m * m];
+        for a in 0..m {
+            for p in 0..m {
+                transposed[p * m + a] = u[a * m + p];
+            }
+        }
+        let mut half_d = vec![R::ZERO; m * m];
+        for a in 0..m {
+            for q in 0..m {
+                half_d[a * m + q] = (0..m).map(|p| u[a * m + p] * d[p * m + q]).sum();
+            }
+        }
+        for a in 0..m {
+            for b in 0..m {
+                d[a * m + b] = (0..m).map(|q| half_d[a * m + q] * u[b * m + q]).sum();
+            }
+        }
+        g = transform_four(&g, &transposed, m);
+    }
+    Ok((d, g))
+}
+
 /// The pair densities `psi_b psi_d` of `m` orbitals on `points` grid points (rows `b * m + d`).
-pub fn pair_densities(psi: &[f64], m: usize, points: usize) -> Vec<f64> {
-    let mut out = vec![0.0_f64; m * m * points];
+pub fn pair_densities<R: FiniteReal>(psi: &[R], m: usize, points: usize) -> Vec<R> {
+    let mut out = vec![R::ZERO; m * m * points];
     for b in 0..m {
         let psi_b = &psi[b * points..(b + 1) * points];
         for d in 0..m {
@@ -497,6 +512,27 @@ mod tests {
         }
         for (a, b) in g_col.iter().zip(&g_sp) {
             assert!((a - b).abs() < 1e-13);
+        }
+    }
+
+    #[test]
+    fn spinor_spatial_rdms_conjugate_the_orbital_of_the_created_index() {
+        // One electron in (p0 + i p1)/sqrt(2) with spinors p0 = chi0, p1 = i chi1 (spin up):
+        // the wave function is (chi0 - chi1)/sqrt(2), so the bond density is negative.
+        let (m, dim) = (2, 4);
+        let c = [C64::new(0.5_f64.sqrt(), 0.), C64::new(0., 0.5_f64.sqrt())];
+        let mut gamma = vec![C64::new(0., 0.); dim * dim];
+        for p in 0..2 {
+            for q in 0..2 {
+                gamma[p * dim + q] = c[p].conj() * c[q];
+            }
+        }
+        let mut v = vec![C64::new(0., 0.); dim * dim];
+        v[0] = C64::new(1., 0.);
+        v[dim + 1] = C64::new(0., 1.);
+        let (d, _) = spinor_spatial_rdms(&gamma, None, &v, m).unwrap();
+        for (value, expected) in d.iter().zip([0.5, -0.5, -0.5, 0.5]) {
+            assert!((value - expected).abs() < 1e-13, "{d:?}");
         }
     }
 }

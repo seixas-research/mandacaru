@@ -13,6 +13,31 @@ use mandacaru_quantum::ModelProblem;
 use mandacaru_quantum::{properties, response, response::MeasuredDensities, SolveOptions};
 use paw_forces_support::synthetic::{integrals, integrals_with, options, solve, Method, H2};
 
+/// The context of the recorded digests: the host's arithmetic. A float64 product on a device sums
+/// in another order, so its bits are not the host's; [`device_matches_host`] holds the device's
+/// values instead.
+fn host_context(bytes: usize) -> Context {
+    Context::new(Some(2), bytes).unwrap().without_device()
+}
+
+/// Hartree/Bohr: a device's force (where the machine has one) must be the host's within this
+/// (measured 2e-14 to 3e-13 on a CUDA device).
+const DEVICE_BOUND: f64 = 1e-10;
+
+/// The largest difference of the two forces is within [`DEVICE_BOUND`].
+fn device_matches_host(label: &str, host: &[f64], device: &[f64]) {
+    assert_eq!(host.len(), device.len(), "{label}");
+    let worst = host
+        .iter()
+        .zip(device)
+        .fold(0.0_f64, |w, (h, d)| w.max((h - d).abs()));
+    println!("{label}: device against host {worst:.3e}");
+    assert!(
+        worst < DEVICE_BOUND,
+        "{label}: device against host {worst:.3e}"
+    );
+}
+
 /// A hash of the bit pattern of every value in order (a sum of a force that is zero by symmetry
 /// would pin rounding noise only).
 fn bits(values: &[f64]) -> String {
@@ -24,10 +49,12 @@ fn bits(values: &[f64]) -> String {
     format!("{hash:016x}")
 }
 
+/// The all-electron water has no digest: its force is held by the mirrors of the molecule, which
+/// the grid keeps, and by the two hydrogens being images of each other.
 #[test]
-fn the_float64_hartree_fock_force_of_water_has_its_recorded_digest() {
+fn the_float64_hartree_fock_force_of_water_follows_its_mirrors() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let found = {
+    let total = {
         let geometry = Geometry::new(
             vec![8, 1, 1],
             vec![[4., 4., 4.], [4.757, 4., 4.586], [3.243, 4., 4.586]],
@@ -38,24 +65,43 @@ fn the_float64_hartree_fock_force_of_water_has_its_recorded_digest() {
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let integrals =
-            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-                .unwrap();
+        let integrals = MolecularIntegrals::new(
+            &ctx,
+            geometry,
+            grid,
+            crate::basis_specs::GTO_MINIMAL,
+            "spectral",
+            None,
+        )
+        .unwrap();
         let state = integrals
             .mean_field("rhf", [5, 5], &ScfOptions::default())
             .unwrap();
-        let gradient = integrals.gradient(&state).unwrap();
-        bits(gradient.total.as_slice())
+        integrals
+            .gradient(&state)
+            .unwrap()
+            .total
+            .as_slice()
+            .to_vec()
     };
-    println!("DIGEST water HF force {found}");
-    assert_eq!(found, "b8890c0c660cd988");
+    println!("water HF gradient {total:?}");
+    // The molecule lies in the xz plane, mirrored in x through the oxygen: atoms O, H1, H2.
+    for atom in 0..3 {
+        assert!(total[3 * atom + 1].abs() < 1e-6, "F_y of atom {atom}");
+    }
+    assert!(total[0].abs() < 1e-6);
+    assert!((total[3] + total[6]).abs() < 1e-6);
+    assert!((total[5] - total[8]).abs() < 1e-6);
+    assert!(
+        total[3].abs() > 1e-3,
+        "the bent geometry pulls on the hydrogens"
+    );
     assert_eq!(ctx.memory_used(), 0);
 }
 
-#[test]
-fn the_float64_device_forces_of_a_dense_and_a_truncated_model_have_their_digests() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let base = integrals(&ctx, &H2, "lda");
+/// The forces of the dense and of the truncated double-factorized model of H2.
+fn model_forces(ctx: &Context) -> Vec<(&'static str, Vec<f64>)> {
+    let base = integrals(ctx, &H2, "lda");
     let reference = solve(&base, Method::Hf("rhf"), [1, 1]);
     let spec = r#"{"orbitals": 4, "method": "mp2"}"#;
     let dense = reference.active_model(&base, spec).unwrap();
@@ -78,7 +124,7 @@ fn the_float64_device_forces_of_a_dense_and_a_truncated_model_have_their_digests
             None,
         )
         .unwrap();
-    let mut found = String::new();
+    let mut found = Vec::new();
     for (name, model) in [("dense", &dense), ("truncated", &truncated)] {
         let problem = model
             .problem(&base.context, "jordan_wigner", true, false, true)
@@ -88,7 +134,7 @@ fn the_float64_device_forces_of_a_dense_and_a_truncated_model_have_their_digests
             .unwrap();
         let basis = problem.register("force digest").unwrap();
         let rdms =
-            properties::spatial_rdms(&ctx, &problem.encoding, basis, prepared.as_slice()).unwrap();
+            properties::spatial_rdms(ctx, &problem.encoding, basis, prepared.as_slice()).unwrap();
         let one: Vec<f64> = rdms.one.as_slice().iter().map(|v| v.re).collect();
         let two: Vec<f64> = rdms.two.as_slice().iter().map(|v| v.re).collect();
         let measured = MeasuredDensities {
@@ -99,15 +145,29 @@ fn the_float64_device_forces_of_a_dense_and_a_truncated_model_have_their_digests
         };
         let force =
             response::device_gradient(&base, &reference, model, &measured, None, false).unwrap();
-        found.push_str(&format!("{name} {} ", bits(force.gradient.as_slice())));
+        found.push((name, force.gradient.as_slice().to_vec()));
     }
-    println!("DIGEST device force {found}");
-    assert_eq!(
-        found.trim(),
-        "dense 931f0cc1df185b6c truncated 90345e709f295ffd"
-    );
     drop((dense, truncated, problem, solved, reference, base));
+    found
+}
+
+#[test]
+fn the_float64_device_forces_of_a_dense_and_a_truncated_model_have_their_digests() {
+    let ctx = host_context(1 << 30);
+    let host = model_forces(&ctx);
+    let found = host
+        .iter()
+        .map(|(name, force)| format!("{name} {}", bits(force)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("DIGEST device force {found}");
+    assert_eq!(found, "dense 931f0cc1df185b6c truncated 90345e709f295ffd");
     assert_eq!(ctx.memory_used(), 0);
+    let device = Context::new(Some(2), 1 << 30).unwrap();
+    for ((name, host), (_, device)) in host.iter().zip(model_forces(&device)) {
+        device_matches_host(name, host, &device);
+    }
+    assert_eq!(device.memory_used(), 0);
 }
 
 /// One digest for a whole PAW force: the hash of every term's name and bit pattern (the total
@@ -158,7 +218,8 @@ const H2_TILTED: [[f64; 3]; 2] = [[0.05, -0.03, -0.8], [0.02, 0.04, 0.8]];
 
 #[test]
 fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    let ctx = host_context(768 << 20);
+    let device = Context::new(Some(2), 768 << 20).unwrap();
     let mut digests = Digests::default();
     for (label, functional, method, particles, expected) in [
         (
@@ -200,15 +261,22 @@ fn the_float64_paw_forces_of_closed_and_open_shell_states_have_their_digests() {
     ] {
         let base = integrals(&ctx, &H2_TILTED, functional);
         let state = solve(&base, method, particles);
-        digests.add(label, &base.gradient(&state).unwrap(), expected);
+        let gradient = base.gradient(&state).unwrap();
+        digests.add(label, &gradient, expected);
+        let on_device = integrals(&device, &H2_TILTED, functional);
+        let state = solve(&on_device, method, particles);
+        let found = on_device.gradient(&state).unwrap();
+        device_matches_host(label, gradient.total.as_slice(), found.total.as_slice());
     }
     assert_eq!(ctx.memory_used(), 0);
+    assert_eq!(device.memory_used(), 0);
     digests.assert();
 }
 
 #[test]
 fn the_float64_paw_force_of_a_dft_plus_u_state_has_its_digest() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    let ctx = host_context(768 << 20);
+    let device = Context::new(Some(2), 768 << 20).unwrap();
     let request = r#"{"H": {"l": "d", "U": 400.0, "J": 0.0, "form": "dudarev"}}"#;
     let mut digests = Digests::default();
     for (label, particles, expected) in [
@@ -217,31 +285,46 @@ fn the_float64_paw_force_of_a_dft_plus_u_state_has_its_digest() {
     ] {
         let base = integrals_with(&ctx, &H2_TILTED, "pbe", 2, Some(request));
         let state = solve(&base, Method::Ks("pbe"), particles);
-        digests.add(label, &base.gradient(&state).unwrap(), expected);
+        let gradient = base.gradient(&state).unwrap();
+        digests.add(label, &gradient, expected);
+        let on_device = integrals_with(&device, &H2_TILTED, "pbe", 2, Some(request));
+        let state = solve(&on_device, Method::Ks("pbe"), particles);
+        let found = on_device.gradient(&state).unwrap();
+        device_matches_host(label, gradient.total.as_slice(), found.total.as_slice());
     }
     assert_eq!(ctx.memory_used(), 0);
+    assert_eq!(device.memory_used(), 0);
     digests.assert();
 }
 
 #[test]
 fn the_float64_paw_forces_of_spinor_states_have_their_digests() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    let base = integrals(&ctx, &H2_TILTED, "lda");
+    let ctx = host_context(768 << 20);
+    let device = Context::new(Some(2), 768 << 20).unwrap();
     let mut digests = Digests::default();
-    let ghf = base.mean_field("ghf", [2, 1], &options()).unwrap();
-    assert!(ghf.converged);
-    digests.add("lda ghf", &base.gradient(&ghf).unwrap(), "2793e7cbeca18709");
-    let ks = base
-        .spinor_kohn_sham("lda", 2, &Default::default())
-        .unwrap();
-    assert!(ks.converged);
-    digests.add(
-        "lda spinor ks",
-        &base.gradient(&ks).unwrap(),
-        "8ce0759b0bead550",
-    );
-    drop((ghf, ks, base));
+    let forces = |ctx: &Context| {
+        let base = integrals(ctx, &H2_TILTED, "lda");
+        let ghf = base.mean_field("ghf", [2, 1], &options()).unwrap();
+        assert!(ghf.converged);
+        let ks = base
+            .spinor_kohn_sham("lda", 2, &Default::default())
+            .unwrap();
+        assert!(ks.converged);
+        (base.gradient(&ghf).unwrap(), base.gradient(&ks).unwrap())
+    };
+    let (ghf, ks) = forces(&ctx);
+    digests.add("lda ghf", &ghf, "2793e7cbeca18709");
+    digests.add("lda spinor ks", &ks, "8ce0759b0bead550");
+    let (on_device_ghf, on_device_ks) = forces(&device);
+    for (label, host, found) in [
+        ("lda ghf", &ghf, &on_device_ghf),
+        ("lda spinor ks", &ks, &on_device_ks),
+    ] {
+        device_matches_host(label, host.total.as_slice(), found.total.as_slice());
+    }
+    drop((ghf, ks, on_device_ghf, on_device_ks));
     assert_eq!(ctx.memory_used(), 0);
+    assert_eq!(device.memory_used(), 0);
     digests.assert();
 }
 
@@ -253,16 +336,20 @@ fn the_float64_paw_forces_of_spinor_states_have_their_digests() {
 /// beyond the datasets' first order; the hybrid's exchange-correlation stays linear).
 #[test]
 fn the_float64_paw_force_of_a_hse06_state_has_its_digest() {
-    let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let base = integrals(&ctx, &H2_TILTED, "pbe");
-    let state = solve(&base, Method::Ks("hse06"), [1, 1]);
+    let ctx = host_context(1 << 30);
+    let force = |ctx: &Context| {
+        let base = integrals(ctx, &H2_TILTED, "pbe");
+        let state = solve(&base, Method::Ks("hse06"), [1, 1]);
+        base.gradient(&state).unwrap()
+    };
+    let host = force(&ctx);
     let mut digests = Digests::default();
-    digests.add(
-        "hse06 ks",
-        &base.gradient(&state).unwrap(),
-        "8d1b141e40d25a4b",
-    );
-    drop((state, base));
+    digests.add("hse06 ks", &host, "8d1b141e40d25a4b");
+    let device = Context::new(Some(2), 1 << 30).unwrap();
+    let found = force(&device);
+    device_matches_host("hse06 ks", host.total.as_slice(), found.total.as_slice());
+    drop((host, found));
     assert_eq!(ctx.memory_used(), 0);
+    assert_eq!(device.memory_used(), 0);
     digests.assert();
 }

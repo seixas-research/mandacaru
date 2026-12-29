@@ -11,30 +11,24 @@
 //! where `K = L_M(B)` is the exact eigenbasis Fréchet derivative of `M^{-1/2}` applied to
 //! `B = A + A^dagger`, `A = sum V n M^{1/2}`.
 //!
-//! Everything that runs over the basis or the orbitals is in the calculation's scalar `R`. The
-//! shell response of the model (`MolecularHubbard::shell_response`, the metric and its Fréchet
-//! derivative) is the shell algebra of the setup, in float64 over matrices of the shell's own size
-//! (`2 l + 1`); it is entered with the shell occupations widened and left with its potentials and
-//! kernels rounded once, as the energy's own shell evaluation does.
+//! Everything is in the calculation's scalar `R`: the basis and orbital sums, the shell response
+//! of the model (`MolecularHubbard::shell_response`) and the metric's Fréchet derivative (the
+//! setup's metric factors, rounded once).
 use super::{super::hubbard::shell_projectors, projections, Occupied};
 use crate::{real::MolecularReal, MolecularIntegrals};
-use mandacaru_math::{Result, C64};
+use mandacaru_math::Result;
 use mandacaru_paw::shell::RealOrthonormalMetric;
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 
-/// `m` widened exactly into float64, for the shell algebra.
-fn wide<R: MolecularReal>(m: &DMatrix<R>) -> DMatrix<f64> {
-    m.map(|v| v.report())
-}
-/// A complex shell matrix of the scalar widened exactly into float64.
-fn wide_complex<R: MolecularReal>(m: &DMatrix<Complex<R>>) -> DMatrix<C64> {
-    m.map(|v| C64::new(v.re.report(), v.im.report()))
-}
-/// A float64 complex shell matrix rounded once into the scalar.
-fn narrow_complex<R: MolecularReal>(m: &DMatrix<C64>) -> DMatrix<Complex<R>> {
-    m.map(|v| Complex::new(R::constant(v.re), R::constant(v.im)))
-}
+/// The shells with a metric term: atom, projector map, `q_ao` and the kernel `K`.
+type ShellKernels<'a, R> = Vec<(
+    usize,
+    Vec<(usize, usize, f64)>,
+    &'a DMatrix<f64>,
+    DMatrix<R>,
+)>;
+
 /// A real table of the setup (float64) as a complex matrix of the scalar.
 fn real_complex<R: MolecularReal>(m: &DMatrix<f64>) -> DMatrix<Complex<R>> {
     m.map(|v| Complex::new(R::constant(v), R::ZERO))
@@ -63,7 +57,7 @@ fn add_metric_force<R: MolecularReal>(
     setup: &super::Setup,
     integrals: &MolecularIntegrals<R>,
     samples: &[[DMatrix<R>; 3]],
-    shell_ks: &[(usize, Vec<(usize, usize, f64)>, &DMatrix<f64>, DMatrix<f64>)],
+    shell_ks: &ShellKernels<R>,
     out: &mut [R],
 ) -> Result<()> {
     if shell_ks.is_empty() {
@@ -77,7 +71,7 @@ fn add_metric_force<R: MolecularReal>(
     for (atom, map, q_ao, k_mat) in shell_ks {
         let y = &s_inv * q_ao.map(R::constant);
         // Piece 2a: -2 tr[K q_ao^T S^-1 dq_ao] -> field = -2 S^-1 q_ao K.
-        let field = &y * k_mat.map(R::constant) * R::constant(-2.0);
+        let field = &y * k_mat * R::constant(-2.0);
         for mu in 0..m {
             for &(p, col, w) in map {
                 gamma[*atom][mu][p] += R::constant(w) * field[(mu, col)];
@@ -86,13 +80,13 @@ fn add_metric_force<R: MolecularReal>(
         // Piece 2b: +tr[(S^-1 q_ao K q_ao^T S^-1) dS] = +sum_r kappa_r z_r^T dS z_r, z_r = Y u_r.
         let (k_vals, k_vecs) = mandacaru_math::linalg::real_eigen(k_mat.clone())?;
         for (r, &kappa) in k_vals.iter().enumerate() {
-            if kappa.abs() <= 1e-18 {
+            if kappa.mag() <= R::constant(1e-18) {
                 continue;
             }
-            let z = &y * k_vecs.column(r).map(R::constant);
+            let z = &y * k_vecs.column(r);
             dw_orbitals.push(Occupied {
                 spin: 0,
-                weight: R::constant(kappa),
+                weight: kappa,
                 energy: R::ZERO,
                 w_weight: R::ZERO,
                 ao: z.iter().copied().collect(),
@@ -167,8 +161,7 @@ pub(super) fn collinear_force<R: MolecularReal>(
         .iter()
         .map(|&s| vec![DVector::zeros(setup.species_terms[s].projectors.len()); occupied.len()])
         .collect();
-    let mut shell_ks: Vec<(usize, Vec<(usize, usize, f64)>, &DMatrix<f64>, DMatrix<f64>)> =
-        Vec::new();
+    let mut shell_ks = ShellKernels::<R>::new();
 
     for shell in &hubbard.shells {
         let terms = &setup.species_terms[setup.atoms[shell.atom]];
@@ -198,14 +191,13 @@ pub(super) fn collinear_force<R: MolecularReal>(
                 n[o.spin] += x * x.transpose() * (o.weight / degeneracy);
             }
         }
-        let n: Vec<DMatrix<f64>> = n.iter().map(wide).collect();
         let (_, potentials) = hubbard.shell_response(&integrals.context, shell, &n)?;
         let eff_potentials: Vec<DMatrix<R>> = match &shell.metric {
-            None => potentials.iter().map(|v| v.map(R::constant)).collect(),
-            Some(metric) => potentials
-                .iter()
-                .map(|v| (&metric.inv_sqrt * v * &metric.inv_sqrt).map(R::constant))
-                .collect(),
+            None => potentials.clone(),
+            Some(metric) => {
+                let inv = metric.inv_sqrt.map(R::constant);
+                potentials.iter().map(|v| &inv * v * &inv).collect()
+            }
         };
         for (i, (o, x_raw)) in occupied.iter().zip(&raw_amplitudes).enumerate() {
             let field = &eff_potentials[o.spin] * x_raw;
@@ -214,12 +206,13 @@ pub(super) fn collinear_force<R: MolecularReal>(
             }
         }
         if let Some(metric) = &shell.metric {
-            let mut a_mat = DMatrix::<f64>::zeros(size, size);
+            let sqrt = metric.sqrt.map(R::constant);
+            let mut a_mat = DMatrix::<R>::zeros(size, size);
             for (v, ns) in potentials.iter().zip(&n) {
-                a_mat += v * ns * &metric.sqrt * degeneracy.report();
+                a_mat += v * ns * &sqrt * degeneracy;
             }
             let b_mat = &a_mat + a_mat.transpose();
-            let k_mat = metric.frechet_inv_sqrt(&b_mat);
+            let k_mat = metric.frechet_inv_sqrt_in(&b_mat);
             shell_ks.push((shell.atom, map, &shell.q_ao, k_mat));
         }
     }
@@ -245,8 +238,7 @@ pub fn imaginary_force<R: MolecularReal>(
         return Ok(None);
     };
     let mut gamma = zero_gamma::<R>(setup, integrals.m());
-    let mut shell_ks: Vec<(usize, Vec<(usize, usize, f64)>, &DMatrix<f64>, DMatrix<f64>)> =
-        Vec::new();
+    let mut shell_ks = ShellKernels::<R>::new();
     for shell in &hubbard.shells {
         let terms = &setup.species_terms[setup.atoms[shell.atom]];
         let map = shell_projectors(terms, shell.l, &shell.weights);
@@ -255,30 +247,28 @@ pub fn imaginary_force<R: MolecularReal>(
             Some(metric) => &shell.q_ao * &metric.inv_sqrt,
         };
         let q_eff_r = q_eff.map(R::constant);
-        let changes: Vec<DMatrix<C64>> = a
+        let changes: Vec<DMatrix<Complex<R>>> = a
             .iter()
             .map(|a| {
                 let mut change = q_eff_r.transpose() * *a * &q_eff_r;
                 // `q^T a q` of an antisymmetric `a` is antisymmetric; its float32 rounding (a
-                // diagonal of a few roundings) would fail the float64 Hermitian test of `i q^T a
-                // q` once widened, so its antisymmetric part is taken, which drops only
-                // rounding. Float64 keeps the product as it is.
+                // diagonal of a few roundings) would fail the Hermitian test of `i q^T a q`, so
+                // its antisymmetric part is taken, which drops only rounding. Float64 keeps the
+                // product as it is.
                 if R::TOLERANCE_UNIT > R::ZERO {
                     change = (&change - change.transpose()) * R::constant(0.5);
                 }
-                change.map(|v| C64::new(0., v.report()))
+                change.map(|v| Complex::new(R::ZERO, v))
             })
             .collect();
         let potentials = hubbard.shell_linear(&integrals.context, shell, &changes)?;
-        let eff_potentials: Vec<DMatrix<C64>> = match &shell.metric {
+        let eff_potentials: Vec<DMatrix<Complex<R>>> = match &shell.metric {
             None => potentials.clone(),
             Some(metric) => {
-                let inv = metric.inv_sqrt.map(|v| C64::new(v, 0.));
+                let inv = real_complex::<R>(&metric.inv_sqrt);
                 potentials.iter().map(|v| &inv * v * &inv).collect()
             }
         };
-        let eff_potentials: Vec<DMatrix<Complex<R>>> =
-            eff_potentials.iter().map(narrow_complex).collect();
         let directions: Vec<DMatrix<Complex<R>>> = a
             .iter()
             .map(|a| a.map(|v| Complex::new(R::ZERO, v)))
@@ -304,14 +294,14 @@ pub fn imaginary_force<R: MolecularReal>(
     Ok(Some(grad))
 }
 
-fn imaginary_metric_kernel(
+fn imaginary_metric_kernel<R: MolecularReal>(
     metric: &RealOrthonormalMetric,
-    potentials: &[DMatrix<C64>],
-    changes: &[DMatrix<C64>],
-) -> DMatrix<f64> {
+    potentials: &[DMatrix<Complex<R>>],
+    changes: &[DMatrix<Complex<R>>],
+) -> DMatrix<R> {
     let size = metric.eigenvalues.len();
-    let sqrt_c = metric.sqrt.map(|v| C64::new(v, 0.));
-    let mut a_mat = DMatrix::<f64>::zeros(size, size);
+    let sqrt_c = real_complex::<R>(&metric.sqrt);
+    let mut a_mat = DMatrix::<R>::zeros(size, size);
     for (v, dn) in potentials.iter().zip(changes) {
         let prod = v * dn * &sqrt_c;
         for r in 0..size {
@@ -320,8 +310,8 @@ fn imaginary_metric_kernel(
             }
         }
     }
-    let b_mat = (&a_mat + a_mat.transpose()) * 2.0;
-    metric.frechet_inv_sqrt(&b_mat)
+    let b_mat = (&a_mat + a_mat.transpose()) * R::constant(2.0);
+    metric.frechet_inv_sqrt_in(&b_mat)
 }
 
 /// `gamma[atom][mu][p] = dE / d<p|chi_mu>`, zero, for `functions` basis functions.
@@ -379,8 +369,7 @@ pub fn spinor_force<R: MolecularReal>(
         ));
     }
     let mut gamma = zero_gamma::<R>(setup, ao);
-    let mut shell_ks: Vec<(usize, Vec<(usize, usize, f64)>, &DMatrix<f64>, DMatrix<f64>)> =
-        Vec::new();
+    let mut shell_ks = ShellKernels::<R>::new();
     for shell in &hubbard.shells {
         let terms = &setup.species_terms[setup.atoms[shell.atom]];
         let map = shell_projectors(terms, shell.l, &shell.weights);
@@ -395,16 +384,15 @@ pub fn spinor_force<R: MolecularReal>(
         });
         let n_blocks: [DMatrix<Complex<R>>; 4] =
             std::array::from_fn(|k| q_eff.transpose() * &d_blocks[k] * &q_eff);
-        let n_wide: [DMatrix<C64>; 4] = std::array::from_fn(|k| wide_complex(&n_blocks[k]));
-        let eval = hubbard.spinor_shell_response(&integrals.context, shell, &n_wide)?;
+        let eval = hubbard.spinor_shell_response(&integrals.context, shell, &n_blocks)?;
         let size = shell.size();
         let side = 2 * size;
         let v_slice = eval.potential.as_slice();
         let inv_c = shell
             .metric
             .as_ref()
-            .map(|m| m.inv_sqrt.map(|v| C64::new(v, 0.)));
-        let v_wide: Vec<((usize, usize), DMatrix<C64>)> = (0..2)
+            .map(|m| real_complex::<R>(&m.inv_sqrt));
+        let v_blocks: Vec<((usize, usize), DMatrix<Complex<R>>)> = (0..2)
             .flat_map(|s| (0..2).map(move |t| (s, t)))
             .map(|(s, t)| {
                 let v = DMatrix::from_fn(size, size, |a, b| {
@@ -416,10 +404,6 @@ pub fn spinor_force<R: MolecularReal>(
                 };
                 ((s, t), v_eff)
             })
-            .collect();
-        let v_blocks: Vec<((usize, usize), DMatrix<Complex<R>>)> = v_wide
-            .iter()
-            .map(|(key, v)| (*key, narrow_complex::<R>(v)))
             .collect();
         let pairs: Vec<(&DMatrix<Complex<R>>, &DMatrix<Complex<R>>)> = v_blocks
             .iter()
@@ -433,14 +417,14 @@ pub fn spinor_force<R: MolecularReal>(
             R::constant(2.),
         );
         if let Some(metric) = &shell.metric {
-            let sqrt_c = metric.sqrt.map(|v| C64::new(v, 0.));
-            let mut a_mat = DMatrix::<f64>::zeros(size, size);
+            let sqrt_c = real_complex::<R>(&metric.sqrt);
+            let mut a_mat = DMatrix::<R>::zeros(size, size);
             for s in 0..2 {
                 for t in 0..2 {
                     let v = DMatrix::from_fn(size, size, |a, b| {
                         v_slice[(s * size + a) * side + t * size + b]
                     });
-                    let prod = &v * &n_wide[t * 2 + s] * &sqrt_c;
+                    let prod = &v * &n_blocks[t * 2 + s] * &sqrt_c;
                     for r in 0..size {
                         for c in 0..size {
                             a_mat[(r, c)] += prod[(r, c)].re;
@@ -449,7 +433,7 @@ pub fn spinor_force<R: MolecularReal>(
                 }
             }
             let b_mat = &a_mat + a_mat.transpose();
-            let k_mat = metric.frechet_inv_sqrt(&b_mat);
+            let k_mat = metric.frechet_inv_sqrt_in(&b_mat);
             shell_ks.push((shell.atom, map, &shell.q_ao, k_mat));
         }
     }

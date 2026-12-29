@@ -236,14 +236,8 @@ fn the_mesh_polarizability_equals_the_gamma_polarizability_of_the_supercell_crys
     );
     let width = wannier.state.options.width;
     // How far the two Hamiltonians are apart: the sorted levels of the supercell's Gamma point
-    // against the union of the mesh's. They differ by a nearly constant 1e-3 Ha (the setups of a
-    // three-cell and a one-cell crystal do not share every discretization constant) that moves
-    // each level by a spread (largest minus smallest difference) of 3e-4 Ha; the response inherits that spread through the energy
-    // denominators, about 3e-4 of itself for a 0.5 Ha gap, which is the agreement asked of it.
-    let spread = |a: &[f64], b: &[f64]| {
-        let d: Vec<f64> = a.iter().zip(b).map(|(x, y)| x - y).collect();
-        d.iter().cloned().fold(f64::MIN, f64::max) - d.iter().cloned().fold(f64::MAX, f64::min)
-    };
+    // against the union of the mesh's. With everything the density sets taken from the primitive
+    // cell (`supercell`) they are one Hamiltonian, to round-off.
     let bands: Vec<usize> = (0..crystal.bands()).collect();
     let frame = mandacaru_periodic::wannier::sampling::Frame::from_point(
         &crystal,
@@ -271,14 +265,13 @@ fn the_mesh_polarizability_equals_the_gamma_polarizability_of_the_supercell_crys
         .zip(&mesh_levels)
         .map(|(a, b)| (a - b).abs())
         .fold(0., f64::max);
-    let level_spread = spread(&levels, &mesh_levels);
     println!(
-        "levels: supercell - mesh {level_miss:.2e} Ha (spread {level_spread:.2e}) over {} states",
+        "levels: supercell - mesh {level_miss:.2e} Ha over {} states",
         levels.len()
     );
     assert!(
-        level_spread < 3e-4,
-        "the Hamiltonians differ by more than the setups' constants"
+        level_miss < 1e-10,
+        "the Hamiltonians differ: {level_miss:.2e} Ha"
     );
     let mut worst = 0f64;
     for q in [[0, 0, 0], [1, 0, 0], [2, 0, 0]] {
@@ -312,7 +305,7 @@ fn the_mesh_polarizability_equals_the_gamma_polarizability_of_the_supercell_crys
         worst = worst.max(miss / scale);
     }
     assert!(
-        worst < 5e-4,
+        worst < 1e-10,
         "the mesh and the supercell disagree by {worst:.2e}"
     );
 }

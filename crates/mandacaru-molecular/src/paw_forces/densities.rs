@@ -216,7 +216,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     pub fn fixed_density_stress(
         &self,
         densities: &FixedDensities<R>,
-    ) -> Result<crate::periodic::paw::SupercellStress> {
+    ) -> Result<crate::periodic::paw::SupercellStress<R>> {
         self.fixed_density_stress_prepared(&self.prepare_fixed_density()?, densities)
     }
 
@@ -225,7 +225,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         &self,
         prepared: &PreparedFixedDensity<R>,
         densities: &FixedDensities<R>,
-    ) -> Result<crate::periodic::paw::SupercellStress> {
+    ) -> Result<crate::periodic::paw::SupercellStress<R>> {
         let Some(supercell) = prepared.supercell.as_ref() else {
             return Err(mandacaru_math::Error::Unsupported(
                 "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
@@ -317,6 +317,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     pub(crate) fn weighted_density_gradient(&self, weighted: &DMatrix<R>) -> Result<Vec<R>> {
         if self.kind() == crate::periodic::paw::HamiltonianKind::PawSupercell {
             return R::supercell_weighted_density_gradient(self, weighted);
+        }
+        if self.atomic.is_some() {
+            return self.atomic_weighted_density_gradient(weighted);
         }
         let m = self.m();
         let held = self.prepare_molecule_terms()?;
@@ -687,15 +690,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             for part in contributions {
                 terms.push((part.name, part.gradient));
             }
-            terms.push((
-                "nuclear/ion_ion",
-                nuclear_gradient(self, corrections)
-                    .into_iter()
-                    .map(R::constant)
-                    .collect(),
-            ));
+            terms.push(("nuclear/ion_ion", nuclear_gradient(self, corrections)));
             if let Some(values) = &densities.cluster_frame {
-                terms.push(("frame/cluster", values.clone()));
+                terms.push(("frame/cluster", values.molecule()?.to_vec()));
             }
             let mut total = ctx.allocate::<R>(3 * atoms)?;
             let mut named = Vec::new();

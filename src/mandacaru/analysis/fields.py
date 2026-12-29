@@ -6,8 +6,6 @@ from pathlib import Path
 
 import numpy as np
 
-from .. import _native
-
 
 @dataclass(frozen=True)
 class NaturalOrbitals:

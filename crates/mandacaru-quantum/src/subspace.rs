@@ -292,7 +292,11 @@ impl<T: Scalar> QuantumProblem<T> {
                 }
             }
         }
-        let eigen = h_mat.symmetric_eigen();
+        let (eigenvalues, eigenvectors) = mandacaru_math::linalg::checked_hermitian(h_mat)?;
+        let eigen = nalgebra::SymmetricEigen {
+            eigenvalues,
+            eigenvectors,
+        };
         let mut order: Vec<usize> = (0..k).collect();
         order.sort_by(|&a, &b| eigen.eigenvalues[a].total_order(eigen.eigenvalues[b]));
         let energies = order.iter().map(|&i| eigen.eigenvalues[i]).collect();

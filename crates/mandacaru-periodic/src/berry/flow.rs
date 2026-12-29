@@ -236,7 +236,8 @@ where
         } else {
             flow.clone()
         };
-        (None, Some(topology::z2(&doubled)?))
+        let tolerance = topology::kramers_tolerance::<R>();
+        (None, Some(topology::z2(&doubled, tolerance)?))
     } else {
         (
             Some(channels.iter().filter_map(|ch| ch.winding).sum()),

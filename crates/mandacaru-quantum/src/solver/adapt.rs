@@ -610,15 +610,22 @@ impl<T: Scalar> QuantumProblem<T> {
                     message: outcome.message.clone(),
                     num_parameters: parameters.len(),
                 });
+                let sigma = execution
+                    .as_ref()
+                    .and_then(|device| device.standard_error(step_energy));
                 ctx.report(|| {
-                    mandacaru_math::progress::Progress::new("growth")
+                    let row = mandacaru_math::progress::Progress::new("growth")
                         .count("iteration", iterations.len())
                         .energy("energy", step_energy.report())
                         .energy("reference", energy.report())
                         .number("gradient_ha", final_gradient.report())
                         .count("optimizer_steps", outcome.steps)
                         .count("pool_index", selected)
-                        .text("operator", self.pool[selected].label.clone())
+                        .text("operator", self.pool[selected].label.clone());
+                    match sigma {
+                        Some(error) => row.energy("energy_error", error),
+                        None => row,
+                    }
                 });
                 history.extend(outcome.history);
                 if let Some(plan) = &options.checkpoint {

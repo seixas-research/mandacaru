@@ -1,6 +1,7 @@
 //! Molecular density matrices, natural orbitals and sampled scalar fields.
 use super::real::MolecularReal;
 use super::{invalid, MeanField, MolecularIntegrals};
+use mandacaru_math::partial_charges::Weighted;
 use mandacaru_math::{
     linalg::eigen, product, raised_tolerance, Buffer, Context, Reservation, Result, SpatialGrid,
 };
@@ -578,6 +579,14 @@ pub fn sample_pairs<R: MolecularReal>(
     })
 }
 
+/// A density matrix of the orthonormal frame over the raw atomic orbitals.
+fn atomic_density<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    d: &DMatrix<R>,
+) -> DMatrix<R> {
+    &integrals.lowdin * d * integrals.lowdin.transpose()
+}
+
 /// Evaluate the real-space density of a real symmetric orbital matrix `d_re` on `grid`.
 fn sample_matrix_density<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
@@ -679,9 +688,7 @@ fn hirshfeld_proatomic<R: MolecularReal>(
     radials
 }
 
-/// The on-site charge of each atom that the smooth density `d_re` leaves out. The one-center
-/// model of the PAW setup is float64 (its named external interface): the matrix, formed at `R`,
-/// is read exactly.
+/// The on-site charge of each atom that the smooth density `d_re` leaves out, formed at `R`.
 fn paw_augmentation_for_matrix<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     d_re: &DMatrix<R>,
@@ -695,7 +702,7 @@ fn paw_augmentation_for_matrix<R: MolecularReal>(
             .and_then(|c| c.projections.as_deref()),
     ) {
         let d_raw = &integrals.lowdin * d_re * &integrals.lowdin.transpose();
-        setup.atom_augmentation_charges(projections, &d_raw.map(R::report))
+        setup.atom_augmentation_charges(projections, &d_raw)
     } else {
         vec![0.; n_atoms]
     }
@@ -771,8 +778,8 @@ pub fn partial_charges<R: MolecularReal>(
         let proatomic =
             hirshfeld.then(|| hirshfeld_proatomic(integrals, numbers, &valence_charges));
         let basins = if method.eq_ignore_ascii_case("bader") {
-            let native_grid = grid.is_none();
-            let grid = grid.unwrap_or(&integrals.grid);
+            let native_grid = false;
+            let grid = grid.unwrap_or_else(|| integrals.output_grid());
             let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
             Some(mandacaru_math::partial_charges::bader_basins(
                 &integrals.context,
@@ -842,8 +849,8 @@ pub fn partial_charges<R: MolecularReal>(
             magnetic_moments: None,
         });
     }
-    let native_grid = grid.is_none();
-    let grid = grid.unwrap_or(&integrals.grid);
+    let native_grid = grid.is_none() && integrals.atomic.is_none();
+    let grid = grid.unwrap_or_else(|| integrals.output_grid());
     let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     let augmentation = paw_augmentation_for_matrix(integrals, &d_re);
     let proatomic = if method.eq_ignore_ascii_case("hirshfeld") {
@@ -874,11 +881,8 @@ pub fn hirshfeld_volume_ratios<R: MolecularReal>(
     active: Option<ActiveDensity<'_, R>>,
     grid: Option<&SpatialGrid>,
 ) -> Result<Vec<f64>> {
-    let native_grid = grid.is_none();
-    let grid = grid.unwrap_or(&integrals.grid);
     let analysis = analyze(integrals, reference, active)?;
     let d_re = analysis.density.map(|z| z.re);
-    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     let positions = integrals.geometry.positions();
     let numbers = integrals.geometry.numbers();
     let valence_charges: Vec<f64> = if let Some(corr) = &integrals.corrections {
@@ -887,6 +891,22 @@ pub fn hirshfeld_volume_ratios<R: MolecularReal>(
         integrals.geometry.charges()
     };
     let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
+    // An all-electron density is partitioned on the engine's own points unless a grid is asked.
+    if let (Some(engine), None) = (integrals.atomic.as_ref(), grid) {
+        let density = engine.density(&atomic_density(integrals, &d_re));
+        return mandacaru_math::partial_charges::compute_hirshfeld_volume_ratios(
+            &Weighted {
+                points: &engine.grid.points,
+                weights: &engine.grid.weight,
+            },
+            &density,
+            positions,
+            &proatomic,
+        );
+    }
+    let native_grid = grid.is_none();
+    let grid = grid.unwrap_or(&integrals.grid);
+    let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     mandacaru_math::partial_charges::compute_hirshfeld_volume_ratios(
         grid,
         density.as_slice(),
@@ -904,10 +924,40 @@ pub fn mbd_nl_aim_parameters<R: MolecularReal>(
     grid: Option<&SpatialGrid>,
     n_freq: usize,
 ) -> Result<mandacaru_models::mbd::AimParameters> {
-    let native_grid = grid.is_none();
-    let grid = grid.unwrap_or(&integrals.grid);
     let analysis = analyze(integrals, reference, active)?;
     let d_re = analysis.density.map(|z| z.re);
+    if let (Some(engine), None) = (integrals.atomic.as_ref(), grid) {
+        let d_ao = atomic_density(integrals, &d_re);
+        let rho: Vec<f64> = engine.density(&d_ao).iter().map(|v| v.report()).collect();
+        let n = rho.len();
+        let weighted = &d_ao * &engine.phi;
+        // grad rho = 2 sum_ab D_ab phi_b grad phi_a (the engine's own orbital gradients).
+        let mut slopes = vec![0.0; 3 * n];
+        for (axis, dphi) in engine.dphi.iter().enumerate() {
+            for g in 0..n {
+                slopes[axis * n + g] = 2.0 * weighted.column(g).dot(&dphi.column(g)).report();
+            }
+        }
+        let weights: Vec<f64> = engine.grid.weight.iter().map(|w| w.report()).collect();
+        let positions = integrals.geometry.positions();
+        let numbers = integrals.geometry.numbers();
+        let proatomic = hirshfeld_proatomic(integrals, numbers, &integrals.geometry.charges());
+        return mandacaru_models::mbd_nl::compute_mbd_nl_aim_parameters_on(
+            &Weighted {
+                points: &engine.grid.points,
+                weights: &weights,
+            },
+            &rho,
+            &slopes,
+            None,
+            numbers,
+            positions,
+            &proatomic,
+            n_freq,
+        );
+    }
+    let native_grid = grid.is_none();
+    let grid = grid.unwrap_or(&integrals.grid);
     let density = sample_matrix_density(integrals, &d_re, grid, native_grid)?;
     let rho_f64: Vec<f64> = density.as_slice().iter().map(|v| v.report()).collect();
     let positions = integrals.geometry.positions();
@@ -953,6 +1003,10 @@ pub fn magnetic_moments<R: MolecularReal>(
                 .collect()
         }
     };
+    let engine = match grid {
+        None => integrals.atomic.as_ref(),
+        Some(_) => None,
+    };
     let native_grid = grid.is_none();
     let grid = grid.unwrap_or(&integrals.grid);
     let positions = integrals.geometry.positions();
@@ -965,6 +1019,23 @@ pub fn magnetic_moments<R: MolecularReal>(
     let proatomic = hirshfeld_proatomic(integrals, numbers, &valence_charges);
     let mut spin_buffers = Vec::with_capacity(spin_matrices.len());
     let mut augmentations = Vec::with_capacity(spin_matrices.len());
+    if let Some(engine) = engine {
+        let densities: Vec<Vec<R>> = spin_matrices
+            .iter()
+            .map(|d| engine.density(&atomic_density(integrals, d)))
+            .collect();
+        let slices: Vec<&[R]> = densities.iter().map(Vec::as_slice).collect();
+        return mandacaru_math::partial_charges::compute_magnetic_moments(
+            &Weighted {
+                points: &engine.grid.points,
+                weights: &engine.grid.weight,
+            },
+            &slices,
+            positions,
+            &vec![vec![0.0; n_atoms]; slices.len()],
+            &proatomic,
+        );
+    }
     for d_re in &spin_matrices {
         spin_buffers.push(sample_matrix_density(integrals, d_re, grid, native_grid)?);
         augmentations.push(paw_augmentation_for_matrix(integrals, d_re));

@@ -10,17 +10,14 @@ import numpy as np
 import matplotlib.pyplot as plt
 from ase import Atoms
 from mandacaru import Mandacaru
-from mandacaru.integrals import Grid
 
-# Explicitly retain one integration box throughout the scan.
-grid = Grid(center=[2.5, 2.5, 2.5], cell=np.diag([5., 5., 5.]), grid_spacing=.35)
 distances = np.linspace(.6, 1.4, 9)
 energies = []
 for distance in distances:
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.5-distance/2],
                                   [2.5, 2.5, 2.5+distance/2]], cell=[5.]*3)
-    atoms.calc = Mandacaru(method="dft", xc="pbe", basis="HAO",
-                           grid=grid, trace=False)
+    atoms.calc = Mandacaru(method="dft", xc="pbe", basis="NAO-AE",
+                           trace=False)
     energies.append(atoms.get_potential_energy())
 
 np.savetxt("h2-pbe.csv", np.column_stack([distances, energies]),
@@ -34,13 +31,16 @@ plt.savefig("h2-pbe.png", dpi=180)
 
 Each point builds and solves a new native electronic problem. The lines only
 connect sampled values; they are not a fitted spectroscopic potential. Repeat
-with finer grid spacing, a larger cell and a more flexible basis before
+with a more flexible basis (and, on a basis integrated on the uniform grid, a finer
+grid spacing and a larger cell) before
 interpreting the minimum or a dissociation energy.
 
-Moving atoms relative to grid nodes can produce sampling oscillations. A fixed
-box makes these visible instead of mixing them with changes in box geometry.
-Check analytic forces on a fixed grid against sufficiently small displacements
-when assessing a derivative.
+The `NAO-AE` integrals are formed on grids that follow the atoms. With a basis
+integrated on the uniform grid (PAW-LCAO, the Gaussian families), moving atoms
+relative to grid nodes can produce sampling oscillations; a fixed box makes
+these visible instead of mixing them with changes in box geometry. Check
+analytic forces against sufficiently small displacements when assessing a
+derivative.
 
 A quantum scan follows the same geometry loop with `method="vqe"` or
 `method="adapt-vqe"`. Converge every optimizer and outer adaptive loop before

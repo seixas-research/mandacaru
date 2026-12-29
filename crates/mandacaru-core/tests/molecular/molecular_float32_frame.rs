@@ -17,9 +17,11 @@ use nalgebra::DMatrix;
 use paw_forces_support::synthetic::{integrals, integrals_float32, options, solve, Method};
 
 /// The bound of each piece, in float32 epsilons of the largest float64 value of it. Measured
-/// 1726 (antisymmetric), 1763 (overlap) and 1834 (explicit) epsilons: the response divides by the
-/// separation of the cluster's operator values, which amplifies the rounding of the moments; the
-/// bound is about four times the largest.
+/// 331 (antisymmetric), 339 (overlap) and 370 (explicit) epsilons: the response divides by the
+/// separation of the cluster's operator values, which amplifies the rounding of the moments.
+/// Earlier trees measured 1726-1834 (while the float32 molecule's integrals crossed float64
+/// seams) and 99-116 (just after they went native), so the figure follows how the float32
+/// integrals are summed; the bound leaves room for that.
 const FRAME_ULPS: f64 = 8192.;
 
 #[test]
@@ -62,8 +64,14 @@ fn the_float32_frame_response_is_the_float64_one_to_float32_accuracy() {
         ),
         (
             "explicit",
-            frame64.explicit.clone(),
-            frame32.explicit.iter().map(|v| f64::from(*v)).collect(),
+            frame64.explicit.molecule().unwrap().to_vec(),
+            frame32
+                .explicit
+                .molecule()
+                .unwrap()
+                .iter()
+                .map(|v| f64::from(*v))
+                .collect(),
         ),
     ];
     for (name, wide, narrow) in pieces {

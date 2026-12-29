@@ -57,7 +57,8 @@ def require_crystal(spec, pbc, method="dft"):
         return
     if not any(pbc) and method != "dft":
         raise ValueError(
-            "hubbard_u for molecules is implemented for method='dft' only"
+            "hubbard_u for molecules is implemented for method='dft' only (a quantum method "
+            "takes it for the environment of an embedding on a NAO-AE crystal)"
         )
 
 
@@ -66,7 +67,7 @@ def paw_basis(spec, basis):
     option.
 
     The Hubbard shell is the projection on a PAW partial wave of the dataset, so a basis with
-    no dataset (``HAO``, Gaussian families, per-element bases) cannot carry the option. The ``NAO-AE``
+    no dataset (Gaussian families, per-element bases) cannot carry the option. The ``NAO-AE``
     basis takes it on a molecule (the Loewdin-orthonormalized first radial function of the channel).
     """
     if spec is None:

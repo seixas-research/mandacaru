@@ -238,7 +238,18 @@ impl<R: MolecularReal> MeanField<R> {
         let mut lab = frame::lab_moments(integrals);
         let mut in_model_frame =
             |block: &DMatrix<R>, operators: bool| lab(&(&basis * block), operators);
-        frame::fix_cluster_gauge(rotation, occupations, &[domain], &mut in_model_frame)?;
+        if !integrals.is_supercell() {
+            frame::fix_cluster_gauge(rotation, occupations, &[domain], &mut in_model_frame)?;
+            return Ok(());
+        }
+        // A supercell, as `fix_frame`: one cluster at a time, nothing outside a cluster touched,
+        // and a cluster no operator separates left as the eigensolver returned it.
+        for cluster in frame::clusters(occupations, &[domain])? {
+            match frame::fix_cluster_gauge(rotation, occupations, &[cluster], &mut in_model_frame) {
+                Ok(_) | Err(mandacaru_math::Error::Unsupported(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(())
     }
     /// Build only the selected four-index tensor. MP2 first requests an oovv

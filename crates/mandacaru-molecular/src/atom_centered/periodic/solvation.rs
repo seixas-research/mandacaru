@@ -14,24 +14,75 @@ use crate::solvation::PeriodicSpline3D;
 use mandacaru_basis::RadialMemo;
 use mandacaru_math::{fft::Fft3, Context, Result, SpatialGrid};
 use mandacaru_periodic::solvation::{
-    solve_solvation_reaction_field, SolvationState, SolventModel,
+    reaction_field_adjoint, solve_solvation_reaction_field, SolvationState, SolventModel,
 };
 use nalgebra::{DMatrix, Matrix3};
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::sync::Mutex;
 
+/// The relative residual of the adjoint reaction field.
+const ADJOINT_TOLERANCE: f64 = 1e-10;
+
+/// The Cartesian k-vectors of the solid.
+fn kvectors<R: MolecularReal>(solid: &Solid<R>) -> Vec<[f64; 3]> {
+    let cell = &solid.grid.cell;
+    solid
+        .kpoints
+        .iter()
+        .map(|kp| {
+            let kf = kp.fraction;
+            std::array::from_fn(|j| {
+                kf[0] * cell.b[0][j] + kf[1] * cell.b[1][j] + kf[2] * cell.b[2][j]
+            })
+        })
+        .collect()
+}
+
+/// The range of each atom's functions: the images of an atom that reach a point are those within
+/// it; the range of the atom's integration grid is shorter and would drop tails in steps as the
+/// atoms move.
+fn atom_reaches<R: MolecularReal>(solid: &Solid<R>) -> Vec<f64> {
+    solid
+        .grid
+        .rules
+        .iter()
+        .enumerate()
+        .map(|(a, rule)| {
+            solid
+                .bloch
+                .orbitals
+                .iter()
+                .enumerate()
+                .filter(|(mu, _)| solid.function_atom[*mu] == a)
+                .map(|(_, orb)| match &orb.radial {
+                    mandacaru_basis::Radial::Numerical(t) => t.radius(),
+                    _ => rule.reach,
+                })
+                .fold(0.0, f64::max)
+        })
+        .collect()
+}
+
 /// Evaluated periodic `NAO-AE` solvation fields for a converged or in-progress density.
 #[derive(Clone, Debug)]
 pub struct CrystalSolvationEval {
     pub state: SolvationState,
-    /// `v_solv` interpolated at every atom-centered grid point of `Solid::grid`.
+    /// The exact derivative of the discrete solvation energy with respect to the density at every
+    /// atom-centered grid point of `Solid::grid`, divided by the point's weight (but for the part
+    /// taken through the box density, [`Self::box_potential`]).
     pub v_solv_atom: Vec<f64>,
-    /// Analytic spatial gradient `grad v_solv` at every atom-centered grid point of `Solid::grid`.
+    /// The derivative of the part of the energy that moves with the atom-centered points: half
+    /// the gradient of the splined polarization potential.
     pub grad_v_solv_atom: Vec<[f64; 3]>,
-    /// Explicit nuclear reaction-field force `F_A = +Z_A * grad phi_pol(R_A)` (Hartree/Bohr).
+    /// The derivative of the energy with respect to the density at every point of the box.
+    pub box_potential: Vec<f64>,
+    /// The forces of the atoms' motion at fixed density matrices beside what moves with the
+    /// atom-centered grid: nuclei, box-sampled orbitals and core floor, and the multipoles of
+    /// the vacuum potential (Hartree/Bohr).
     pub nuclear_forces: Vec<[f64; 3]>,
-    /// Continuum Maxwell + osmotic + cavitation stress virial `dE_solv / d eps_ab` (Hartree).
+    /// The strain derivative of the discrete energy at fixed density matrices beside what the
+    /// atom-centered grid carries (Hartree).
     pub continuum_virial: [[f64; 3]; 3],
 }
 
@@ -100,6 +151,120 @@ impl CrystalSolvation {
         })
     }
 
+    /// The Fock matrix of the box potential `v` at k-point `k`,
+    /// `sum_b conj(phi_mu(b)) v(b) phi_nu(b)`: the derivative of the energy through the box
+    /// density, with the very orbital values that density is sampled with.
+    pub fn box_fock<R: MolecularReal>(&self, k: usize, v: &[f64]) -> Result<DMatrix<Complex<R>>> {
+        let Some(mats) = self.bloch_box.get() else {
+            return Err(invalid("the box orbitals of the solvation are not built"));
+        };
+        let pk = &mats[k];
+        let mut weighted = pk.clone();
+        for (g, mut column) in weighted.column_iter_mut().enumerate() {
+            column *= Complex::new(v[g], 0.0);
+        }
+        let f = pk.conjugate() * weighted.transpose();
+        Ok(DMatrix::from_fn(f.nrows(), f.ncols(), |i, j| {
+            Complex::new(R::constant(f[(i, j)].re), R::constant(f[(i, j)].im))
+        }))
+    }
+
+    /// The forces of the orbitals sampled on the box, and of the nuclear core floor of the
+    /// cavity density, moving with their atoms at fixed density matrices (`d`, conjugated as
+    /// the density contracts them) under the box potential `v`.
+    fn box_forces<R: MolecularReal>(
+        &self,
+        solid: &Solid<R>,
+        d: &[DMatrix<Complex<f64>>],
+        v: &[f64],
+    ) -> (Vec<[f64; 3]>, [[f64; 3]; 3]) {
+        let cell = &solid.grid.cell;
+        let atoms = solid.grid.rules.len();
+        let Some(mats) = self.bloch_box.get() else {
+            return (vec![[0.0; 3]; atoms], [[0.0; 3]; 3]);
+        };
+        let kvecs = kvectors(solid);
+        let reaches = atom_reaches(solid);
+        let products: Vec<DMatrix<Complex<f64>>> = d.iter().zip(mats).map(|(d, p)| d * p).collect();
+        let chunk = 256;
+        type Part = (Vec<[f64; 3]>, [[f64; 3]; 3]);
+        let parts: Vec<Part> = (0..self.box_points.len().div_ceil(chunk))
+            .into_par_iter()
+            .map(|block| {
+                let mut memo = RadialMemo::<f64>::default();
+                let mut force = vec![[0.0f64; 3]; atoms];
+                let mut strain = [[0.0f64; 3]; 3];
+                let last = ((block + 1) * chunk).min(self.box_points.len());
+                for g in block * chunk..last {
+                    if v[g] == 0.0 {
+                        continue;
+                    }
+                    let pt = self.box_points[g];
+                    for (a, rule) in solid.grid.rules.iter().enumerate() {
+                        let delta: [f64; 3] = std::array::from_fn(|k| pt[k] - rule.center[k]);
+                        for t in cell.translations_around(delta, reaches[a]) {
+                            let shifted: [f64; 3] = std::array::from_fn(|k| pt[k] - t.vector[k]);
+                            for (mu, orb) in solid.bloch.orbitals.iter().enumerate() {
+                                if solid.function_atom[mu] != a {
+                                    continue;
+                                }
+                                let gradient = orb.gradient_with(shifted, &mut memo);
+                                for (k, kv) in kvecs.iter().enumerate() {
+                                    let angle = kv[0] * t.vector[0]
+                                        + kv[1] * t.vector[1]
+                                        + kv[2] * t.vector[2];
+                                    let phase = Complex::new(angle.cos(), angle.sin());
+                                    let contracted = products[k][(mu, g)];
+                                    let scale = 2.0 * v[g] * solid.kpoints[k].weight;
+                                    for j in 0..3 {
+                                        let slope =
+                                            scale * ((phase * gradient[j]).conj() * contracted).re;
+                                        force[a][j] += slope;
+                                        for l in 0..3 {
+                                            strain[j][l] += slope * (shifted[l] - rule.center[l]);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // The core floor `exp(-8 |r|^2)` of the cavity density.
+                        if solid.charges[a] != 0.0 {
+                            for t in cell.translations_around(delta, 1.75) {
+                                let r: [f64; 3] = std::array::from_fn(|k| delta[k] - t.vector[k]);
+                                let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                                if r2 < 3.0 {
+                                    for j in 0..3 {
+                                        let slope = -v[g] * 16.0 * r[j] * (-8.0 * r2).exp();
+                                        force[a][j] += slope;
+                                        for l in 0..3 {
+                                            strain[j][l] += slope * r[l];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                (force, strain)
+            })
+            .collect();
+        let mut total = vec![[0.0f64; 3]; atoms];
+        let mut virial = [[0.0f64; 3]; 3];
+        for (part, strain) in &parts {
+            for (t, p) in total.iter_mut().zip(part) {
+                for k in 0..3 {
+                    t[k] += p[k];
+                }
+            }
+            for i in 0..3 {
+                for j in 0..3 {
+                    virial[i][j] += strain[i][j];
+                }
+            }
+        }
+        (total, virial)
+    }
+
     pub fn last_eval(&self) -> Option<CrystalSolvationEval> {
         self.last_eval.lock().ok().and_then(|g| g.clone())
     }
@@ -116,6 +281,7 @@ impl CrystalSolvation {
         solid: &Solid<R>,
         rho_atom: &[R],
         density_k: &[DMatrix<Complex<R>>],
+        tolerance: f64,
     ) -> Result<CrystalSolvationEval> {
         let nk = solid.kpoints.len();
         let m = solid.m();
@@ -125,31 +291,22 @@ impl CrystalSolvation {
         // 1. Precompute Bloch orbital values on the Cartesian box once per solid, then evaluate
         //    rho(r) = sum_k w_k Re[ phi_k(r)^H D(k) phi_k(r) ] via fast matrix products!
         let weights: Vec<f64> = solid.kpoints.iter().map(|kp| kp.weight).collect();
+        // `D = C f C^+` of orbitals `psi = sum_mu C_mu phi_mu`: the density is
+        // `phi^+ conj(D) phi`, so the matrix contracted below is the conjugate.
         let d_f64: Vec<DMatrix<Complex<f64>>> = density_k
             .iter()
             .map(|dk| {
                 DMatrix::from_fn(m, m, |i, j| {
-                    Complex::new(dk[(i, j)].re.report(), dk[(i, j)].im.report())
+                    Complex::new(dk[(i, j)].re.report(), -dk[(i, j)].im.report())
                 })
             })
             .collect();
 
         let bloch_mats = self.bloch_box.get_or_init(|| {
-            let kvecs: Vec<[f64; 3]> = solid
-                .kpoints
-                .iter()
-                .map(|kp| {
-                    let kf = kp.fraction;
-                    [
-                        kf[0] * cell.b[0][0] + kf[1] * cell.b[1][0] + kf[2] * cell.b[2][0],
-                        kf[0] * cell.b[0][1] + kf[1] * cell.b[1][1] + kf[2] * cell.b[2][1],
-                        kf[0] * cell.b[0][2] + kf[1] * cell.b[1][2] + kf[2] * cell.b[2][2],
-                    ]
-                })
-                .collect();
-            let atom_reaches: Vec<f64> = solid.grid.rules.iter().map(|r| r.reach).collect();
+            let kvecs = kvectors(solid);
             let orb_atom = &solid.function_atom;
             let orbitals = &solid.bloch.orbitals;
+            let atom_reaches = atom_reaches(solid);
             let cols: Vec<Vec<Complex<f64>>> = (0..n_box)
                 .into_par_iter()
                 .map_init(RadialMemo::<f64>::default, |memo, g| {
@@ -170,9 +327,8 @@ impl CrystalSolvation {
                             ];
                             let mut phases = Vec::with_capacity(nk);
                             for kv in &kvecs {
-                                let angle = kv[0] * t.vector[0]
-                                    + kv[1] * t.vector[1]
-                                    + kv[2] * t.vector[2];
+                                let angle =
+                                    kv[0] * t.vector[0] + kv[1] * t.vector[1] + kv[2] * t.vector[2];
                                 phases.push(Complex::new(angle.cos(), angle.sin()));
                             }
                             for (mu, orb) in orbitals.iter().enumerate() {
@@ -300,6 +456,7 @@ impl CrystalSolvation {
                 &grad_phi_vac,
                 net_charge,
                 start,
+                tolerance,
             )?;
             warm.clear();
             warm.extend_from_slice(&out.phi_pol);
@@ -308,33 +465,98 @@ impl CrystalSolvation {
 
         // 5. Cubic B-spline interpolation back to atom-centered grid and nuclei
         let shape = self.box_grid.index.shape();
-        let v_spline =
-            PeriodicSpline3D::new(ctx, shape, [0.0; 3], self.cell_cols, &rf.v_solv)?;
-        let phi_spline =
-            PeriodicSpline3D::new(ctx, shape, [0.0; 3], self.cell_cols, &rf.phi_pol)?;
+        let phi_spline = PeriodicSpline3D::new(ctx, shape, [0.0; 3], self.cell_cols, &rf.phi_pol)?;
 
         let n_atom = solid.grid.len();
-        let (v_solv_atom, grad_v_solv_atom): (Vec<f64>, Vec<[f64; 3]>) = (0..n_atom)
+        let (phi_atom, grad_phi_atom): (Vec<f64>, Vec<[f64; 3]>) = (0..n_atom)
             .into_par_iter()
-            .map(|g| v_spline.eval_value_and_grad(solid.grid.points[g]))
+            .map(|g| phi_spline.eval_value_and_grad(solid.grid.points[g]))
             .unzip();
+        let charge_atom: Vec<f64> = (0..n_atom)
+            .map(|g| (rho_atom[g] * solid.weight[g]).report())
+            .collect();
 
         let e_el_elec: f64 = (0..n_atom)
-            .into_par_iter()
-            .map(|g| {
-                0.5 * (rho_atom[g] * solid.weight[g]).report()
-                    * phi_spline.eval(solid.grid.points[g])
-            })
+            .map(|g| 0.5 * charge_atom[g] * phi_atom[g])
             .sum();
         let mut e_el_nuc = 0.0;
         let mut nuclear_forces = Vec::with_capacity(solid.charges.len());
         for (ia, &za) in solid.charges.iter().enumerate() {
             let (p_val, p_grad) = phi_spline.eval_value_and_grad(solid.grid.rules[ia].center);
             e_el_nuc -= 0.5 * za * p_val;
-            // F_A = -dE_solv/dR_A = +Z_A * grad phi_pol(R_A)
-            nuclear_forces.push([za * p_grad[0], za * p_grad[1], za * p_grad[2]]);
+            nuclear_forces.push(std::array::from_fn(|k| 0.5 * za * p_grad[k]));
         }
         let e_el = e_el_elec + e_el_nuc;
+
+        // 6. The exact derivatives of the discrete energy: the polarization potential enters it
+        //    through the spline at the atoms' points and nuclei, whose adjoint sources the
+        //    adjoint reaction field; that gives the derivatives with respect to the box density
+        //    and the vacuum potential, and the adjoint of the multipoles takes the latter back to
+        //    the atom-centered grid.
+        let centers: Vec<[f64; 3]> = solid.grid.rules.iter().map(|r| r.center).collect();
+        let mut points = solid.grid.points.clone();
+        points.extend_from_slice(&centers);
+        let mut weights: Vec<f64> = charge_atom.iter().map(|q| 0.5 * q).collect();
+        weights.extend(solid.charges.iter().map(|z| -0.5 * z));
+        let dphi =
+            PeriodicSpline3D::adjoint(ctx, shape, [0.0; 3], self.cell_cols, &points, &weights)?;
+        let adjoint = reaction_field_adjoint(
+            &self.box_grid,
+            &mut fft,
+            &self.model,
+            &rho_cav,
+            &phi_vac,
+            &grad_phi_vac,
+            &rf,
+            net_charge,
+            &dphi,
+            tolerance.min(ADJOINT_TOLERANCE),
+        )?;
+        let (vacuum, vacuum_forces, vacuum_virial) = solid.es.vacuum_adjoint(
+            ctx,
+            &solid.grid,
+            rho_atom,
+            &solid.charges,
+            shape,
+            &self.box_points,
+            &mask,
+            &adjoint.phi_vac,
+            &adjoint.grad_phi_vac,
+        )?;
+        let v_solv_atom: Vec<f64> = (0..n_atom)
+            .map(|g| 0.5 * phi_atom[g] + vacuum[g].report() + adjoint.net_charge)
+            .collect();
+        let grad_v_solv_atom: Vec<[f64; 3]> =
+            grad_phi_atom.iter().map(|g| g.map(|v| 0.5 * v)).collect();
+        for (f, v) in nuclear_forces.iter_mut().zip(&vacuum_forces) {
+            for k in 0..3 {
+                f[k] += v[k];
+            }
+        }
+        let (sampled, sampled_virial) = self.box_forces(solid, &d_f64, &adjoint.density);
+        for (f, v) in nuclear_forces.iter_mut().zip(&sampled) {
+            for k in 0..3 {
+                f[k] += v[k];
+            }
+        }
+        // The strain derivative at fixed density matrices beside what moves with the
+        // atom-centered grid: the box terms, and the spline sampled at points whose offsets
+        // from their atoms do not strain.
+        let mut virial = adjoint.virial;
+        for i in 0..3 {
+            for j in 0..3 {
+                virial[i][j] += vacuum_virial[i][j] + sampled_virial[i][j];
+            }
+        }
+        for g in 0..n_atom {
+            let center = solid.grid.rules[solid.grid.owner[g] as usize].center;
+            let offset: [f64; 3] = std::array::from_fn(|k| solid.grid.points[g][k] - center[k]);
+            for i in 0..3 {
+                for j in 0..3 {
+                    virial[i][j] -= 0.5 * charge_atom[g] * grad_phi_atom[g][i] * offset[j];
+                }
+            }
+        }
         let ion_remainder = rf.state.e_total - rf.state.e_electrostatic - rf.state.e_cavitation;
         let e_total = e_el + rf.state.e_cavitation + ion_remainder;
 
@@ -346,8 +568,9 @@ impl CrystalSolvation {
             state,
             v_solv_atom,
             grad_v_solv_atom,
+            box_potential: adjoint.density,
             nuclear_forces,
-            continuum_virial: rf.continuum_virial,
+            continuum_virial: virial,
         };
         if let Ok(mut guard) = self.last_eval.lock() {
             *guard = Some(eval.clone());

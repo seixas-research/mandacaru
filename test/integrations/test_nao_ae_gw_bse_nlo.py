@@ -42,11 +42,13 @@ def test_nao_ae_periodic_gw_bands_dos_and_bse(tmp_path):
     """End-to-end NAO-AE G0W0 -> GW bands/DOS -> GW+BSE excitons & dielectric function."""
     log_path = tmp_path / "lif_gw_bse.txt"
     atoms = _lif_primitive()
+    # A 2x1x1 mesh: the self-energy cost grows with the square of the mesh, and the checks below
+    # (the gap opens, the exciton is bound, the screening is positive) do not depend on it.
     calc = Mandacaru(
         method="dft",
         xc="lda",
         basis={"name": "NAO-AE", "size": "SZP", "integration_level": 0},
-        kpts={"size": (2, 2, 2), "gamma": True},
+        kpts={"size": (2, 1, 1), "gamma": True},
         symmetry=False,
         smearing=("fermi-dirac", 0.0),
         txt=str(log_path),
@@ -191,7 +193,7 @@ def test_nao_ae_molecular_hyperpolarizability_and_zero_cell_ergonomics(tmp_path)
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
         txt=str(log_path),
     )
     try:

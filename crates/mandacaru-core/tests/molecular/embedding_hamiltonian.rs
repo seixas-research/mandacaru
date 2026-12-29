@@ -92,9 +92,10 @@ pub(super) fn parts(
 }
 
 /// The Hamiltonian of the embedding has the Kohn-Sham engine's one-body, constant and Hartree
-/// energies, on the all-electron basis and on the PAW-LCAO one (where the Hartree-Fock model's
-/// exact one-center tensor would add milliHartree to the Coulomb energy and leave the
-/// double-counting term subtracting a Hartree energy the wavefunction did not add).
+/// energies, on the all-electron basis slot by slot, and on the PAW-LCAO one as their sum: the
+/// engine holds the spheres' exact Hartree `1/2 (X - X0) DeltaW (X - X0)` in its Hartree slot,
+/// while the Hamiltonian has its quadratic part in the pair terms, its linear part in the
+/// one-body operator and its constant in the constant.
 #[test]
 fn embedding_coulomb_and_one_body_energies_are_the_kohn_sham_engines() {
     use mandacaru_math::{Geometry, LengthUnit, SpatialGrid};
@@ -110,12 +111,24 @@ fn embedding_coulomb_and_one_body_energies_are_the_kohn_sham_engines() {
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.3 / 0.529177210903; 3], false, false).unwrap();
-        let all_electron =
-            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-                .unwrap();
+        let all_electron = MolecularIntegrals::new(
+            &ctx,
+            geometry,
+            grid,
+            crate::basis_specs::NAO_SZ,
+            "spectral",
+            None,
+        )
+        .unwrap();
         let paw = molecule_and_atom(&ctx);
         for (name, integrals) in [("all-electron", &all_electron), ("PAW-LCAO", &paw)] {
-            for (hamiltonian, engine) in parts(integrals, [2, 1], true) {
+            let slots = parts(integrals, [2, 1], true);
+            let compared: Vec<(f64, f64)> = if name == "PAW-LCAO" {
+                vec![(slots[0].0 + slots[1].0, slots[0].1 + slots[1].1)]
+            } else {
+                slots.to_vec()
+            };
+            for (hamiltonian, engine) in compared {
                 assert!(
                     (hamiltonian - engine).abs() < 1e-8,
                     "{name}: {hamiltonian} against {engine}"

@@ -335,3 +335,66 @@ fn the_nonlocal_correlation_on_the_atomic_points_is_the_uniform_grid_one_for_a_s
     println!("difference {difference} analytic {analytic}");
     assert!((difference - analytic).abs() < 1e-7 * analytic.abs().max(1e-3));
 }
+
+/// The unrestricted LDA state of a tilted diatomic cation `XH+` (X of nuclear charge `z`, `up`
+/// alpha and `down` beta electrons, atoms `shift` apart in Angstrom) in the scalar `R`: its total
+/// energy and beta occupations. The angular grid is turned into the molecule's frame, as a
+/// molecule's run does.
+fn radical_cation<R: mandacaru_molecular::real::MolecularReal>(
+    z: u8,
+    [up, down]: [usize; 2],
+    shift: [f64; 3],
+) -> (f64, Vec<f64>) {
+    use mandacaru_math::SpatialGrid;
+    use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let start = [3.; 3];
+    let geometry = Geometry::new(
+        vec![z, 1],
+        vec![start, std::array::from_fn(|a| start[a] + shift[a])],
+        std::array::from_fn(|a| std::array::from_fn(|b| if a == b { 6. + shift[a] } else { 0. })),
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.9; 3], false, false).unwrap();
+    let spec = crate::basis_specs::NAO_SZ.replacen('{', r#"{"oriented_grid":true,"#, 1);
+    let ints =
+        MolecularIntegrals::<R>::new_in(&ctx, geometry, grid, &spec, "spectral", None).unwrap();
+    let state = ints
+        .kohn_sham("lda", [up, down], true, &ScfOptions::default())
+        .unwrap();
+    assert!(
+        state.converged,
+        "Z={z}: {} iterations",
+        state.iterations.len()
+    );
+    (
+        (state.electronic_energy + ints.nuclear).report(),
+        state.occupations[1].iter().map(|f| f.report()).collect(),
+    )
+}
+
+#[test]
+fn a_float32_linear_radical_cation_keeps_its_hole_shared_and_converges_as_float64_does() {
+    // HF+ and BrH+: the beta pi pair holds one electron. float32 rounding splits the pair, and
+    // the hole must not be handed from one member to the other.
+    for (z, electrons, shift) in [
+        (9u8, [5usize, 4usize], [0.6, 0.55, 0.45]),
+        (35, [18, 17], [0.8, 0.9, 0.7]),
+    ] {
+        let (wide, _) = radical_cation::<f64>(z, electrons, shift);
+        let (narrow, occupations) = radical_cation::<f32>(z, electrons, shift);
+        let limit = 16. * f64::from(f32::EPSILON) * wide.abs();
+        println!(
+            "Z={z}: float64 {wide} float32 {narrow} ({:.1} epsilons)",
+            (narrow - wide).abs() / (f64::from(f32::EPSILON) * wide.abs())
+        );
+        assert!((narrow - wide).abs() <= limit, "Z={z}: {narrow} {wide}");
+        let halves = occupations
+            .iter()
+            .filter(|f| (**f - 0.5).abs() < 1e-3)
+            .count();
+        assert_eq!(halves, 2, "Z={z}: {occupations:?}");
+    }
+}

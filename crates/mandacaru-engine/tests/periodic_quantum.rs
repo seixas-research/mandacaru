@@ -1,5 +1,5 @@
 //! The engine's quantum method on a crystal (`session::periodic_quantum`): the finite-difference
-//! force of an HAO supercell, run from one request.
+//! force of a Gaussian supercell, run from one request.
 use mandacaru_engine::request::{Entries, Value};
 use mandacaru_engine::session::periodic_quantum::{Electrons, PeriodicQuantum, Request, Supercell};
 use mandacaru_math::storage::Precision;
@@ -14,7 +14,7 @@ fn entries(pairs: &[(&str, Value)]) -> Entries {
 }
 
 /// VQE on an H2 chain of period 3 A along x (bond 0.74 A, tilted 0.05 A off the axis in the
-/// plane z = 0), two cells on the HAO basis: four qubits in the particle sector.
+/// plane z = 0), two cells on a minimal Gaussian basis: four qubits in the particle sector.
 fn h2_chain_vqe() -> (PeriodicQuantum, Geometry) {
     let geometry = Geometry::new(
         vec![1, 1],
@@ -55,7 +55,7 @@ fn h2_chain_vqe() -> (PeriodicQuantum, Geometry) {
         method: "vqe",
         supercell: Supercell {
             mesh: [2, 1, 1],
-            basis_spec: r#"{"name": "HAO"}"#.into(),
+            basis_spec: r#"{"name":"gaussian","recipe":{"core":[3],"valence":[3],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#.into(),
             spacing_bohr: 0.3 * ANGSTROM_TO_BOHR,
             cholesky_tolerance: None,
             precision: Precision::Float64,
@@ -78,7 +78,7 @@ fn h2_chain_vqe() -> (PeriodicQuantum, Geometry) {
 }
 
 #[test]
-fn an_hao_chain_force_cancels_under_translation_and_keeps_its_mirror_plane() {
+fn a_chain_force_cancels_under_translation_and_keeps_its_mirror_plane() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     let (request, geometry) = h2_chain_vqe();
     let result = request

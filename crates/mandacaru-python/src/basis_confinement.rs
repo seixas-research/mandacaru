@@ -4,7 +4,7 @@
 //! `mandacaru_basis::{confinement, pao, diffuse}`.
 use super::{array, copy, error, Array, PyContext};
 use mandacaru_basis::{confinement::Potential, diffuse, pao as radial};
-use mandacaru_math::Reservation;
+use mandacaru_math::{storage::Precision, Reservation};
 use mandacaru_paw::{
     confinement, confinement::ChannelData, confinement::Prepared, confinement::Radius,
 };
@@ -188,7 +188,7 @@ fn confinement_eigenstate<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature=(context, r, local, projectors, coupling, overlap, wave, l, r_cut, state=0))]
+#[pyo3(signature=(context, r, local, projectors, coupling, overlap, wave, l, r_cut, state=0, precision="float64"))]
 #[allow(clippy::too_many_arguments)]
 fn confinement_free_energy(
     context: PyRef<'_, PyContext>,
@@ -202,7 +202,9 @@ fn confinement_free_energy(
     l: usize,
     r_cut: f64,
     state: usize,
+    precision: &str,
 ) -> PyResult<f64> {
+    let precision = Precision::parse(precision).map_err(error)?;
     let channel = Owned::take(
         &context,
         &r,
@@ -215,9 +217,31 @@ fn confinement_free_energy(
         r_cut,
     )?;
     let ctx = &context.inner;
-    py.detach(|| {
-        let prepared = Prepared::new(ctx, channel.data())?;
-        confinement::free_energy(ctx, &prepared, state)
+    py.detach(|| match precision {
+        Precision::Float64 => {
+            let prepared = Prepared::new(ctx, channel.data())?;
+            confinement::free_energy(ctx, &prepared, state)
+        }
+        Precision::Float32 => {
+            let narrow = |v: &[f64]| v.iter().map(|&x| x as f32).collect::<Vec<_>>();
+            let (table, local) = (narrow(&channel.table), narrow(&channel.local));
+            let projectors = narrow(&channel.projectors);
+            let (coupling, overlap) = (narrow(&channel.coupling), narrow(&channel.overlap));
+            let wave = narrow(&channel.wave);
+            let data = ChannelData {
+                table: &table,
+                local: &local,
+                projectors: &projectors,
+                rank: channel.rank,
+                coupling: &coupling,
+                overlap: &overlap,
+                wave: &wave,
+                l: channel.l,
+                r_cut: channel.r_cut as f32,
+            };
+            let prepared = Prepared::new(ctx, data)?;
+            confinement::free_energy(ctx, &prepared, state).map(f64::from)
+        }
     })
     .map_err(error)
 }

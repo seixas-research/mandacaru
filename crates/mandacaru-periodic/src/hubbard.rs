@@ -533,6 +533,11 @@ impl Spec {
     }
     /// Integer diagonal starts for a run that the moment seed leaves unconverged, in
     /// `[spin * shells + shell]` layout like [`Spec::seed`] (`2p x 2p` spin-diagonal for spinors).
+    ///
+    /// The shell's count is the nearest integer to its `n_electrons`: that number is the occupation
+    /// of the dataset's reference atom, which a generator may set to a fraction (3d8.375 of Ni), and
+    /// a start only chooses where the SCF begins. A moment that does not split the integer count
+    /// into integer spin channels has no start.
     pub fn integer_starts<R: Real>(&self, c: &Crystal<R>) -> Result<Vec<Vec<Vec<C64>>>> {
         let (effective_spins, k) = (if c.spinor { 2 } else { c.spins }, self.shells.len());
         let mut counts = vec![0usize; effective_spins * k];
@@ -547,6 +552,7 @@ impl Spec {
                 return Ok(vec![]);
             };
             let p = shell.size();
+            let n_electrons = n_electrons.round();
             for spin in 0..effective_spins {
                 let electrons = if (c.spinor && c.time_reversal) || effective_spins == 1 {
                     n_electrons / 2.

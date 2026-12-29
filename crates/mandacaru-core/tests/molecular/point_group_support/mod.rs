@@ -88,13 +88,14 @@ pub fn bent_h3_problems(
     (ground, excited, whole)
 }
 
-/// The aligned HAO water of `quantum/tapering.rs`, in the xz plane with the twofold axis along z,
+/// The aligned water of `quantum/tapering.rs`, in the xz plane with the twofold axis along z,
 /// centered on a nonperiodic grid of an 8.4 Angstrom box.
 pub const CENTER: f64 = 4.2;
 
-/// The all-electron HAO molecule of atoms `numbers` at `positions` (Angstrom), in the nonperiodic
-/// 8.4 Angstrom box of [`CENTER`], on a grid of `spacing_angstrom`.
-pub fn hao_molecule(
+/// The all-electron molecule of atoms `numbers` at `positions` (Angstrom) in the minimal Gaussian
+/// basis, in the nonperiodic 8.4 Angstrom box of [`CENTER`], on a grid of `spacing_angstrom` (the
+/// uniform grid whose index reversals realize the point group).
+pub fn gto_molecule(
     ctx: &Context,
     numbers: Vec<u8>,
     positions: Vec<[f64; 3]>,
@@ -115,7 +116,15 @@ pub fn hao_molecule(
         false,
     )
     .unwrap();
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::GTO_MINIMAL,
+        "spectral",
+        None,
+    )
+    .unwrap()
 }
 
 /// The aligned water turned about the oxygen's z axis by `angle` radians: at zero its mirrors
@@ -123,7 +132,7 @@ pub fn hao_molecule(
 pub fn tilted_water(ctx: &Context, spacing_angstrom: f64, angle: f64) -> MolecularIntegrals {
     let (sin, cos) = angle.sin_cos();
     let turned = |dx: f64, dz: f64| [CENTER + dx * cos, CENTER + dx * sin, CENTER + dz];
-    hao_molecule(
+    gto_molecule(
         ctx,
         vec![8, 1, 1],
         vec![

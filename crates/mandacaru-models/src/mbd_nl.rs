@@ -11,7 +11,7 @@ use crate::grid_xc::{self, Stencil};
 use crate::mbd::{AimParameters, FrequencyGrid};
 use crate::ts;
 use mandacaru_math::{
-    partial_charges::{DistanceKernel, ProatomicRadial, PROATOMIC_FLOOR},
+    partial_charges::{PointSet, ProatomicRadial, PROATOMIC_FLOOR},
     units::HARTREE_TO_EV,
     Error, Result, SpatialGrid,
 };
@@ -136,7 +136,42 @@ pub fn compute_mbd_nl_aim_parameters(
     proatomic: &[ProatomicRadial],
     n_freq: usize,
 ) -> Result<AimParameters> {
-    let n_pts = grid.index.points();
+    let computed_slopes;
+    let slopes = match slopes {
+        Some(s) => s,
+        None => {
+            let n_pts = grid.index.points();
+            if density.len() != n_pts {
+                return Err(Error::Invalid(format!(
+                    "density length ({}) must match grid points ({n_pts})",
+                    density.len()
+                )));
+            }
+            let mut buf = vec![0.0; 3 * n_pts];
+            grid_xc::field_gradients(&mut Stencil(grid), density, 1, n_pts, &mut buf)?;
+            computed_slopes = buf;
+            &computed_slopes
+        }
+    };
+    compute_mbd_nl_aim_parameters_on(
+        grid, density, slopes, tau, numbers, positions, proatomic, n_freq,
+    )
+}
+
+/// [`compute_mbd_nl_aim_parameters`] on any point set, with the density gradients given
+/// (`[axis][point]`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_mbd_nl_aim_parameters_on(
+    grid: &dyn PointSet<f64>,
+    density: &[f64],
+    slopes: &[f64],
+    tau: Option<&[f64]>,
+    numbers: &[u8],
+    positions: &[[f64; 3]],
+    proatomic: &[ProatomicRadial],
+    n_freq: usize,
+) -> Result<AimParameters> {
+    let n_pts = grid.points();
     if density.len() != n_pts {
         return Err(Error::Invalid(format!(
             "density length ({}) must match grid points ({n_pts})",
@@ -159,25 +194,13 @@ pub fn compute_mbd_nl_aim_parameters(
         ));
     }
 
-    let computed_slopes;
-    let slopes = match slopes {
-        Some(s) => {
-            if s.len() != 3 * n_pts {
-                return Err(Error::Invalid(format!(
-                    "slopes length ({}) must match 3 * grid points ({})",
-                    s.len(),
-                    3 * n_pts
-                )));
-            }
-            s
-        }
-        None => {
-            let mut buf = vec![0.0; 3 * n_pts];
-            grid_xc::field_gradients(&mut Stencil(grid), density, 1, n_pts, &mut buf)?;
-            computed_slopes = buf;
-            &computed_slopes
-        }
-    };
+    if slopes.len() != 3 * n_pts {
+        return Err(Error::Invalid(format!(
+            "slopes length ({}) must match 3 * grid points ({})",
+            slopes.len(),
+            3 * n_pts
+        )));
+    }
 
     let freq_grid = FrequencyGrid::new(n_freq)?;
     let mut freqs = Vec::with_capacity(1 + freq_grid.u.len());
@@ -185,9 +208,8 @@ pub fn compute_mbd_nl_aim_parameters(
     freqs.extend_from_slice(&freq_grid.u);
     let nf = freqs.len();
 
-    let kernel = DistanceKernel::new(grid)?;
+    let kernel = grid.distances()?;
     let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
-    let dv = grid.index.dv();
     let mut weights = vec![0.0; n_atoms];
     let mut alpha_vv_aim = vec![vec![0.0; nf]; n_atoms];
 
@@ -222,7 +244,7 @@ pub fn compute_mbd_nl_aim_parameters(
             continue;
         }
 
-        let p = Vector3::from(grid.point(k));
+        let p = Vector3::from(grid.position(k));
         let mut total = 0.0;
         for a in 0..n_atoms {
             let d = kernel.distance(p, centers[a]);
@@ -234,7 +256,7 @@ pub fn compute_mbd_nl_aim_parameters(
             continue;
         }
 
-        let factor = g_cut * dv / total;
+        let factor = g_cut * grid.measure(k) / total;
         for (q, &u) in freqs.iter().enumerate() {
             let avv = vv_polarizability_density(rho, grad2, u) * factor;
             for a in 0..n_atoms {

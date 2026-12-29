@@ -1,4 +1,4 @@
-//! Analytic HAO and Mandacaru Gaussian recipes. Unit Slater fits are immutable
+//! Numerical (`NAO-AE`, PAW-LCAO) and Mandacaru Gaussian bases. Unit Slater fits are immutable
 //! generated data; scaling, shell selection and sampling are native operations.
 // The largest angular momentum a basis function may have is `MAX_L`, owned by
 // `mandacaru_models::atom` (the lowest crate that needs it) and imported from there by every
@@ -28,7 +28,7 @@ use mandacaru_math::{product, Context, Geometry, Reservation, Result};
 use serde_json::Value;
 use std::{collections::BTreeMap, f64::consts::PI, sync::Arc};
 
-use mandacaru_models::{elements::configuration, elements::AUFBAU};
+use mandacaru_models::elements::configuration;
 fn effective_charge(z: u8, n: usize, l: usize) -> Result<f64> {
     let mut groups = BTreeMap::new();
     for (nn, ll, occupied) in configuration(z) {
@@ -76,11 +76,6 @@ fn slater(z: u8, n: usize, l: usize) -> Result<f64> {
 pub enum Radial {
     Tabulated(std::sync::Arc<mandacaru_math::spline::Cubic>),
     Numerical(std::sync::Arc<self::radial::Table>),
-    Hydrogenic {
-        n: usize,
-        z: f64,
-        norm: f64,
-    },
     Gaussian {
         exponents: Vec<f64>,
         weighted: Vec<f64>,
@@ -136,9 +131,6 @@ fn pairs(value: &Value) -> Result<Vec<(usize, usize)>> {
             Ok((a[0], a[1]))
         })
         .collect()
-}
-fn factorial(n: usize) -> f64 {
-    (1..=n).fold(1., |a, n| a * n as f64)
 }
 fn gaussian(l: usize, exponents: Vec<f64>, coefficients: Vec<f64>) -> Result<Radial> {
     if l > MAX_L
@@ -323,6 +315,23 @@ fn gaussian_shells(fits: &Value, z: u8, recipe: &Value) -> Result<Vec<Shell>> {
     Ok(shells)
 }
 impl Basis {
+    /// The function `(atom, l, m)` of the correlated (`+U`) shell of an all-electron basis: the
+    /// valence shell of `l`, that is the outermost shell of that angular momentum occupied in the
+    /// free atom the basis is built from (Br `p` is 4p, not the filled 2p core). With no
+    /// occupied shell of `l` (H `p`) it is the first function of that `l`. `None` when the basis
+    /// has no function `(atom, l, m)`.
+    pub fn correlated_function(&self, atom: usize, l: usize, m: i32) -> Option<usize> {
+        let mut channel = self
+            .orbitals
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.atom == atom && o.l == l && o.m == m);
+        let first = channel.clone().next();
+        channel
+            .find(|(_, o)| matches!(&o.radial, Radial::Numerical(t) if t.is_valence()))
+            .or(first)
+            .map(|(index, _)| index)
+    }
     /// Every orbital at every point of `points` (`3 n` Cartesian coordinates, Bohr): `m x n`,
     /// row-major, one row per orbital.
     pub fn evaluate_points(
@@ -377,12 +386,12 @@ impl Basis {
             .ok_or_else(|| invalid("basis needs a name"))?;
         let mut orbitals = Vec::new();
         let data = include_str!("../data/slater_fits.json");
-        let _fit_memory = ctx.reserve(if matches!(name, "HAO" | "NAO-AE") {
+        let _fit_memory = ctx.reserve(if name == "NAO-AE" {
             0
         } else {
             product(&[data.len(), 24])?
         })?;
-        let fits: Value = if matches!(name, "HAO" | "NAO-AE") {
+        let fits: Value = if name == "NAO-AE" {
             Value::Null
         } else {
             serde_json::from_str(data).map_err(|e| invalid(e.to_string()))?
@@ -414,47 +423,7 @@ impl Basis {
                 .as_str()
                 .ok_or_else(|| invalid("per-element basis needs a name"))?;
             let spec = atom_spec;
-            if name == "HAO" {
-                let count = match spec.get("virtual_orbitals") {
-                    None => 0,
-                    Some(v) => v
-                        .as_u64()
-                        .and_then(|v| usize::try_from(v).ok())
-                        .ok_or_else(|| {
-                            invalid("HAO virtual_orbitals must be a nonnegative integer")
-                        })?,
-                };
-                let occupied = configuration(z);
-                let mut shells: Vec<_> = occupied.iter().map(|s| (s.0, s.1)).collect();
-                let empty: Vec<_> = AUFBAU
-                    .iter()
-                    .filter(|s| !shells.contains(s))
-                    .copied()
-                    .collect();
-                if count > empty.len() {
-                    return Err(invalid("HAO virtual shell count exceeds the filling table"));
-                }
-                shells.extend(&empty[..count]);
-                for (n, l) in shells {
-                    for m in -(l as i32)..=l as i32 {
-                        guards.push(ctx.reserve(2048)?);
-                        let norm = ((2. * z as f64 / n as f64).powi(3) * factorial(n - l - 1)
-                            / (2. * n as f64 * factorial(n + l)))
-                        .sqrt();
-                        orbitals.push(Orbital {
-                            atom,
-                            l,
-                            m,
-                            center,
-                            radial: Radial::Hydrogenic {
-                                n,
-                                z: z as f64,
-                                norm,
-                            },
-                        });
-                    }
-                }
-            } else if name == "NAO-AE" {
+            if name == "NAO-AE" {
                 let level = nao_ae::integration_level(spec)?;
                 oriented_grid |= spec.get("oriented_grid") == Some(&Value::Bool(true));
                 if fit.is_none() {
@@ -500,7 +469,7 @@ impl Basis {
                 }
             } else {
                 return Err(invalid(
-                    "native molecular bases are HAO or a Gaussian recipe",
+                    "native molecular bases are NAO-AE or a Gaussian recipe",
                 ));
             }
         }
@@ -623,10 +592,36 @@ impl Orbital {
         point: [R; 3],
         memo: &mut RadialMemo<'a, R>,
     ) -> [R; 3] {
+        self.gradient_at(
+            std::array::from_fn(|i| point[i] - R::constant(self.center[i])),
+            center_limit(point),
+            memo,
+        )
+    }
+    /// [`Self::gradient_with_in`] of a point still in float64: the position relative to the
+    /// center is formed in float64 and then rounded (see [`Self::evaluate_from_in`]).
+    pub fn gradient_from_in<'a, R: Real>(
+        &'a self,
+        point: [f64; 3],
+        memo: &mut RadialMemo<'a, R>,
+    ) -> [R; 3] {
+        self.gradient_at(
+            std::array::from_fn(|i| R::constant(point[i] - self.center[i])),
+            center_limit(point.map(R::constant)),
+            memo,
+        )
+    }
+    /// The gradient at the position `[x, y, z]` relative to the center; within `center` of it
+    /// the point is the center ([`center_limit`]).
+    fn gradient_at<'a, R: Real>(
+        &'a self,
+        [x, y, z]: [R; 3],
+        center: R,
+        memo: &mut RadialMemo<'a, R>,
+    ) -> [R; 3] {
         use num_complex::Complex;
         let c64 = |re: R, im: R| Complex::new(re, im);
         let zero = c64(R::ZERO, R::ZERO);
-        let [x, y, z] = std::array::from_fn(|i| point[i] - R::constant(self.center[i]));
         let r2 = x * x + y * y + z * z;
         let r = r2.root();
         let order = self.m.unsigned_abs() as usize;
@@ -678,7 +673,6 @@ impl Orbital {
                     * if self.m > 0 { v.re } else { v.im }
             }
         };
-        let center = center_limit(point);
         let (radial, dr) = match &self.radial {
             Radial::Tabulated(table) => {
                 let table: &'a Cubic = table;
@@ -734,34 +728,6 @@ impl Orbital {
                     });
                 (radial, dr)
             }
-            Radial::Hydrogenic { n, z, norm } => {
-                let alpha = R::constant(2.) * R::constant(*z) / R::constant(*n as f64);
-                let rho = alpha * r;
-                let degree = n - self.l - 1;
-                let laguerre = |order: usize, a: R| {
-                    let mut prev = R::ONE;
-                    let mut value = if order == 0 { R::ONE } else { R::ONE + a - rho };
-                    for k in 2..=order {
-                        let kf = R::constant(k as f64);
-                        let next = ((R::constant(2.) * kf - R::ONE + a - rho) * value
-                            - (kf - R::ONE + a) * prev)
-                            / kf;
-                        prev = value;
-                        value = next;
-                    }
-                    value
-                };
-                let two_l = R::constant(2. * self.l as f64);
-                let l = laguerre(degree, two_l + R::ONE);
-                let dl = if degree == 0 {
-                    R::ZERO
-                } else {
-                    -laguerre(degree - 1, two_l + R::constant(2.))
-                };
-                let scale =
-                    R::constant(*norm) * alpha.powi(self.l as i32) * (-rho / R::constant(2.)).exp();
-                (scale * l, scale * alpha * (dl - R::constant(0.5) * l))
-            }
         };
         std::array::from_fn(|i| {
             radial * angular(grad[i])
@@ -808,7 +774,6 @@ impl Orbital {
                 kinetic
             }
             Radial::Numerical(table) => table.kinetic,
-            Radial::Hydrogenic { n, z, .. } => z * z / (2. * (*n as f64).powi(2)),
             Radial::Gaussian {
                 exponents,
                 weighted,
@@ -847,7 +812,27 @@ impl Orbital {
         point: [R; 3],
         memo: &mut RadialMemo<'a, R>,
     ) -> R {
-        let [x, y, z] = std::array::from_fn(|j| point[j] - R::constant(self.center[j]));
+        self.evaluate_at(
+            std::array::from_fn(|j| point[j] - R::constant(self.center[j])),
+            memo,
+        )
+    }
+    /// [`Self::evaluate_with_in`] of a point still in float64: the position relative to the
+    /// center is formed in float64 and then rounded. Near a nucleus the difference of a point and
+    /// a center each rounded to float32 keeps few digits (HBr: 0.4 eV of the total energy). At
+    /// float64 it is `evaluate_with_in`, bit for bit.
+    pub fn evaluate_from_in<'a, R: Real>(
+        &'a self,
+        point: [f64; 3],
+        memo: &mut RadialMemo<'a, R>,
+    ) -> R {
+        self.evaluate_at(
+            std::array::from_fn(|j| R::constant(point[j] - self.center[j])),
+            memo,
+        )
+    }
+    /// The value at the position `[x, y, z]` relative to the center.
+    fn evaluate_at<'a, R: Real>(&'a self, [x, y, z]: [R; 3], memo: &mut RadialMemo<'a, R>) -> R {
         let r = at_least((x * x + y * y + z * z).root(), R::constant(1e-15));
         if !r.is_finite_value() || r > R::constant(1e100) {
             return R::ZERO;
@@ -894,29 +879,6 @@ impl Orbital {
                         sum + R::constant(*d) * (-R::constant(*a) * r * r).exp()
                     })
                     * r.powi(self.l as i32)
-            }
-            Radial::Hydrogenic { n, z, norm } => {
-                let rho = R::constant(2.) * R::constant(*z) * r / R::constant(*n as f64);
-                let order = n - self.l - 1;
-                let alpha = R::constant(2. * self.l as f64 + 1.);
-                let mut previous = R::ONE;
-                let mut value = if order == 0 {
-                    R::ONE
-                } else {
-                    R::ONE + alpha - rho
-                };
-                for k in 2..=order {
-                    let kf = R::constant(k as f64);
-                    let next = ((R::constant(2.) * kf - R::ONE + alpha - rho) * value
-                        - (kf - R::ONE + alpha) * previous)
-                        / kf;
-                    previous = value;
-                    value = next;
-                }
-                R::constant(*norm)
-                    * (-rho / R::constant(2.)).exp()
-                    * rho.powi(self.l as i32)
-                    * value
             }
         }
     }

@@ -1,6 +1,7 @@
 //! DFT+U on an all-electron numerical-orbital basis: the correlated shell of an atom is the
-//! Loewdin-orthonormalized first radial function of its channel, so the occupation matrix of the
-//! shell is the block of `S^(1/2) D S^(1/2)` of that function's `2l+1` components.
+//! Loewdin-orthonormalized valence radial function of its channel
+//! ([`mandacaru_basis::Basis::correlated_function`]), so the occupation matrix of the shell is the
+//! block of `S^(1/2) D S^(1/2)` of that function's `2l+1` components.
 use super::*;
 use crate::hubbard::{MolecularHubbard, MolecularHubbardShell};
 use mandacaru_models::{elements::SYMBOLS, hubbard_request::Request};
@@ -41,9 +42,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 let wanted = column as i32 - entry.l as i32;
                 let index = self
                     .basis
-                    .orbitals
-                    .iter()
-                    .position(|o| o.atom == a && o.l == entry.l && o.m == wanted)
+                    .correlated_function(a, entry.l, wanted)
                     .ok_or_else(|| {
                         invalid(format!(
                             "the basis has no l = {} function on the {symbol} atom {a}",

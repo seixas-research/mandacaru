@@ -24,8 +24,13 @@ both NVIDIA GPU workstations and CPU-only compute nodes.
 
 ## Controlling GPU execution
 
-GPU routing is enabled by default for `precision="float32"` calculations via
-`resources={"device": True}`:
+GPU routing is enabled by default for both precisions via
+`resources={"device": True}`. CUDA computes float64 and float32; Metal computes
+float32 only, so on Apple silicon a float64 calculation runs on the host (the
+`device` line says so). With `False`, both precisions run entirely on the host.
+The device routes are the matrix products, Gram tiles, 3D transforms, Poisson
+solves and state-vector rotations and overlaps; eigensolvers and the other
+loops run on the host.
 
 ```python
 from ase.build import bulk
@@ -138,7 +143,8 @@ and runs all $L$ kernels at GDDR7 memory bandwidth:
 | $Q = 24$ ($2^{24}$) | 82.92 ms vs 50.66 ms (1.64x) | — | **GPU** |
 
 By contrast, a single standalone `overlap(bra, ket)` requires copying two full
-registers across PCIe for a single reduction; small registers ($Q < 22$) stay on CPU.
+registers across PCIe for a single reduction, so on small registers the host would
+be faster; on CUDA they still run on the GPU by default.
 
 ### 5. Why `precision="float32"` matters on consumer GPUs
 
@@ -151,9 +157,9 @@ throughput. Measured end-to-end cuBLAS GEMM on the RTX 5060 Ti:
 | $1024 \times 1024$ | 2.69 ms (798 GFLOPS) | 11.96 ms (180 GFLOPS) | **4.4x** |
 | $2048 \times 2048$ | 10.64 ms (1615 GFLOPS) | 90.49 ms (190 GFLOPS) | **8.5x** |
 
-Mandacaru therefore routes `precision="float32"` workloads to the GPU automatically
-and keeps `precision="float64"` on the multi-core CPU where AVX2/AVX-512 FP64
-is faster than consumer GPU FP64.
+float32 therefore gains the most. On CUDA, `precision="float64"` also runs on
+the GPU by default; where the host is faster for a calculation, set
+`resources={"device": False}`.
 
 ## Default GPU routing policy
 
@@ -175,7 +181,7 @@ On Linux with CUDA, the GPU is used by default in every step (`float64` and
     fine real-space grids ($\ge 192^3$ on CUDA, $\ge 64^3$ on Metal).
   - Large state-vector variational quantum simulations (`vqe`, `adapt-vqe`, `vasqa`,
     `valsqa`) with $\ge 18$ qubits and deep parameterized circuits.
-- **Stay on CPU (`precision="float64"` or small systems)** for:
+- **Stay on CPU (`resources={"device": False}`)** for:
   - Small molecules ($< 16$ qubits), small primitive cells ($< 500$ orbitals),
     or tight-tolerance geometry optimizations requiring full 64-bit precision.
 

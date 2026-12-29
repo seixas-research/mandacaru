@@ -77,7 +77,7 @@ command line. A calculation that needs an unset library raises
 | `lda-fr/` | LDA with the spin-orbit term | only when named with `paw_dataset="lda-fr"` |
 | `pbe-fr/` | PBE with the spin-orbit term | only when named with `paw_dataset="pbe-fr"` |
 
-The `HAO`, `NAO-AE` and Gaussian bases read no data and need none of this.
+The `NAO-AE` (the default) and Gaussian bases read no data and need none of this.
 
 ### Check the install
 
@@ -101,7 +101,7 @@ atoms.center(vacuum=5.0)                         # the cell is the box the real-
 atoms.calc = Mandacaru(
     method="dft",                                # alternatives: "rhf", "uhf" (without xc, which only dft uses)
     xc="pbe",                                    # alternatives: "lda" (default), "r2scan", "hse06"
-    basis={"name": "PAW-LCAO", "size": "DZP"},   # sizes: "SZ", "SZP", "DZ", "DZP" (default), "TZP", ...; other bases: "HAO", "NAO-AE"
+    basis={"name": "PAW-LCAO", "size": "DZP"},   # sizes: "SZ", "SZP", "DZ", "DZP" (default), "TZP", ...; other bases: "NAO-AE" (default), "STO-3G"
     paw_dataset=None,                            # None: the set of xc (pbe-sr here); "pbe-fr" adds spin-orbit coupling
     grid_spacing=0.15,                           # angstrom; converge it before comparing energies
     charge=0,                                    # total charge

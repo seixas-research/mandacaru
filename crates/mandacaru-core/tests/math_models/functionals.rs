@@ -22,7 +22,7 @@ fn standalone_kohn_sham_and_stationary_hf_gradients_follow_the_energy() {
             &ctx,
             geometry(delta),
             grid.clone(),
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::GTO_MINIMAL,
             "spectral",
             None,
         )
@@ -59,12 +59,25 @@ fn standalone_kohn_sham_and_stationary_hf_gradients_follow_the_energy() {
             gradient.total.as_slice()[5]
         );
         if name == "lda" {
+            // Rayleigh-Ritz on one grid: adding a p shell to the split-valence basis (its span
+            // contains the smaller one) cannot raise the self-consistent LDA energy.
+            let total = |spec| {
+                let mol = MolecularIntegrals::new(
+                    &ctx,
+                    geometry(0.),
+                    grid.clone(),
+                    spec,
+                    "spectral",
+                    None,
+                )
+                .unwrap();
+                solve(&mol).electronic_energy + mol.nuclear
+            };
+            let split = total(crate::basis_specs::GTO_SPLIT);
+            let polarized = total(crate::basis_specs::GTO_SPLIT_P);
             assert!(
-                (state.electronic_energy
-                    + integrals.nuclear
-                    + 25.804963910710086 / 27.211386245988)
-                    .abs()
-                    < 1e-12
+                polarized <= split + 1e-10 && split < 0.,
+                "split {split}, polarized {polarized}"
             );
         }
     }
@@ -110,7 +123,7 @@ fn analytic_basis_gradients_are_regular_at_poles_and_match_displacements() {
         LengthUnit::Bohr,
     )
     .unwrap();
-    for spec in [r#"{"name":"HAO","virtual_orbitals":2}"#] {
+    for spec in [crate::basis_specs::NAO_DZP] {
         let basis = Basis::build(&ctx, &atom, spec).unwrap();
         for orbital in &basis.orbitals {
             for point in [[0.5, 0.7, -0.3], [0., 0., 1.], [0., 0., -1.]] {

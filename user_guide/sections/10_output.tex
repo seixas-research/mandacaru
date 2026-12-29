@@ -1,0 +1,94 @@
+\chapter{The run log and other outputs}
+\label{ch:output}
+
+\section{Turning the log on}
+
+\opt{txt="file.log"} writes a plain-text log, and \opt{trace=True} prints the
+same blocks to standard output. Without either, nothing is written. The log is
+filled while the run goes, and a later run in the same process appends to it.
+Read it back with \opt{mandacaru.utils.parse\_output}:
+
+\begin{python}
+from mandacaru.utils import parse_output
+
+blocks = parse_output("h2_adapt.log")
+print(blocks["summary"]["optimal_energy_eV"])
+\end{python}
+
+\section{The blocks}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}X@{}}
+\toprule
+Block & Content \\
+\midrule
+banner & program version, machine, package versions (once per file) \\
+\opt{[SYSTEM]} & geometry, cell, periodicity \\
+\opt{[BASIS]} & the basis that ran, with its defaults resolved, and the precision \\
+\opt{[ELECTRONS]} & grid, mapping, number of Pauli terms, electrons, qubits \\
+\opt{[SYMMETRY]} & point or space group and how the k mesh was reduced \\
+\opt{[SCF SETUP]}, \opt{[SCF ITERATIONS]} & the mean-field calculation \\
+\opt{[OPTIMIZATION SETUP]} & optimizer, pool, thresholds, device, shots \\
+\opt{[ITERATIONS]} & one row per accepted ADAPT operator \\
+\opt{[SCF SUMMARY]}, \opt{[VARIATIONAL QUANTUM SUMMARY]} & final energy and termination \\
+\opt{[FORCES]} & forces and their scheme \\
+\opt{[PERFORMANCE]} & times, threads, memory peak, CPU or GPU \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{An excerpt}
+
+From \file{h2\_adapt.log}, written by the ADAPT-VQE example of
+Chapter~\ref{ch:methods}:
+
+\begin{runoutput}
+[ELECTRONS]
+    grid spacing: 0.35 Angstrom (requested)
+    grid points: 15 x 15 x 15 (spacing 0.3500 x 0.3500 x 0.3500 Angstrom)
+    kinetic operator: spectral
+    k-points: Gamma (1x1x1 Monkhorst-Pack)
+    charge: 0
+    spin-polarized: False (multiplicity 1)
+    reference state: hartree-fock
+    Z2 tapering: none
+    mapping: Jordan-Wigner
+    Hamiltonian: 15 Pauli terms
+    spatial orbitals: 2
+    electrons (alpha, beta): (1, 1)
+    qubits: 4
+\end{runoutput}
+
+\begin{lstlisting}[style=output,basicstyle=\ttfamily\fontsize{4.5}{5.6}\selectfont\color{mdink}]
+[ITERATIONS]
+    iter    time (HH:MM:SS)           energy (eV)            dE (eV)      |grad| (eV)      steps         1q       cnot      depth    operator
+    -----------------------------------------------------------------------------------------------------------------------------------------
+       1           15:01:03        -28.9284700494      -0.3761064114         6.945319          4          -          -          -    CEO[o0,o1,o2,o3]{D(0,2->1,3)+D(0,3->1,2)}
+\end{lstlisting}
+
+\begin{runoutput}
+[VARIATIONAL QUANTUM SUMMARY]
+    converged: True
+    optimal_energy_eV: -28.9284700494
+    correlation_energy_eV: -0.3761064114
+    num_operators: 1
+    num_parameters: 1
+    final_max_gradient: 8.326673e-16 *
+    cost_evaluations: 6
+    optimizer_steps: 4
+    termination: pool gradients converged
+\end{runoutput}
+
+\section{Saved problems and states}
+
+\begin{description}
+  \item[\opt{save\_hamiltonian}, \opt{load\_hamiltonian}] The qubit
+    Hamiltonian, JSON or Parquet.
+  \item[\opt{checkpoint}, \opt{resume}] The ansatz of a quantum run, or the SCF
+    state of \opt{rhf}, \opt{uhf} and crystal \opt{dft}.
+  \item[\opt{save\_crystal}, \opt{load\_crystal}] A periodic setup.
+  \item[\opt{save\_state}, \opt{load\_state}] A converged crystal SCF.
+\end{description}
+
+Volumetric fields such as the electron density are written as cube files with
+\opt{write\_cube}; see the online visualization guide.

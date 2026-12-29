@@ -1013,7 +1013,7 @@ where
         else {
             return Ok(R::ZERO);
         };
-        let slope = core_kinetic_gradient(
+        let slope = core_kinetic_gradient::<R>(
             self.ctx,
             self.inputs.grid,
             core.radius,

@@ -4,9 +4,7 @@
 //! * the reference determinant of the reduced model has the energy of the self-consistent field;
 //! * the exact ground state of the reduced model is the lowest level of the full model's
 //!   Hamiltonian restricted to the determinants that have the core filled (an independent oracle,
-//!   built from the full model's own matrix, not from the reduction);
-//! * the analytic force of the exact state of a model with a frozen core against the central
-//!   difference of the reconverged exact energy.
+//!   built from the full model's own matrix, not from the reduction).
 use crate::paw_molecular_support;
 
 use mandacaru_math::Context;
@@ -102,7 +100,7 @@ fn zero_soc_spinor_mp2_matches_collinear_rhf_mp2() {
             &ctx,
             geometry,
             grid,
-            r#"{"name":"HAO","virtual_orbitals":1}"#,
+            crate::basis_specs::NAO_DZ,
             "spectral",
             None,
         )

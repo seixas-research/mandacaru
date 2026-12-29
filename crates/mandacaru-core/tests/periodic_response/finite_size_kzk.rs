@@ -112,7 +112,7 @@ fn slater_exchange_is_a0_over_rs() {
 
 #[test]
 fn perdew_zunger_is_rydberg_and_exact() {
-    let rs = [0.3, 0.7, 1.5, 2.0, 3.3, 5.0, 8.0, 15.0, 40.0];
+    let rs = [0.3_f64, 0.7, 1.5, 2.0, 3.3, 5.0, 8.0, 15.0, 40.0];
     let mut worst = Worst::new("rydberg_pz", 1e-12);
     for &r in &rs {
         let (value, slope) = kzk::pz_correlation_rydberg(r);
@@ -134,7 +134,7 @@ fn perdew_zunger_is_rydberg_and_exact() {
     }
     worst.report();
     // The derivative of g against a central difference.
-    for grs in [0.5, 1.2, 2.5, 4.0, 9.0] {
+    for grs in [0.5_f64, 1.2, 2.5, 4.0, 9.0] {
         let step = 1e-6 * grs;
         let numeric = (kzk::g_function(grs + step) - kzk::g_function(grs - step)) / (2.0 * step);
         let analytic = kzk::g_derivative(grs);
@@ -147,17 +147,17 @@ fn perdew_zunger_is_rydberg_and_exact() {
 
 #[test]
 fn boundaries_and_figure_one() {
-    for (l, seen) in [(7.5, 3.7), (10.3, 5.0), (18.0, 8.9)] {
+    for (l, seen) in [(7.5_f64, 3.7_f64), (10.3, 5.0), (18.0, 8.9)] {
         assert!((Fit::new(l).unwrap().gamma - seen).abs() < 0.15, "L {l}");
     }
-    let f = Fit::new(12.0).unwrap();
+    let f = Fit::new(12.0_f64).unwrap();
     assert!(f.gamma_h < f.gamma && f.gamma < f.gamma_l);
 }
 
 #[test]
 fn the_fit_is_consistent_at_every_box_length() {
     let mut worst = Worst::new("by_L", 1e-12);
-    for l in [7.5, 10.0, 12.0, 18.0, 30.0] {
+    for l in [7.5_f64, 10.0, 12.0, 18.0, 30.0] {
         let fit = Fit::new(l).unwrap();
         for value in [fit.alpha, fit.beta, fit.gamma, fit.gamma_h, fit.gamma_l] {
             assert!(value.is_finite(), "L {l}");
@@ -188,7 +188,7 @@ fn the_fit_is_consistent_at_every_box_length() {
 
 #[test]
 fn designed_cancellation() {
-    for l in [7.5, 18.0, 50.0] {
+    for l in [7.5_f64, 18.0, 50.0] {
         let gh = Fit::new(l).unwrap().gamma_h;
         let rs: Vec<f64> = (0..40)
             .map(|i| 0.2 + (0.9 * gh - 0.2) * i as f64 / 39.0)
@@ -201,12 +201,14 @@ fn designed_cancellation() {
     };
     let (e10, e50, e250) = (diff(10.0), diff(50.0), diff(250.0));
     assert!((e10 / e50 / 125.0 - 1.0).abs() < 0.02 && (e50 / e250 / 125.0 - 1.0).abs() < 0.02);
-    for rs in [0.8, 2.0, 4.0] {
+    for rs in [0.8_f64, 2.0, 4.0] {
         let inf = kzk::infinite_exchange_correlation(rs);
-        assert!((Fit::new(1e6).unwrap().exchange_correlation(rs) - inf).abs() <= 1e-8 * inf.abs());
+        assert!(
+            (Fit::new(1e6_f64).unwrap().exchange_correlation(rs) - inf).abs() <= 1e-8 * inf.abs()
+        );
     }
     // The 1/L^3 scaling after the a1/L^2 cancellation (log-log slope -3).
-    for rs in [0.8, 2.0, 4.0] {
+    for rs in [0.8_f64, 2.0, 4.0] {
         let mut logs = Vec::new();
         for l in [40.0_f64, 80.0, 160.0, 320.0] {
             let d = (Fit::new(l).unwrap().exchange_correlation(rs)
@@ -223,7 +225,7 @@ fn designed_cancellation() {
 
 #[test]
 fn cubic_is_continuous_in_value_and_slope() {
-    for l in [7.5, 10.0, 12.0, 20.0] {
+    for l in [7.5_f64, 10.0, 12.0, 20.0] {
         let f = Fit::new(l).unwrap();
         let (hv, hs) = f.high_correlation_rydberg(f.gamma_h);
         let (cv, cs) = f.cubic_rydberg(f.gamma_h);
@@ -243,7 +245,7 @@ fn cubic_is_continuous_in_value_and_slope() {
     }
     // Exchange is DISCONTINUOUS at gamma = r_s(N = 2) (a factor ~2.7 at L = 7.5); whether the
     // paper's Eq. (3) does this is TO-VERIFY (see the FS-1 log entry).
-    for l in [7.5, 10.0, 12.0, 20.0] {
+    for l in [7.5_f64, 10.0, 12.0, 20.0] {
         let f = Fit::new(l).unwrap();
         let (below, above) = (
             f.exchange(f.gamma * (1.0 - 1e-9)),
@@ -258,24 +260,24 @@ fn cubic_is_continuous_in_value_and_slope() {
 
 #[test]
 fn branches_beyond_the_boundaries() {
-    let f = Fit::new(10.0).unwrap();
+    let f = Fit::new(10.0_f64).unwrap();
     assert_eq!(f.correlation(f.gamma_l * 1.5), 0.0);
     assert!(f.exchange(f.gamma * 3.0).abs() < f.exchange(f.gamma * 1.01).abs());
 }
 
 #[test]
 fn effective_length_is_the_equal_volume_cube() {
-    assert!((kzk::effective_length(27.0) - 3.0).abs() < 1e-14);
+    assert!((kzk::effective_length(27.0_f64) - 3.0).abs() < 1e-14);
     assert!(Fit::new(0.0).is_err() && Fit::new(f64::NAN).is_err() && Fit::new(-1.0).is_err());
 }
 
 #[test]
 fn cubic_deviation_is_reported() {
-    let cubic = kzk::kzk(&[0.05; 8], 1.0, &cube(2.0), 1, open()).unwrap();
+    let cubic = kzk::kzk(&[0.05_f64; 8], 1.0, &cube(2.0), 1, open()).unwrap();
     assert!(cubic.cubic_deviation.abs() < 1e-12);
     let slab = [[1., 0., 0.], [0., 5., 0.], [0., 0., 5.]];
     assert!(
-        kzk::kzk(&[0.05; 8], 25.0 / 8.0, &slab, 1, open())
+        kzk::kzk(&[0.05_f64; 8], 25.0 / 8.0, &slab, 1, open())
             .unwrap()
             .cubic_deviation
             > 0.3
@@ -284,7 +286,7 @@ fn cubic_deviation_is_reported() {
 
 #[test]
 fn scopes_are_kept_apart() {
-    let r = kzk::kzk(&[0.02; 64], 1.0, &cube(4.0), 4, open()).unwrap();
+    let r = kzk::kzk(&[0.02_f64; 64], 1.0, &cube(4.0), 4, open()).unwrap();
     assert_eq!((r.scope.n_cells, r.scope.volume), (4, 64.0));
     assert!((r.correction_per_cell() - r.correction / 4.0).abs() < 1e-15);
     assert!((r.corrected_energy_per_cell(-2.0) - (-2.0 + r.correction / 4.0)).abs() < 1e-15);
@@ -294,7 +296,7 @@ fn scopes_are_kept_apart() {
 fn density_identities() {
     let mut identity = Worst::new("uniform identity N(eps_inf - eps_FS)", 1e-12);
     // Uniform gases: the correction of a box is N (eps_inf - eps_FS) at its rs, exactly.
-    for (l, n, rs) in [(7.5, 8usize, 1.5), (12.0, 12, 2.0), (12.0, 12, 4.0)] {
+    for (l, n, rs) in [(7.5_f64, 8usize, 1.5_f64), (12.0, 12, 2.0), (12.0, 12, 4.0)] {
         let density = vec![3.0 / (4.0 * PI * rs * rs * rs); n * n * n];
         let r = kzk::kzk(&density, (l / n as f64).powi(3), &cube(l), 1, open()).unwrap();
         let eps =
@@ -345,7 +347,7 @@ fn density_identities() {
 
 #[test]
 fn edge_cases_raise_or_match() {
-    let (l, n) = (12.0, 24usize);
+    let (l, n) = (12.0_f64, 24usize);
     let dv = (l / n as f64).powi(3);
     let base = vec![3.0 / (4.0 * PI * 8.0); n * n * n];
     let run = |rho: &[f64], v: Vacuum| kzk::kzk(rho, dv, &cube(l), 1, v);
@@ -458,7 +460,7 @@ fn inputs_are_validated() {
         floor,
         max_fraction: fraction,
     };
-    let d = [0.05; 8];
+    let d = [0.05_f64; 8];
     assert!(kzk::kzk(&d, 1.0, &cube(2.0), 1, ok(1e-12, 1.0)).is_ok());
     for bad in [
         ok(0.0, 1.0),
@@ -486,7 +488,7 @@ fn the_exchange_branch_approaches_the_infinite_gas_as_the_box_grows() {
     let e_inf = kzk::a0() / 2.0 * kzk::HARTREE_PER_RYDBERG;
     let slater = -0.75 * (3.0 / PI).cbrt() * (3.0 / (4.0 * PI * 8.0)).cbrt();
     assert!((e_inf - slater).abs() <= 1e-12 * slater.abs());
-    let misses: Vec<f64> = [10.0, 14.0, 20.0, 28.0, 40.0]
+    let misses: Vec<f64> = [10.0_f64, 14.0, 20.0, 28.0, 40.0]
         .iter()
         .map(|&l| (Fit::new(l).unwrap().exchange(2.0) - e_inf).abs())
         .collect();

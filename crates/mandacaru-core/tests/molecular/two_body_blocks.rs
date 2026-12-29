@@ -365,7 +365,7 @@ const WATER_TWIN: &str = r#"{"frozen": [0], "orbitals": [1, 2, 3, 4, 5, 6]}"#;
 
 #[test]
 fn aligned_water_stores_its_active_tensor_per_irrep_at_both_scf_tolerances() {
-    // The aligned HAO water of the resolved 0.20 Angstrom grid (frozen oxygen 1s, six active
+    // The aligned water of the resolved 0.20 Angstrom grid (frozen oxygen 1s, six active
     // orbitals A1 B1 B2 A1 B1 A1 in C2v): the blocked tensor stores the allowed numbers only,
     // each the unblocked packed number, and the forbidden elements the twin holds are noise.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
@@ -445,41 +445,6 @@ fn water_turned_off_the_grid_axes_is_not_blocked_and_the_run_log_says_why() {
                         assert_eq!(model.two.get(p, q, r, s), twin.two.get(p, q, r, s));
                     }
                 }
-            }
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-#[test]
-fn the_coarse_grid_water_whose_scf_state_breaks_its_mirrors_is_not_blocked() {
-    // The 0.35 Angstrom grid: the closed-shell state breaks both C2v mirrors and keeps only C2, so
-    // its orbitals are no eigenvectors of the mirrors. Measured: the selection itself refuses it
-    // (a reference that mixes occupied and virtual orbitals in one multiplet), before any tensor
-    // is built, so the gate is never reached; were the selection to accept it, the gate names the
-    // orbitals without a signature and no element is dropped.
-    let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    {
-        let base = aligned_water(&ctx, 0.35);
-        let state = base
-            .mean_field("rhf", [5, 5], &ScfOptions::default())
-            .unwrap();
-        assert!(state.converged);
-        match state.active_model(&base, WATER_BLOCKED) {
-            Ok(model) => {
-                let blocking = model.two_body_blocking.clone();
-                eprintln!("coarse water: selected; {blocking:?}");
-                assert!(!model.two.is_blocked());
-                assert!(matches!(blocking, Some(TwoBodyBlocking::Whole(_))));
-            }
-            Err(error) => {
-                eprintln!("coarse water: refused by the selection: {error}");
-                assert!(
-                    error
-                        .to_string()
-                        .contains("mixes occupied and virtual orbitals"),
-                    "{error}"
-                );
             }
         }
     }

@@ -482,8 +482,10 @@ pub fn cell_average<R: Real>(
             "the head average needs a finite positive-definite dielectric tensor",
         ));
     }
-    let smallest = eps
-        .symmetric_eigenvalues()
+    let (eigenvalues, _) = mandacaru_math::linalg::checked_lower_symmetric(
+        DMatrix::from_column_slice(3, 3, eps.as_slice()),
+    )?;
+    let smallest = eigenvalues
         .iter()
         .fold(None, |m: Option<R>, v| match m {
             Some(m) if m <= *v => Some(m),

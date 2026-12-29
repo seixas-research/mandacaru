@@ -58,14 +58,16 @@ fn complex<R: MolecularReal>(a: &DMatrix<R>) -> Matrix<R> {
 /// Real symmetric eigenvectors of a real-valued Hermitian matrix (avoids complex mixing of
 /// degenerate Gamma eigenvectors that would lose orthogonality upon taking real parts).
 fn real_symmetric_eigen<R: MolecularReal>(matrix: &Matrix<R>) -> Result<(Vec<R>, DMatrix<R>)> {
-    let imag_max = matrix
-        .iter()
-        .fold(R::ZERO, |acc, z| acc.larger(z.im.mag()));
+    let imag_max = matrix.iter().fold(R::ZERO, |acc, z| acc.larger(z.im.mag()));
     if imag_max < R::constant(1e-8) {
         let sym = DMatrix::from_fn(matrix.nrows(), matrix.ncols(), |i, j| {
             R::constant(0.5) * (matrix[(i, j)].re + matrix[(j, i)].re)
         });
-        let eig = sym.symmetric_eigen();
+        let (eigenvalues, eigenvectors) = mandacaru_math::linalg::checked_lower_symmetric(sym)?;
+        let eig = nalgebra::SymmetricEigen {
+            eigenvalues,
+            eigenvectors,
+        };
         let mut order: Vec<usize> = (0..eig.eigenvalues.len()).collect();
         order.sort_by(|&a, &b| {
             eig.eigenvalues[a]
@@ -127,6 +129,25 @@ fn spade_gap_cut(sigma: &[f64], threshold: f64) -> usize {
 }
 
 impl<R: MolecularReal> Solid<R> {
+    /// The `m` columns of a Fock build of the orbitals `columns` (S-orthonormal). The exact
+    /// exchange forms its operator between the orbitals of the block, so with one (`fraction`
+    /// positive) the block is completed by the orbitals S-orthogonal to `columns`, else the
+    /// operator would lack every block outside the occupied one; without it the rest is zero.
+    pub(super) fn completed(&self, fraction: f64, columns: &Matrix<R>) -> Result<Matrix<R>> {
+        let (m, k) = (self.m(), columns.ncols());
+        let mut out = Matrix::<R>::zeros(m, m);
+        out.columns_mut(0, k).copy_from(columns);
+        if fraction > 0. && k < m {
+            let x = self.orthogonalizer(0)?;
+            let frame = x.adjoint() * &self.overlap[0] * columns;
+            // Ascending eigenvalues: the `m - k` zero ones are the complement of the orbitals.
+            let (_, vectors) = eigen(super::hermitian(&(&frame * frame.adjoint())))?;
+            let rest = &x * vectors.columns(0, m - k);
+            out.columns_mut(k, m - k).copy_from(&rest);
+        }
+        Ok(out)
+    }
+
     /// The Fock matrix and the electronic energy (no ion-ion term) of the closed-shell density
     /// of the orbitals `columns` (each doubly occupied).
     fn fock_of(
@@ -137,13 +158,7 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<(Matrix<R>, R)> {
         let m = self.m();
         let k = columns.ncols();
-        let padded = Matrix::<R>::from_fn(m, m, |i, j| {
-            if j < k {
-                columns[(i, j)]
-            } else {
-                Complex::new(R::ZERO, R::ZERO)
-            }
-        });
+        let padded = self.completed(state.exchange_fraction, columns)?;
         let occupation: Vec<R> = (0..m)
             .map(|j| if j < k { R::constant(2.) } else { R::ZERO })
             .collect();
@@ -155,7 +170,13 @@ impl<R: MolecularReal> Solid<R> {
             (1, 2.),
             None,
         )?;
-        let energy = pass.e_kin + pass.e_en + pass.e_h + pass.e_xc + pass.e_exact + pass.e_hubbard;
+        let energy = pass.e_kin
+            + pass.e_en
+            + pass.e_h
+            + pass.e_xc
+            + pass.e_exact
+            + pass.e_hubbard
+            + pass.e_solvation;
         Ok((super::hermitian(&pass.next[0]), energy))
     }
 
@@ -189,6 +210,20 @@ impl<R: MolecularReal> Solid<R> {
         active: &[usize],
         spec: &EmbeddingSpec,
     ) -> Result<(Model<R>, EmbeddingReport)> {
+        let (model, report, _) = self.embed(ctx, options, state, active, spec)?;
+        Ok((model, report))
+    }
+
+    /// [`Self::embedded_model_with_spec`] with the orbitals it was built from, which the force
+    /// differentiates.
+    pub(super) fn embed(
+        &self,
+        ctx: &Context,
+        options: &Options,
+        state: &State<R>,
+        active: &[usize],
+        spec: &EmbeddingSpec,
+    ) -> Result<(Model<R>, EmbeddingReport, Partition<R>)> {
         if self.kpoints.len() != 1 || state.channels != 1 {
             return Err(invalid(
                 "the embedding of a NAO-AE crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
@@ -218,13 +253,12 @@ impl<R: MolecularReal> Solid<R> {
         let root = overlap * &x;
         // Re-diagonalize the whole-system Gamma density projector in the real symmetric orthonormal
         // frame so degenerate occupied orbitals remain strictly real and S-orthonormal.
-        let occupied_raw = Matrix::<R>::from_fn(m, nocc, |i, j| state.coefficients[0][(i, filled[j])]);
+        let occupied_raw =
+            Matrix::<R>::from_fn(m, nocc, |i, j| state.coefficients[0][(i, filled[j])]);
         let gamma_raw = &occupied_raw * occupied_raw.adjoint();
         let ortho_projector = &root * &gamma_raw * root.adjoint();
         let (proj_vals, proj_vecs) = real_symmetric_eigen(&ortho_projector)?;
-        let orthonormal = DMatrix::from_fn(m, nocc, |i, j| {
-            proj_vecs[(i, m - nocc + j)]
-        });
+        let orthonormal = DMatrix::from_fn(m, nocc, |i, j| proj_vecs[(i, m - nocc + j)]);
         let _ = proj_vals;
 
         let frame = LocalizationFrame {
@@ -249,65 +283,72 @@ impl<R: MolecularReal> Solid<R> {
             .collect();
 
         let mut selection_records: Vec<Value> = Vec::new();
-        let (in_a, in_b): (Vec<usize>, Vec<usize>) =
-            if let Some(sigma) = &localized.singular_values {
-                let sigma_f64: Vec<f64> = sigma.iter().map(|v| v.report()).collect();
-                let (count_a, rule) = match &spec.options.selection {
-                    Selection::Auto => {
-                        let c = spade_gap_cut(&sigma_f64, spec.options.threshold);
-                        (c, if sigma_f64.len() <= 1 { "threshold" } else { "gap" })
+        let (in_a, in_b): (Vec<usize>, Vec<usize>) = if let Some(sigma) = &localized.singular_values
+        {
+            let sigma_f64: Vec<f64> = sigma.iter().map(|v| v.report()).collect();
+            let (count_a, rule) = match &spec.options.selection {
+                Selection::Auto => {
+                    let c = spade_gap_cut(&sigma_f64, spec.options.threshold);
+                    (
+                        c,
+                        if sigma_f64.len() <= 1 {
+                            "threshold"
+                        } else {
+                            "gap"
+                        },
+                    )
+                }
+                Selection::Orbitals(list) => {
+                    if list.len() != 1 {
+                        return Err(invalid(format!(
+                            "spade_orbitals needs 1 count for a closed-shell crystal, got {}",
+                            list.len()
+                        )));
                     }
-                    Selection::Orbitals(list) => {
-                        if list.len() != 1 {
-                            return Err(invalid(format!(
-                                "spade_orbitals needs 1 count for a closed-shell crystal, got {}",
-                                list.len()
-                            )));
-                        }
-                        if list[0] > nocc {
-                            return Err(invalid(format!(
-                                "spade_orbitals {} exceeds the {nocc} occupied orbitals",
-                                list[0]
-                            )));
-                        }
-                        (list[0], "orbitals")
+                    if list[0] > nocc {
+                        return Err(invalid(format!(
+                            "spade_orbitals {} exceeds the {nocc} occupied orbitals",
+                            list[0]
+                        )));
                     }
-                    Selection::Electrons(target) => {
-                        if target % 2 != 0 {
-                            return Err(invalid(format!(
-                                "spade_electrons {target} must be even for a closed-shell crystal"
-                            )));
-                        }
-                        let c = target / 2;
-                        if c > nocc {
-                            return Err(invalid(format!(
-                                "spade_electrons {target} exceeds the {} occupied electrons",
-                                2 * nocc
-                            )));
-                        }
-                        (c, "electrons")
+                    (list[0], "orbitals")
+                }
+                Selection::Electrons(target) => {
+                    if target % 2 != 0 {
+                        return Err(invalid(format!(
+                            "spade_electrons {target} must be even for a closed-shell crystal"
+                        )));
                     }
-                };
-                let gap = if count_a == 0 {
-                    0.0
-                } else {
-                    sigma_f64[count_a - 1] - sigma_f64.get(count_a).copied().unwrap_or(0.0)
-                };
-                selection_records.push(json!({
-                    "shell": "closed",
-                    "rule": rule,
-                    "singular_values": sigma_f64,
-                    "active_orbitals": count_a,
-                    "gap": gap,
-                }));
-                ((0..count_a).collect(), (count_a..nocc).collect())
-            } else {
-                let a: Vec<usize> = (0..nocc)
-                    .filter(|&i| weights[i] >= R::constant(spec.options.threshold))
-                    .collect();
-                let b: Vec<usize> = (0..nocc).filter(|i| !a.contains(i)).collect();
-                (a, b)
+                    let c = target / 2;
+                    if c > nocc {
+                        return Err(invalid(format!(
+                            "spade_electrons {target} exceeds the {} occupied electrons",
+                            2 * nocc
+                        )));
+                    }
+                    (c, "electrons")
+                }
             };
+            let gap = if count_a == 0 {
+                0.0
+            } else {
+                sigma_f64[count_a - 1] - sigma_f64.get(count_a).copied().unwrap_or(0.0)
+            };
+            selection_records.push(json!({
+                "shell": "closed",
+                "rule": rule,
+                "singular_values": sigma_f64,
+                "active_orbitals": count_a,
+                "gap": gap,
+            }));
+            ((0..count_a).collect(), (count_a..nocc).collect())
+        } else {
+            let a: Vec<usize> = (0..nocc)
+                .filter(|&i| weights[i] >= R::constant(spec.options.threshold))
+                .collect();
+            let b: Vec<usize> = (0..nocc).filter(|i| !a.contains(i)).collect();
+            (a, b)
+        };
 
         if in_a.is_empty() {
             return Err(invalid(
@@ -327,8 +368,11 @@ impl<R: MolecularReal> Solid<R> {
                 cb[(i, j - in_a.len())]
             }
         });
+        // An implicit solvent is the reaction field of the whole Kohn-Sham density, part of the
+        // embedding potential: the densities of the active subsystem alone have none of their own.
+        let gas = options.without_solvent();
         let (f_total, e_total) = self.fock_of(options, state, &both)?;
-        let (f_a, e_a) = self.fock_of(options, state, &ca)?;
+        let (f_a, e_a) = self.fock_of(&gas, state, &ca)?;
         let gamma_a = &ca * ca.adjoint();
         let gamma_b = &cb * cb.adjoint();
         let v_emb = super::hermitian(&(&f_total - &f_a));
@@ -353,7 +397,8 @@ impl<R: MolecularReal> Solid<R> {
             ))
         };
         let projector_hermiticity = hermiticity_error(&projector).report();
-        let projector_trace_active = (R::constant(2.) * trace_product(&projector, &gamma_a)).report();
+        let projector_trace_active =
+            (R::constant(2.) * trace_product(&projector, &gamma_a)).report();
 
         // Embedded Kohn-Sham SCF of subsystem A in the fixed field (v_emb + P_B) with Pulay DIIS.
         let shift = &v_emb + &projector;
@@ -369,7 +414,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut embedded_scf_converged = false;
         let mut f_emb_final = super::hermitian(&(&f_total + &projector));
         for iter in 0..max_iter {
-            let (f_cur, e_cur) = self.fock_of(options, state, &c_emb)?;
+            let (f_cur, e_cur) = self.fock_of(&gas, state, &c_emb)?;
             let f_emb = super::hermitian(&(&f_cur + &shift));
             let gamma_cur = &c_emb * c_emb.adjoint();
             let frame_f = super::hermitian(&(x.adjoint() * &f_emb * &x));
@@ -379,9 +424,7 @@ impl<R: MolecularReal> Solid<R> {
                 .iter()
                 .fold(R::ZERO, |acc, z| acc.larger(z.re.hyp(z.im)));
             let delta = &gamma_cur - &gamma_a;
-            dft_in_dft_electronic = e_cur
-                + e_total
-                - e_a
+            dft_in_dft_electronic = e_cur + e_total - e_a
                 + R::constant(2.) * trace_product(&v_emb, &delta)
                 + R::constant(2.) * trace_product(&projector, &gamma_cur);
             f_emb_final = f_emb;
@@ -398,8 +441,7 @@ impl<R: MolecularReal> Solid<R> {
             let (_, vecs) = eigen(super::hermitian(&extrapolated))?;
             c_emb = &x * vecs.columns(0, na).into_owned();
         }
-        let dft_in_dft_energy =
-            dft_in_dft_electronic.report() + self.es.nuclear_repulsion;
+        let dft_in_dft_energy = dft_in_dft_electronic.report() + self.es.nuclear_repulsion;
 
         // Project out the occupied environment subspace O_B explicitly so no active virtual
         // orbital can overlap with O_B (enforces strict Pauli exclusion for WF-in-DFT).
@@ -410,9 +452,10 @@ impl<R: MolecularReal> Solid<R> {
         };
         let space_orbitals = space.ncols();
         let reduced_fock = hermitian_part(&congruence(&f_emb_final, &space));
-        let (_, space_vecs) = real_symmetric_eigen(&reduced_fock)?;
+        let (space_energies, space_vecs) = real_symmetric_eigen(&reduced_fock)?;
         let mut orbitals = &space * complex(&space_vecs);
         real_phase(&mut orbitals);
+        let unframed = self.frame_degenerate(&mut orbitals, &space_energies, na)?;
 
         let proj_in_space = congruence(&projector, &orbitals);
         let projector_residual = proj_in_space
@@ -422,10 +465,14 @@ impl<R: MolecularReal> Solid<R> {
         let one_body = &self.kinetic[0] + &self.nuclear[0] + &v_emb + &projector;
         let trace = R::constant(2.) * trace_product(&gamma_a, &v_emb);
         let extra = e_total - e_a - trace;
-        let full_model = self.model_in(ctx, &orbitals, &one_body, 2 * na, extra)?;
+        let mut full_model = self.model_in(ctx, &orbitals, &one_body, 2 * na, extra)?;
+        full_model.unframed_levels = unframed;
 
         let frozen = spec.active.frozen;
-        let active_space_count = spec.active.active_orbitals.unwrap_or(space_orbitals - frozen);
+        let active_space_count = spec
+            .active
+            .active_orbitals
+            .unwrap_or(space_orbitals - frozen);
         let model = if frozen > 0 || spec.active.active_orbitals.is_some() {
             let active_json = json!({
                 "frozen": frozen,
@@ -525,6 +572,26 @@ impl<R: MolecularReal> Solid<R> {
                 projector_residual,
                 diagnostics,
             },
+            Partition {
+                orbitals,
+                active: ca,
+                environment: cb,
+                extra,
+                converged: localized.converged,
+            },
         ))
     }
+}
+
+/// The orbitals an embedded model is built from (atomic-orbital columns).
+pub(super) struct Partition<R: MolecularReal> {
+    /// The model orbitals: the complement of the environment, the active occupied ones first.
+    pub orbitals: Matrix<R>,
+    /// The localized occupied orbitals of the active atoms and of the environment.
+    pub active: Matrix<R>,
+    pub environment: Matrix<R>,
+    /// What the embedding adds to the constant of the model.
+    pub extra: R,
+    /// Whether the localization converged.
+    pub converged: bool,
 }

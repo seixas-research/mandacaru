@@ -7,6 +7,9 @@ use mandacaru_basis::Basis;
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
 
+/// One contracted Gaussian per occupied shell.
+const BASIS: &str = r#"{"name":"gaussian","recipe":{"core":[3],"valence":[3],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#;
+
 /// A water molecule (Angstrom) in a 8 Angstrom cell, its twofold axis along z through the oxygen
 /// at the middle of the cell, on a grid of 0.4 Angstrom: the grid maps onto itself under the
 /// operations of C2v.
@@ -26,7 +29,7 @@ fn generic<R: mandacaru_molecular::real::MolecularReal>(ctx: &Context) -> Molecu
     let geometry = water();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-    let basis = Basis::build(ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+    let basis = Basis::build(ctx, &geometry, BASIS).unwrap();
     let samples = basis.sample(ctx, &grid, R::precision()).unwrap();
     MolecularIntegrals::<R>::build(ctx, (geometry, grid, basis), samples, ("spectral", None))
         .unwrap()
@@ -37,7 +40,7 @@ fn reference(ctx: &Context) -> MolecularIntegrals {
     let geometry = water();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, BASIS, "spectral", None).unwrap()
 }
 
 fn options(symmetrize: bool) -> ScfOptions {
@@ -121,9 +124,7 @@ fn benzene_wide(ctx: &Context) -> (MeanField, f64) {
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.3 / 0.529177210903; 3], false, false).unwrap();
     let start = std::time::Instant::now();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(ctx, geometry, grid, BASIS, "spectral", None).unwrap();
     let state = integrals
         .mean_field("rhf", [21, 21], &ScfOptions::default())
         .unwrap();
@@ -137,7 +138,7 @@ fn benzene_in<R: mandacaru_molecular::real::MolecularReal>(
     let geometry = benzene();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.3 / 0.529177210903; 3], false, false).unwrap();
-    let basis = Basis::build(ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+    let basis = Basis::build(ctx, &geometry, BASIS).unwrap();
     let samples = basis.sample(ctx, &grid, R::precision()).unwrap();
     let start = std::time::Instant::now();
     let integrals =
@@ -157,7 +158,7 @@ fn a_float32_benzene_runs_through_the_generic_driver_and_its_frame() {
         let (narrow, integrals, seconds32) = benzene_in::<f32>(&ctx);
         let difference = (f64::from(narrow.electronic_energy) - wide.electronic_energy).abs();
         println!(
-            "benzene HAO RHF: dE {difference:.3e} Ha, {} iterations (float64 {}), {seconds64:.2} s \
+            "benzene Gaussian RHF: dE {difference:.3e} Ha, {} iterations (float64 {}), {seconds64:.2} s \
              float64, {seconds32:.2} s float32, m {}, frame resolved {}",
             narrow.iterations.len(),
             wide.iterations.len(),

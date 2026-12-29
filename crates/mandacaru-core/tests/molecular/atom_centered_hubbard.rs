@@ -1,5 +1,6 @@
 //! DFT+U on the all-electron numerical-orbital basis (`NAO-AE`): the correlated shell is the
-//! Loewdin-orthonormalized first radial function of the channel. The on-site energy is never
+//! Loewdin-orthonormalized valence radial function of the channel (the outermost occupied shell of
+//! that angular momentum, Br `p` is 4p). The on-site energy is never
 //! negative, so the minimum of the energy with `U` is not below the one without it (the 1s shell of
 //! a hydrogen molecule); the nuclear gradient of a `+U` run is the derivative of the energy.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -334,4 +335,101 @@ fn the_unrestricted_response_of_the_water_cation_is_positive_and_the_hydrogens_a
     }
     assert!((u[(1, 1)] - u[(2, 2)]).abs() < 1e-6, "hydrogen swap: {u}");
     assert!((u[(0, 1)] - u[(0, 2)]).abs() < 1e-6, "oxygen row: {u}");
+}
+
+/// HBr along z with `U` (eV) on the bromine `p` shell, one function per occupied shell.
+fn hydrogen_bromide(ctx: &Context, u: f64) -> MolecularIntegrals {
+    let geometry = Geometry::new(
+        vec![35, 1],
+        vec![[6., 6., 5.3], [6., 6., 7.5]],
+        [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}"#;
+    let request = format!(r#"{{"Br": {{"l": "p", "U": {u}}}}}"#);
+    MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None)
+        .unwrap()
+        .with_atomic_hubbard(&Request::parse(&request).unwrap())
+        .unwrap()
+}
+
+#[test]
+fn the_bromine_p_shell_is_the_valence_4p_and_u_widens_the_gap_of_hydrogen_bromide() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-8,
+        ..Default::default()
+    };
+    let solve = |u: f64| {
+        let integrals = hydrogen_bromide(&ctx, u);
+        let state = integrals
+            .kohn_sham("lda", [18, 18], false, &options)
+            .unwrap();
+        assert!(state.converged);
+        // A restricted report holds the occupations of one spin.
+        let electrons: f64 = 2. * state.hubbard.as_ref().unwrap()[0].trace.iter().sum::<f64>();
+        let gap = state.energies[0][18] - state.energies[0][17];
+        let force = -integrals.gradient(&state).unwrap().total.as_slice()[5];
+        (electrons, gap, force)
+    };
+    let (electrons, gap, force) = solve(0.0);
+    let (shifted, wide, pushed) = solve(4.0);
+    // float32 takes the same shell (its tolerance is set per type).
+    let single = hydrogen_bromide(&ctx, 4.0).converted::<f32>().unwrap();
+    let loose = ScfOptions {
+        max_iterations: 200,
+        tolerance: 1e-5,
+        ..Default::default()
+    };
+    let state = single.kohn_sham("lda", [18, 18], false, &loose).unwrap();
+    assert!(state.converged);
+    let narrow = 2. * state.hubbard.as_ref().unwrap()[0].trace.iter().sum::<f64>();
+    assert!(
+        (narrow - shifted).abs() < 1e-3,
+        "{narrow} against {shifted}"
+    );
+    println!("HBr Br p electrons {electrons:.4} {shifted:.4}; gap {gap:.6} {wide:.6}; force on H {force:.6} {pushed:.6}");
+    // The filled 2p core would hold 6 electrons exactly; the 4p shell of HBr holds about five.
+    assert!(electrons > 4.0 && electrons < 5.7, "{electrons}");
+    assert!(wide > gap + 0.005, "{wide} against {gap}");
+    // The bond is compressed: the hydrogen is pushed away from the bromine with and without U.
+    assert!(force > 0.02 && pushed > 0.02, "{force} {pushed}");
+}
+
+#[test]
+fn the_d_shell_of_a_lanthanum_atom_is_the_partly_filled_5d_not_the_filled_4d() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![57],
+        vec![[7., 7., 7.]],
+        [[14., 0., 0.], [0., 14., 0.], [0., 0., 14.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None)
+        .unwrap()
+        .with_atomic_hubbard(&Request::parse(r#"{"La": {"l": "d", "U": 2.0}}"#).unwrap())
+        .unwrap();
+    let options = ScfOptions {
+        max_iterations: 150,
+        tolerance: 1e-6,
+        ..Default::default()
+    };
+    let state = integrals
+        .kohn_sham_smeared("lda", [29, 28], true, &options, "fermi-dirac", 0.005)
+        .unwrap();
+    assert!(state.converged);
+    let electrons: f64 = state.hubbard.as_ref().unwrap()[0].trace.iter().sum();
+    println!(
+        "La d electrons {electrons:.4} E_U {:?}",
+        state.hubbard_energy
+    );
+    assert!(electrons > 0.5 && electrons < 4., "{electrons}");
+    assert!(state.hubbard_energy.unwrap() > 1e-3);
 }

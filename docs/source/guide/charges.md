@@ -15,7 +15,7 @@ from mandacaru import Mandacaru
 
 cation = Atoms("H2", positions=[[2.5, 2.5, 2.2], [2.5, 2.5, 2.9]], cell=[5, 5, 5])
 cation.set_initial_magnetic_moments([0.5, 0.5])    # one unpaired electron
-cation.calc = Mandacaru(method="dft", xc="pbe", basis="HAO",
+cation.calc = Mandacaru(method="dft", xc="pbe", basis="NAO-AE",
                         grid_spacing=0.35, charge=1)
 cation.get_potential_energy()
 
@@ -75,7 +75,8 @@ matrix elements of the position between the ground state and each root
 ## Densities on the grid
 
 `calc.volumetric_field("density")` returns the electron density on the
-calculation's grid together with the nuclei, their charges (the valence charges
+calculation's output grid (`grid_spacing=` or `grid=` chooses another; see
+[`grid_spacing`](../reference/options.md)) together with the nuclei, their charges (the valence charges
 for a PAW-LCAO basis) and the electron count; `field.integral` is the number of
 electrons on the grid. With a PAW-LCAO basis the grid holds the smooth valence
 density and `field.augmentation_charge` is the charge inside the augmentation

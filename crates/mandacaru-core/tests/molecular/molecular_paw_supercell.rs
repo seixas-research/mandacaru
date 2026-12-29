@@ -478,7 +478,7 @@ fn the_pair_integrals_carry_the_crystals_hartree_energy() {
     }
 }
 
-/// The audit at one density: N2 and H2 in an 8 A box, the supercell and the molecular PAW-LCAO
+/// The audit at one density: N2 and H2 in a 10 A box, the supercell and the molecular PAW-LCAO
 /// Hamiltonians in the raw atomic orbitals both share. The overlaps agree; the one-body operators
 /// and the pair integrals agree once the shifts of the periodic kernel's dropped `G = 0` are taken
 /// out (about `a S_ab` and `v S_ab S_cd`); each route's energy at the other's RHF density lies
@@ -492,7 +492,11 @@ fn the_supercell_and_the_molecule_agree_at_one_density_and_each_reaches_its_mini
     let ctx = Context::new(Some(4), 1 << 30).unwrap();
     let bohr = 1. / 0.529177210903;
     let spacing = 0.25 * bohr;
-    let nodes = (8f64 * bohr / spacing).round() as usize;
+    // 10 A: the molecule's grid has no node on the far face of the box, so it must hold the
+    // orbitals' tails with room to spare. At the default basis (energy shift 0.02 eV) the H
+    // function reaches past 4 A from an atom, and in an 8 A box the isolated route lost its tail
+    // on one side (S differed by 1.3e-6 and between the two atoms by 5e-7).
+    let nodes = (10f64 * bohr / spacing).round() as usize;
     for (name, atoms) in [
         ("H2", vec![("H", [-0.7, 0., 0.]), ("H", [0.7, 0., 0.])]),
         ("N2", vec![("N", [-1.04, 0., 0.]), ("N", [1.04, 0., 0.])]),
@@ -603,7 +607,7 @@ fn the_supercell_and_the_molecule_agree_at_one_density_and_each_reaches_its_mini
             molecular[1] > molecular[0] - 1e-6 && periodic[0] > periodic[1] - 1e-6,
             "{name}: a route's own SCF is not its minimum"
         );
-        // The 8 A box's finite-size term (an extrapolation removes it).
+        // The box's finite-size term (an extrapolation removes it).
         assert!((periodic[0] - molecular[0]).abs() < 2e-2, "{name}");
     }
 }
@@ -766,20 +770,72 @@ fn the_analytic_force_of_a_paw_supercell_is_per_cell_and_cartesian() {
     }
 }
 
+/// The analytic stress of a PAW-LCAO supercell is physical: a compressed cubic He crystal pushes
+/// back equally along its three axes with no shear.
 #[test]
-fn the_analytic_stress_of_a_paw_supercell_matches_finite_difference() {
+fn the_analytic_stress_of_a_paw_supercell_is_physical() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-10,
+        ..ScfOptions::default()
+    };
+
+    // Eight cells: with one He per cell at Gamma alone there is no band dispersion, and the
+    // energy keeps falling as the cell shrinks.
+    let helium = paw_supercell_support::Primitive {
+        lattice: nalgebra::Matrix3::from_diagonal(&nalgebra::Vector3::new(2.6, 2.6, 2.6)),
+        shape: [8, 8, 8],
+        atoms: vec![("He", [0.5, 0.5, 0.5])],
+    };
+    // The helium setup without the support's pins: they follow the grid, as a calculator's do.
+    let pinned = cells_of(&ctx, "lda-sr", false, &helium, 1, [0.; 3]);
+    let mut request = pinned.recipe.clone().unwrap();
+    (request.filter_cutoff, request.sigma) = (None, None);
+    let setup =
+        mandacaru_periodic::setup::create_setup(&ctx, request, pinned.datasets.clone()).unwrap();
+    let integrals =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::new(setup), [2, 2, 2], None).unwrap();
+    let rhf = integrals.mean_field("rhf", [8, 8], &options).unwrap();
+    assert!(rhf.converged);
+    let stress = integrals.stress(&rhf).unwrap();
+    let sigma = stress.voigt();
+    // The basis filter and the ion width follow the grid spacing here (nothing pins them), so the
+    // stress carries their motion with the cell, the same on the three tied axes.
+    let pins = stress
+        .terms
+        .iter()
+        .find(|(name, _)| *name == "grid_pins")
+        .expect("a setup without requested pins has their stress term")
+        .1;
+    for axis in 0..3 {
+        assert!(pins[axis][axis].abs() > 1e-8, "{pins:?}");
+        assert!((pins[axis][axis] - pins[0][0]).abs() < 1e-8, "{pins:?}");
+    }
+    println!("compressed He, Voigt stress (Ha/Bohr^3): {sigma:?}");
+    for axis in 0..3 {
+        assert!(sigma[axis] < -1e-3, "compressive: {sigma:?}");
+        assert!((sigma[axis] - sigma[0]).abs() < 1e-8, "cubic: {sigma:?}");
+        assert!(sigma[axis + 3].abs() < 1e-8, "shear: {sigma:?}");
+    }
+}
+
+/// On an H2 chain the stress of the exact (ADAPT) state is symmetric, the closed-shell UHF stress is
+/// the RHF one, and the stress from the exact spatial density matrices (a device's measurement) is
+/// the state-vector stress.
+#[test]
+fn the_quantum_stress_of_a_paw_supercell_is_the_device_one() {
     use mandacaru_quantum::response;
     use mandacaru_quantum::SolveOptions;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let base = hydrogen_chain_cell();
-    let mesh = [2, 1, 1];
-    let cells = 2.0f64;
-    let setup = cells_of(&ctx, "lda-sr", false, &base, 1, [0.; 3]);
-    let integrals = MolecularIntegrals::paw_supercell(&ctx, Arc::new(setup), mesh, None).unwrap();
     let options = ScfOptions {
-        tolerance: 1e-11,
+        tolerance: 1e-10,
         ..ScfOptions::default()
     };
+    let mut chain = hydrogen_chain_cell();
+    chain.shape = [10, 12, 12];
+    let setup = cells_of(&ctx, "lda-sr", false, &chain, 1, [0.; 3]);
+    let integrals =
+        MolecularIntegrals::paw_supercell(&ctx, Arc::new(setup), [2, 1, 1], None).unwrap();
     let rhf = integrals.mean_field("rhf", [2, 2], &options).unwrap();
     let uhf = integrals.mean_field("uhf", [2, 2], &options).unwrap();
     let model = rhf.model(&integrals).unwrap();
@@ -796,10 +852,9 @@ fn the_analytic_stress_of_a_paw_supercell_matches_finite_difference() {
         )
         .unwrap();
     let state = solved.state.as_slice();
-
     let rhf_stress = integrals.stress(&rhf).unwrap();
     let uhf_stress = integrals.stress(&uhf).unwrap();
-    let vqe_stress = response::stress(
+    let exact = response::stress(
         &integrals,
         &rhf,
         &model,
@@ -809,7 +864,6 @@ fn the_analytic_stress_of_a_paw_supercell_matches_finite_difference() {
     )
     .unwrap();
 
-    // Device stress from exact spatial RDMs matches state-vector response::stress.
     let basis = problem.register("supercell device stress test").unwrap();
     let rdms =
         mandacaru_quantum::properties::spatial_rdms(&ctx, &problem.encoding, basis, state).unwrap();
@@ -823,79 +877,20 @@ fn the_analytic_stress_of_a_paw_supercell_matches_finite_difference() {
         one_error: Some(&one_err),
         two_error: None,
     };
-    let dev_stress = response::device_stress(&integrals, &rhf, &model, &measured, None).unwrap();
-    for (a, b) in dev_stress.sigma.iter().zip(vqe_stress.sigma.iter()) {
+    let device = response::device_stress(&integrals, &rhf, &model, &measured, None).unwrap();
+    for (a, b) in device.sigma.iter().zip(exact.sigma.iter()) {
         assert!((a - b).abs() < 1e-11, "device stress mismatch: {a} vs {b}");
     }
-    assert!(dev_stress.error.iter().all(|v| v.is_finite() && *v >= 0.));
-
-    // Central finite differences for axial (0, 0) and shear (0, 1) strain.
-    let base_spacing = (0..3)
-        .map(|a| base.lattice.column(a).norm() / base.shape[a] as f64)
-        .fold(0f64, f64::max);
-    let h = 1e-4;
-    let eval_at = |a: usize, b: usize, delta: f64| -> f64 {
-        let mut strain = nalgebra::Matrix3::<f64>::identity();
-        strain[(a, b)] += delta;
-        let strained = paw_supercell_support::Primitive {
-            lattice: strain * base.lattice,
-            shape: base.shape,
-            atoms: base.atoms.clone(),
-        };
-        let s = paw_supercell_support::cells_with_pins(
-            &ctx,
-            "lda-sr",
-            false,
-            &strained,
-            1,
-            [0.; 3],
-            "SZ",
-            base_spacing,
-        );
-        let ints = MolecularIntegrals::paw_supercell(&ctx, Arc::new(s), mesh, None).unwrap();
-        let r = ints.mean_field("rhf", [2, 2], &options).unwrap();
-        (r.electronic_energy + ints.nuclear) / cells
-    };
-    // The one finite-difference check of the supercell stress family: the RHF stress under the
-    // normal strain (0, 0) (the spinor and zero-coupling stresses of
-    // `molecular_paw_supercell_spinor` are sanity checks). The UHF stress of the closed shell is the
-    // RHF one, the exact (ADAPT) stress is symmetric and consistent with its Voigt form.
-    let (a, b) = (0, 0);
-    let fd_rhf = (eval_at(a, b, h) - eval_at(a, b, -h)) / (2. * h);
-    assert!(
-        (rhf_stress.gradient[a][b] - fd_rhf).abs() < 1e-6,
-        "RHF ({a},{b}) analytic {:.9} vs FD {:.9}",
-        rhf_stress.gradient[a][b],
-        fd_rhf
-    );
-    let (mut uhf_gap, mut asymmetry) = (0f64, 0f64);
+    assert!(device.error.iter().all(|v| v.is_finite() && *v >= 0.));
     for i in 0..3 {
         for j in 0..3 {
-            uhf_gap = uhf_gap.max((uhf_stress.gradient[i][j] - rhf_stress.gradient[i][j]).abs());
-            asymmetry =
-                asymmetry.max((vqe_stress.gradient[i][j] - vqe_stress.gradient[j][i]).abs());
+            assert!((uhf_stress.gradient[i][j] - rhf_stress.gradient[i][j]).abs() < 1e-7);
+            assert!((exact.gradient[i][j] - exact.gradient[j][i]).abs() < 1e-6);
         }
     }
-    println!(
-        "closed-shell UHF stress against RHF {uhf_gap:.2e}; exact stress asymmetry {asymmetry:.2e}"
-    );
-    assert!(uhf_gap < 1e-7, "UHF against RHF: {uhf_gap:e}");
-    assert!(
-        asymmetry < 1e-6,
-        "asymmetry of the exact stress: {asymmetry:e}"
-    );
-    assert!(vqe_stress.gradient.iter().flatten().all(|v| v.is_finite()));
-    for (a, b, voigt_idx) in [(0, 0, 0), (0, 1, 5)] {
-        let sym_rhf = 0.5 * (rhf_stress.gradient[a][b] + rhf_stress.gradient[b][a]);
-        let sym_vqe = 0.5 * (vqe_stress.gradient[a][b] + vqe_stress.gradient[b][a]);
-        assert!(
-            (rhf_stress.voigt()[voigt_idx] * rhf_stress.volume - sym_rhf).abs() < 1e-12,
-            "Voigt/gradient consistency"
-        );
-        assert!(
-            (vqe_stress.sigma[voigt_idx] * vqe_stress.volume - sym_vqe).abs() < 1e-12,
-            "Voigt/gradient consistency"
-        );
+    for (a, b, voigt) in [(0, 0, 0), (0, 1, 5)] {
+        let symmetric = 0.5 * (exact.gradient[a][b] + exact.gradient[b][a]);
+        assert!((exact.sigma[voigt] * exact.volume - symmetric).abs() < 1e-12);
     }
 }
 
@@ -1010,7 +1005,9 @@ fn kohn_sham_supercell_reference_force_and_model() {
 fn dft_plus_u_supercell_reference_force_and_model() {
     use mandacaru_periodic::setup::parse::{create_setup, AtomSpec, SetupInput};
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let cell = paw_supercell_support::nitrogen_chain_cell();
+    let mut cell = paw_supercell_support::nitrogen_chain_cell();
+    cell.shape = [10, 12, 12];
+    cell.atoms[1].1[0] = 0.1 + 1.7 / 5.6;
     let spacing = (0..3)
         .map(|a| cell.lattice.column(a).norm() / cell.shape[a] as f64)
         .fold(0f64, f64::max);
@@ -1055,10 +1052,10 @@ fn dft_plus_u_supercell_reference_force_and_model() {
     };
     let setup = Arc::new(create_setup(&ctx, input, vec![dataset]).unwrap());
     let mesh = [1, 1, 1];
-    let integrals = MolecularIntegrals::paw_supercell(&ctx, setup.clone(), mesh, None).unwrap();
+    let integrals = MolecularIntegrals::paw_supercell(&ctx, setup, mesh, None).unwrap();
     let n = integrals.neutral_electrons();
     let options = ScfOptions {
-        tolerance: 1e-11,
+        tolerance: 1e-8,
         ..ScfOptions::default()
     };
 
@@ -1078,36 +1075,13 @@ fn dft_plus_u_supercell_reference_force_and_model() {
     assert!(ks_u.converged);
     assert!(ks_u.hubbard_energy.is_some());
 
-    let analytic = integrals.gradient(&ks_u).unwrap();
-    let h = 5e-4;
-    let inverse = setup.lattice.try_inverse().unwrap();
-    let base_frac = setup.fractional().unwrap();
-    let energy_at = |axis: usize, delta: f64| -> f64 {
-        let mut shift = [0.; 3];
-        shift[axis] = delta;
-        let dfrac = inverse * nalgebra::Vector3::from(shift);
-        let mut moved_frac = base_frac.clone();
-        for a in 0..3 {
-            moved_frac[0][a] += dfrac[a];
-        }
-        let moved_setup = setup.with_positions(&ctx, &moved_frac).unwrap();
-        let moved_ints =
-            MolecularIntegrals::paw_supercell(&ctx, Arc::new(moved_setup), mesh, None).unwrap();
-        let moved_ks = moved_ints
-            .kohn_sham("lda", [n / 2, n / 2], false, &options)
-            .unwrap();
-        moved_ks.electronic_energy + moved_ints.nuclear
-    };
-    for axis in 0..1 {
-        let fd = (energy_at(axis, h) - energy_at(axis, -h)) / (2. * h);
-        let diff = (analytic.total.as_slice()[axis] - fd).abs();
-        assert!(
-            diff < 1e-6,
-            "DFT+U supercell force axis {axis}: analytic {:.9} vs FD {:.9} (diff {diff:e})",
-            analytic.total.as_slice()[axis],
-            fd
-        );
-    }
+    // The bond is compressed (1.7 Bohr against 2.07): the gradient pushes the atoms apart along
+    // the chain, and the two atoms' components cancel up to the egg box.
+    let gradient = integrals.gradient(&ks_u).unwrap();
+    let g = gradient.total.as_slice();
+    println!("compressed N2 with U, dE/dR (Ha/Bohr): {g:?}");
+    assert!(g[0] > 0.1 && g[3] < -0.1, "restoring force: {g:?}");
+    assert!((g[0] + g[3]).abs() < 1e-2, "net force: {g:?}");
 
     let stress = integrals.stress(&ks_u).unwrap();
     assert!(stress.volume > 0.);

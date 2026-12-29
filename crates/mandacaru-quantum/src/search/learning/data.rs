@@ -12,7 +12,7 @@ const CONSISTENCY_UNITS: u32 = 8;
 /// The recorded observations of one source state, in the precision `T` of the training they are
 /// read for (every recorded number is rounded once into it).
 pub struct State<T: Real = f64> {
-    pub graph: Arc<BipartiteGraph>,
+    pub graph: Arc<BipartiteGraph<T>>,
     pub rows: Candidates<T>,
     pub targets: Vec<T>,
     pub changes: Vec<T>,
@@ -54,7 +54,7 @@ impl EditKind {
 /// second-order diagonal curvature descriptors (`BG1` + `BG4`).
 pub struct EditState<T: Real = f64> {
     pub kind: EditKind,
-    pub graph: Arc<BipartiteGraph>,
+    pub graph: Arc<BipartiteGraph<T>>,
     pub rows: Candidates<T>,
     pub positions: Vec<usize>,
     pub targets: Vec<T>,
@@ -132,7 +132,7 @@ impl<T: Real> EditDataset<T> {
                 .or_default()
                 .push(record);
         }
-        let mut graphs = BTreeMap::<String, Arc<BipartiteGraph>>::new();
+        let mut graphs = BTreeMap::<String, Arc<BipartiteGraph<T>>>::new();
         let mut states = Vec::new();
         let mut counts = [0usize; 3];
         for ((identity, group, kind, _), records) in grouped {
@@ -229,7 +229,7 @@ impl<T: Real> EditDataset<T> {
                 &sequence,
                 &operators,
                 &gradients,
-                energy - T::constant(graph.reference_energy),
+                energy - graph.reference_energy,
             )?;
             let targets: Vec<_> = changes.iter().map(|&v| compress(v)).collect();
             if targets.iter().any(|v| !v.is_finite_value()) {

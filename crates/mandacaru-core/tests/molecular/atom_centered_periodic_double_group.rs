@@ -510,15 +510,15 @@ fn the_forces_and_stress_of_a_tilted_pbe0_crystal_on_the_space_group_are_the_pla
     tilted_hybrid_on_the_group_equals_the_plain_one([1, 1, 1], true);
 }
 
-/// The mesh 2x1x1 of a hybrid is the Gamma solve of the doubled cell (four atoms): the plain
-/// energy (no derivatives) is the grouped one, and the grouped forces of the dimer are the
-/// opposite pair its inversion centre requires.
+/// The mesh 2x1x1 of a hybrid, on the group of the unit cell (the inversion of the tilted
+/// dimer): the plain energy (no derivatives) is the grouped one, and the grouped forces of the
+/// dimer are the opposite pair its inversion centre requires.
 #[test]
 fn the_energy_and_forces_of_a_pbe0_crystal_on_a_k_mesh_on_the_space_group_are_the_plain_ones() {
     let (e0, _, _, t0) = tilted_hybrid([2, 1, 1], false, false, false);
     let (e1, operations, derived, t1) = tilted_hybrid([2, 1, 1], true, true, false);
     println!("tilted pbe0 [2,1,1]: plain energy {t0:.2} s, group energy and forces {t1:.2} s");
-    assert!(operations >= 4);
+    assert!(operations >= 2);
     assert!((e0 - e1).abs() < 1e-8, "{e0} {e1}");
     let (f, _) = derived.unwrap();
     assert_eq!(f.len(), 2);
@@ -648,4 +648,119 @@ fn the_float32_semilocal_sweeps_of_a_crystal_solve_on_the_irreducible_points_fol
     let (e1, operations, _) = collinear_hybrid_solve::<f32>("pbe", 0, None, true, 1e-5);
     assert!(operations > 1);
     assert!((e0 - e1).abs() < 2e-4, "{e0} {e1}");
+}
+
+/// BrH on a 3x1x1 mesh with the H atom off every symmetry axis (the space group is the identity),
+/// with a `+U` on the bromine `p` shell when `hubbard`: the energy, forces and moment. A start
+/// moment of `1e-11` keeps `k` and `-k` apart (the reference), none merges them.
+fn p1_bromine_hydride(start: f64, hubbard: bool) -> (f64, Vec<[f64; 3]>, f64) {
+    use mandacaru_models::hubbard_request::Request;
+    use mandacaru_molecular::atom_centered::periodic::driver::{solve_with_forces, Problem};
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    // The +U run converges in more iterations: a smaller cell and radial table keep it short
+    // (the comparison of the two meshes needs neither).
+    let (a, spec) = if hubbard {
+        (
+            6.,
+            spec(0, "scalar").replace("\"points\":600", "\"points\":300"),
+        )
+    } else {
+        (7., spec(0, "scalar"))
+    };
+    let problem = Problem {
+        numbers: vec![35, 1],
+        ghosts: vec![],
+        positions: vec![[0.; 3], [1.9, 1.4, 1.1]],
+        cell: [[a, 0., 0.], [0., a, 0.], [0., 0., a]],
+        spec,
+        options: Options {
+            functional: "lda".into(),
+            mesh: [3, 1, 1],
+            symmetry: true,
+            spinor: true,
+            spinor_starts: if start > 0. {
+                vec![[0., 0., start], [0.; 3]]
+            } else {
+                vec![]
+            },
+            hubbard: hubbard.then(|| Request::parse(r#"{"Br": {"l": "p", "U": 4.0}}"#).unwrap()),
+            // The forces are linear in the density error: the merged and the full mesh
+            // agree on them to the SCF tolerance, 9e-8 at 1e-11.
+            tolerance: 1e-12,
+            max_iterations: 80,
+            ..Default::default()
+        },
+    };
+    let (out, analytic) = solve_with_forces::<f64>(&ctx, &problem, true, false).unwrap();
+    assert!(out.converged);
+    assert_eq!(out.symmetry_operations, 1);
+    (out.energy, analytic.unwrap().0, out.magnetic_moment)
+}
+
+fn a_merged_mesh_without_a_group_is_the_full_mesh(hubbard: bool) {
+    let (energy, forces, moment) = p1_bromine_hydride(0., hubbard);
+    let (full, full_forces, _) = p1_bromine_hydride(1e-11, hubbard);
+    let force = forces
+        .iter()
+        .zip(&full_forces)
+        .flat_map(|(a, b)| (0..3).map(move |c| (a[c] - b[c]).abs()))
+        .fold(0., f64::max);
+    println!(
+        "P1 BrH hubbard {hubbard}: dE {:.2e} dF {force:.2e} moment {moment:.2e}",
+        (energy - full).abs()
+    );
+    assert!(moment < 1e-12, "{moment}");
+    assert!((energy - full).abs() < 1e-10, "{energy} {full}");
+    assert!(force < 1e-8, "{force}");
+}
+
+#[test]
+fn a_non_magnetic_spinor_crystal_without_a_group_has_no_moment_and_is_the_full_mesh() {
+    a_merged_mesh_without_a_group_is_the_full_mesh(false);
+}
+
+#[test]
+fn the_plus_u_occupations_of_a_non_magnetic_spinor_crystal_without_a_group_are_the_full_mesh() {
+    a_merged_mesh_without_a_group_is_the_full_mesh(true);
+}
+
+/// The size of the magnetic group of a body-centred hydrogen cell whose two moments along `z`
+/// differ by `noise` (a rotated moment typed with fewer digits).
+fn magnetic_group_size<R: mandacaru_molecular::real::MolecularReal>(noise: f64) -> usize {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let a = 6.;
+    let cell = [[a, 0., 0.], [0., a, 0.], [0., 0., a]];
+    let positions = [[0.; 3], [a / 2.; 3]];
+    let geometry = Geometry::new(
+        vec![1, 1],
+        positions.to_vec(),
+        cell,
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let basis = Basis::build(&ctx, &geometry, &spec(0, "none")).unwrap();
+    let levels = [Level::preset(LEVEL, 1).unwrap(); 2];
+    let moments = [[0., 0., 0.5], [noise, 0., 0.5 + noise]];
+    Solid::<R>::with_magnetic_symmetry(
+        &ctx,
+        &basis,
+        &Cell::new(cell).unwrap(),
+        (&[1, 1], &[1., 1.]),
+        &positions,
+        &levels,
+        lattice::mesh_unreduced([1, 1, 1], [false; 3]).unwrap(),
+        (1e-6, &moments),
+    )
+    .unwrap()
+    .symmetry_operations()
+}
+
+#[test]
+fn start_moments_that_round_differently_keep_every_operation_of_their_precision() {
+    let exact = magnetic_group_size::<f64>(0.);
+    assert!(exact > 16);
+    assert_eq!(magnetic_group_size::<f64>(1e-10), exact);
+    assert_eq!(magnetic_group_size::<f32>(1e-5), exact);
+    assert!(magnetic_group_size::<f64>(1e-4) < exact);
 }

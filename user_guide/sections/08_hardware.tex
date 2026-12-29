@@ -1,0 +1,115 @@
+\chapter{Quantum hardware, safely}
+\label{ch:hardware}
+
+\section{Devices and shots}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}X@{}}
+\toprule
+\opt{device} & Meaning \\
+\midrule
+\opt{"AER\_simulator"} (default) & local, noiseless; exact with \opt{shots=0} \\
+\opt{"fake\_kingston"}, \opt{"fake\_fez"}, \dots & local rehearsal with a processor's transpilation and noise model; needs \opt{shots > 0} \\
+\opt{"ibm\_kingston"}, \dots & a real IBM processor; needs \opt{shots > 0} \\
+\opt{"braket-local"}, \opt{"braket-sv1"}, Braket QPUs & Amazon Braket; QPUs need \opt{shots > 0} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{mdwarn}
+On an \opt{ibm\_*} device the \emph{whole} optimization runs on the hardware,
+one job per energy evaluation. There is no local optimization followed by a
+final measurement.
+\end{mdwarn}
+
+With \opt{shots > 0} use \opt{SPSA} (the default) or \opt{COBYLA}.
+\opt{SLSQP}, \opt{BFGS}, \opt{L-BFGS} and \opt{CG} are refused, because they turn
+shot noise into gradient noise.
+
+\section{Before a real submission}
+
+\begin{enumerate}
+  \item \textbf{Rehearse} the identical call on \opt{fake\_kingston},
+    \opt{fake\_fez} or \opt{fake\_marrakesh}, with the same options.
+  \item \textbf{Check the quota.} The IBM open plan gives ten minutes of Runtime
+    per month. First read what is left with the \opt{usage()} method of
+    \opt{QiskitRuntimeService}. Then set a \opt{max\_execution\_time} under
+    \opt{"estimator\_options"} in \opt{backend\_options}, as in the rehearsal
+    below, so that Runtime cancels an overrunning job.
+  \item \textbf{Keep \opt{measurement\_budget} on.} It refuses an oversized job
+    before it queues. The defaults are 50\,000 observables, 10\,000 bases and
+    2\,000\,000 circuit instances, with no shot ceiling.
+  \item \textbf{Keep the run budget on.} \opt{backend\_options=\{"run\_budget":
+    ...\}} limits \opt{jobs} and \opt{total\_shots} over the whole run; it is on
+    by default for processors (250 jobs).
+  \item \textbf{Pin the qubits} with \opt{physical\_qubits=[...]}, preferably
+    after a live readout check. A qubit whose readout has drifted ruins an
+    energy.
+  \item \textbf{Keep circuits small}: a few tens of two-qubit gates.
+\end{enumerate}
+
+\section{A rehearsal}
+
+\begin{python}
+from ase.build import molecule
+from mandacaru import Mandacaru
+
+atoms = molecule("H2")
+atoms.center(vacuum=3.0)
+atoms.calc = Mandacaru(method="vqe",
+                       basis={"name": "NAO-AE", "size": "SZ"},
+                       grid_spacing=0.25,
+                       mapping="parity_reduced",
+                       device="fake_kingston",
+                       shots=4096,
+                       optimizer={"method": "COBYLA", "maxiter": 30, "tol": 1e-3},
+                       measurement_budget={"observables": 50_000, "bases": 10_000},
+                       backend_options={"physical_qubits": [0, 1],
+                                        "seed": 7,
+                                        "run_budget": {"jobs": 120},
+                                        "estimator_options": {"max_execution_time": 60}})
+energy = atoms.get_potential_energy()
+print(f"E = {energy:.3f} eV on {atoms.calc.n_qubits} qubits")
+print("spent:", atoms.calc.provider.run_usage())
+atoms.calc.close()
+\end{python}
+\begin{runoutput}
+E = -25.579 eV on 2 qubits
+spent: {'jobs': 41, 'shots': 335872}
+\end{runoutput}
+
+Always compare with references you can compute locally. For the same molecule,
+basis, grid and mapping:
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}Xr@{}}
+\toprule
+Run & Energy (eV) \\
+\midrule
+Hartree--Fock reference (\opt{shots=0}, default optimizer) & $-28.533$ \\
+VQE (\opt{shots=0}, default optimizer) & $-28.907$ \\
+ideal simulator, 4096 shots, \opt{COBYLA} as above & $-29.039$ \\
+\opt{fake\_kingston}, 4096 shots, \opt{COBYLA} as above & $-25.579$ \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{mdwarn}
+The \opt{fake\_kingston} value is \textbf{not a converged result}. It is what
+the device noise model gives on the pair \opt{[0, 1]} without error mitigation,
+and Mandacaru has no error mitigation yet. It lies more than 3~eV above the
+noiseless VQE energy and above the Hartree--Fock reference.
+\end{mdwarn}
+
+Before you spend quota, look at the qubit pair, its readout, the number of shots
+and the optimizer budget. The ideal sampled value lies below the exact one
+because it carries shot noise; a measured energy is not a variational bound.
+
+\section{Large registers}
+
+A shot run keeps classical memory polynomial in the number of qubits. Do not
+rely on it for quantities that need the full state vector; an operation that
+cannot run raises an error that names it. A large run must pass its own
+\opt{measurement\_budget}; the refusal message names the size needed. For wide
+registers, name \opt{pool="fermionic"} or \opt{"qeb"} rather than the default
+\opt{"ceo"}. The online page on measurement cost explains the budgets.

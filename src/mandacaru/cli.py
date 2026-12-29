@@ -44,7 +44,7 @@ def build_parser():
     parser.add_argument("--method", choices=METHODS, default="dft")
     parser.add_argument("--xc", choices=FUNCTIONALS, default=None,
                         help="exchange-correlation functional of --method dft (default lda)")
-    parser.add_argument("--basis", default="HAO")
+    parser.add_argument("--basis", default="NAO-AE")
     parser.add_argument("--grid-spacing", type=float, default=0.2)
     parser.add_argument(
         "--precision", choices=("float64", "float32"), default="float64",
@@ -54,8 +54,8 @@ def build_parser():
              "two-body model, the sphere and projection tables, the orbital-on-grid "
              "and Gram products and the quantum state vector; the small matrices, the "
              "SCF and DIIS iteration, the Hamiltonian coefficients and every final sum "
-             "stay float64. Forces of quantum methods are refused under float32; "
-             "settings float32 cannot resolve raise an error")
+             "stay float64. Forces of quantum methods are computed under float32 too, and a "
+             "tolerance float32 cannot reach does not raise")
     parser.add_argument(
         "--parallelization", type=_layout, default=None, metavar="kpts=K,bands=B,threads=T",
         help="processor layout (Mandacaru(parallelization=...)): K groups of k-point tasks of a "

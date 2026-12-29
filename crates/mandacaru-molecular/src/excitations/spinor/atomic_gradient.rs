@@ -11,12 +11,13 @@
 //! the exchange-correlation fields of the curve: `[G(D + P) - G(D - P)] / 2` with the fields
 //! `v_0 +- dv[P]`, and `G(D + T) + G(D - T) - 2 G(D)` with `v_0 +- dv[T] + d^2 v[T, T] / 2` (the
 //! energy per volume that weighs the motion of the points follows the same curve).
-use super::gradient::{fully_polarized, Diagnostics, SpinorGradient};
+use super::gradient::{check_meta_spin_flip, Diagnostics, SpinorGradient};
 use super::{invalid, per_type, project, Matrix, Spinor};
 use crate::atom_centered::{
     gradient as engine_gradient,
     kernel::XcFieldSet,
     nonlocal_curve::nonlocal_curve,
+    ri_gradient::fitted_spinor_exchange_gradient,
     spinor::XcFields,
     spinor_exchange::spinor_exchange_gradient,
     spinor_gradient::{spinor_terms, SpinorDensities},
@@ -101,9 +102,9 @@ impl<R: MolecularReal> Spinor<'_, R> {
     }
 
     fn atomic_engine(&self) -> Result<&crate::atom_centered::Engine<R>> {
-        self.integrals
-            .atomic
+        self.fine
             .as_deref()
+            .or(self.integrals.atomic.as_deref())
             .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))
     }
 
@@ -376,16 +377,40 @@ impl<R: MolecularReal> Spinor<'_, R> {
     /// The exchange gradient of the pairs of `sets` (all of them, or with `split > 0` those with
     /// one spinor among the first `split` and one among the rest).
     fn exchange_pairs(&self, sets: &Components<R>, f: Screening, split: usize) -> Result<Vec<R>> {
-        let (pulay, grid) = spinor_exchange_gradient(
-            self.atomic_engine()?,
-            &self.integrals.basis,
-            sets,
-            f.1,
-            f.0,
-            None,
-            split,
-        )?;
-        Ok(pulay.iter().zip(&grid).map(|(&a, &b)| a + b).collect())
+        let engine = self.atomic_engine()?;
+        let basis = &self.integrals.basis;
+        let sum = |(pulay, grid): (Vec<R>, Vec<R>)| -> Vec<R> {
+            pulay.iter().zip(&grid).map(|(&a, &b)| a + b).collect()
+        };
+        if !self.integrals.fitted() {
+            return Ok(sum(spinor_exchange_gradient(
+                engine, basis, sets, f.1, f.0, None, split,
+            )?));
+        }
+        // The fitted exchange is a quadratic form of the density, so the cross term of the sets
+        // joined as columns is the joint set's less the two alone.
+        let fitted = |sets: &Components<R>| -> Result<Vec<R>> {
+            if sets[0].ncols() == 0 {
+                return Ok(vec![R::ZERO; 3 * engine.grid.centers.len()]);
+            }
+            let ctx = &self.integrals.context;
+            Ok(sum(fitted_spinor_exchange_gradient(
+                ctx, engine, basis, sets, f.1, f.0,
+            )?))
+        };
+        let mut out = fitted(sets)?;
+        if split > 0 {
+            let columns = |from: usize, count: usize| -> Components<R> {
+                std::array::from_fn(|c| sets[c].columns(from, count).into_owned())
+            };
+            let rest = sets[0].ncols() - split;
+            for part in [columns(0, split), columns(split, rest)] {
+                for (a, b) in out.iter_mut().zip(fitted(&part)?) {
+                    *a -= b;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// The derivative of the cross term `2 Q(a, b) = E_x[a b] - E_x[a] - E_x[b]` of two sets
@@ -491,22 +516,6 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
     }
     integrals.context.run(|| {
         let op = Spinor::new(integrals, reference)?;
-        let semilocal = mandacaru_models::functional(name)?.semilocal;
-        // A fully polarized reference (no minority density) with a correlation that scales with
-        // `phi(zeta)`: the spin-flip kernel's derivative along the density diverges as
-        // `(1 - zeta)^(-4/3)`. Measured with the check lifted (H2+, `xc='pbe'`): the relaxed and
-        // transition terms of the gradient are +21.99 and -23.02 Ha/Bohr (their sum is not a
-        // force) and the displaced geometries have no real root. Not a defect of the engine's
-        // curve: the energy has no second derivative to differentiate.
-        if semilocal.gradient()
-            && !semilocal.smooth_polarization()
-            && !op.unpolarized()?
-            && fully_polarized(&op.orbitals.columns(0, op.o).into_owned(), op.m)
-        {
-            return Err(unsupported(
-                "excited-state forces of a fully polarized spinor reference (no minority spin) with a gradient functional are not implemented: PBE's phi(zeta) is not differentiable at full polarization; use xc='lda', or xc='reg-pbe', the functional with its spin scaling smoothed at |zeta| = 1",
-            ));
-        }
         let (m, o, v) = (op.m, op.o, op.v);
         let mut lowdin = Matrix::<R>::zeros(2 * m, 2 * m);
         noncollinear::assemble_into(
@@ -522,6 +531,10 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
                 "the excitation and the gradient see different spinors",
             ));
         }
+        // The transition directions' terms on the operator of the eigenvalue problem (a
+        // meta-GGA's finer rule); the ground state, the relaxed density and the Z-vector stay on
+        // the SCF's.
+        let x_op = Spinor::transition(integrals, reference)?;
         let (p, q) = (&spinors.plus[state], &spinors.minus[state]);
         let (co, cv) = (op.orbitals.columns(0, o), op.orbitals.columns(o, v));
         let d = co * co.adjoint();
@@ -532,6 +545,7 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
         let fock = &op.orbitals * energies * op.orbitals.adjoint();
         let half = Complex::new(R::constant(0.5), R::ZERO);
         let directions = [op.change(p), op.change(&(q * Complex::<R>::i()))];
+        check_meta_spin_flip(name, &co.clone_owned(), m, &directions)?;
         let delta = (cv
             * (p.transpose() * p.conjugate() + q.transpose() * q.conjugate())
             * cv.adjoint()
@@ -544,13 +558,13 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
         let mut a0 = &delta * &fock;
         let mut omega = (&fock * &delta).trace().re;
         for t in &directions {
-            let (f, _) = op.first_order_fock(t)?;
+            let (f, _) = x_op.first_order_fock(t)?;
             omega += R::constant(0.25) * (&f * t).trace().re;
             a0 += t * &f * half;
-            let (f2_half, second) = op.atomic_second(t)?;
+            let (f2_half, second) = x_op.atomic_second(t)?;
             // `F2 = d^2 F / dt^2` is twice the half second change's Fock.
             g_d += f2_half * half;
-            firsts.push(op.atomic_first(t)?);
+            firsts.push(x_op.atomic_first(t)?);
             seconds.push(second);
         }
         a0 += &d * &g_d;
@@ -605,27 +619,25 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
         )?;
         let middle = op.atomic_fixed(name, &d, None, &ground_fields)?;
         let size = middle.len();
+        let x_ground = x_op.atomic_ground()?;
+        let x_middle = x_op.atomic_fixed(name, &d, None, &x_ground)?;
         let mut transition = vec![R::ZERO; size];
         for (j, t) in directions.iter().enumerate() {
-            let up = op.atomic_fixed(
+            let up = x_op.atomic_fixed(
                 name,
                 &shifted(t, 1.),
                 None,
-                &combine(&[(one, &ground_fields), (one, &firsts[j]), (one, &seconds[j])]),
+                &combine(&[(one, &x_ground), (one, &firsts[j]), (one, &seconds[j])]),
             )?;
-            let down = op.atomic_fixed(
+            let down = x_op.atomic_fixed(
                 name,
                 &shifted(t, -1.),
                 None,
-                &combine(&[
-                    (one, &ground_fields),
-                    (-one, &firsts[j]),
-                    (one, &seconds[j]),
-                ]),
+                &combine(&[(one, &x_ground), (-one, &firsts[j]), (one, &seconds[j])]),
             )?;
             for k in 0..size {
                 transition[k] +=
-                    R::constant(0.25) * (up[k] + down[k] - R::constant(2.) * middle[k]);
+                    R::constant(0.25) * (up[k] + down[k] - R::constant(2.) * x_middle[k]);
             }
         }
         let weighted = op.atomic_fixed(name, &d, Some(&w), &ground_fields)?;
@@ -634,12 +646,14 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
         integrals.add_nuclear_repulsion_gradient(seam_total.as_mut_slice());
         // The exact exchange is quadratic in the density: its explicit terms are the ground
         // state's, `2 Q(D, P)` and `1/2 E_x[T]` per transition direction.
-        let (mut relaxed_exchange, mut transition_exchange) = (vec![R::ZERO; size], vec![R::ZERO; size]);
+        let (mut relaxed_exchange, mut transition_exchange) =
+            (vec![R::ZERO; size], vec![R::ZERO; size]);
         if let Some(screening) = mandacaru_models::functional(name)?
             .screened_exchange
             .filter(|s| s.1 != 0.)
         {
-            let (ground_x, first_x, second_x) = op.exchange_terms(screening, &relaxed, &directions)?;
+            let (ground_x, first_x, second_x) =
+                op.exchange_terms(screening, &relaxed, &directions)?;
             for k in 0..size {
                 seam_total[k] += ground_x[k];
             }

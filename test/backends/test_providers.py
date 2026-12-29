@@ -43,8 +43,8 @@ def h2_cache(tmp_path_factory):
     path = str(tmp_path_factory.mktemp("ham") / "h2.parquet")
     atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                   cell=[[6, 0, 0], [0, 6, 0], [0, 0, 6]], pbc=False)
-    atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic", basis="HAO",
-                           grid_spacing=0.4, trace=False, max_iterations=1,
+    atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic", basis={"name": "NAO-AE", "size": "SZ"},
+                           trace=False, max_iterations=1,
                            save_hamiltonian=path)
     atoms.get_total_energy()
     return path

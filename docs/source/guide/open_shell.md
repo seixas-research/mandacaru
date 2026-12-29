@@ -20,7 +20,7 @@ from mandacaru import Mandacaru
 oh = molecule("OH")
 oh.center(vacuum=3.0)
 oh.set_initial_magnetic_moments([1.0, 0.0])      # 9 electrons: a doublet
-oh.calc = Mandacaru(method="uhf", basis="HAO", grid_spacing=0.3)
+oh.calc = Mandacaru(method="uhf", basis="NAO-AE", grid_spacing=0.3)
 oh.get_potential_energy()
 print(oh.calc.result.num_particles)              # (n_alpha, n_beta)
 ```

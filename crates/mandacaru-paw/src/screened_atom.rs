@@ -298,7 +298,12 @@ fn frozen_exchange<R: ScreenedReal>(
     let floor = -raised_tolerance::<R>(1e-10, 64);
     for ch in &species.channels {
         let refs = ch.ae.len();
-        let eigen = nalgebra::SymmetricEigen::new(ch.reference.map(lit::<R>));
+        let (eigenvalues, eigenvectors) =
+            mandacaru_math::linalg::checked_lower_symmetric(ch.reference.map(lit::<R>))?;
+        let eigen = nalgebra::SymmetricEigen {
+            eigenvalues,
+            eigenvectors,
+        };
         let mix = |waves: &[&[f64]]| -> Vec<R> {
             let mut out = vec![R::ZERO; refs * n];
             for k in 0..refs {

@@ -35,6 +35,7 @@ def configure(driver, *, provider, device, shots, options, measurement_budget):
     elif shots:
         raise ValueError("Cirq currently supports exact circuit execution")
     driver.provider = build_provider(name, context=driver.context, **options)
+    driver.provider.amplitude_dtype = {"float32": np.complex64}.get(driver._precision, np.complex128)
     if driver._session.symmetry_verification:
         require_capability(driver.provider, "counts", "symmetry_verification=True post-selects measured bit strings")
     driver._measurement_budget = resolve_measurement_budget(measurement_budget)
@@ -311,7 +312,7 @@ class CircuitExecutor:
                 state = self._states.get(point)
                 if state is None:
                     state = np.asarray(self.provider.statevector(
-                        n_qubits, reference, *circuit(labels, angles)), dtype=complex)
+                        n_qubits, reference, *circuit(labels, angles)), dtype=self.provider.amplitude_dtype)
                 states[point] = state
             self._states = states
             return {"states": [states[(tuple(labels), tuple(angles))]
@@ -329,8 +330,7 @@ class CircuitExecutor:
                 priced.append([label for label in observables[:count] if label not in values])
         if pending:
             self._check_budget(*self.driver.context.batch_size(priced))
-            measured = self.provider.expectation_batch(
-                n_qubits, reference,
+            measured = self.provider.expectation_batch(n_qubits, reference,
                 [(*circuit(labels, angles), missing) for _, labels, angles, missing in pending])
             for (position, *_), (values, _errors) in zip(pending, measured):
                 known[position][1].update(values)

@@ -26,7 +26,7 @@ use mandacaru_quantum::{
 type Case = (&'static str, QuantumProblem, QuantumProblem);
 
 /// H2 and the C2v water model (`tapered_sector::cases`), and the real LiH and water of
-/// `sector::molecule` (HAO basis, a 0.35 Angstrom grid centered so the point group is exact on it).
+/// `sector::molecule` (minimal numerical orbitals, centered so the point group is exact).
 fn problems(ctx: &Context) -> Vec<Case> {
     let mut out = cases(ctx);
     for name in ["LiH", "H2O"] {

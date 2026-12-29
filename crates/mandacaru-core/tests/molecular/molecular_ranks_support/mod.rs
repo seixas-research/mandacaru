@@ -10,10 +10,20 @@ use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
 const BOHR: f64 = 0.529177210903;
 
 /// A zigzag chain of `atoms` hydrogen atoms (0.9 Angstrom apart along z, 0.3 off the axis in
-/// turn) carrying generated hydrogen-like orbitals with `virtual_orbitals` empty shells on every
-/// atom, on a 0.5 Angstrom grid whose padded Poisson box stays on one lane: a small molecule
-/// (`5 * atoms` orbitals with two shells) whose factorization takes a fraction of a second.
+/// turn) carrying the Gaussian basis with `virtual_orbitals` empty shells on every atom, on a
+/// 0.5 Angstrom grid whose padded Poisson box stays on one lane: a small molecule (`5 * atoms`
+/// orbitals with two shells) whose factorization takes a fraction of a second.
 pub fn chain(ctx: &Context, atoms: usize, virtual_orbitals: usize) -> MolecularIntegrals {
+    chain_on(ctx, atoms, virtual_orbitals, 0.5)
+}
+
+/// [`chain`] on a grid of `spacing` Angstrom.
+pub fn chain_on(
+    ctx: &Context,
+    atoms: usize,
+    virtual_orbitals: usize,
+    spacing: f64,
+) -> MolecularIntegrals {
     let positions: Vec<[f64; 3]> = (0..atoms)
         .map(|i| [3.5 + 0.3 * (i % 2) as f64, 3.5, 2.2 + 0.9 * i as f64])
         .collect();
@@ -26,12 +36,12 @@ pub fn chain(ctx: &Context, atoms: usize, virtual_orbitals: usize) -> MolecularI
         LengthUnit::Angstrom,
     )
     .unwrap();
-    let grid = SpatialGrid::from_geometry(&geometry, [0.5 / BOHR; 3], false, false).unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [spacing / BOHR; 3], false, false).unwrap();
     MolecularIntegrals::new(
         ctx,
         geometry,
         grid,
-        &format!(r#"{{"name":"HAO","virtual_orbitals":{virtual_orbitals}}}"#),
+        crate::basis_specs::gto_hydrogen(virtual_orbitals),
         "spectral",
         None,
     )

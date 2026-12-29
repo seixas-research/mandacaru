@@ -35,7 +35,7 @@ def _nao_ae_request(result):
     req = getattr(result, "_request", None)
     if req is None:
         raise NotImplementedError("this property is implemented for periodic NAO-AE DFT crystals")
-    return {k: v for k, v in req.items() if k not in ("project_translation", "multigrid_scf")}
+    return {k: v for k, v in _native.nao_ae_three_periodic(req, "this property").items() if k not in ("project_translation", "multigrid_scf")}
 
 
 def born_effective_charges_extended(
@@ -101,7 +101,7 @@ def born_effective_charges_extended(
             impose_asr=impose,
         )
 
-    # 3. Molecular mean-field (NAO-AE / PAW-LCAO / HAO / GTO)
+    # 3. Molecular mean-field (NAO-AE / PAW-LCAO / GTO)
     mf = calculation.native_reference
     if mf is None:
         raise ValueError("Born effective charges require a converged mean-field or quantum state")
@@ -238,9 +238,14 @@ def ldos(
     fermi_referenced=True,
     smearing="step",
     smearing_width=0.05,
-    units="eV",
+    units="eV", **sampling,
 ):
-    """Energy-windowed 3D real-space LDOS for converged periodic NAO-AE or molecular states."""
+    """Energy-windowed 3D real-space LDOS for converged periodic NAO-AE or molecular states.
+
+    A crystal is sampled on ``shape`` points of its cell. ``sampling`` is for a molecule: ``grid``, or a
+    grid of ``grid_spacing`` Angstrom (default: that of the calculation's output, 0.2 Angstrom
+    for ``NAO-AE``); give one of the two.
+    """
     result = _ensure_run(calculation)
     e_min_ha = float(_native.energy_to_hartree(float(e_min), units))
     e_max_ha = float(_native.energy_to_hartree(float(e_max), units))
@@ -256,7 +261,7 @@ def ldos(
             [int(n) for n in shape],
             fermi_referenced=bool(fermi_referenced),
             smearing=smearing,
-            smearing_width_ha=width_ha,
+            smearing_width_ha=width_ha, **sampling,
         )
         return LdosResult.from_native(raw, calculation.context)
 
@@ -268,7 +273,7 @@ def ldos(
         e_max_ha,
         fermi_referenced=bool(fermi_referenced),
         smearing=smearing,
-        smearing_width_ha=width_ha,
+        smearing_width_ha=width_ha, grid=result._native_grid(**sampling),
     )
     return LdosResult.from_native(raw, calculation.context)
 
@@ -373,11 +378,14 @@ def double_resonance_raman(
     defect_q_tf=0.5,
     band_window_ev=4.5,
     min_phonon_cm1=100.0,
+    displacement_directions=None,
 ):
     """4th-order KHD Double-Resonance Raman spectroscopy (G, D, D', 2D/G' bands) for periodic
-    NAO-AE DFT crystals (e.g. graphene)."""
-    result = _ensure_run(calculation)
-    req = _nao_ae_request(result)
+    NAO-AE DFT crystals (e.g. graphene).
+
+    ``displacement_directions`` lists the Cartesian directions (0, 1, 2) of the phonon
+    displacements (default: all three)."""
+    req = _nao_ae_request(_ensure_run(calculation))
     lasers = [float(laser_energies_ev)] if isinstance(laser_energies_ev, (int, float)) else [float(e) for e in laser_energies_ev]
     out = _native.nao_ae_crystal_double_resonance_raman(
         calculation.context,
@@ -390,8 +398,7 @@ def double_resonance_raman(
         laser_energies_ev=lasers,
         electronic_broadening_ev=float(electronic_broadening_ev),
         raman_fwhm_cm1=float(raman_fwhm_cm1),
-        raman_min_cm1=float(raman_range_cm1[0]),
-        raman_max_cm1=float(raman_range_cm1[1]),
+        raman_min_cm1=float(raman_range_cm1[0]), raman_max_cm1=float(raman_range_cm1[1]),
         raman_points=int(raman_points),
         temperature_k=float(temperature_k),
         pol_in=[float(v) for v in pol_in],
@@ -404,6 +411,7 @@ def double_resonance_raman(
         defect_q_tf=float(defect_q_tf),
         band_window_ev=float(band_window_ev),
         min_phonon_cm1=float(min_phonon_cm1),
+        displacement_directions=displacement_directions,
         **req,
     )
     from .reporting import write_property_block
@@ -431,8 +439,8 @@ def dfpt_phonons(
     vdos_method="gaussian",
     vdos_width_cm1=10.0,
     vdos_n_points=400,
-    vdos_f_min_cm1=0.0,
-    vdos_f_max_cm1=0.0,
+    vdos_f_min_cm1=None,
+    vdos_f_max_cm1=None,
     temperatures_k=(100.0, 300.0),
 ):
     """All-electron NAO-AE DFPT phonons, real-space IFCs, dispersion, and VDOS."""
@@ -452,8 +460,8 @@ def dfpt_phonons(
         vdos_method=str(vdos_method),
         vdos_width_cm1=float(vdos_width_cm1),
         vdos_n_points=int(vdos_n_points),
-        vdos_f_min_cm1=float(vdos_f_min_cm1),
-        vdos_f_max_cm1=float(vdos_f_max_cm1),
+        vdos_f_min_cm1=float("nan" if vdos_f_min_cm1 is None else vdos_f_min_cm1),
+        vdos_f_max_cm1=float("nan" if vdos_f_max_cm1 is None else vdos_f_max_cm1),
         temperatures_k=[float(t) for t in temperatures_k],
         **req,
     )
@@ -483,8 +491,8 @@ def vdos(
     method="gaussian",
     width_cm1=10.0,
     n_points=400,
-    f_min_cm1=0.0,
-    f_max_cm1=0.0,
+    f_min_cm1=None,
+    f_max_cm1=None,
     temperatures_k=(100.0, 300.0),
     impose_asr=True,
     masses_amu=None,
@@ -505,8 +513,8 @@ def vdos(
         method=str(method),
         width_cm1=float(width_cm1),
         n_points=int(n_points),
-        f_min_cm1=float(f_min_cm1),
-        f_max_cm1=float(f_max_cm1),
+        f_min_cm1=float("nan" if f_min_cm1 is None else f_min_cm1),
+        f_max_cm1=float("nan" if f_max_cm1 is None else f_max_cm1),
         temperatures_k=[float(t) for t in temperatures_k],
         impose_asr=bool(impose_asr),
         masses_amu=None if masses_amu is None else [float(m) for m in masses_amu],
@@ -618,7 +626,7 @@ def solve_eliashberg(
     debye_temperature_k=None,
     cell_volume_bohr3=None,
     fermi_velocity_ang_fs=None,
-    fermi_bandwidth_ev=None,
+    fermi_bandwidth_ev=None, precision="float64",
 ) -> SuperconductivityResult:
     """Solve isotropic Migdal-Eliashberg + McMillan/Allen-Dynes + BCS directly from ``alpha^2 F(omega)``."""
     raw = _native.solve_eliashberg_a2f(
@@ -637,7 +645,7 @@ def solve_eliashberg(
         debye_temperature_k=None if debye_temperature_k is None else float(debye_temperature_k),
         cell_volume_bohr3=None if cell_volume_bohr3 is None else float(cell_volume_bohr3),
         fermi_velocity_ang_fs=None if fermi_velocity_ang_fs is None else float(fermi_velocity_ang_fs),
-        fermi_bandwidth_ev=None if fermi_bandwidth_ev is None else float(fermi_bandwidth_ev),
+        fermi_bandwidth_ev=None if fermi_bandwidth_ev is None else float(fermi_bandwidth_ev), precision=precision,
     )
     return SuperconductivityResult.from_native(raw)
 
@@ -650,7 +658,7 @@ def approximate_bcs(
     *,
     cell_volume_bohr3=None,
     fermi_velocity_ang_fs=None,
-    fermi_bandwidth_ev=None,
+    fermi_bandwidth_ev=None, precision="float64",
 ) -> dict:
     """Approximate BCS superconductivity parameters from first-principles DFT/DFPT quantities."""
     return _native.approximate_bcs_parameters(
@@ -660,5 +668,5 @@ def approximate_bcs(
         float(debye_temperature_k),
         cell_volume_bohr3=None if cell_volume_bohr3 is None else float(cell_volume_bohr3),
         fermi_velocity_ang_fs=None if fermi_velocity_ang_fs is None else float(fermi_velocity_ang_fs),
-        fermi_bandwidth_ev=None if fermi_bandwidth_ev is None else float(fermi_bandwidth_ev),
+        fermi_bandwidth_ev=None if fermi_bandwidth_ev is None else float(fermi_bandwidth_ev), precision=precision,
     )

@@ -119,25 +119,6 @@ pub struct Downfolded<R: PeriodicReal = f64> {
     pub q_reduction: Option<QReduction>,
 }
 
-impl<R: PeriodicReal> Downfolded<R> {
-    /// The downfolded problem widened exactly to float64, which is what the interface hands over
-    /// (a float32 run's values are float32 numbers; nothing is recomputed).
-    pub fn reported(&self) -> Downfolded<f64> {
-        let widen = |m: &Matrix<R>| m.map(|z| Complex::new(z.re.report(), z.im.report()));
-        Downfolded {
-            problem: self.problem.reported(),
-            warnings: self.warnings.clone(),
-            radius: self.radius,
-            norms: self
-                .norms
-                .iter()
-                .map(|(a, b)| (widen(a), widen(b)))
-                .collect(),
-            q_reduction: self.q_reduction.clone(),
-        }
-    }
-}
-
 /// The static polarizability at one mesh point.
 pub struct Response<R: PeriodicReal = f64> {
     /// `chi_{GG'}(q)` (Bohr^-3 Hartree^-1) on the vectors `vectors = q + G`.

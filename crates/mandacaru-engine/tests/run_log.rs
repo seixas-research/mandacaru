@@ -290,6 +290,7 @@ fn discretization() -> Discretization {
     Discretization {
         grid_spacing: 0.35,
         grid: grid([18, 18, 18], [0.6614; 3]),
+        atomic_points: None,
         kinetic: Some("spectral".into()),
         two_body: None,
         kpoints: [1, 1, 1],
@@ -485,16 +486,23 @@ fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
     );
     assert_eq!(value(&block, "scf_acceleration"), "none");
     // The line names the group the SCF recorded, with its order, and nothing else decides it.
-    let block = scf_setup(None, "rhf", &set, Some("C2v, order 4")).unwrap();
+    let projected = run_log::Symmetrization::Projected;
+    let block = scf_setup(None, "rhf", &set, Some(projected("C2v, order 4"))).unwrap();
     assert_eq!(
         value(&block, "scf_symmetrization"),
         "density projected at every iteration onto the point group C2v, order 4"
+    );
+    let wedge = run_log::Symmetrization::Wedge("C2v, order 4 (10 of 40 points)");
+    let block = scf_setup(Some("pbe"), "rks", &set, Some(wedge)).unwrap();
+    assert_eq!(
+        value(&block, "scf_symmetrization"),
+        "no projection; grid sweeps on the wedge of the point group C2v, order 4 (10 of 40 points)"
     );
     let block = scf_setup(
         None,
         "rhf",
         &set,
-        Some("D*h, order 8 (its exact finite subgroup)"),
+        Some(projected("D*h, order 8 (its exact finite subgroup)")),
     )
     .unwrap();
     assert_eq!(
@@ -1039,7 +1047,6 @@ fn setup(growth: Growth) -> OptimizerSetup {
         device: Some("AER_simulator".into()),
         provider: None,
         shots: 0,
-        symmetry_verification: None,
     }
 }
 
@@ -1484,7 +1491,7 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
         .unwrap(),
     );
 
-    let basis_fields = vec![("name".into(), "HAO".into())];
+    let basis_fields = vec![("name".into(), "NAO-AE".into())];
     let basis_tables = vec![(
         "orbitals".to_string(),
         vec![
@@ -1992,6 +1999,27 @@ fn the_live_rows_open_each_table_once_and_reopen_a_restarted_scf() {
         )
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn the_live_growth_table_has_a_sigma_column_when_its_rows_carry_an_error() {
+    let row = |iteration: usize| {
+        mandacaru_math::progress::Progress::new("growth")
+            .count("iteration", iteration)
+            .energy("energy", -1.3)
+            .energy("reference", -1.2)
+            .number("gradient_ha", 0.25)
+            .text("operator", "D(0,2->1,3)")
+    };
+    let mut live = run_log::live::LiveLog::new("Ha").unwrap();
+    let lines = live
+        .lines(&row(1).energy("energy_error", 0.0125), "00:00:01")
+        .unwrap();
+    assert!(lines.iter().any(|l| l.contains("sigma (Ha)")), "{lines:?}");
+    assert!(lines.last().unwrap().contains("1.250000e-02"), "{lines:?}");
+    let mut exact = run_log::live::LiveLog::new("Ha").unwrap();
+    let lines = exact.lines(&row(1), "00:00:01").unwrap();
+    assert!(!lines.iter().any(|l| l.contains("sigma")), "{lines:?}");
 }
 
 #[test]

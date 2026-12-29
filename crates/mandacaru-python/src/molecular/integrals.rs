@@ -42,15 +42,29 @@ fn finished<R: Native>(
         excited,
     })
 }
+/// The run log's note of an explicit mode on a route it does not reach.
+fn unused_multigrid(
+    mode: mandacaru_molecular::MultigridScf,
+    reason: &'static str,
+) -> Option<mandacaru_molecular::scf::MultigridNote> {
+    use mandacaru_molecular::{scf::MultigridNote, MultigridScf};
+    let name = match mode {
+        MultigridScf::Cascadic => "cascadic",
+        MultigridScf::VCycle => "vcycle",
+        MultigridScf::Auto | MultigridScf::Off => return None,
+    };
+    Some(MultigridNote::not_run(name, reason))
+}
+
 #[pymethods]
 impl PyIntegrals {
     fn at_geometry(&self, py: Python<'_>, geometry: &crate::PyGeometry) -> PyResult<Self> {
         with_molecule!(&self.inner, (R, integrals) => py
-            .detach(|| {
+            .detach(crate::cancel::pooled(&integrals.context, || {
                 Ok::<_, mandacaru_math::Error>(Self {
                     inner: R::molecule(Arc::new(integrals.at_geometry(geometry.inner.clone())?)),
                 })
-            })
+            }))
             .map_err(error))
     }
     #[getter]
@@ -132,7 +146,7 @@ impl PyIntegrals {
     #[getter]
     fn grid(&self) -> PySpatialGrid {
         with_molecule!(&self.inner, (R, integrals) => PySpatialGrid {
-            inner: integrals.grid.clone(),
+            inner: integrals.output_grid().clone(),
         })
     }
     #[pyo3(signature=(*,include_samples=false,include_hamiltonian=false))]
@@ -160,7 +174,7 @@ impl PyIntegrals {
         out.set_item("lowdin", array(py, &[m, m], lowdin)?)?;
         if include_hamiltonian {
             let eri = py
-                .detach(|| R::whole_eri(integrals)?.dense(&integrals.context))
+                .detach(crate::cancel::pooled(&integrals.context, || R::whole_eri(integrals)?.dense(&integrals.context)))
                 .map_err(error)?;
             out.set_item(
                 "two_body",
@@ -189,7 +203,7 @@ impl PyIntegrals {
                         name,
                         array(
                             py,
-                            &[m, integrals.grid.index.points()],
+                            &[m, values.as_slice().len() / m.max(1)],
                             values.as_slice().to_vec(),
                         )?,
                     )?,
@@ -197,7 +211,7 @@ impl PyIntegrals {
                         name,
                         array(
                             py,
-                            &[m, integrals.grid.index.points()],
+                            &[m, values.as_slice().len() / m.max(1)],
                             values.as_slice().to_vec(),
                         )?,
                     )?,
@@ -223,7 +237,7 @@ impl PyIntegrals {
     /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
     /// a converged reference, collinear or two-component (`"ghf"`). `symmetrize` projects the density onto the molecule's
     /// point group at every iteration (`rhf` and `uhf`; `ghf` refuses it).
-    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None,checkpoint=None,checkpoint_every=None,resume=None))]
+    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None,checkpoint=None,checkpoint_every=None,resume=None,multigrid_scf="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn mean_field(
         &self,
@@ -242,7 +256,15 @@ impl PyIntegrals {
         checkpoint: Option<String>,
         checkpoint_every: Option<usize>,
         resume: Option<String>,
+        multigrid_scf: &str,
     ) -> PyResult<PyMeanField> {
+        use mandacaru_molecular::MultigridScf;
+        // Hartree-Fock forms its integrals once and has no grid Fock build to coarsen: an
+        // explicit mode runs the single level and the run log says why.
+        let unused = unused_multigrid(
+            MultigridScf::parse(multigrid_scf).map_err(error)?,
+            "Hartree-Fock forms its integrals once and has no grid Fock build to coarsen",
+        );
         let options = ScfOptions {
             max_iterations,
             tolerance,
@@ -267,7 +289,10 @@ impl PyIntegrals {
         // On a group of ranks the Cholesky vectors are split and the Fock matrices are folded
         // over them in the order of the pivots: the energy and the orbitals of one process, bit
         // for bit. What the split does not run is refused here, by name, and on every rank alike.
-        let distributed = crate::group::size() > 1;
+        // Every rank of an all-electron molecule holds its own factors: only the grid Cholesky
+        // factors split.
+        let distributed = crate::group::size() > 1
+            && with_molecule!(&self.inner, (R, integrals) => integrals.atomic.is_none());
         if distributed && (moment_vectors.is_some() || target.is_some()) {
             return Err(error(mandacaru_math::Error::Unsupported(
                 "noncollinear initial moments and excited states are not run on a group of ranks: \
@@ -290,7 +315,9 @@ impl PyIntegrals {
                     schedule: &schedule,
                     distributed,
                 };
-                finished(integrals, request.run(integrals)?, target)
+                let mut state = request.run(integrals)?;
+                state.raised.multigrid = unused;
+                finished(integrals, state, target)
             },
         ))
     }
@@ -328,7 +355,7 @@ impl PyIntegrals {
             py,
             &integrals.context,
             || -> mandacaru_math::Result<_> {
-                let state = if mg_mode != mandacaru_molecular::MultigridScf::Off && target.is_none() {
+                let mut state = if mg_mode != mandacaru_molecular::MultigridScf::Off && target.is_none() {
                     integrals.kohn_sham_multigrid(
                         functional,
                         num_particles,
@@ -348,6 +375,12 @@ impl PyIntegrals {
                         width,
                     )?
                 };
+                if target.is_some() {
+                    state.raised.multigrid = unused_multigrid(
+                        mg_mode,
+                        "the reference of an excited state is converged on its own grid",
+                    );
+                }
                 finished(integrals, state, target)
             },
         ))
@@ -365,7 +398,7 @@ impl PyIntegrals {
         with_molecule!(&self.inner, (R, integrals) => {
         let state = R::state_of(&reference.held).ok_or_else(held::precisions_differ)?;
         let out = py
-            .detach(|| mandacaru_molecular::correlation::kohn_sham_mp2(integrals, state))
+            .detach(crate::cancel::pooled(&integrals.context, || mandacaru_molecular::correlation::kohn_sham_mp2(integrals, state)))
             .map_err(error)?;
         // The energies are Python floats (the outside interface): `report`.
         let scf_ha = (state.electronic_energy + integrals.nuclear).report();
@@ -386,7 +419,7 @@ impl PyIntegrals {
     /// spin-orbit term of a spin-orbit dataset included: a `ghf` state with a functional.
     /// `smearing` (`"fermi-dirac"`, `"gaussian"`, or `"methfessel-paxton"`) fills the spinors
     /// with ensemble occupations of `width` Hartree.
-    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
+    #[pyo3(signature = (functional, electrons, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn spinor_kohn_sham(
         &self,
@@ -401,7 +434,9 @@ impl PyIntegrals {
         smearing: Option<&str>,
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
+        multigrid_scf: &str,
     ) -> PyResult<PyMeanField> {
+        let mg_mode = mandacaru_molecular::MultigridScf::parse(multigrid_scf).map_err(error)?;
         crate::group::require_alone("a molecule's spinor Kohn-Sham calculation").map_err(error)?;
         let options = ScfOptions {
             max_iterations,
@@ -412,23 +447,41 @@ impl PyIntegrals {
         };
         let target = excited_state.as_ref().map(|t| t.get());
         with_molecule!(&self.inner, (R, integrals) => py
-            .detach(|| -> mandacaru_math::Result<_> {
+            .detach(|| crate::cancel::on_pool(&integrals.context, || -> mandacaru_math::Result<_> {
                 let scheme = smearing
                     .map(mandacaru_math::smearing::Smearing::parse)
                     .transpose()?;
-                let state = match scheme {
+                let explicit = matches!(
+                    mg_mode,
+                    mandacaru_molecular::MultigridScf::Cascadic
+                        | mandacaru_molecular::MultigridScf::VCycle
+                );
+                let mut state = match scheme {
+                    _ if explicit && target.is_none() => integrals.spinor_kohn_sham_multigrid(
+                        functional,
+                        electrons,
+                        scheme.map(|s| (s, width)),
+                        &options,
+                        mg_mode,
+                    )?,
                     None => integrals.spinor_kohn_sham(functional, electrons, &options)?,
                     Some(scheme) => integrals.spinor_kohn_sham_with_smearing(
                         functional, electrons, scheme, width, &options,
                     )?,
                 };
+                if target.is_some() {
+                    state.raised.multigrid = unused_multigrid(
+                        mg_mode,
+                        "the reference of an excited state is converged on its own grid",
+                    );
+                }
                 finished(integrals, state, target)
-            })
+            }))
             .map_err(error))
     }
     /// Spinor Kohn-Sham from a noncollinear start: one initial moment vector per atom (Bohr
     /// magneton), the collinear state with the moments' lengths turned per atom.
-    #[pyo3(signature = (functional, moments, *, charge=0, n_electrons=None, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None))]
+    #[pyo3(signature = (functional, moments, *, charge=0, n_electrons=None, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing=None, width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn spinor_kohn_sham_noncollinear(
         &self,
@@ -445,7 +498,9 @@ impl PyIntegrals {
         smearing: Option<&str>,
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
+        multigrid_scf: &str,
     ) -> PyResult<PyMeanField> {
+        let mg_mode = mandacaru_molecular::MultigridScf::parse(multigrid_scf).map_err(error)?;
         crate::group::require_alone("a molecule's noncollinear spinor Kohn-Sham calculation")
             .map_err(error)?;
         let options = ScfOptions {
@@ -457,11 +512,26 @@ impl PyIntegrals {
         };
         let target = excited_state.as_ref().map(|t| t.get());
         with_molecule!(&self.inner, (R, integrals) => py
-            .detach(|| -> mandacaru_math::Result<_> {
+            .detach(|| crate::cancel::on_pool(&integrals.context, || -> mandacaru_math::Result<_> {
                 let scheme = smearing
                     .map(mandacaru_math::smearing::Smearing::parse)
                     .transpose()?;
-                let state = match scheme {
+                let explicit = matches!(
+                    mg_mode,
+                    mandacaru_molecular::MultigridScf::Cascadic
+                        | mandacaru_molecular::MultigridScf::VCycle
+                );
+                let mut state = match scheme {
+                    _ if explicit && target.is_none() => integrals
+                        .spinor_kohn_sham_noncollinear_multigrid(
+                            functional,
+                            charge,
+                            &moments,
+                            n_electrons,
+                            scheme.map(|s| (s, width)),
+                            &options,
+                            mg_mode,
+                        )?,
                     None => integrals.spinor_kohn_sham_noncollinear(
                         functional,
                         charge,
@@ -479,8 +549,14 @@ impl PyIntegrals {
                         &options,
                     )?,
                 };
+                if target.is_some() {
+                    state.raised.multigrid = unused_multigrid(
+                        mg_mode,
+                        "the reference of an excited state is converged on its own grid",
+                    );
+                }
                 finished(integrals, state, target)
-            })
+            }))
             .map_err(error))
     }
 }
@@ -523,4 +599,35 @@ impl HartreeFock<'_> {
             None => integrals.mean_field(method, particles, options),
         }
     }
+}
+
+/// The grid of a sampled output: `grid`, or a grid of `grid_spacing` Angstrom over the molecule
+/// of `integrals` (`MolecularIntegrals::sampling_grid`); `None` asks for the default.
+#[pyfunction]
+#[pyo3(signature=(integrals, grid=None, grid_spacing=None))]
+pub(crate) fn sampled_grid(
+    integrals: Option<PyRef<'_, PyIntegrals>>,
+    grid: Option<PyRef<'_, PySpatialGrid>>,
+    grid_spacing: Option<f64>,
+) -> PyResult<Option<PySpatialGrid>> {
+    let Some(spacing) = grid_spacing else {
+        return Ok(grid.map(|grid| PySpatialGrid {
+            inner: grid.inner.clone(),
+        }));
+    };
+    if grid.is_some() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "specify grid or grid_spacing, not both",
+        ));
+    }
+    let Some(integrals) = integrals else {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "grid_spacing samples a converged molecule",
+        ));
+    };
+    let spacing = spacing * mandacaru_math::units::ANGSTROM_TO_BOHR;
+    with_molecule!(&integrals.inner, (R, integrals) => integrals
+        .sampling_grid(spacing)
+        .map(|inner| Some(PySpatialGrid { inner }))
+        .map_err(error))
 }

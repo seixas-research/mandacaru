@@ -68,16 +68,17 @@ def element_recipe(family, options, symbol, cutoff):
         diffuse=_diffuse(diffuse_of(options["diffuse"], symbol) if options.get("diffuse") and "diffuse" in family.options else None))
 
 
-def basis_tables(context, family, options, species, cutoff, report):
+def basis_tables(context, family, options, species, cutoff, report, precision="float64"):
     """``{symbol: [shell]}``: each element's radial shells from the Rust recipe (``n``, ``l``,
-    ``zeta``, ``polarization``, ``diffuse``, ``r``, ``values``), with the confined orbitals and the
-    Gaussian shell left in ``report`` for the run log."""
+    ``zeta``, ``polarization``, ``diffuse``, ``r``, ``values``), computed in the arithmetic of
+    ``precision``, with the confined orbitals, the Gaussian shell and that precision left in
+    ``report`` for the run log."""
     from ..pseudopotentials.record import record_of
 
-    out = {}
+    out, report["precision"] = {}, precision
     for symbol, pp in species.items():
         built = _native.paw_basis(context, *record_of(pp),
-                                  json.dumps(element_recipe(family, options, symbol, cutoff)))
+                                  json.dumps(element_recipe(family, options, symbol, cutoff)), precision)
         out[symbol] = [SimpleNamespace(n=n, l=l, zeta=zeta, polarization=polarization,
                                        diffuse=diffuse, r=np.asarray(r), values=np.asarray(values))
                        for n, l, zeta, polarization, diffuse, r, values in built["shells"]]

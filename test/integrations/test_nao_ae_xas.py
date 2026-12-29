@@ -56,3 +56,28 @@ def test_nao_ae_periodic_si_xas(tmp_path):
     assert np.max(spec.sigma_iso) > 0.0
     assert "[XAS / XANES]" in log_path.read_text()
     si.calc.close()
+
+
+def test_nao_ae_periodic_float32_xas_follows_float64(tmp_path):
+    spectra = {}
+    for precision in ("float64", "float32"):
+        lih = bulk("LiH", "rocksalt", a=4.08)
+        lih.calc = Mandacaru(
+            method="dft",
+            xc="pbe",
+            basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0},
+            precision=precision,
+            periodic_scf_options={"tolerance": 1e-5},
+            txt=str(tmp_path / f"lih_{precision}.txt"),
+            trace=False,
+        )
+        lih.get_potential_energy()
+        spectra[precision] = lih.calc.get_xas(
+            absorbing_atom=0, core_hole="hch1s", energies=np.linspace(20.0, 120.0, 200),
+            broadening="gaussian", fwhm=3.0,
+        )
+        lih.calc.close()
+    double, single = spectra["float64"], spectra["float32"]
+    assert single.transitions == double.transitions > 0
+    assert np.max(double.sigma_iso) > 1e-6, np.max(double.sigma_iso)
+    assert np.max(np.abs(single.sigma_iso - double.sigma_iso)) < 0.05 * np.max(double.sigma_iso)

@@ -16,8 +16,8 @@ use std::collections::BTreeSet;
 use std::time::Instant;
 
 const BOHR: f64 = 0.529177210903;
-pub(super) const PLAIN: &str = r#"{"name":"HAO"}"#;
-const LARGER: &str = r#"{"name":"HAO","virtual_orbitals":1}"#;
+pub(super) const PLAIN: &str = crate::basis_specs::GTO_MINIMAL;
+const LARGER: &str = crate::basis_specs::GTO_SPLIT;
 
 /// The most the full transform may differ from the model (Hartree) with the minimal basis: the
 /// leak of the Cholesky factorization of the grid Coulomb tensor between momentum blocks, which

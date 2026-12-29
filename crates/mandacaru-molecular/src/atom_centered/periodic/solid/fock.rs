@@ -11,7 +11,7 @@ use super::super::{
 use super::{hermitian, Flip, Matrix, Options, Solid};
 use crate::atom_centered::gradient::xc_fields;
 use crate::real::MolecularReal;
-use mandacaru_math::Result;
+use mandacaru_math::{projection::long_sum, Result};
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
@@ -79,6 +79,9 @@ impl<R: MolecularReal> Solid<R> {
                     done
                 }
                 None => {
+                    // The pair loop on a k mesh is covariant under the group: the semilocal
+                    // sweeps may take the little groups (they check the state themselves).
+                    grouped = self.exact_on_mesh();
                     self.exchange_matrices(coefficients, occupations, (exact, omega), degeneracy)?
                 }
             };
@@ -349,13 +352,29 @@ impl<R: MolecularReal> Solid<R> {
                 self.es.hartree_adjoint(&self.grid, &rho)?,
             ),
         };
-        let v_h: Vec<R> = v_map
+        let mut v_h: Vec<R> = v_map
             .iter()
             .zip(&v_adjoint)
             .map(|(a, b)| (*a + *b) * half)
             .collect();
         let grid_electrons = (0..n).map(|g| self.weight[g] * rho[g]).sum::<R>().report();
-        let e_h: R = (0..n).map(|g| self.weight[g] * rho[g] * v_h[g]).sum::<R>() * half;
+        let mut e_h: R = long_sum((0..n).map(|g| self.weight[g] * rho[g] * v_h[g])) * half;
+        // A quantum method's fitted integrals: the Coulomb term is the fit's too.
+        if self.fit_coulomb {
+            let fitted = self.fitted_coulomb(&rho, coefficients, occupations)?;
+            v_h = fitted.potential;
+            e_h = fitted.energy;
+            if let Some(matrix) = fitted.matrix {
+                // A functional with no exact exchange has no operator yet to carry it.
+                if exchange_operators.is_empty() {
+                    let m = self.m();
+                    exchange_operators = vec![Matrix::<R>::zeros(m, m); coefficients.len()];
+                }
+                for operator in &mut exchange_operators {
+                    *operator += &matrix;
+                }
+            }
+        }
         let (rho_s, grho_s): (Vec<Vec<R>>, Vec<[Vec<R>; 3]>) = if channels == 1 {
             (
                 vec![rho_sweep.iter().map(|r| *r * half).collect()],
@@ -473,11 +492,18 @@ impl<R: MolecularReal> Solid<R> {
                 for (i, &f) in occupations[b].iter().enumerate() {
                     if f.mag() > R::constant(1e-14) {
                         let col = c.column(i);
-                        density_k[k] += (col * col.adjoint()) * num_complex::Complex::new(f, R::ZERO);
+                        density_k[k] +=
+                            (col * col.adjoint()) * num_complex::Complex::new(f, R::ZERO);
                     }
                 }
             }
-            let eval = ws.evaluate(&self.ctx, self, &rho, &density_k)?;
+            let eval = ws.evaluate(
+                &self.ctx,
+                self,
+                &rho,
+                &density_k,
+                mandacaru_periodic::solvation::REACTION_TOLERANCE,
+            )?;
             e_solvation = R::constant(eval.state.e_total);
             for c in 0..channels {
                 for g in 0..np {
@@ -619,10 +645,21 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
+        // The part of the solvation potential that acts on the box-sampled density.
+        let box_fock: Vec<Matrix<R>> = match (&solvation_eval, self.solvation.get()) {
+            (Some(eval), Some(ws)) => (0..nk)
+                .map(|k| ws.box_fock(k, &eval.box_potential))
+                .collect::<Result<_>>()?,
+            _ => vec![],
+        };
         let mut plain_pos = 0usize;
         let mut next = Vec::with_capacity(summed);
         for blk in 0..summed {
             let (k, ch) = (nk_of(blk), blk / nk);
+            self.collinear_sweep_points.fetch_add(
+                kgroups[k].map_or(np, |kg| kg.points.len()),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if let Some(kg) = kgroups[k] {
                 // The block on the points irreducible under the little group of its k-point.
                 let pk = &kg.points;
@@ -678,11 +715,14 @@ impl<R: MolecularReal> Solid<R> {
                     done += u * &f * u.adjoint();
                 }
                 let mut f = &self.kinetic[k] + &self.nuclear[k] + done;
-                if exact > 0. {
+                if !exchange_operators.is_empty() {
                     f += &exchange_operators[blk];
                 }
                 if !hubbard_v.is_empty() {
                     f += self.hubbard_fock(k, &hubbard_v[ch]);
+                }
+                if let Some(v) = box_fock.get(k) {
+                    f += v;
                 }
                 next.push(hermitian(&f));
                 continue;
@@ -698,11 +738,14 @@ impl<R: MolecularReal> Solid<R> {
             } else {
                 f += &self.kinetic[k] + &self.nuclear[k];
             }
-            if exact > 0. {
+            if !exchange_operators.is_empty() {
                 f += &exchange_operators[blk];
             }
             if !hubbard_v.is_empty() {
                 f += self.hubbard_fock(k, &hubbard_v[ch]);
+            }
+            if let Some(v) = box_fock.get(k) {
+                f += v;
             }
             next.push(hermitian(&f));
         }
@@ -827,7 +870,7 @@ impl<R: MolecularReal> Solid<R> {
             .collect();
         for (c, occ) in coefficients.iter().zip(occupations) {
             let mut p = Matrix::<R>::zeros(m, m);
-            for i in Self::used_bands(occ) {
+            for i in self.used_bands(occ) {
                 p += c.column(i)
                     * c.column(i).adjoint()
                     * num_complex::Complex::new(occ[i], R::ZERO);

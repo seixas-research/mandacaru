@@ -72,6 +72,23 @@ struct Rotation<T> {
 pub(crate) fn decompose<T: Real>(
     matrix: &DMatrix<Complex<T>>,
 ) -> Result<Option<(DVector<T>, DMatrix<Complex<T>>)>> {
+    decompose_with(matrix, false)
+}
+
+/// [`decompose`] whose iteration also deflates an off-diagonal element negligible against the
+/// norm of the tridiagonal matrix. The test against its two neighbors alone cannot be met where
+/// both diagonal elements vanish, as a spectrum symmetric about zero can leave them; the caller
+/// takes this only where the other fails, and checks the result.
+pub(crate) fn decompose_by_norm<T: Real>(
+    matrix: &DMatrix<Complex<T>>,
+) -> Result<Option<(DVector<T>, DMatrix<Complex<T>>)>> {
+    decompose_with(matrix, true)
+}
+
+fn decompose_with<T: Real>(
+    matrix: &DMatrix<Complex<T>>,
+    by_norm: bool,
+) -> Result<Option<(DVector<T>, DMatrix<Complex<T>>)>> {
     let n = matrix.nrows();
     if matrix.ncols() != n {
         return Err(Error::Invalid("a Hermitian matrix must be square".into()));
@@ -91,7 +108,20 @@ pub(crate) fn decompose<T: Real>(
         mut diagonal,
         mut off,
     } = reduction.take_tridiagonal();
-    let Some(mut vectors) = ql_vectors(&mut diagonal, &mut off) else {
+    let floor = if by_norm {
+        let norm = diagonal.iter().zip(&off).fold(T::ZERO, |norm, (d, e)| {
+            let row = d.mag() + e.mag();
+            if row > norm {
+                row
+            } else {
+                norm
+            }
+        });
+        T::EPS * norm
+    } else {
+        T::ZERO
+    };
+    let Some(mut vectors) = ql_vectors(&mut diagonal, &mut off, floor) else {
         return Ok(None);
     };
     let mut imaginary = vec![T::ZERO; n * n];
@@ -571,8 +601,8 @@ fn reflect<T: Real>(re: &mut [T], im: &mut [T]) -> (T, Complex<T>) {
 /// The eigenvalues of the real tridiagonal matrix (`diagonal`, `off`) in place, and its
 /// eigenvectors as the columns of a real `n x n` column-major matrix, by the implicit QL
 /// iteration with Wilkinson shifts; `None` when an eigenvalue does not converge in
-/// [`ITERATIONS`] iterations.
-fn ql_vectors<T: Real>(diagonal: &mut [T], off: &mut [T]) -> Option<Vec<T>> {
+/// [`ITERATIONS`] iterations. An off-diagonal element no larger than `floor` is also taken as zero.
+fn ql_vectors<T: Real>(diagonal: &mut [T], off: &mut [T], floor: T) -> Option<Vec<T>> {
     let n = diagonal.len();
     let tiles = n.div_ceil(TILE);
     let two = T::constant(2.);
@@ -594,7 +624,10 @@ fn ql_vectors<T: Real>(diagonal: &mut [T], off: &mut [T]) -> Option<Vec<T>> {
             let mut m = l;
             while m + 1 < n {
                 let scale = diagonal[m].mag() + diagonal[m + 1].mag();
-                if off[m].mag() <= T::EPS * scale || off[m].mag() <= T::TINY {
+                if off[m].mag() <= T::EPS * scale
+                    || off[m].mag() <= T::TINY
+                    || off[m].mag() <= floor
+                {
                     break;
                 }
                 m += 1;

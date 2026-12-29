@@ -107,7 +107,7 @@ pub(super) fn local_force<R: MolecularReal>(
     let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
         let s = setup.atoms[a];
         let species = &setup.species[s];
-        let (radius, _) = local_sphere(species, sigma);
+        let (radius, _) = local_sphere::<R>(species, sigma);
         // The scratch is reserved before it is allocated; the force is the result, which the
         // window of the run reserves.
         let ForceScratch {
@@ -177,7 +177,7 @@ pub(super) fn local_force<R: MolecularReal>(
     let mut total = vec![R::ZERO; 3 * positions.len()];
     let mut running = 0;
     for a in 0..n_atoms {
-        let (radius, _) = local_sphere(&setup.species[setup.atoms[a]], sigma);
+        let (radius, _) = local_sphere::<R>(&setup.species[setup.atoms[a]], sigma);
         let reached = reach(integrals, pos[a], R::constant(radius)).count();
         running = running.max(force_scratch::<R>(m, reached)?);
     }
@@ -191,7 +191,7 @@ pub(super) fn local_force<R: MolecularReal>(
             // A result is one force.
             held: size_of::<R>() * total.len(),
         },
-        |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
+        |a| local_sphere::<R>(&setup.species[setup.atoms[a]], sigma),
         compute_piece,
         |_, part| {
             for (tot, val) in total.iter_mut().zip(part) {
@@ -285,7 +285,7 @@ pub(super) fn local_pairs<R: MolecularReal>(
         active(
             integrals,
             pos[a],
-            R::constant(local_sphere(species, sigma).0),
+            R::constant(local_sphere::<R>(species, sigma).0),
         )
     };
     let reached_in = |a: usize| {
@@ -293,7 +293,7 @@ pub(super) fn local_pairs<R: MolecularReal>(
         reach(
             integrals,
             pos[a],
-            R::constant(local_sphere(species, sigma).0),
+            R::constant(local_sphere::<R>(species, sigma).0),
         )
     };
     let reached_of = |a: usize| reached_in(a).count();
@@ -389,7 +389,7 @@ pub(super) fn local_pairs<R: MolecularReal>(
                 .max()
                 .unwrap_or(0),
         },
-        |a| local_sphere(&setup.species[setup.atoms[a]], sigma),
+        |a| local_sphere::<R>(&setup.species[setup.atoms[a]], sigma),
         compute_piece,
         |a, part| {
             for (total, piece) in out[a].pairs.iter_mut().zip(part) {

@@ -194,10 +194,10 @@ class Excitations:
             charges=np.asarray(values["charges"], dtype=float), integral=values["integral"],
             norm=values["norm"], context=self._context, **extra)
 
-    def natural_transition_orbital(self, root, index=0, kind="occupied", *, channel=0, grid=None, component="auto", spin_component=None):
+    def natural_transition_orbital(self, root, index=0, kind="occupied", *, channel=0, grid=None, component="auto", spin_component=None, grid_spacing=None):
         """Sample a natural transition orbital of ``root`` as a :class:`~mandacaru.analysis.fields.VolumetricField`."""
         values = self._handle.natural_transition_orbital_field(
-            root, index, kind, channel, getattr(grid, "native", grid), component, spin_component)
+            root, index, kind, channel, getattr(grid, "native", grid), component, spin_component, grid_spacing)
         return self._field(f"nto_{kind}", values, units="Bohr^-3/2", n_electrons=1.0,
                            index=index, occupation=values["weight"], component=values["component"])
 
@@ -209,11 +209,11 @@ class Excitations:
         basis, spin-up block first."""
         return np.asarray(self._handle.transition_density(root, channel))
 
-    def transition_density(self, root, channel=None, grid=None, component="real"):
+    def transition_density(self, root, channel=None, grid=None, component="real", *, grid_spacing=None):
         """The transition density of ``root`` sampled in Rust, as a
         :class:`~mandacaru.analysis.fields.VolumetricField` (``write`` gives a
         cube or xsf file), on ``grid`` (a native ``SpatialGrid``; default the
-        integration grid). ``channel=None`` gives the charge transition density,
+        calculation's output grid: 0.2 Angstrom for ``NAO-AE``, else the integration grid). ``channel=None`` gives the charge transition density,
         whose dipole with the PAW one-center part is ``transition_dipoles[root]``
         (a closed-shell triplet has none and raises ``ValueError``); a channel
         index gives the spatial factor of that spin's change. On a spinor
@@ -221,8 +221,9 @@ class Excitations:
         (``None`` or 0 the charge, 1 to 3 the magnetization along x, y, z) and
         ``component`` its ``"real"`` or ``"imag"`` part (a real reference takes
         ``"real"`` only). A one-particle quantity in e/Bohr^3; the PAW one-center
-        charge it leaves out is ``augmentation_charge``."""
-        values = self._handle.transition_field(root, channel, getattr(grid, "native", grid), component)
+        charge it leaves out is ``augmentation_charge``. ``grid_spacing`` (Angstrom) samples
+        on a grid of that spacing instead of ``grid``."""
+        values = self._handle.transition_field(root, channel, getattr(grid, "native", grid), component, grid_spacing)
         return self._field("transition_density", values, units="e/Bohr^3", n_electrons=0.0,
                            index=root, component=component, augmentation_charge=values["augmentation_charge"])
 

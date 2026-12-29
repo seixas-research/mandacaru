@@ -11,7 +11,7 @@ use crate::atom_centered::double_group::Solver;
 use crate::atom_centered::spinor::xc_point_fields_weighted;
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
-use mandacaru_math::{smearing::fermi_gapped as fermi, Result};
+use mandacaru_math::{projection::long_sum, smearing::fermi_gapped as fermi, Result};
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 use rayon::prelude::*;
@@ -31,16 +31,6 @@ pub(super) fn average_axial<R: MolecularReal>(
     let n = rho[0].len();
     let source: Vec<Vec<R>> = rho[1..4].to_vec();
     let tensor: Vec<[Vec<R>; 3]> = slope[1..4].to_vec();
-    let det = |s: &[[f64; 3]; 3]| {
-        let d = s[0][0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
-            - s[0][1] * (s[1][0] * s[2][2] - s[1][2] * s[2][0])
-            + s[0][2] * (s[1][0] * s[2][1] - s[1][1] * s[2][0]);
-        if d < 0. {
-            -1.
-        } else {
-            1.
-        }
-    };
     for p in 0..n {
         for a in 0..3 {
             let mut total = R::ZERO;
@@ -74,6 +64,37 @@ pub(super) fn average_axial<R: MolecularReal>(
     }
 }
 
+/// The sign of the determinant of an operation's rotation.
+fn det(s: &[[f64; 3]; 3]) -> f64 {
+    let d = s[0][0] * (s[1][1] * s[2][2] - s[1][2] * s[2][1])
+        - s[0][1] * (s[1][0] * s[2][2] - s[1][2] * s[2][0])
+        + s[0][2] * (s[1][0] * s[2][1] - s[1][1] * s[2][0]);
+    if d < 0. {
+        -1.
+    } else {
+        1.
+    }
+}
+
+/// [`average_axial`] of one axial vector per atom, `spin[c][atom]`.
+fn average_axial_atoms<R: MolecularReal>(sym: &super::super::grid::Symmetric, spin: &mut [Vec<R>]) {
+    let inverse = R::constant(1. / sym.len() as f64);
+    let source: Vec<Vec<R>> = spin.to_vec();
+    for (a, _) in source[0].iter().enumerate() {
+        for i in 0..3 {
+            let mut total = R::ZERO;
+            for ((image, s), anti) in sym.atom.iter().zip(&sym.rotations).zip(&sym.reversal) {
+                let b = image[a] as usize;
+                let d = det(s) * if *anti { -1. } else { 1. };
+                for j in 0..3 {
+                    total += R::constant(d * s[j][i]) * source[j][b];
+                }
+            }
+            spin[i][a] = total * inverse;
+        }
+    }
+}
+
 /// Zeroed four-component density, gradient and kinetic-density arrays of `n` points.
 pub(super) fn spinor_arrays<R: MolecularReal>(
     n: usize,
@@ -99,8 +120,49 @@ pub(super) fn blkdiag<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
     out
 }
 
+/// The occupations of the spinor levels of every k-point (one electron per band: the smeared
+/// filling, or the aufbau of [`super::aufbau`]: per k-point, or over the mesh with `global`) and
+/// the Fermi level.
+fn fill_spinor_bands<R: MolecularReal>(
+    levels: &[Vec<R>],
+    weights: &[R],
+    electrons: f64,
+    options: &Options,
+    smeared: bool,
+    m2: usize,
+    global: bool,
+) -> Result<(Vec<Vec<R>>, R)> {
+    if smeared {
+        let width = R::constant(options.smearing);
+        let mu = fermi(
+            levels,
+            weights,
+            R::constant(electrons),
+            options.scheme,
+            width,
+            R::ONE,
+        )?;
+        let occupations = levels
+            .iter()
+            .map(|e| {
+                e.iter()
+                    .map(|&v| options.scheme.occupation((v - mu) / width))
+                    .collect()
+            })
+            .collect();
+        return Ok((occupations, mu));
+    }
+    let filled = electrons.round() as usize;
+    if filled > m2 {
+        return Err(invalid("the basis has fewer spinors than occupied bands"));
+    }
+    Ok(super::aufbau(levels, weights, filled, global))
+}
+
 /// The `2m x 2m` matrix `f_0 + sigma . f` of four Hermitian `m x m` blocks `(f_0, f_x, f_y, f_z)`.
-pub(super) fn assemble<R: MolecularReal>(f: &[Matrix<R>; 4]) -> Matrix<R> {
+pub(in crate::atom_centered::periodic) fn assemble<R: MolecularReal>(
+    f: &[Matrix<R>; 4],
+) -> Matrix<R> {
     let m = f[0].nrows();
     let i = Complex::new(R::ZERO, R::ONE);
     let mut out = Matrix::<R>::zeros(2 * m, 2 * m);
@@ -128,6 +190,8 @@ pub struct SpinorState<R: MolecularReal> {
     pub adjoint_density: Vec<R>,
     /// `dE / d tau_c` of the four kinetic densities of a meta-GGA (empty otherwise).
     pub tau: Vec<Vec<R>>,
+    /// Whether the run had a start moment: without one the state is time-reversal symmetric.
+    pub magnetic: bool,
     /// The exact-exchange fraction and range of a hybrid functional (zero: none).
     pub exchange_fraction: f64,
     pub exchange_omega: f64,
@@ -362,6 +426,19 @@ impl<R: MolecularReal> Solid<R> {
         options: &Options,
         starts: &[[f64; 3]],
     ) -> Result<(Output, SpinorState<R>)> {
+        self.solve_spinor_pass(basis, options, starts, None)
+    }
+
+    /// [`Solid::solve_spinor_state`]; with `cycle = (defect, energy)` a step of the V-cycle: the
+    /// defect is added to every Fock matrix built (no start bias, no damping), and the first
+    /// iteration measures its energy change from `energy`.
+    pub(super) fn solve_spinor_pass(
+        &self,
+        basis: &Basis,
+        options: &Options,
+        starts: &[[f64; 3]],
+        cycle: Option<(&[Matrix<R>], R)>,
+    ) -> Result<(Output, SpinorState<R>)> {
         let magnetic_start = starts.iter().any(|v| v.iter().any(|c| c.abs() > 1e-12));
         if self.flip.is_some() || (self.sym.is_some() && magnetic_start && !self.axial) {
             return Err(invalid(
@@ -409,7 +486,7 @@ impl<R: MolecularReal> Solid<R> {
                     kernel.gygi_baldereschi = options.gygi_baldereschi;
                     let _ = self.screened.set(kernel);
                 }
-                if self.kpoints.len() != 1 && !self.fit_on_mesh() {
+                if self.kpoints.len() != 1 && !self.fit_on_mesh() && !self.exact_on_mesh() {
                     return Err(invalid(
                         "the periodic NAO-AE engine builds the exact exchange of one k-point (the mesh 1x1x1) only, or of a mesh by the Coulomb-metric density fit",
                     ));
@@ -430,6 +507,8 @@ impl<R: MolecularReal> Solid<R> {
         let m2 = 2 * m;
         let electrons = self.electrons(options.charge);
         let smeared = options.smearing > 0.;
+        // A hybrid mesh without smearing is filled over all k-points, as its supercell is.
+        let global = exact != 0. && self.full_kpoints.len() > 1;
         if !smeared && (electrons - electrons.round()).abs() > 1e-6 {
             return Err(invalid(
                 "a fractional electron count needs a smearing width",
@@ -498,7 +577,7 @@ impl<R: MolecularReal> Solid<R> {
         };
         let mut previous: Option<Vec<Matrix<R>>> = None;
         let mut history: Vec<(Vec<R>, Vec<R>)> = vec![];
-        let mut energy_old = R::ZERO;
+        let mut energy_old = cycle.map_or(R::ZERO, |(_, energy)| energy);
         let mut out = Output {
             energy: 0.,
             kinetic: 0.,
@@ -538,24 +617,27 @@ impl<R: MolecularReal> Solid<R> {
             eigensolve: Default::default(),
             fock: super::StateBlocks::Empty,
             grid_points: n,
+            exchange_points: 0,
+            collinear_sweep_points: 0,
             orbitals: m,
             bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
             scf_iterations: vec![],
             solvation: None,
+            multigrid: None,
         };
         let mut levels: Vec<Vec<R>> = vec![];
         let mut captured: Option<SpinorState<R>> = None;
         for iteration in 0..options.max_iterations {
             self.ctx.check_cancelled()?;
             let mut damped: Vec<Matrix<R>> = match (&previous, iteration) {
-                (Some(p), 1..=2) => fock
+                (Some(p), 1..=2) if cycle.is_none() => fock
                     .iter()
                     .zip(p)
                     .map(|(f, p)| (f + p).map(|z| z * Complex::new(half, R::ZERO)))
                     .collect(),
                 _ => fock.clone(),
             };
-            if biased && iteration < 3 {
+            if biased && cycle.is_none() && iteration < 3 {
                 for (k, f) in damped.iter_mut().enumerate() {
                     let s = &self.overlap[k];
                     for i in 0..m {
@@ -585,51 +667,8 @@ impl<R: MolecularReal> Solid<R> {
                 coefficients.push(&x[k] * vectors);
                 levels.push(values.to_vec());
             }
-            // One electron per spinor band.
-            let mu;
-            let mut occupations: Vec<Vec<R>> = vec![];
-            if smeared {
-                mu = fermi(
-                    &levels,
-                    &weights,
-                    R::constant(electrons),
-                    options.scheme,
-                    R::constant(options.smearing),
-                    R::ONE,
-                )?;
-                for e in &levels {
-                    occupations.push(
-                        e.iter()
-                            .map(|&v| {
-                                options
-                                    .scheme
-                                    .occupation((v - mu) / R::constant(options.smearing))
-                            })
-                            .collect(),
-                    );
-                }
-            } else {
-                let filled = electrons.round() as usize;
-                if filled > m2 {
-                    return Err(invalid("the basis has fewer spinors than occupied bands"));
-                }
-                for e in &levels {
-                    occupations.push(
-                        (0..e.len())
-                            .map(|i| if i < filled { R::ONE } else { R::ZERO })
-                            .collect(),
-                    );
-                }
-                let mut top = levels[0][0];
-                if filled > 0 {
-                    for e in &levels {
-                        if e[filled - 1] > top {
-                            top = e[filled - 1];
-                        }
-                    }
-                }
-                mu = top;
-            }
+            let (occupations, mu) =
+                fill_spinor_bands(&levels, &weights, electrons, options, smeared, m2, global)?;
             // The k-points whose little group the spinors keep sweep the points irreducible under
             // it; the others the whole grid.
             let active = if sym.is_some() && self.flip.is_none() {
@@ -648,8 +687,7 @@ impl<R: MolecularReal> Solid<R> {
                 self.spinor_density(&coefficients, &occupations, gradient, meta)
             };
             if let Some(sym) = sym {
-                // The scalar density is averaged over the space group; the magnetization of a
-                // non-magnetic crystal is zero (time reversal pairs k and -k).
+                // The scalar density is averaged over the space group.
                 average_scalar(sym, &mut rho_c[0]);
                 if gradient {
                     average_vector(sym, &mut slope_c[0]);
@@ -665,22 +703,23 @@ impl<R: MolecularReal> Solid<R> {
                             .collect();
                         average_axial(sym, &mut tau_c, &mut none, false);
                     }
-                } else {
-                    for c in 1..4 {
-                        if meta {
-                            tau_c[c].iter_mut().for_each(|v| *v = R::ZERO);
-                        }
+                }
+            }
+            // A non-magnetic state keeps time reversal, with a space group or without: its
+            // magnetization is zero (`k` and `-k` cancel, and the merged mesh lists only one).
+            if !magnetic_start {
+                for c in 1..4 {
+                    if meta {
+                        tau_c[c].iter_mut().for_each(|v| *v = R::ZERO);
                     }
-                    for c in 1..4 {
-                        rho_c[c].iter_mut().for_each(|v| *v = R::ZERO);
-                        for a in 0..3 {
-                            slope_c[c][a].iter_mut().for_each(|v| *v = R::ZERO);
-                        }
+                    rho_c[c].iter_mut().for_each(|v| *v = R::ZERO);
+                    for a in 0..3 {
+                        slope_c[c][a].iter_mut().for_each(|v| *v = R::ZERO);
                     }
                 }
             }
             let rho = rho_c[0].clone();
-            let v_h: Vec<R> = {
+            let mut v_h: Vec<R> = {
                 let (a, b) = match sym {
                     Some(sym) => (
                         self.es.hartree_sym(&self.grid, sym, &rho)?,
@@ -693,7 +732,24 @@ impl<R: MolecularReal> Solid<R> {
                 };
                 a.iter().zip(&b).map(|(a, b)| (*a + *b) * half).collect()
             };
-            let e_h: R = (0..n).map(|g| self.weight[g] * rho[g] * v_h[g]).sum::<R>() * half;
+            let mut e_h: R = long_sum((0..n).map(|g| self.weight[g] * rho[g] * v_h[g])) * half;
+            // A quantum method's fitted integrals: the Coulomb term is the fit's too (both spin
+            // components of the spinors make its density).
+            let mut fitted_matrix = None;
+            if self.fit_coulomb {
+                let parts: Vec<Matrix<R>> = coefficients
+                    .iter()
+                    .flat_map(|c| [c.rows(0, m).into_owned(), c.rows(m, m).into_owned()])
+                    .collect();
+                let filled: Vec<Vec<R>> = occupations
+                    .iter()
+                    .flat_map(|f| [f.clone(), f.clone()])
+                    .collect();
+                let fitted = self.fitted_coulomb(&rho, &parts, &filled)?;
+                v_h = fitted.potential;
+                e_h = fitted.energy;
+                fitted_matrix = fitted.matrix;
+            }
             let mut xc = xc_point_fields_weighted(
                 &self.weight,
                 &options.functional,
@@ -747,12 +803,18 @@ impl<R: MolecularReal> Solid<R> {
                         if f.mag() > R::constant(1e-14) {
                             let ca = c.view((0, i), (m, 1));
                             let cb = c.view((m, i), (m, 1));
-                            density_k[k] += (ca * ca.adjoint() + cb * cb.adjoint())
-                                * Complex::new(f, R::ZERO);
+                            density_k[k] +=
+                                (ca * ca.adjoint() + cb * cb.adjoint()) * Complex::new(f, R::ZERO);
                         }
                     }
                 }
-                let eval = ws.evaluate(&self.ctx, self, &rho, &density_k)?;
+                let eval = ws.evaluate(
+                    &self.ctx,
+                    self,
+                    &rho,
+                    &density_k,
+                    mandacaru_periodic::solvation::REACTION_TOLERANCE,
+                )?;
                 e_solvation = R::constant(eval.state.e_total);
                 for g in 0..n {
                     xc.potential[0][g] += R::constant(eval.v_solv_atom[g]);
@@ -806,7 +868,26 @@ impl<R: MolecularReal> Solid<R> {
             } else {
                 (vec![], R::ZERO)
             };
+            // The part of the solvation potential that acts on the box-sampled density.
+            let box_fock: Vec<Matrix<R>> = match (&solvation_eval, self.solvation.get()) {
+                (Some(eval), Some(ws)) => (0..nk)
+                    .map(|k| Ok(blkdiag(&ws.box_fock(k, &eval.box_potential)?)))
+                    .collect::<Result<_>>()?,
+                _ => vec![],
+            };
+            let mut exchange_operators = exchange_operators;
+            if let Some(matrix) = &fitted_matrix {
+                let coulomb = blkdiag(matrix);
+                if exchange_operators.is_empty() {
+                    exchange_operators = vec![coulomb; nk];
+                } else {
+                    for operator in &mut exchange_operators {
+                        *operator += &coulomb;
+                    }
+                }
+            }
             captured = Some(SpinorState {
+                magnetic: magnetic_start,
                 exchange_fraction: exact,
                 exchange_omega: omega,
                 nonlocal_b,
@@ -831,7 +912,12 @@ impl<R: MolecularReal> Solid<R> {
             // potential each k-point receives.
             let (mut e_hubbard, mut hubbard_v) = (R::ZERO, vec![]);
             if self.has_hubbard() {
-                let hubbard_n = self.hubbard_spinor_occupations(&coefficients, &occupations, exact);
+                let hubbard_n = self.hubbard_spinor_occupations(
+                    &coefficients,
+                    &occupations,
+                    exact,
+                    magnetic_start,
+                );
                 let shifts = self.hubbard_shifts(&options.hubbard_shift);
                 (e_hubbard, hubbard_v) = self.hubbard_spinor_potentials(&hubbard_n, &shifts)?;
                 out.hubbard = self.hubbard_spinor_report(&hubbard_n);
@@ -840,11 +926,7 @@ impl<R: MolecularReal> Solid<R> {
             // The new Fock matrices, streamed in chunks.
             let need_grad = gradient || meta;
             let plain_ks: Vec<usize> = (0..nk).filter(|&k| active[k].is_none()).collect();
-            let ncomp_plain = if sym.is_some() && !magnetic_start {
-                1
-            } else {
-                4
-            };
+            let ncomp_plain = if magnetic_start { 4 } else { 1 };
             let mut plain_parts: Vec<Vec<Matrix<R>>> = plain_ks
                 .iter()
                 .map(|_| (0..4).map(|_| Matrix::<R>::zeros(m, m)).collect())
@@ -1041,6 +1123,9 @@ impl<R: MolecularReal> Solid<R> {
                     if !hubbard_v.is_empty() {
                         full += self.hubbard_spinor_fock(k, &hubbard_v);
                     }
+                    if let Some(v) = box_fock.get(k) {
+                        full += v;
+                    }
                     next.push(hermitian(&full));
                     continue;
                 }
@@ -1061,12 +1146,21 @@ impl<R: MolecularReal> Solid<R> {
                 } else {
                     full
                 };
+                let full = match box_fock.get(k) {
+                    Some(v) => full + v,
+                    None => full,
+                };
                 let full = if hubbard_v.is_empty() {
                     full
                 } else {
                     full + self.hubbard_spinor_fock(k, &hubbard_v)
                 };
                 next.push(hermitian(&full));
+            }
+            if let Some((defect, _)) = cycle {
+                for (f, d) in next.iter_mut().zip(defect) {
+                    *f += d;
+                }
             }
             let total = e_kin
                 + e_en
@@ -1124,6 +1218,27 @@ impl<R: MolecularReal> Solid<R> {
                     *q = z - p;
                 }
             }
+            // The Mulliken spin vector of each atom, one signed moment along the total one.
+            let mut spin: Vec<Vec<R>> = (0..3).map(|_| vec![R::ZERO; self.charges.len()]).collect();
+            for (k, c) in coefficients.iter().enumerate() {
+                let sc = &s2[k] * c;
+                for (band, occupation) in occupations[k].iter().enumerate() {
+                    let f = *occupation * weights[k];
+                    for (mu, &atom) in self.function_atom.iter().enumerate() {
+                        let (up, down) = (c[(mu, band)], c[(m + mu, band)]);
+                        let (s_up, s_down) = (sc[(mu, band)], sc[(m + mu, band)]);
+                        let flip = up.conj() * s_down;
+                        let back = down.conj() * s_up;
+                        spin[0][atom] += f * (flip + back).re;
+                        spin[1][atom] += f * (flip - back).im;
+                        spin[2][atom] += f * (up.conj() * s_up - down.conj() * s_down).re;
+                    }
+                }
+            }
+            if let Some(sym) = sym {
+                average_axial_atoms(sym, &mut spin);
+            }
+            out.mulliken_spin = mandacaru_math::partial_charges::project_moments(&spin);
             out.symmetry_operations = sym.map_or(1, |s| s.reversal.iter().filter(|r| !**r).count());
             out.antiunitary_operations =
                 sym.map_or(0, |s| s.reversal.iter().filter(|r| **r).count());
@@ -1176,24 +1291,49 @@ impl<R: MolecularReal> Solid<R> {
                 options.tolerance
             };
             if size.report() < reach.sqrt() * 1e-1 && change.report() < reach {
-                out.converged = true;
-                out.fock = super::numbers_of(&next);
                 // The levels of the Fock matrix of the converged density. The orbitals and levels
                 // the forces read are its eigenvectors too (the loop's own come from the Fock
                 // matrix of the step before, which a symmetric dimer's start already diagonalizes
                 // to the converged orbitals with stale levels: the energy-weighted overlap term
                 // of the forces needs the levels of the converged Fock matrix).
-                levels.clear();
+                let mut solved = Vec::with_capacity(nk);
                 for k in 0..nk {
                     let transformed = hermitian(&(x[k].adjoint() * &next[k] * &x[k]));
-                    let (values, vectors) = blocked_eigen(k, transformed)?;
-                    levels.push(values.to_vec());
-                    if let Some(state) = captured.as_mut() {
-                        state.coefficients[k] = &x[k] * vectors;
-                        state.eigenvalues[k] = values.to_vec();
+                    solved.push(blocked_eigen(k, transformed)?);
+                }
+                let fresh: Vec<Vec<R>> = solved.iter().map(|(v, _)| v.to_vec()).collect();
+                // A density that commutes with its Fock matrix may still fill the wrong bands
+                // (an extrapolated Fock matrix with huge weights can lead the iteration to such a
+                // state): its band energy then lies above that of the filling of the same Fock
+                // matrix, and the iteration goes on from that filling with a new window.
+                let (refilled, _) =
+                    fill_spinor_bands(&fresh, &weights, electrons, options, smeared, m2, global)?;
+                let mut excess = R::ZERO;
+                for k in 0..nk {
+                    for (i, f) in occupations[k].iter().enumerate() {
+                        let c = coefficients[k].column(i);
+                        excess += weights[k] * *f * (c.adjoint() * &next[k] * c)[(0, 0)].re;
+                    }
+                    for (f, e) in refilled[k].iter().zip(&fresh[k]) {
+                        excess -= weights[k] * *f * *e;
                     }
                 }
-                break;
+                if excess.report() < 1e-3 {
+                    out.converged = true;
+                    out.fock = super::numbers_of(&next);
+                    levels = fresh;
+                    for (k, (values, vectors)) in solved.into_iter().enumerate() {
+                        if let Some(state) = captured.as_mut() {
+                            state.coefficients[k] = &x[k] * vectors;
+                            state.eigenvalues[k] = values.to_vec();
+                        }
+                    }
+                    break;
+                }
+                history.clear();
+                previous = None;
+                fock = next;
+                continue;
             }
             previous = Some(fock.clone());
             history.push((next.iter().flat_map(flatten).collect(), error));
@@ -1254,6 +1394,7 @@ impl<R: MolecularReal> Solid<R> {
             .collect();
         out.eigenvalues = self.unfold_blocks(&reported, 1);
         out.eigensolve = Self::eigensolve_report(&solvers);
+        out.exchange_points = self.exchange_points();
         let state = captured.ok_or_else(|| invalid("the spinor solve ran no iteration"))?;
         Ok((out, state))
     }

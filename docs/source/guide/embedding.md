@@ -6,7 +6,7 @@ system to Kohn-Sham density functional theory. It is projection-based embedding 
 formulation of Manby and Miller, supporting both the **Huzinaga** projector (default) and the
 **Manby-Miller level-shift** projector (`"projector": "manby-miller"` / `"level-shift"`) to enforce
 orthogonality between the two subsystems, and the active subsystem is solved by any quantum method
-of `Mandacaru` (with `NAO-AE`, `PAW-LCAO`, `HAO`, or Gaussian bases).
+of `Mandacaru` (with `NAO-AE`, `PAW-LCAO`, or Gaussian bases).
 
 ```python
 from ase import Atoms
@@ -223,8 +223,8 @@ lattice.
 A crystal sampled on a k mesh is, for the exchange and the Coulomb kernel, its Born-von Karman
 supercell: the `n_1 x n_2 x n_3` Gamma-centered mesh and the supercell of that many cells are
 the same Kohn-Sham problem. `Mandacaru(..., kpts=mesh, embedding={...})` runs the embedding
-there. The active atoms index the supercell (those of the home cell are the first); the HAO and
-the PAW-LCAO basis are supported. `crystal_orbitals="real-space"` is the same route and stays
+there. The active atoms index the supercell (those of the home cell are the first); the `NAO-AE`
+and the PAW-LCAO bases are supported (a `NAO-AE` crystal may be a chain, a layer or a bulk). `crystal_orbitals="real-space"` is the same route and stays
 accepted; the embedded Hamiltonian is of one site of the mesh, so it carries no crystal momentum.
 
 ```python
@@ -300,7 +300,7 @@ cell). The exact exchange of A is therefore off by two image terms that the Hami
 The environment's exchange is the functional's and has no such term. The offset between the
 wavefunction and the Kohn-Sham energy of one H2 cell of an H2 chain (PAW-LCAO, 7 Bohr cross
 section) is -0.0346, -0.0229, -0.0176 Ha for 2, 3, 4 cells with the monopole alone and -0.0059,
--0.0057, -0.0057 Ha with both; for HAO it is 0.0138, 0.0135, 0.0145 Ha for 4, 5, 6 cells. What
+-0.0057, -0.0057 Ha with both. What
 remains is exact against LDA exchange of A, and the transverse images of a narrow cross section.
 The quadrupole term is a second-order expansion of the kernel: it needs a cell that holds A
 with room around it, and a PAW-LCAO supercell leaves out the intra-sphere second moment of the

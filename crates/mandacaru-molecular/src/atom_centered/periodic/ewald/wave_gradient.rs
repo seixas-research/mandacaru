@@ -18,7 +18,7 @@ use super::{
 };
 use crate::atom_centered::{
     angular::{count, harmonics_with_gradient},
-    hartree::{place, Place},
+    hartree::{place_in, Place},
 };
 use mandacaru_math::{gemm::real_product, smearing::Erfc};
 use mandacaru_models::grid_xc::GridReal;
@@ -36,12 +36,13 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// model included).
     pub fn fields_contract_wave(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         wave: &Wave<R>,
         rho: Planes<R>,
         weights: Planes<R>,
     ) -> Vec<Vec<[R; 3]>> {
-        self.contract_wave(grid, wave, rho, weights, (true, false)).0
+        self.contract_wave(grid, wave, rho, weights, (true, false))
+            .0
     }
 
     /// [`Self::fields_contract_wave`] and the real-space strain derivative of the same contraction,
@@ -49,7 +50,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// images.
     fn contract_wave(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         wave: &Wave<R>,
         rho: Planes<R>,
         weights: Planes<R>,
@@ -80,16 +81,23 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             });
             let packed = self.pack(grid, &stacked, 0, nb2);
             // The model density's Fourier coefficients of each atom, per density.
-            let mut par = vec![DMatrix::<R>::zeros(nb, ng); atoms];
+            // Paired: the real and the imaginary rows are real densities of their own.
+            let sets = if wave.paired { nb2 } else { nb };
+            let mut par = vec![DMatrix::<R>::zeros(sets, ng); atoms];
             let mut pai = par.clone();
-            for b in (0..nb).filter(|_| want.0) {
+            for b in (0..sets).filter(|_| want.0) {
                 for ig in 0..ng {
                     for a in 0..atoms {
                         let (pc, ps) = wave.phase[ig * atoms + a];
                         let (mut xr, mut xi) = (R::ZERO, R::ZERO);
                         for lm in 0..nmodel {
                             let m = wave.model[ig * nmodel + lm];
-                            let (qr, qi) = (packed.moments[b][a][lm], packed.moments[nb + b][a][lm]);
+                            let qr = packed.moments[b][a][lm];
+                            let qi = if wave.paired {
+                                R::ZERO
+                            } else {
+                                packed.moments[nb + b][a][lm]
+                            };
                             let (ur, ui) = match l_of[lm] % 4 {
                                 0 => (qr, qi),
                                 1 => (qi, -qr),
@@ -116,12 +124,32 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 if want.0 {
                     let zr_t = DMatrix::<R>::from_fn(width, nb, |i, b| zre[(p0 + b, first + i)]);
                     let zi_t = DMatrix::<R>::from_fn(width, nb, |i, b| zim[(p0 + b, first + i)]);
+                    // Paired: every row's weight times its own density's coefficients, twice
+                    // (the vector and its partner).
+                    let (stacked_weights, both) = if wave.paired {
+                        let z = DMatrix::<R>::from_fn(width, nb2, |i, b| {
+                            if b < nb {
+                                zr_t[(i, b)]
+                            } else {
+                                zi_t[(i, b - nb)]
+                            }
+                        });
+                        (Some(z), R::constant(2.))
+                    } else {
+                        (None, R::ONE)
+                    };
                     for a in 0..atoms {
-                        let yr = real_product(&zr_t, &par[a]) + real_product(&zi_t, &pai[a]);
-                        let yi = real_product(&zr_t, &pai[a]) - real_product(&zi_t, &par[a]);
+                        let (yr, yi) = match &stacked_weights {
+                            Some(z) => (real_product(z, &par[a]), real_product(z, &pai[a])),
+                            None => (
+                                real_product(&zr_t, &par[a]) + real_product(&zi_t, &pai[a]),
+                                real_product(&zr_t, &pai[a]) - real_product(&zi_t, &par[a]),
+                            ),
+                        };
                         for i in 0..width {
                             for (ig, (_, k)) in wave.kvec.iter().enumerate() {
-                                let amount = -(yr[(i, ig)] * es[(ig, i)] + yi[(i, ig)] * ec[(ig, i)]);
+                                let amount =
+                                    -both * (yr[(i, ig)] * es[(ig, i)] + yi[(i, ig)] * ec[(ig, i)]);
                                 for c in 0..3 {
                                     recip[a][i][c] += amount * R::constant(k[c]);
                                 }
@@ -170,7 +198,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                 let dd = R::constant(d.max(1e-30));
                                 let rows = &packed.pot[a];
                                 let (mut s_acc, mut v_acc) = (R::ZERO, [R::ZERO; 3]);
-                                let site = place(&packed.nodes[a], &rule.radial.r, d);
+                                let site = place_in(&packed.nodes[a], R::constant(d));
                                 for lm in 0..nlm {
                                     let l = l_of[lm];
                                     let (value, slope) = match site {
@@ -196,7 +224,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                             let interval = rule
                                                 .radial
                                                 .r
-                                                .partition_point(|&v| v <= d)
+                                                .partition_point(|&v| v <= R::constant(d))
                                                 .saturating_sub(1)
                                                 .min(nr - 2);
                                             let (_, _, s) = crate::atom_centered::hartree::hermite(
@@ -226,10 +254,13 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                     total[a][k] += fld[k];
                                 }
                                 if want.1 {
+                                    // With the field asked for too, the virial takes the
+                                    // quadrature weight here (the weights are the field's).
+                                    let measure = if want.0 { half * grid.weight[g] } else { half };
                                     for ci in 0..3 {
                                         for cj in 0..3 {
                                             acc[ci][cj] +=
-                                                half * fld[ci] * R::constant(delta[cj] - o[cj]);
+                                                measure * fld[ci] * R::constant(delta[cj] - o[cj]);
                                         }
                                     }
                                 }
@@ -254,6 +285,17 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 }
             }
         }
+        if let Some(set) = self.long_set(Some(wave.fraction)).filter(|_| want.0) {
+            let at: Vec<usize> = (0..n).collect();
+            let long = self.long_fields(grid, &set, (rre, Some(rim)), (zre, Some(zim)), &at);
+            for (field, long) in field.iter_mut().zip(long) {
+                for (f, l) in field.iter_mut().zip(long) {
+                    for k in 0..3 {
+                        f[k] -= l[k];
+                    }
+                }
+            }
+        }
         (field, vir)
     }
 
@@ -264,10 +306,39 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// the two orders, like the Gamma-point one.
     pub fn virial_cross_wave(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         wave: &Wave<R>,
         x: Planes<R>,
         y: Planes<R>,
+    ) -> [[R; 3]; 3] {
+        self.virial_wave_of(grid, wave, x, y, None)
+    }
+
+    /// The field contraction of `rho` with the weights `y_P = scale_P rho_P` and the
+    /// [`Self::virial_cross_wave`] of `rho` and `y`, from one pass over the images: with `y`
+    /// proportional to `rho` the two orders of the cross term are one.
+    pub fn fields_virial_wave(
+        &self,
+        grid: &PeriodicGrid<R>,
+        wave: &Wave<R>,
+        rho: Planes<R>,
+        y: Planes<R>,
+        scale: &[R],
+    ) -> (Vec<Vec<[R; 3]>>, [[R; 3]; 3]) {
+        let (field, real) = self.contract_wave(grid, wave, rho, y, (true, true));
+        let virial = self.virial_wave_of(grid, wave, rho, y, Some((scale, real)));
+        (field, virial)
+    }
+
+    /// [`Self::virial_cross_wave`], or with `scaled` (the factors of `y_P = c_P x_P` and the
+    /// real-space part of one order) its reciprocal terms from `x` alone.
+    fn virial_wave_of(
+        &self,
+        grid: &PeriodicGrid<R>,
+        wave: &Wave<R>,
+        x: Planes<R>,
+        y: Planes<R>,
+        scaled: Option<(&[R], [[R; 3]; 3])>,
     ) -> [[R; 3]; 3] {
         let (np, n) = x.0.shape();
         let (lmax, ng) = (self.lmax, wave.kvec.len());
@@ -279,29 +350,41 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         // The real-space part, both orders.
         let weighted = |m: Planes<R>| {
             (
-                DMatrix::<R>::from_fn(np, n, |p, g| R::constant(grid.weight[g]) * m.0[(p, g)]),
-                DMatrix::<R>::from_fn(np, n, |p, g| R::constant(grid.weight[g]) * m.1[(p, g)]),
+                DMatrix::<R>::from_fn(np, n, |p, g| grid.weight[g] * m.0[(p, g)]),
+                DMatrix::<R>::from_fn(np, n, |p, g| grid.weight[g] * m.1[(p, g)]),
             )
         };
-        let (wx, wy) = (weighted(x), weighted(y));
-        for (w, r) in [((&wx.0, &wx.1), y), ((&wy.0, &wy.1), x)] {
-            let t = self.contract_wave(grid, wave, r, w, (false, true)).1;
-            for i in 0..3 {
-                for j in 0..3 {
-                    vir[i][j] += t[i][j];
+        match scaled {
+            Some((_, real)) => {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        vir[i][j] = real[i][j] + real[i][j];
+                    }
+                }
+            }
+            None => {
+                let (wx, wy) = (weighted(x), weighted(y));
+                for (w, r) in [((&wx.0, &wx.1), y), ((&wy.0, &wy.1), x)] {
+                    let t = self.contract_wave(grid, wave, r, w, (false, true)).1;
+                    for i in 0..3 {
+                        for j in 0..3 {
+                            vir[i][j] += t[i][j];
+                        }
+                    }
                 }
             }
         }
         // The coefficients of the model density and of its strain derivative per `K` and `lm`.
         let log_slope = |g: &[f64; 3]| -> [[f64; 3]; 3] {
+            if self.cell.is_isolated() {
+                return self.cell.truncated_slope(*g, None, super::ALPHA);
+            }
             let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-            let (_, dln) = super::screening(self.omega, g2);
             std::array::from_fn(|i| {
                 std::array::from_fn(|j| {
                     -(if i == j { 1. } else { 0. })
                         + 2. * g[i] * g[j] / g2
                         + g[i] * g[j] / (2. * super::ALPHA)
-                        + 2. * g[i] * g[j] * dln
                 })
             })
         };
@@ -315,13 +398,14 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             let slope = log_slope(g);
             let unit = g.map(|v| R::constant(v / norm));
             harmonics_with_gradient(lmax, unit, &mut yv, &mut dyv);
+            let kernel = self.cell.kernel_factor(*g, g2, None);
             for lm in 0..nmodel {
                 let l = l_of[lm];
                 let k = 4. * PI * PI.sqrt() / (2f64.powi(l + 1) * super::gamma_half(l as usize))
                     * (-g2 / (4. * super::ALPHA)).exp()
                     * 4.
                     * PI
-                    * super::screening(self.omega, g2).0
+                    * kernel
                     / (self.cell.volume * g2);
                 let s = norm.powi(l) * yv[lm].report();
                 bco[ig * nmodel + lm] = R::constant(k * s);
@@ -375,20 +459,32 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         };
         // The sums over the points of `w conj(x) e^{iK.r}` times `1` and the offset `o_j` from
         // the owner atom, per `K` and row of the batch: `[Pc, Ps, Wc_0..2, Ws_0..2]`.
+        // Paired, the rows are the real parts then the imaginary parts, each a real density.
         let sums_of = |m: Planes<R>, p0: usize, nb: usize| -> Vec<DMatrix<R>> {
-            let mut sums = vec![DMatrix::<R>::zeros(nb, ng); 8];
+            let sets = if wave.paired { 2 * nb } else { nb };
+            let mut sums = vec![DMatrix::<R>::zeros(sets, ng); 8];
             for first in (0..n).step_by(BLOCK) {
                 let width = BLOCK.min(n - first);
                 let (ec, es) = self.wave_phases(wave, first, width);
                 let (ect, est) = (ec.transpose(), es.transpose());
                 let wr = DMatrix::<R>::from_fn(nb, width, |b, i| {
-                    R::constant(grid.weight[first + i]) * m.0[(p0 + b, first + i)]
+                    grid.weight[first + i] * m.0[(p0 + b, first + i)]
                 });
                 let wi = DMatrix::<R>::from_fn(nb, width, |b, i| {
-                    R::constant(grid.weight[first + i]) * m.1[(p0 + b, first + i)]
+                    grid.weight[first + i] * m.1[(p0 + b, first + i)]
                 });
                 // Re and Im of `conj(w x) (cos + i sin)`.
                 let pair = |wr: &DMatrix<R>, wi: &DMatrix<R>| {
+                    if wave.paired {
+                        let w = DMatrix::<R>::from_fn(2 * nb, width, |b, i| {
+                            if b < nb {
+                                wr[(b, i)]
+                            } else {
+                                wi[(b - nb, i)]
+                            }
+                        });
+                        return (real_product(&w, &ect), real_product(&w, &est));
+                    }
                     (
                         real_product(wr, &ect) + real_product(wi, &est),
                         real_product(wr, &est) - real_product(wi, &ect),
@@ -423,18 +519,34 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     }
                 })
             };
-            let (px, py) = (
-                self.pack(grid, &stack(x), 0, 2 * nb),
-                self.pack(grid, &stack(y), 0, 2 * nb),
-            );
-            let (sx, sy) = (sums_of(x, p0, nb), sums_of(y, p0, nb));
-            for (packed, sums) in [(&py, &sx), (&px, &sy)] {
-                let rows: Vec<[[R; 3]; 3]> = (0..nb)
+            let px = self.pack(grid, &stack(x), 0, 2 * nb);
+            let sx = sums_of(x, p0, nb);
+            let other = scaled
+                .is_none()
+                .then(|| (self.pack(grid, &stack(y), 0, 2 * nb), sums_of(y, p0, nb)));
+            // The orders: each density's moments against the other's sums, or (scaled) the
+            // moments and sums of `x` alone, twice the factor of the row.
+            let orders = match &other {
+                Some((py, sy)) => vec![(py, &sx), (&px, sy)],
+                None => vec![(&px, &sx)],
+            };
+            for (packed, sums) in orders {
+                let sets = if wave.paired { 2 * nb } else { nb };
+                let both = R::constant(if wave.paired { 2. } else { 1. });
+                let rows: Vec<[[R; 3]; 3]> = (0..sets)
                     .into_par_iter()
                     .map(|b| {
                         let mut out = [[R::ZERO; 3]; 3];
+                        let none = vec![vec![R::ZERO; if wave.paired { nmodel } else { 0 }]; atoms];
                         for (ig, (_, k)) in wave.kvec.iter().enumerate() {
-                            let moments = (&packed.moments[b][..], &packed.moments[nb + b][..]);
+                            let moments = (
+                                &packed.moments[b][..],
+                                if wave.paired {
+                                    &none[..]
+                                } else {
+                                    &packed.moments[nb + b][..]
+                                },
+                            );
                             let (bm, db) = model_of(moments, ig);
                             let (pc, ps) = (sums[0][(b, ig)], sums[1][(b, ig)]);
                             for i in 0..3 {
@@ -442,6 +554,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                     let (wc, ws) = (sums[2 + j][(b, ig)], sums[5 + j][(b, ig)]);
                                     let (dre, dim) = db[i][j];
                                     out[i][j] += half
+                                        * both
                                         * (dre * pc - dim * ps
                                             + R::constant(k[i]) * (bm.0 * ws + bm.1 * wc));
                                 }
@@ -450,12 +563,22 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         out
                     })
                     .collect();
-                for r in &rows {
+                // Paired, the rows are the real parts then the imaginary parts of the pairs.
+                for (b, r) in rows.iter().enumerate() {
+                    let factor = scaled.map_or(R::ONE, |(c, _)| c[p0 + b % nb] + c[p0 + b % nb]);
                     for i in 0..3 {
                         for j in 0..3 {
-                            vir[i][j] += r[i][j];
+                            vir[i][j] += factor * r[i][j];
                         }
                     }
+                }
+            }
+        }
+        if let Some(set) = self.long_set(Some(wave.fraction)) {
+            let long = self.long_virial(grid, &set, (x.0, Some(x.1)), (y.0, Some(y.1)), None);
+            for i in 0..3 {
+                for j in 0..3 {
+                    vir[i][j] -= long[i][j];
                 }
             }
         }

@@ -11,10 +11,10 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.6]], cell=[7, 7, 7])
 atoms.center()
-atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.30)
+atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"})
 atoms.get_potential_energy()
 
-atoms.calc.write_cube("density.cube")
+atoms.calc.write_cube("density.cube", grid_spacing=0.30)
 atoms.calc.write_cube("difference.cube", quantity="difference_density")
 atoms.calc.write_cube("no1.cube", quantity="natural_orbital", index=1)
 ```
@@ -164,7 +164,9 @@ it as `.cube` or `.xsf` as above. It is signed, so draw both signs of an isosurf
 ## Grid, origin and units
 
 Everything in a cube file is in **Bohr**, and a density is in electrons per
-Bohr³. The data is written on the calculation's **own** grid and the header
+Bohr³. The data is written by default on the calculation's output grid (the
+integration grid of a basis integrated on a uniform grid; 0.2 Å for NAO-AE,
+whose constructor `grid_spacing` is ignored) and the header
 carries that grid's origin and its three step vectors, so the atoms and the data
 line up. A writer that assumed the grid was the cell divided by the node count
 would put every nucleus in the wrong place; this is why the format is written by
@@ -177,11 +179,15 @@ basis functions are **re-evaluated** there and nothing is interpolated:
 atoms.calc.write_cube("density_fine.cube", grid_spacing=0.08)
 ```
 
-On the calculation's own grid the electron count comes out exact to machine
+With a basis integrated on the uniform grid (PAW-LCAO, the Gaussian families),
+on the calculation's own grid the electron count comes out exact to machine
 precision, because that same quadrature defines the overlap under which the
 orbitals are orthonormal; on any other grid the integral shows the difference
 between the two quadratures, a real measure of how well the calculation's
-`grid_spacing` resolved the basis. A cube file holds one number per node, so its
+`grid_spacing` resolved the basis. A [NAO-AE](#nao-ae) basis forms its
+integrals on an atom-centered grid, so on the uniform grid the integral of its
+density shows how well the `grid_spacing` of the output method resolves the
+core cusps. A cube file holds one number per node, so its
 size grows as $1/h^3$. Molecular fields need an isolated grid.
 
 ## Excited states
@@ -189,7 +195,7 @@ size grows as $1/h^3$. Molecular fields need an isolated grid.
 `state=` selects the level of a subspace search, which stores its levels:
 
 ```python
-atoms.calc = Mandacaru(method="subspace-vqe", basis="HAO",
+atoms.calc = Mandacaru(method="subspace-vqe", basis={"name": "NAO-AE", "size": "SZ"},
                        grid_spacing=0.30, num_states=2)
 atoms.get_potential_energy()
 atoms.calc.write_cube("excited.cube", state=1)

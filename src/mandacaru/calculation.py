@@ -58,7 +58,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def __init__(
         self, method=DEFAULT_METHOD, *,
         atoms=None, hamiltonian=None, n_spatial_orbitals=None, num_particles=None, hamiltonian_format=None,
-        basis="HAO", grid_spacing=0.2, precision="float64", grid=None, parallelization=None, resources=None,
+        basis="NAO-AE", grid_spacing=0.2, precision="float64", grid=None, parallelization=None, resources=None,
         xc=None, vdw=None, spin=False, unrestricted=False, charge=0, n_electrons=None, scf_options=None,
         optimizer=None, mapping=None, active_space=None, embedding=None,
         load_hamiltonian=None, save_hamiltonian=None, native_model=None,
@@ -259,6 +259,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         if atoms is not None:
             hubbard.require_crystal(self._hubbard_u, atoms.pbc, method=self._method)
         paw = None if load_crystal is not None else hubbard.paw_basis(self._hubbard_u, self._basis if self._plane_waves is None else plane_waves.dataset_basis(self._basis))
+        if paw is not None and self._method != "dft" and self._embedding is not None:
+            raise NotImplementedError("hubbard_u on the environment of an embedding is built for a NAO-AE crystal; the PAW embedding has no +U")
         if atoms is not None:
             hubbard.check_atoms(self._hubbard_u, self.context, atoms, paw, self._xc)
             if self._method == "dft" and any(atoms.pbc):
@@ -344,18 +346,18 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
     @plane_wave_analysis.routed(plane_wave_analysis.volumetric_field)
     def volumetric_field(self, quantity="density", index=0, *, state=0, component="auto", grid=None, grid_spacing=None):
-        """Return a native sampled molecular field, optionally on a finer grid."""
+        """Return a native sampled molecular field.
+
+        The field is sampled on ``grid``, or on a grid of ``grid_spacing`` Angstrom; give at most
+        one. The default is the calculation's output grid: for ``NAO-AE``, whose integrals are
+        atom-centered and ignore the constructor's ``grid_spacing``, a grid of 0.2 Angstrom (the
+        cell's, or a box padded by 4 Angstrom around a molecule without a cell), else the
+        integration grid.
+        """
         if self.result is None:
             raise RuntimeError("run a calculation before requesting a molecular field")
-        if grid_spacing is not None:
-            if grid is not None:
-                raise ValueError("specify grid or grid_spacing, not both")
-            if not np.isfinite(grid_spacing) or grid_spacing <= 0:
-                raise ValueError("field grid spacing must be positive and finite")
-            if self._geometry is None:
-                raise ValueError("field resampling requires the molecular geometry")
-            grid = _native.SpatialGrid.from_geometry(self._geometry.native(), [to_bohr(float(grid_spacing))] * 3)
-        return self.result.volumetric_field(quantity, index, state=state, component=component, grid=grid)
+        return self.result.volumetric_field(quantity, index, state=state, component=component,
+                                            grid=grid, grid_spacing=grid_spacing)
 
     def write_cube(self, path, quantity="density", index=0, **options):
         """Sample a molecular field and write its cube file using Rust."""
@@ -373,11 +375,14 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             raise ValueError("solver has no converged state")
         problem = getattr(solver, "problem", None)
         if problem is not None and hasattr(problem, "rdms"):
-            return problem.rdms(np.ascontiguousarray(psi, dtype=complex), two_body=two_body)
+            return problem.rdms(np.ascontiguousarray(psi, dtype=np.result_type(psi, np.complex64)), two_body=two_body)
         raise ValueError("problem has no rdms method")
 
     def finite_size_correction(self, scheme="mpc", *, state=None, shells=None):
-        """Diagnostic finite-size corrections (``"mpc"``, ``"ccmh"``, ``"kzk"``) for periodic supercells."""
+        """Diagnostic finite-size corrections (``"mpc"``, ``"ccmh"``, ``"kzk"``) for periodic supercells.
+
+        ``shells`` is the number of minimum-image translations (MPC) or of reciprocal shells (CCMH).
+        """
         plane_waves.refuse_analysis(self)
         is_periodic = any(obj is not None and any(obj.pbc) for obj in (self._geometry, getattr(self, "_attached_atoms", None), getattr(self, "atoms", None)))
         solver = self.solver
@@ -385,33 +390,23 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         scheme = self._session.validate_finite_size(str(scheme), is_periodic, has_so)
         if solver is None:
             raise RuntimeError("the calculation needs to be run before computing finite-size corrections; call get_potential_energy() first")
-        integrals = solver._gradient_context.get("integrals") if hasattr(solver, "_gradient_context") else None
-        if integrals is None:
-            raise RuntimeError("no integrals available in solver context")
-        from .core.mpc import spatial_rdms
+        if getattr(self, "_finite_size", None) is None:
+            raise RuntimeError("the finite-size corrections need the many-body state of a periodic supercell (a quantum method on a crystal)")
+        route, source = self._finite_size
+        rdm1, rdm2 = self._state_rdms(solver, psi=state, two_body=True)
+        options = dict(n_cells=getattr(self, "n_supercells", 1), shells=None if shells is None else int(shells),
+                       energy_per_cell=_native.energy_to_hartree(float(self.results.get("energy", 0.0)), "Ha" if self._atomic_units else "eV"))
+        if route == "crystal":
+            values = _native.nao_ae_finite_size(self.context, source, self._supplied_model, scheme, rdm1, rdm2, **options)
+        else:
+            values = _native.supercell_finite_size(source, has_so, scheme, rdm1, rdm2, **options)
+        from .core.finite_size import CCMHCorrection, FiniteSizeCorrection, KZKCorrection
 
-        D, Gamma = spatial_rdms(*self._state_rdms(solver, psi=state, two_body=True), len(integrals.basis), integrals.mo_coefficients, has_so)
-        mo = not has_so
-        n_cells = getattr(self, "n_supercells", 1)
-        volume = _native.cell_volume(np.ascontiguousarray(integrals.cell, dtype=float))
-        energy_per_cell = _native.energy_to_hartree(float(self.results.get("energy", 0.0)), "eV")
-        if scheme == "mpc":
-            from .core.mpc import MINIMUM_IMAGE_SHELLS, TruncatedCoulombSolver, exchange_correlation_hole_energy
-
-            sh = MINIMUM_IMAGE_SHELLS if shells is None else int(shells)
-            eri_t = integrals.two_body_with_kernel(TruncatedCoulombSolver(integrals.grid.shape, step=integrals.grid.step, shells=sh), mo=mo)
-            return exchange_correlation_hole_energy(integrals.two_body_with_kernel(None, mo=mo), eri_t, D, Gamma, volume=volume, n_cells=n_cells, energy_per_cell=energy_per_cell)
-        if scheme == "ccmh":
-            from .core.ccmh import DEFAULT_SHELLS, ccmh_correction, structure_factor
-
-            return ccmh_correction(structure_factor(integrals, D, Gamma, limit=2, mo=mo), volume=volume, n_cells=n_cells, shells=DEFAULT_SHELLS if shells is None else int(shells), energy_per_cell=energy_per_cell)
-        from .core.kzk import kzk_correction
-
-        psi = np.ascontiguousarray(integrals._engine._psi, dtype=float)
-        X = np.ascontiguousarray(integrals._lowdin_x().real, dtype=float) if integrals.orthogonalize else None
-        V = None if (not mo or integrals.mo_coefficients is None) else np.ascontiguousarray(integrals.mo_coefficients, dtype=complex)
-        density = _native.Session.rotated_density(self.context, psi, X, V, np.ascontiguousarray(D.real, dtype=float))
-        return kzk_correction(density, integrals.grid.dV, integrals.cell, n_cells=n_cells, energy_per_cell=energy_per_cell)
+        record = {"mpc": FiniteSizeCorrection, "ccmh": CCMHCorrection, "kzk": KZKCorrection}[scheme]
+        result = record(**values, energy_per_cell=options["energy_per_cell"])
+        if result.warning:
+            warnings.warn(result.warning, RuntimeWarning, stacklevel=2)
+        return result
 
     @contextlib.contextmanager
     def _stage(self, name):
@@ -436,6 +431,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             )
             self.context.release_freed_memory()
         if self._embedding is not None:
+            if self._solvent_options:
+                raise NotImplementedError("solvent with an embedding is built for a NAO-AE crystal; the embedding of a molecule or of a PAW crystal has no reaction field")
             return self._embedded_mean_field(geometry, particles)
         with self._stage("mean-field SCF (builds the two-body integrals)"):
             route, arg = self._session.resolve_mean_field_route(
@@ -618,13 +615,13 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             if self._checkpoint_path is not None:
                 self.checkpoint.save(str(self._checkpoint_path))
         else:
-            observer = None
-            if callback is not None and self._search is None:
-                def observer(info):
-                    info = dict(info)
-                    info["energy"] = _native.to_user_units(float(info["energy_ha"]), "energy", atomic_units=self._atomic_units)
-                    info["ansatz"] = AnsatzView(self.problem, info["indices"], True)
-                    callback(info)
+            def forward(info):
+                info = dict(info)
+                info["energy"] = _native.to_user_units(float(info["energy_ha"]), "energy", atomic_units=self._atomic_units)
+                info["ansatz"] = AnsatzView(self.problem, info["indices"], True)
+                callback(info)
+
+            observer = forward if callback is not None and self._search is None else None
             with self.context.live_progress(*self._live_quantum_args) as live_q:
                 if self._search is not None:
                     if callback is not None:
@@ -736,8 +733,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         )
 
     def _periodic_quantum(self, geometry, initial_parameters, callback=None):
-        from .core.mpc import PeriodicIntegralsAdapter
-        from .integrations.bloch import check_geometry, hao_supercell_options, kspace_model, paw_supercell_integrals
+        from .integrations.bloch import check_geometry, kspace_model, paw_supercell_integrals, supercell_options
         from .structure import Geometry
         from .units import to_angstrom
 
@@ -750,14 +746,14 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         supercell_geom = Geometry(tuple(numbers), positions, cell, tuple(native.pbc), magnetic_moments=moments)
         with self._stage("integration: periodic supercell integrals"):
             self.integrals = paw_supercell_integrals(self, geometry, size) if self._basis_spec is None else _native.supercell_integrals(
-                self.context, geometry.native(), list(size), **hao_supercell_options(self),
+                self.context, geometry.native(), list(size), **supercell_options(self),
             )
         self.n_supercells = int(_native.bloch_supercell(self.integrals)["n_cells"])
         particles = self.integrals.particles(charge=self._charge, n_electrons=self._n_electrons, magnetic_moments=[float(m) for m in supercell_geom.magnetic_moments])
         reference = self._mean_field(supercell_geom, particles)
         result = self._quantum(reference, initial_parameters, callback, bloch_momentum=kspace_model(self, reference))
         self._bloch_reference = reference
-        self.solver._gradient_context = {"integrals": PeriodicIntegralsAdapter(self.integrals, self.native_reference, supercell_geom, self.context)}
+        self._finite_size = ("supercell", self.native_reference)
         self.solver.mapping = self._mapping
         result._periodic_geometry, result._calculator = geometry, self
         return result
@@ -793,7 +789,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             self._search_geometry = value
             xfer.capture(self)
             self.result = self.solver = self.checkpoint = self.native_reference = self.problem = self._resume_lineage = None
-            self._supplied_model, self._embedded = self._user_supplied_model, None
+            self._supplied_model, self._embedded, self._nao_bloch, self._finite_size = self._user_supplied_model, None, None, None
             self._unrestricted = self._requested_unrestricted or (
                 self.method == "dft" and value is not None and any(value.pbc) and any(value.magnetic_moments)
             )
@@ -940,7 +936,11 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 self.solver = self.problem = self.native_reference = None
                 self.results.clear()
                 self.context.release_freed_memory()
-            if plan["need_force_grid"] and self._force_grid is None:
+            # Forces on a uniform-grid basis stay on one grid across geometries. The points of
+            # NAO-AE move with its atoms: no uniform grid is built for it.
+            if plan["need_force_grid"] and self._force_grid is None and (
+                self._basis_spec is None or self._basis_spec.get("name") != "NAO-AE"
+            ):
                 self._force_grid = (
                     self.integrals.grid if (reusable and self.integrals is not None) else self._grid(geometry)
                 ) or _native.SpatialGrid.from_geometry(geometry.native(), [to_bohr(float(self._grid_spacing))] * 3)
@@ -961,14 +961,14 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                             self.results.pop("stress", None)
                     write_forces(self, result, geometry, internal=False, translated=False)
                 elif periodic_geometry and self.capabilities.quantum and self._basis_spec is not None:
-                    from .integrations.bloch import hao_forces
+                    from .integrations.bloch import supercell_forces
 
                     had_cached = getattr(result, "_crystal_forces", None) is not None
                     if had_cached:
-                        self.results["forces"] = hao_forces(self, geometry, result)
+                        self.results["forces"] = supercell_forces(self, geometry, result)
                     else:
                         with self._stage("nuclear gradient (forces)"):
-                            self.results["forces"] = hao_forces(self, geometry, result)
+                            self.results["forces"] = supercell_forces(self, geometry, result)
                         did_compute = True
                     if "stress" not in self.results and hasattr(result, "_crystal_stress"):
                         self.results["stress"] = result.stress()
@@ -1122,7 +1122,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def reset(self):
         with self.resources.lock:
             self.atoms = self.result = self._geometry = self.integrals = self.native_reference = self.problem = self.solver = self._force_grid = None
-            self._supplied_model, self._embedded = self._user_supplied_model, None
+            self._supplied_model, self._embedded, self._nao_bloch, self._finite_size = self._user_supplied_model, None, None, None
             self._unrestricted = self._requested_unrestricted
             self._last_nao_ae_state = self._last_force_geometry = self._transfer_seed = None
             self.__dict__.pop("_bloch_reference", None)

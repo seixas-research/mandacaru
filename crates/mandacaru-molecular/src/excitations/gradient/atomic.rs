@@ -31,9 +31,12 @@ use super::hubbard::AtomicHubbard;
 use super::*;
 use crate::atom_centered::exchange::{exchange_gradient, exchange_gradient_cross};
 use crate::atom_centered::gradient as engine_gradient;
-use crate::atom_centered::kernel::XcFieldSet;
+use crate::atom_centered::kernel::{XcFieldSet, XcKernel};
 use crate::atom_centered::nonlocal_curve::nonlocal_curve;
 use crate::atom_centered::nonlocal_kernel::NonlocalResponse;
+use crate::atom_centered::ri_gradient::{
+    fitted_coulomb_gradient, fitted_exchange_gradient, screened_coulomb_gradient,
+};
 use crate::excitations::response::{each_factor_in, Factor};
 use std::ops::{AddAssign, SubAssign};
 
@@ -72,11 +75,6 @@ pub(crate) fn check_atomic<R: MolecularReal>(
     if integrals.corrections.is_some() {
         return unsupported(
             "excited-state forces of a PAW dataset are not implemented on the all-electron NAO basis",
-        );
-    }
-    if integrals.basis.fit.is_some() {
-        return unsupported(
-            "excited-state forces on the all-electron NAO basis do not take the fitted exchange (an auxiliary basis) yet",
         );
     }
     let Some(name) = reference.functional.as_deref() else {
@@ -141,6 +139,17 @@ impl<R: MolecularReal> ExactExchange<R> {
             fraction,
             factors,
         }))
+    }
+
+    /// The Coulomb potential of a symmetric raw-AO change `c` from the same factors: the whole
+    /// Coulomb kernel's when the factors are Hartree-Fock's.
+    fn coulomb(&self, c: &DMatrix<R>) -> DMatrix<R> {
+        let m = c.nrows();
+        let mut out = DMatrix::zeros(m, m);
+        for (w, l) in &self.factors {
+            out += l * (*w * l.component_mul(c).sum());
+        }
+        out
     }
 
     /// The first-order Fock change `-f K[c_s]` of the spin changes `c` (general raw-AO matrices).
@@ -273,6 +282,19 @@ pub(super) fn state_gradient<R: MolecularReal>(
     let ground: [DMatrix<R>; 2] = [0, 1].map(|s| &co[s] * co[s].transpose());
     // The engine's first- and third-order Fock of AO changes of the two spins.
     let kernel = name.map(|n| engine.xc_kernel(n, &ground)).transpose()?;
+    // The transition densities' Hartree and exchange-correlation terms, on the rule the
+    // eigenvalue problem used (a meta-GGA's finer one); the ground state, the relaxed density and
+    // the Z-vector stay on the SCF's.
+    let fine = match name {
+        Some(n) => crate::excitations::engine_kernel::transition_engine(integrals, n)?,
+        None => None,
+    };
+    let x_engine: &crate::atom_centered::Engine<R> = fine.as_deref().unwrap_or(engine);
+    let fine_kernel = match (&fine, name) {
+        (Some(fine), Some(n)) => Some(fine.xc_kernel(n, &ground)?),
+        _ => None,
+    };
+    let x_kernel = fine_kernel.as_ref().or(kernel.as_ref());
     let exchange = ExactExchange::new(integrals, reference)?;
     let hubbard = AtomicHubbard::new(integrals)?;
     // The rVV10 nonlocal correlation: the engine of its coarse rule, the response of its pair sum
@@ -293,10 +315,20 @@ pub(super) fn state_gradient<R: MolecularReal>(
     let nonlocal_x = nonlocal
         .as_ref()
         .map(|(b, coarse)| nonlocal_curve(coarse, *b, &ground, &(&transition[0] + &transition[1])));
-    let fock1 = |c: [&DMatrix<R>; 2]| -> Result<[DMatrix<R>; 2]> {
-        let hartree = engine.hartree_matrix(&(c[0] + c[1]))?;
+    // A density-fitted molecule's exact exchange is the fit's, and so is a Hartree-Fock
+    // reference's Coulomb energy (a Kohn-Sham one keeps the grid's).
+    let fitted = integrals.fitted();
+    let fitted_coulomb = fitted && name.is_none();
+    let fock_on = |engine: &crate::atom_centered::Engine<R>,
+                   kernel: Option<&XcKernel<R>>,
+                   c: [&DMatrix<R>; 2]|
+     -> Result<[DMatrix<R>; 2]> {
+        let hartree = match &exchange {
+            Some(exchange) if fitted_coulomb => exchange.coulomb(&(c[0] + c[1])),
+            _ => engine.hartree_matrix(&(c[0] + c[1]))?,
+        };
         let mut out = [hartree.clone(), hartree];
-        if let Some(kernel) = &kernel {
+        if let Some(kernel) = kernel {
             let [a, b] = kernel.apply(engine, c)?;
             out[0] += a;
             out[1] += b;
@@ -318,10 +350,11 @@ pub(super) fn state_gradient<R: MolecularReal>(
         }
         Ok(out)
     };
+    let fock1 = |c: [&DMatrix<R>; 2]| fock_on(engine, kernel.as_ref(), c);
     // The third-order Fock along the transition density.
     let fock2 = |c: [&DMatrix<R>; 2]| -> Result<[DMatrix<R>; 2]> {
-        let mut out = match &kernel {
-            Some(kernel) => engine.matrices_of_fields(&kernel.second_fields(engine, c)?),
+        let mut out = match x_kernel {
+            Some(kernel) => x_engine.matrices_of_fields(&kernel.second_fields(x_engine, c)?),
             None => [DMatrix::zeros(m, m), DMatrix::zeros(m, m)],
         };
         if let (Some((_, coarse)), Some(curve)) = (&nonlocal, &nonlocal_x) {
@@ -332,7 +365,7 @@ pub(super) fn state_gradient<R: MolecularReal>(
         Ok(out)
     };
     // omega rebuilt from the amplitudes against the root.
-    let f1_x = fock1([&transition[0], &transition[1]])?;
+    let f1_x = fock_on(x_engine, x_kernel, [&transition[0], &transition[1]])?;
     // The antisymmetric (imaginary) transition density of each spin, `C_o V C_v^T - (.)^T`: the
     // exact exchange's `A - B` acts on it (the semilocal and the Hartree kernels do not).
     let antisymmetric: [DMatrix<R>; 2] = [0, 1].map(|s| {
@@ -438,7 +471,17 @@ pub(super) fn state_gradient<R: MolecularReal>(
     let mut grid = vec![R::ZERO; 3 * atoms];
     let one = R::ONE;
     // `E[D]` at fixed density (the ground state's own, without its overlap term).
-    let (h0, p0g, g0g) = engine_gradient::gradient(engine, basis, name, &ground, &[])?;
+    let (h0, mut p0g, mut g0g) = if fitted_coulomb {
+        engine_gradient::one_body_gradient(engine, basis, &ground, &[])?
+    } else {
+        engine_gradient::gradient(engine, basis, name, &ground, &[])?
+    };
+    if fitted_coulomb {
+        let form = [(R::ONE, &ground[0] + &ground[1])];
+        let (p, g) = fitted_coulomb_gradient(&integrals.context, engine, basis, &form)?;
+        add_into(&mut p0g, &p, one);
+        add_into(&mut g0g, &g, one);
+    }
     add_into(&mut hf, &h0, one);
     add_into(&mut pulay, &p0g, one);
     add_into(&mut grid, &g0g, one);
@@ -464,7 +507,12 @@ pub(super) fn state_gradient<R: MolecularReal>(
     // The Hartree energy is quadratic: its derivative along `P` is the polarization of the
     // gradient of the total density, its second along `X` is twice the form at `X`.
     let hartree = |t: &DMatrix<R>| -> Result<(Vec<R>, Vec<R>)> {
-        engine_gradient::hartree_gradient(engine, basis, &(t * half))
+        if fitted_coulomb {
+            let form = [(R::ONE, t.clone())];
+            fitted_coulomb_gradient(&integrals.context, engine, basis, &form)
+        } else {
+            engine_gradient::hartree_gradient(engine, basis, &(t * half))
+        }
     };
     let d_total = &ground[0] + &ground[1];
     let p_total = &p_r[0] + &p_r[1];
@@ -475,7 +523,10 @@ pub(super) fn state_gradient<R: MolecularReal>(
     add_into(&mut pulay, &minus_p, -half);
     add_into(&mut grid, &plus_g, half);
     add_into(&mut grid, &minus_g, -half);
-    let (x_p, x_g) = hartree(&x_total)?;
+    let (x_p, x_g) = match &fine {
+        Some(fine) => engine_gradient::hartree_gradient(fine, basis, &(&x_total * half))?,
+        None => hartree(&x_total)?,
+    };
     add_into(&mut pulay, &x_p, half);
     add_into(&mut grid, &x_g, half);
     // The exchange-correlation terms: the fields of the ground state against the density of the
@@ -526,17 +577,19 @@ pub(super) fn state_gradient<R: MolecularReal>(
             one,
         )?;
         field_pass(engine, &along_p, [&ground[0], &ground[1]], None, one)?;
-        let along_x = kernel.first_fields(engine, [&transition[0], &transition[1]])?;
-        let second_x = kernel.second_fields(engine, [&transition[0], &transition[1]])?;
+    }
+    if let Some(kernel) = x_kernel {
+        let along_x = kernel.first_fields(x_engine, [&transition[0], &transition[1]])?;
+        let second_x = kernel.second_fields(x_engine, [&transition[0], &transition[1]])?;
         field_pass(
-            engine,
+            x_engine,
             &along_x,
             [&transition[0], &transition[1]],
             None,
             half,
         )?;
         field_pass(
-            engine,
+            x_engine,
             &second_x,
             [&ground[0], &ground[1]],
             Some(&second_x.energy),
@@ -586,7 +639,43 @@ pub(super) fn state_gradient<R: MolecularReal>(
         let (fraction, omega) = (exchange.fraction, exchange.omega);
         let spin_weight = R::ONE;
         let occupied = [co[0].clone(), co[1].clone()];
-        let (p, g) = exchange_gradient(engine, basis, &occupied, spin_weight, fraction, omega)?;
+        // The exchange energy's derivative and that of its cross term between two sets joined
+        // as columns: the fit's when the exchange is fitted (a quadratic form of the density,
+        // so the cross term is the joint set's less the two alone).
+        let whole = |sets: &[DMatrix<R>], weight: R| -> Result<(Vec<R>, Vec<R>)> {
+            if !fitted {
+                return exchange_gradient(engine, basis, sets, weight, fraction, omega);
+            }
+            let filled: Vec<DMatrix<R>> = sets.iter().filter(|x| x.ncols() > 0).cloned().collect();
+            if filled.is_empty() {
+                return Ok((vec![R::ZERO; 3 * atoms], vec![R::ZERO; 3 * atoms]));
+            }
+            let ctx = &integrals.context;
+            fitted_exchange_gradient(ctx, engine, basis, &filled, weight, fraction, omega)
+        };
+        let cross = |sets: &[DMatrix<R>], split: &[usize]| -> Result<(Vec<R>, Vec<R>)> {
+            if !fitted {
+                return exchange_gradient_cross(engine, basis, sets, split, fraction, omega);
+            }
+            let first: Vec<DMatrix<R>> = sets
+                .iter()
+                .zip(split)
+                .map(|(x, &s)| x.columns(0, s).into_owned())
+                .collect();
+            let second: Vec<DMatrix<R>> = sets
+                .iter()
+                .zip(split)
+                .map(|(x, &s)| x.columns(s, x.ncols() - s).into_owned())
+                .collect();
+            let (mut p, mut g) = whole(sets, R::ONE)?;
+            for part in [&first, &second] {
+                let (a, b) = whole(part, R::ONE)?;
+                add_into(&mut p, &a, -R::ONE);
+                add_into(&mut g, &b, -R::ONE);
+            }
+            Ok((p, g))
+        };
+        let (p, g) = whole(&occupied, spin_weight)?;
         add_into(&mut pulay, &p, one);
         add_into(&mut grid, &g, one);
         let relaxed: Vec<(DMatrix<R>, DMatrix<R>)> =
@@ -605,8 +694,7 @@ pub(super) fn state_gradient<R: MolecularReal>(
                     joint
                 })
                 .collect();
-            let (p, g) =
-                exchange_gradient_cross(engine, basis, &sets, &[o[0], o[1]], fraction, omega)?;
+            let (p, g) = cross(&sets, &[o[0], o[1]])?;
             add_into(&mut pulay, &p, sign);
             add_into(&mut grid, &g, sign);
         }
@@ -617,7 +705,7 @@ pub(super) fn state_gradient<R: MolecularReal>(
         let positive: Vec<DMatrix<R>> = changes.iter().map(|c| c.0.clone()).collect();
         let negative: Vec<DMatrix<R>> = changes.iter().map(|c| c.1.clone()).collect();
         for (sets, sign) in [(&positive, half), (&negative, half)] {
-            let (p, g) = exchange_gradient(engine, basis, sets, spin_weight, fraction, omega)?;
+            let (p, g) = whole(sets, spin_weight)?;
             add_into(&mut pulay, &p, sign);
             add_into(&mut grid, &g, sign);
         }
@@ -631,7 +719,7 @@ pub(super) fn state_gradient<R: MolecularReal>(
             })
             .collect();
         let split = [positive[0].ncols(), positive[1].ncols()];
-        let (p, g) = exchange_gradient_cross(engine, basis, &joint, &split, fraction, omega)?;
+        let (p, g) = cross(&joint, &split)?;
         add_into(&mut pulay, &p, -half);
         add_into(&mut grid, &g, -half);
         // The exchange's `A - B` on the antisymmetric transition density `a = sum_k s_k (p_k q_k^T
@@ -641,7 +729,12 @@ pub(super) fn state_gradient<R: MolecularReal>(
         // q_k p_l)]`, each the polarization of the Hartree energy.
         // The interaction is the exchange's own: the short-range `erfc(w r) / r` of a screened one.
         let screened = |t: &DMatrix<R>| -> Result<(Vec<R>, Vec<R>)> {
-            engine_gradient::screened_hartree_gradient(engine, basis, &(t * half), omega)
+            if fitted {
+                let form = [(R::ONE, t.clone())];
+                screened_coulomb_gradient(&integrals.context, engine, basis, &form, omega)
+            } else {
+                engine_gradient::screened_hartree_gradient(engine, basis, &(t * half), omega)
+            }
         };
         let coulomb = |first: &DMatrix<R>, second: &DMatrix<R>| -> Result<(Vec<R>, Vec<R>)> {
             let sum = screened(&(first + second))?;

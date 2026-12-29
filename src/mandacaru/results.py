@@ -537,27 +537,30 @@ class CalculationResult:
         gamma = self._molecular_gamma(state=state)  # its refusals come before the reference lookup
         return self.scf.observables(**gamma, **options)
 
-    def _native_grid(self, grid):
+    def _native_grid(self, grid=None, grid_spacing=None):
         from . import _native
         from .analysis.fields import SamplingGrid
 
         if isinstance(grid, SamplingGrid):
-            return grid.native
-        if grid is not None and not isinstance(grid, _native.SpatialGrid):
-            return _native.SpatialGrid(
+            grid = grid.native
+        elif grid is not None and not isinstance(grid, _native.SpatialGrid):
+            grid = _native.SpatialGrid(
                 grid.shape,
                 [float(grid.X.flat[0]), float(grid.Y.flat[0]), float(grid.Z.flat[0])],
                 np.ascontiguousarray(grid.step),
                 periodic=grid.periodic,
             )
-        return grid
+        return _native.sampled_grid(self._integrals, grid, grid_spacing)
 
-    def partial_charges(self, method="bader", *, state=0, grid=None, interpolate=True):
-        """Partition electron density into atomic partial charges (Bader, Hirshfeld, or Voronoi) in Rust."""
-        if self.periodic is not None:
+    def partial_charges(self, method="bader", *, state=0, grid=None, interpolate=True, grid_spacing=None):
+        """Partition electron density into atomic partial charges (Bader, Hirshfeld, or Voronoi) in Rust.
+
+        ``grid`` or ``grid_spacing`` (Angstrom) set the grid Bader basins are traced on
+        (default: the calculation's output grid, 0.2 Angstrom for ``NAO-AE``)."""
+        if self.periodic is not None and grid_spacing is None:
             return self.periodic.partial_charges(method, interpolate=interpolate)
         return self._reference.partial_charges(
-            method, grid=self._native_grid(grid), interpolate=interpolate, **self._molecular_gamma(state=state))
+            method, grid=self._native_grid(grid, grid_spacing), interpolate=interpolate, **self._molecular_gamma(state=state))
 
     def magnetic_moments(self, *, grid=None):
         """Per-atom magnetic moments (in Bohr magnetons) from Hirshfeld spin-density partitioning and PAW spheres."""
@@ -572,7 +575,7 @@ class CalculationResult:
 
         return NaturalOrbitals(**self._molecular_observables(state=state))
 
-    def volumetric_field(self, quantity="density", index=0, *, state=0, component="auto", grid=None):
+    def volumetric_field(self, quantity="density", index=0, *, state=0, component="auto", grid=None, grid_spacing=None):
         """Sample a molecular density, density difference, natural orbital, kinetic energy density
         or ELF in Rust.
 
@@ -580,11 +583,15 @@ class CalculationResult:
         fields of a mean-field state's orbitals: ``method="dft"`` (or ``"rhf"``, ``"uhf"``).
         A correlated method raises ``ValueError`` naming them, a two-component reference and a
         crystal (it has no volumetric field yet) ``NotImplementedError``.
+
+        Sampled on ``grid``, or on a grid of ``grid_spacing`` Angstrom; the default is the
+        calculation's output grid (0.2 Angstrom for ``NAO-AE``, whose integrals are
+        atom-centered; else the integration grid).
         """
         from .analysis.fields import SamplingGrid, VolumetricField
 
         values = self._molecular_observables(
-            state=state, grid=self._native_grid(grid), quantity=quantity,
+            state=state, grid=self._native_grid(grid, grid_spacing), quantity=quantity,
             index=index, component=component)
         orbital = quantity == "natural_orbital"
         return VolumetricField(

@@ -17,6 +17,16 @@ pub struct Operation {
     pub offset: Vec<[f64; 3]>,
 }
 
+impl Operation {
+    /// Whether two entries are the same operation (the rotation and the translation).
+    pub(super) fn same_as(&self, other: &Self) -> bool {
+        (0..3).all(|i| {
+            (self.translation[i] - other.translation[i]).abs() < 1e-6
+                && (0..3).all(|j| (self.rotation[i][j] - other.rotation[i][j]).abs() < 1e-6)
+        })
+    }
+}
+
 /// The operations of a crystal that the grid, the k list and the atom labels share, with the
 /// positions made exactly symmetric.
 #[derive(Clone, Debug)]
@@ -278,8 +288,8 @@ impl Stars {
 /// How an operation acts on the start moments of a collinear state: `Some(false)` when it keeps
 /// the moment of every atom (a unitary operation), `Some(true)` when it reverses every one (a
 /// spin-flip operation), `None` when it does neither (it breaks the state). Without a start for
-/// every atom the operation is unitary.
-pub(super) fn spin_class(op: &Operation, starts: &[f64]) -> Option<bool> {
+/// every atom the operation is unitary. `tolerance` is the absolute moment match.
+pub(super) fn spin_class(op: &Operation, starts: &[f64], tolerance: f64) -> Option<bool> {
     if starts.len() != op.partner.len() {
         return Some(false);
     }
@@ -287,7 +297,7 @@ pub(super) fn spin_class(op: &Operation, starts: &[f64]) -> Option<bool> {
         .partner
         .iter()
         .enumerate()
-        .all(|(i, &p)| (starts[p] - starts[i]).abs() < 1e-12);
+        .all(|(i, &p)| (starts[p] - starts[i]).abs() <= tolerance);
     if same {
         return Some(false);
     }
@@ -295,7 +305,7 @@ pub(super) fn spin_class(op: &Operation, starts: &[f64]) -> Option<bool> {
         .partner
         .iter()
         .enumerate()
-        .all(|(i, &p)| (starts[p] + starts[i]).abs() < 1e-12);
+        .all(|(i, &p)| (starts[p] + starts[i]).abs() <= tolerance);
     opposite.then_some(true)
 }
 

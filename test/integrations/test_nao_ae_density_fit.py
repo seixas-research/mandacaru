@@ -79,7 +79,7 @@ def test_the_run_log_states_the_fit_and_the_exact_exchange_energy_of_both_routes
 @pytest.mark.parametrize("method", ["ri-v", "ri-lvl"])
 def test_a_fit_needs_the_all_electron_basis(method):
     with pytest.raises(ValueError, match="NAO-AE"):
-        Mandacaru(method="dft", xc="pbe0", basis="HAO", two_body={"method": method})
+        Mandacaru(method="dft", xc="pbe0", basis="STO-3G", two_body={"method": method})
 
 
 @pytest.mark.parametrize("method", ["ri-v", "ri-lvl"])
@@ -206,3 +206,50 @@ def test_a_shot_run_of_the_ri_double_factorized_hamiltonian_builds_no_state_vect
     assert atoms.calc.problem.register_free
     assert landscape.calls > 0
     assert atoms.calc.context.memory_peak_bytes < 400 * 10 ** 6
+
+
+SEARCH_OPTIONS = {"vqe": {}, "adapt-vqe": {}, "vasqa": {"max_steps": 60, "max_length": 6, "seed": 1},
+                  "valsqa": {"max_steps": 60, "max_length": 6, "seed": 1}}
+
+
+def stretched_hydrogen(method, two_body):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.2]], cell=[8.0] * 3)
+    atoms.center()
+    atoms.calc = Mandacaru(method=method, basis=BASIS, grid_spacing=0.5, two_body=two_body, trace=False,
+                           active_space={"orbitals": 3}, **SEARCH_OPTIONS[method])
+    return atoms.get_potential_energy(), atoms.calc.result
+
+
+@pytest.mark.parametrize("fit", ["ri-v", "ri-lvl"])
+@pytest.mark.parametrize("method", sorted(SEARCH_OPTIONS))
+def test_every_variational_method_reads_the_fit_and_its_factorization(method, fit):
+    """The fit's active-space integrals feed VQE, ADAPT-VQE, VASQA and VALSQA: the energy of the
+    double-factorized model at truncation 0 is the energy of the same fit's dense model."""
+    dense, _ = stretched_hydrogen(method, {"method": fit})
+    factorized, result = stretched_hydrogen(
+        method, {"method": fit, "representation": "double-factorized", "truncation": 0.0})
+    assert result.hamiltonian.two_body_report["representation"] == "double-factorized"
+    assert factorized == pytest.approx(dense, abs=1e-6)
+    reference, _ = stretched_hydrogen(method, None)
+    assert dense == pytest.approx(reference, abs=5e-3)
+
+
+def lithium_hydride(two_body):
+    atoms = Atoms("LiH", positions=[[0, 0, 0], [0, 0, 2.4]], cell=[10.0] * 3)
+    atoms.center()
+    atoms.calc = Mandacaru(method="adapt-vqe", basis=BASIS, grid_spacing=0.5, two_body=two_body, trace=False,
+                           active_space={"frozen": 1, "orbitals": 4})
+    return atoms.get_potential_energy(), atoms.calc.result
+
+
+def test_adapt_vqe_on_the_double_factorized_hamiltonian_follows_the_dense_run():
+    """End to end: ADAPT-VQE of stretched LiH on the factorized model of the RI-V fit, truncated at
+    0.01 eV, grows the same ansatz as on the dense model and ends within the truncation bound."""
+    dense, dense_result = lithium_hydride({"method": "ri-v"})
+    cut, cut_result = lithium_hydride(
+        {"method": "ri-v", "representation": "double-factorized", "truncation": 1e-2})
+    report = cut_result.hamiltonian.two_body_report
+    assert report["kept"] < report["eigenpairs"]
+    assert cut == pytest.approx(dense, abs=report["error_bound_ha"] * 27.211386 + 1e-6)
+    # The same operators; the two of a degenerate pi pair tie, so their order is round-off's.
+    assert sorted(cut_result.architecture) == sorted(dense_result.architecture)

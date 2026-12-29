@@ -207,7 +207,10 @@ fn run_log_electrons<'py>(
             };
             Some(run_log::Discretization {
                 grid_spacing: spacing()?,
-                grid: with_molecule!(&integrals.inner, (R, inner) => &inner.grid).into(),
+                grid: with_molecule!(&integrals.inner, (R, inner) => inner.output_grid()).into(),
+                atomic_points: with_molecule!(&integrals.inner, (R, inner) => {
+                    inner.atomic.as_ref().map(|_| inner.quadrature_points())
+                }),
                 kinetic,
                 two_body,
                 kpoints: kpts,
@@ -300,13 +303,13 @@ fn run_log_scf_setup<'py>(
             .transpose()?,
     };
     let projection: Option<String> = get(snapshot, "projection_group")?;
-    let block = run_log::scf_setup(
-        functional.as_deref(),
-        &method,
-        &overrides,
-        projection.as_deref(),
-    )
-    .map_err(error)?;
+    let wedge: Option<String> = get(snapshot, "grid_wedge")?;
+    let symmetrization = projection
+        .as_deref()
+        .map(run_log::Symmetrization::Projected)
+        .or(wedge.as_deref().map(run_log::Symmetrization::Wedge));
+    let block = run_log::scf_setup(functional.as_deref(), &method, &overrides, symmetrization)
+        .map_err(error)?;
     lines(py, block)
 }
 
@@ -723,7 +726,6 @@ fn optimizer_setup_of<'py, T: mandacaru_algebra::Scalar>(
             device,
             provider,
             shots,
-            symmetry_verification: get(raw, "symmetry_verification")?,
         },
         unit,
     )
@@ -878,6 +880,21 @@ fn run_log_ansatz<'py>(
     })
     .map_err(error)?;
     lines(py, block)
+}
+
+/// The `[SUMMARY]` line of a run that post-selected on the Z2 symmetries
+/// (`symmetry_verification`, the text of `mandacaru_quantum::verification::Report`); empty for a
+/// run that asked for no verification. The kept fraction is known only after the solve.
+#[pyfunction]
+fn run_log_verification<'py>(
+    py: Python<'py>,
+    raw: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let fields = PyDict::new(py);
+    if let Some(text) = raw.get_item("symmetry_verification")? {
+        fields.set_item("symmetry_verification", text)?;
+    }
+    Ok(fields)
 }
 
 /// The lines a search adds to the summary, from its native record `raw` (`acceptance_by_move`,
@@ -1035,7 +1052,7 @@ fn paw_diffuse_box<'py>(
         else {
             return Ok(None);
         };
-        py.detach(|| setup.diffuse_box(&inner.grid, &cuts))
+        py.detach(|| setup.diffuse_box::<R>(&inner.grid, &cuts))
             .map_err(error)?
     });
     let out = PyDict::new(py);
@@ -1173,6 +1190,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_log_lineage, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_optimizer_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_search_summary, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_verification, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_ansatz, m)?)?;
     m.add_function(wrap_pyfunction!(integrals_report, m)?)?;
     m.add_function(wrap_pyfunction!(snapshot_lineage, m)?)?;

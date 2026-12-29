@@ -580,6 +580,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 mandacaru_math::smearing::Smearing::FermiDirac,
                 SETTLING_WIDTH,
             )),
+            super::MultigridScf::Off,
         )?;
         if !smeared.converged {
             return Ok(plain);
@@ -590,7 +591,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             options,
             Some(smeared.densities[0].clone()),
         )?;
-        Ok(if refined.converged { refined } else { plain })
+        Ok(if refined.converged {
+            let mut refined = refined;
+            refined.raised.multigrid = plain.raised.multigrid.as_ref().map(|note| {
+                super::scf::MultigridNote::not_run(note.mode, super::multigrid::SETTLED)
+            });
+            refined
+        } else {
+            plain
+        })
     }
     /// Validate per-atom initial moment vectors and return their Euclidean lengths.
     pub(crate) fn validate_moment_vectors(&self, moments: &[[f64; 3]]) -> Result<Vec<f64>> {
@@ -684,6 +693,31 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             options,
             None,
             super::occupation::DEFAULT_WIDTH,
+            super::MultigridScf::Off,
+        )
+    }
+    /// [`Self::spinor_kohn_sham_noncollinear_with_smearing`] (or without smearing) with an
+    /// explicit integration-grid strategy for the collinear start.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spinor_kohn_sham_noncollinear_multigrid(
+        &self,
+        functional: &str,
+        charge: i32,
+        moments: &[[f64; 3]],
+        electrons: Option<usize>,
+        smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
+        options: &super::scf::ScfOptions,
+        multigrid: super::MultigridScf,
+    ) -> Result<super::scf::MeanField<R>> {
+        self.spinor_kohn_sham_noncollinear_inner(
+            functional,
+            charge,
+            moments,
+            electrons,
+            options,
+            smearing,
+            super::occupation::DEFAULT_WIDTH,
+            multigrid,
         )
     }
     /// Spinor Kohn-Sham from a noncollinear start with `smearing` ensemble occupations at
@@ -706,6 +740,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             options,
             Some((smearing, width)),
             super::occupation::DEFAULT_WIDTH,
+            super::MultigridScf::Off,
         )
     }
     /// [`Self::spinor_kohn_sham_noncollinear_with_smearing`] with the collinear stage at its own
@@ -730,6 +765,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             options,
             Some((smearing, width)),
             start_width,
+            super::MultigridScf::Off,
         )
     }
     fn spinor_kohn_sham_noncollinear_inner(
@@ -741,6 +777,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         options: &super::scf::ScfOptions,
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
         collinear_width: f64,
+        multigrid: super::MultigridScf,
     ) -> Result<super::scf::MeanField<R>> {
         // The atom-centered engine sweeps the wedge of its point group in the spinor stage (a
         // state that is not invariant is swept whole); the grid route has no projection.
@@ -755,13 +792,18 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         };
         let lengths = self.validate_moment_vectors(moments)?;
         let particles = self.particles_from_moments(charge, &lengths, electrons)?;
-        let collinear = self.collinear_kohn_sham(
+        // Both stages take an explicit mode; the run log reports the spinor stage.
+        let collinear = self.collinear_kohn_sham_solve(
             functional,
             particles,
             true,
             &staged,
-            "fermi-dirac",
-            collinear_width,
+            ("fermi-dirac", collinear_width),
+            (None, None),
+            match multigrid {
+                super::MultigridScf::Auto => super::MultigridScf::Off,
+                other => other,
+            },
         )?;
         let start = self.rotate_collinear_density_to_spinor(
             &collinear.densities[0],
@@ -776,6 +818,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             Some(start.clone()),
             None,
             smearing,
+            multigrid,
         )?;
         if plain.converged || smearing.is_some() {
             return Ok(plain);
@@ -823,7 +866,32 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             None,
             None,
             Some((smearing, width)),
+            super::MultigridScf::Off,
         )
+    }
+    /// Spinor Kohn-Sham with an explicit integration-grid strategy: `multigrid` cascadic or
+    /// V-cycle start on the level-0 grid (`off` and `auto` are the single-level SCF), `smearing`
+    /// as `(scheme, width in Hartree)`.
+    pub fn spinor_kohn_sham_multigrid(
+        &self,
+        functional: &str,
+        electrons: usize,
+        smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
+        options: &super::scf::ScfOptions,
+        multigrid: super::MultigridScf,
+    ) -> Result<super::scf::MeanField<R>> {
+        if let Some((_, width)) = smearing {
+            if !width.is_finite() || width <= 0. {
+                return Err(invalid("the smearing width must be positive and finite"));
+            }
+        }
+        let plain = self.spinor_kohn_sham_solve(
+            functional, electrons, options, None, None, smearing, multigrid,
+        )?;
+        if plain.converged || smearing.is_some() {
+            return Ok(plain);
+        }
+        self.settled_by_smearing(functional, electrons, options, None, plain)
     }
     /// Restarts a converged spinor Kohn-Sham calculation from `ground_state` under an optional
     /// `2m x 2m` Hermitian one-body potential shift, holding `electrons` and optional `width` fixed.
@@ -857,6 +925,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             Some(ground_state.densities[0].clone()),
             shift,
             eff_width,
+            super::MultigridScf::Off,
         )
     }
     /// Spinor Kohn-Sham from the default starts, or from the orbitals of the Fock matrix of
@@ -868,7 +937,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         options: &super::scf::ScfOptions,
         density: Option<Matrix<R>>,
     ) -> Result<super::scf::MeanField<R>> {
-        self.spinor_kohn_sham_solve(functional, electrons, options, density, None, None)
+        self.spinor_kohn_sham_solve(
+            functional,
+            electrons,
+            options,
+            density,
+            None,
+            None,
+            super::MultigridScf::Off,
+        )
     }
     /// Spinor Kohn-Sham started from `density` (a `2m x 2m` density matrix in the frame of
     /// [`super::scf::MeanField::densities`]): the first orbitals are those of its Fock matrix and
@@ -907,10 +984,10 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The eigenpairs of a spinor Fock matrix: through the double-group blocks of the
     /// atom-centered engine when its group is on, the plain eigensolver otherwise.
     fn spinor_eigen(&self, f: Matrix<R>) -> Result<(Vec<R>, Matrix<R>)> {
-        match self.atomic.as_ref() {
+        super::scf::solve_fock(f, |f| match self.atomic.as_ref() {
             Some(engine) if f.nrows() == 2 * self.m() => engine.spinor_eigen(f, &self.lowdin),
             _ => mandacaru_math::linalg::eigen(f),
-        }
+        })
     }
     fn spinor_kohn_sham_solve(
         &self,
@@ -920,6 +997,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         density: Option<Matrix<R>>,
         shift: Option<&Matrix<R>>,
         smearing: Option<(mandacaru_math::smearing::Smearing, f64)>,
+        multigrid: super::MultigridScf,
     ) -> Result<super::scf::MeanField<R>> {
         match self.atomic.as_ref() {
             Some(engine) if options.symmetrize => {
@@ -941,13 +1019,17 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 Some((s, w)) => (s.name(), w),
                 None => ("fermi-dirac", super::occupation::DEFAULT_WIDTH),
             };
-            return R::supercell_spinor_kohn_sham(
+            let mut out = R::supercell_spinor_kohn_sham(
                 self,
                 functional,
                 electrons,
                 options,
                 (scheme, width),
-            );
+            )?;
+            out.raised.multigrid = super::dft::multigrid_name(multigrid).map(|mode| {
+                super::scf::MultigridNote::not_run(mode, super::multigrid::NO_HIERARCHY)
+            });
+            return Ok(out);
         }
         check(self, functional)?;
         if let Some((_, w)) = smearing {
@@ -1007,7 +1089,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             // Fock matrix of the given density. A second start with the frontier spinors turned in
             // spin space was tried beside it and removed: it never gave the lower state (15 cells)
             // and on Au-Be it did not converge in 600 iterations.
-            let (start, start_levels) = match &density {
+            let (mut start, mut start_levels) = match &density {
                 Some(d) => {
                     let (levels, orbitals) =
                         self.spinor_eigen(self.fock_hermitian(evaluate(d)?.fock))?;
@@ -1015,12 +1097,118 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 }
                 None => (core, core_levels),
             };
+            // Cascadic or V-cycle on the level-0 engine, from the core or the given start (see
+            // `crate::multigrid`). Explicit modes only: `auto` keeps a spinor run single-level.
+            let requested = super::dft::multigrid_name(multigrid);
+            let blocked = if self.atomic.is_none() {
+                Some(super::multigrid::NO_HIERARCHY)
+            } else if self.basis.atomic_grid.unwrap_or(0) == 0 {
+                Some(super::multigrid::NO_COARSER_GRID)
+            } else {
+                None
+            };
+            let mut note = requested
+                .zip(blocked)
+                .map(|(mode, why)| super::scf::MultigridNote::not_run(mode, why));
+            let mg_mode = requested.filter(|_| blocked.is_none());
+            if let (Some(name), Some(h_atomic)) = (mg_mode, atomic_h.as_ref()) {
+                let coarse =
+                    crate::atom_centered::kohn_sham::build_coarse_engine(self, options.symmetrize)?;
+                let (mut target_builds, mut coarse_builds) = (0, 0);
+                let outcome = self.multigrid(
+                    multigrid,
+                    &[(vec![start.clone()], vec![start_levels.clone()])],
+                    &crate::multigrid::Channels {
+                        electrons: &[electrons],
+                        smearing: smearing.map(|(scheme, _)| scheme),
+                        width: smearing.map_or(super::occupation::DEFAULT_WIDTH, |(_, w)| w),
+                        degeneracy: 1.,
+                        every_start: false,
+                    },
+                    options,
+                    None,
+                    |d: &[Matrix<R>]| {
+                        coarse_builds += 1;
+                        let mut e = crate::atom_centered::spinor::evaluate_on_engine(
+                            self, &coarse, h_atomic, &d[0], functional,
+                        )?;
+                        if let Some(sh) = shift {
+                            e.fock += sh;
+                            e.energy += (&d[0] * sh).trace().re;
+                        }
+                        Ok((vec![e.fock], e.energy))
+                    },
+                    |d: &[Matrix<R>]| {
+                        target_builds += 1;
+                        let e = evaluate(&d[0])?;
+                        let hubbard = e.hubbard_energy.zip(e.hubbard_report);
+                        Ok((vec![e.fock], e.energy, (e.hartree, e.xc, hubbard)))
+                    },
+                    |f| self.spinor_eigen(self.fock_hermitian(f)),
+                )?;
+                drop(coarse);
+                let stalled = multigrid == super::MultigridScf::VCycle
+                    && matches!(outcome, super::multigrid::Outcome::Warm(..));
+                let hybrid = mandacaru_models::functional(functional)?
+                    .screened_exchange
+                    .is_some();
+                note = Some(super::scf::MultigridNote {
+                    mode: name,
+                    target: target_builds,
+                    coarse: coarse_builds,
+                    reason: super::multigrid::reason(stalled, hybrid),
+                });
+                match outcome {
+                    crate::multigrid::Outcome::Warm(c, levels) => {
+                        if let (Some(c), Some(l)) =
+                            (c.into_iter().next(), levels.into_iter().next())
+                        {
+                            start = c;
+                            start_levels = l;
+                        }
+                    }
+                    crate::multigrid::Outcome::Converged(cycle) => {
+                        let fractional = !cycle
+                            .occupations
+                            .iter()
+                            .all(|f| super::occupation::is_integer(f));
+                        let (eh, exc, hubbard_data) = cycle.parts;
+                        let candidate = super::scf::Candidate {
+                            energy: cycle.energy,
+                            converged: true,
+                            history: cycle.history,
+                            coefficients: cycle.coefficients,
+                            densities: cycle.densities,
+                            energies: cycle.levels,
+                            unstable_pair: None,
+                            occupations: fractional.then_some(cycle.occupations),
+                            aufbau_inversion: None,
+                            entropy: cycle.entropy,
+                        };
+                        let mut out = self.finish(
+                            SpinRep::Spinor,
+                            [electrons.div_ceil(2), electrons / 2],
+                            options,
+                            candidate,
+                            workspace,
+                            Some((functional, eh, exc)),
+                            hubbard_data,
+                            None,
+                            None,
+                        )?;
+                        out.smearing_width = smearing.map(|(_, w)| R::constant(w));
+                        out.raised.multigrid = note;
+                        return Ok(out);
+                    }
+                }
+            }
             let level_buf = [start_levels];
             let filling = smearing.map(|(scheme, w)| super::dft::Filling {
                 levels: &level_buf,
                 width: w,
                 degeneracy: 1.,
                 smearing: scheme,
+                density_mixing: None,
             });
             // A cold start runs on the linearized sphere terms until it settles; one from a given
             // density has the exact ones from the first iteration.
@@ -1083,6 +1271,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 None,
             )?;
             out.smearing_width = smearing.map(|(_, w)| R::constant(w));
+            out.raised.multigrid = note;
             Ok(out)
         })
     }

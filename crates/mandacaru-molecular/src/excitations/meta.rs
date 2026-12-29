@@ -32,6 +32,9 @@ pub(super) fn gradient_samples<R: MolecularReal>(
     let ctx = &integrals.context;
     let m = integrals.m();
     let n = integrals.grid.index.points();
+    if integrals.atomic.is_some() {
+        return ctx.allocate::<R>(0);
+    }
     let gradients = dft::orbital_gradients(integrals)?;
     let mut out = ctx.allocate::<R>(product(&[3, n, m])?)?;
     let mut blocks = SampleBlocks::<R>::new_in(ctx, &gradients, 3 * m, n)?;

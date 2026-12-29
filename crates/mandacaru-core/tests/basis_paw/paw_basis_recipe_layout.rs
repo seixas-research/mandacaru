@@ -84,6 +84,48 @@ fn a_basis_is_bitwise_the_same_on_every_number_of_threads_and_under_a_tight_limi
     }
 }
 
+/// The float32 recipe (confinement, zetas, polarization, filter) forms the float64 shells to
+/// what float32 resolves, and the store keeps the two apart.
+#[test]
+fn a_float32_basis_follows_the_float64_one() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let cases = [
+        ("pbe-sr", "Al", recipe(json!(0.1), "gaussian", 6.)),
+        ("lda-sr", "O", recipe(json!(0.1), "gaussian", 6.)),
+        ("lda-sr", "O", recipe(json!(null), "orbital", 6.)),
+    ];
+    for (set, symbol, recipe) in &cases {
+        let data = read(&ctx, set, symbol);
+        let (wide, told) = basis_recipe::species(&ctx, &data, recipe).unwrap();
+        let (narrow, told32) = basis_recipe::species_in::<f32>(&ctx, &data, recipe).unwrap();
+        assert_eq!(wide.len(), narrow.len(), "{symbol}");
+        for (a, b) in told.confined.iter().zip(&told32.confined) {
+            let (a, b) = (&a.orbital, &b.orbital);
+            eprintln!(
+                "{symbol}: r_c {} {} energy {} {} free {} {}",
+                a.r_c, b.r_c, a.energy, b.energy, a.free_energy, b.free_energy
+            );
+            assert!((a.r_c - b.r_c).abs() < 0.05, "{symbol}: r_c");
+            assert!((a.energy - b.energy).abs() < 2e-4, "{symbol}: level");
+        }
+        for (a, b) in wide.iter().zip(&narrow) {
+            let peak = a.values.iter().fold(0f64, |m, v| m.max(v.abs()));
+            let gap = a
+                .values
+                .iter()
+                .zip(&b.values)
+                .fold(0f64, |m, (x, y)| m.max((x - y).abs()));
+            eprintln!("{symbol} l {} zeta {}: gap {:e}", a.l, a.zeta, gap / peak);
+            assert!(
+                b.values.iter().all(|&v| v == v as f32 as f64),
+                "{symbol}: not float32"
+            );
+            assert!(gap < 2e-2 * peak, "{symbol} l {} zeta {}", a.l, a.zeta);
+        }
+        assert_ne!(format!("{wide:?}"), format!("{narrow:?}"), "{symbol}");
+    }
+}
+
 /// The seconds the context has spent in the stage `name`.
 fn seconds_in(ctx: &Context, name: &str) -> f64 {
     ctx.stage_seconds()
@@ -177,11 +219,14 @@ fn polarization_with(symbol: &str, extra: serde_json::Value) -> (usize, usize, f
 
 #[test]
 fn the_outer_polarization_channel_gives_germanium_a_d_shell_on_its_4p() {
-    // Ge holds a compact 3d state, so the default shell is the f above it; the outer channel
-    // is the d above the 4p. Si, with no d state, is the same either way. The character
-    // fraction scales the Gaussian's radius.
+    // Ge is [Ar] 3d10 4s2 4p2: the orbital to polarize is the outermost 4p, so the default
+    // shell is the d above it, not the f above the filled compact 3d (which the "valence"
+    // channel, the lowest l with no state, still gives). Si, with no d state, is the same
+    // either way. The character fraction scales the Gaussian's radius.
     let (l, base, _) = polarization_with("Ge", json!({}));
-    assert_eq!((l, base), (3, 2), "Ge default: f on the 3d");
+    assert_eq!((l, base), (2, 1), "Ge default: d on the 4p");
+    let (l, base, _) = polarization_with("Ge", json!({"polarization_channel": "valence"}));
+    assert_eq!((l, base), (3, 2), "Ge valence: f on the 3d");
     let (_, _, r_char) = polarization_with("Ge", json!({"polarization_character": 0.25}));
     let (l, base, _) = polarization_with("Ge", json!({"polarization_channel": "outer"}));
     assert_eq!((l, base), (2, 1), "Ge outer: d on the 4p");

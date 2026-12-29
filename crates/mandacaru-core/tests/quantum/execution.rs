@@ -11,7 +11,8 @@ use std::cell::{Cell, RefCell};
 fn context() -> Context {
     Context::new(Some(1), 64 << 20).unwrap()
 }
-/// H2 (0.74 Angstrom, HAO, jordan_wigner, number sector, with singles), built from its integrals.
+/// H2 (0.74 Angstrom, NAO-AE SZ, jordan_wigner, number sector, with singles), built from its
+/// integrals.
 fn h2(ctx: &Context) -> QuantumProblem {
     let geometry = Geometry::new(
         vec![1, 1],
@@ -23,9 +24,15 @@ fn h2(ctx: &Context) -> QuantumProblem {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let reference = integrals
         .mean_field("rhf", [1, 1], &Default::default())
         .unwrap();

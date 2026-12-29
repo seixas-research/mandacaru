@@ -402,9 +402,14 @@ fn nlpb_sinh_cosh_osm(x: f64) -> (f64, f64, f64) {
     }
 }
 
+/// The relative residual of the reaction field in a self-consistent run.
+pub const REACTION_TOLERANCE: f64 = 1e-7;
+
 /// Output of solving the cusp-free reaction-field SCCS-GPE for an all-electron `NAO-AE` density.
 #[derive(Clone, Debug)]
 pub struct ReactionFieldResult {
+    /// The potential of the cavitation energy alone (Hartree).
+    pub v_cav: Vec<f64>,
     /// Total solvation potential $\phi_{\text{pol}} + V_\epsilon + V_{\text{cav}} + V_{\text{ion}}$ (Hartree).
     pub v_solv: Vec<f64>,
     /// Smooth polarization potential $\phi_{\text{pol}} = \phi_{\text{solv}} - \phi_{\text{vac}}$ (Hartree).
@@ -1069,6 +1074,8 @@ pub fn solve_solvation(
 /// * `grad_phi_vac`: analytic gradient $\nabla\phi_{\text{vac}}$ at grid points (only read where $\epsilon > 1$).
 /// * `net_charge`: $N_e - \sum_A Z_A$ (electron-positive convention, i.e., `-formal_charge`).
 /// * `start_phi_pol`: optional warm-start polarization potential from the previous SCF iteration.
+/// * `tolerance`: the relative residual the reaction field is solved to (`REACTION_TOLERANCE`
+///   in an SCF).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_solvation_reaction_field(
     grid: &SpatialGrid,
@@ -1079,6 +1086,7 @@ pub fn solve_solvation_reaction_field(
     grad_phi_vac: &[Vec<f64>; 3],
     net_charge: f64,
     start_phi_pol: Option<&[f64]>,
+    tolerance: f64,
 ) -> Result<ReactionFieldResult> {
     model.validate()?;
     let n = grid.index.points();
@@ -1096,6 +1104,7 @@ pub fn solve_solvation_reaction_field(
     let (kappa2, c_au, valence, kbt, pb_mode, ion_scale) = model.effective_electrolyte();
     if (model.eps_static - 1.0).abs() < 1e-12 && model.surface_tension == 0.0 && kappa2 == 0.0 {
         return Ok(ReactionFieldResult {
+            v_cav: vec![0.0; n],
             v_solv: vec![0.0; n],
             phi_pol: vec![0.0; n],
             grad_phi_pol: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
@@ -1214,7 +1223,7 @@ pub fn solve_solvation_reaction_field(
     }
 
     let max_iter = GPE_MAX_ITERATIONS;
-    let tol = 1e-7;
+    let tol = tolerance;
     let mut iters = 0usize;
     let mut rel_res = 0.0;
     if norm_b > 1e-16 {
@@ -1343,8 +1352,7 @@ pub fn solve_solvation_reaction_field(
                 continuum_virial[a][a] += isotropic;
                 for b in 0..3 {
                     continuum_virial[a][b] += (1.0 / (4.0 * PI))
-                        * (eps[i] * g_tot[a] * g_tot[b]
-                            - grad_phi_vac[a][i] * grad_phi_vac[b][i])
+                        * (eps[i] * g_tot[a] * g_tot[b] - grad_phi_vac[a][i] * grad_phi_vac[b][i])
                         * dv;
                 }
             }
@@ -1423,6 +1431,7 @@ pub fn solve_solvation_reaction_field(
     }
 
     Ok(ReactionFieldResult {
+        v_cav,
         v_solv,
         phi_pol,
         grad_phi_pol,
@@ -1439,6 +1448,224 @@ pub fn solve_solvation_reaction_field(
             residual: rel_res,
         },
     })
+}
+
+/// The derivatives of a discrete solvation energy with respect to what the reaction-field solve
+/// takes: the electron density and the vacuum potential and its gradient at the box points, and
+/// the net charge of the cell.
+pub struct ReactionFieldAdjoint {
+    pub density: Vec<f64>,
+    pub phi_vac: Vec<f64>,
+    pub grad_phi_vac: [Vec<f64>; 3],
+    pub net_charge: f64,
+    /// The derivative with respect to a homogeneous strain of the box, at fixed values at its
+    /// points (spectral derivatives, the volume element and the mean charge).
+    pub virial: [[f64; 3]; 3],
+}
+
+/// The exact derivative of the solvation energy `E(phi_pol) + E_cav + (ion work - ionic energy)`
+/// of [`solve_solvation_reaction_field`], whose electrostatic part is any function of the
+/// polarization potential with the derivative `dphi` at the box points: the adjoint of the
+/// discrete reaction-field equation (one solve of the symmetric operator), of the plateau
+/// alignment and of the ion terms. `solved` is the result of the forward solve.
+#[allow(clippy::too_many_arguments)]
+pub fn reaction_field_adjoint(
+    grid: &SpatialGrid,
+    fft: &mut Fft3,
+    model: &SolventModel,
+    rho_elec: &[f64],
+    phi_vac: &[f64],
+    grad_phi_vac: &[Vec<f64>; 3],
+    solved: &ReactionFieldResult,
+    net_charge: f64,
+    dphi: &[f64],
+    tolerance: f64,
+) -> Result<ReactionFieldAdjoint> {
+    let n = grid.index.points();
+    let dv = grid.index.dv();
+    let volume = dv * n as f64;
+    let zero = || ReactionFieldAdjoint {
+        density: vec![0.0; n],
+        phi_vac: vec![0.0; n],
+        grad_phi_vac: [vec![0.0; n], vec![0.0; n], vec![0.0; n]],
+        net_charge: 0.0,
+        virial: [[0.0; 3]; 3],
+    };
+    let (kappa2, c_au, valence, kbt, pb_mode, ion_scale) = model.effective_electrolyte();
+    let mut out = zero();
+    if (model.eps_static - 1.0).abs() < 1e-12 && model.surface_tension == 0.0 && kappa2 == 0.0 {
+        return Ok(out);
+    }
+    let (g_vecs, g2, is_nyquist) = g_vectors(grid);
+    let mut work = vec![C64::default(); n];
+    let mut accum = vec![C64::default(); n];
+    let has_electrolyte = kappa2 > 0.0;
+    let kappa2_eps0 = model.eps_static * kappa2;
+    let ln_eps = model.eps_static.ln();
+    let mut eps = vec![1.0; n];
+    let mut deps = vec![0.0; n];
+    let mut s = vec![0.0; n];
+    let mut s_ion = vec![0.0; n];
+    let mut ds_ion = vec![0.0; n];
+    for i in 0..n {
+        let (si, dsi) = sccs_switch(rho_elec[i], model.rho_min, model.rho_max);
+        s[i] = si;
+        let (sion, dsion) = if has_electrolyte {
+            sccs_switch(
+                rho_elec[i],
+                model.rho_min * ion_scale,
+                model.rho_max * ion_scale,
+            )
+        } else {
+            (si, dsi)
+        };
+        s_ion[i] = sion;
+        ds_ion[i] = dsion;
+        eps[i] = (ln_eps * (1.0 - si)).exp();
+        deps[i] = -eps[i] * ln_eps * dsi;
+        out.density[i] = solved.v_cav[i] * dv;
+    }
+    let mut a = dphi.to_vec();
+    // The ion work minus the ionic energy (zero for the linear electrolyte) and its slopes.
+    let nonlinear = has_electrolyte && pb_mode == PbMode::Nonlinear;
+    if nonlinear {
+        for i in 0..n {
+            let ex = 1.0 - s_ion[i];
+            if ex <= 0.0 {
+                continue;
+            }
+            let phi_tot = phi_vac[i] + solved.phi_pol[i];
+            let (sh, ch, osm) = nlpb_sinh_cosh_osm(valence * phi_tot / kbt);
+            let slope = ex * c_au * valence * (valence * phi_tot * ch / kbt - sh) * dv;
+            a[i] += slope;
+            out.phi_vac[i] += slope;
+            out.density[i] -= ds_ion[i] * c_au * (valence * sh * phi_tot - 2.0 * kbt * osm) * dv;
+            // The ion terms carry the volume element.
+            let energy = ex * c_au * (valence * sh * phi_tot - 2.0 * kbt * osm) * dv;
+            for k in 0..3 {
+                out.virial[k][k] += energy;
+            }
+        }
+    }
+    // The plateau alignment of a pure dielectric: phi = phi0 - mean_bulk(phi_vac + phi0).
+    if kappa2_eps0 == 0.0 {
+        let bulk: Vec<usize> = (0..n).filter(|&i| s[i] < 0.01).collect();
+        if !bulk.is_empty() {
+            let share = a.iter().sum::<f64>() / bulk.len() as f64;
+            for i in bulk {
+                a[i] -= share;
+                out.phi_vac[i] -= share;
+            }
+        }
+    }
+    let keep: Vec<bool> = is_nyquist
+        .iter()
+        .zip(&g2)
+        .map(|(&nyquist, &g)| !nyquist && (has_electrolyte || g > 1e-14))
+        .collect();
+    let scale: Vec<f64> = eps.iter().map(|&e| 1.0 / e.sqrt()).collect();
+    let d: Vec<f64> = (0..n)
+        .map(|i| {
+            if !has_electrolyte {
+                0.0
+            } else if nonlinear {
+                let exclude = 1.0 - s_ion[i];
+                if exclude > 0.0 {
+                    let phi_tot = phi_vac[i] + solved.phi_pol[i];
+                    let (_, ch, _) = nlpb_sinh_cosh_osm(valence * phi_tot / kbt);
+                    8.0 * PI * valence * valence * c_au / kbt * exclude * ch
+                } else {
+                    0.0
+                }
+            } else {
+                kappa2_eps0 * (1.0 - s_ion[i])
+            }
+        })
+        .collect();
+    let mut spectral = Conservative {
+        fft: &mut *fft,
+        g_vecs: &g_vecs,
+        g2: &g2,
+        keep: &keep,
+        eps: &eps,
+        scale: &scale,
+        shift: kappa2,
+        work: &mut work,
+        accum: &mut accum,
+        hat: vec![C64::default(); n],
+    };
+    spectral.project(&mut a)?;
+    let mut lambda = vec![0.0; n];
+    let norm_a = norm(&a);
+    if norm_a > 1e-16 {
+        let (iters, residual) =
+            spectral.solve(&d, &a, &mut lambda, tolerance, GPE_MAX_ITERATIONS)?;
+        if !(residual <= tolerance * norm_a) {
+            return Err(invalid(format!(
+                "the adjoint of the reaction field did not converge: relative residual {:.2e} \
+                 after {iters} iterations",
+                residual / norm_a
+            )));
+        }
+    }
+    let grad = spectral_gradient(fft, &g_vecs, &is_nyquist, &lambda, &mut work)?;
+    for i in 0..n {
+        let mut dot = 0.0;
+        for k in 0..3 {
+            let total = grad_phi_vac[k][i] + solved.grad_phi_pol[k][i];
+            dot += grad[k][i] * total;
+            out.grad_phi_vac[k][i] = -(eps[i] - 1.0) * grad[k][i];
+        }
+        out.density[i] -= deps[i] * dot;
+    }
+    if has_electrolyte {
+        for i in 0..n {
+            let exclude = 1.0 - s_ion[i];
+            let phi_tot = phi_vac[i] + solved.phi_pol[i];
+            if nonlinear {
+                if exclude > 0.0 {
+                    let (sh, _, _) = nlpb_sinh_cosh_osm(valence * phi_tot / kbt);
+                    out.phi_vac[i] -= lambda[i] * d[i];
+                    out.density[i] += lambda[i] * ds_ion[i] * 8.0 * PI * valence * c_au * sh;
+                }
+            } else {
+                out.phi_vac[i] -= kappa2_eps0 * exclude.max(0.0) * lambda[i];
+                out.density[i] += kappa2_eps0 * ds_ion[i] * phi_tot * lambda[i];
+            }
+        }
+        out.net_charge = 4.0 * PI * lambda.iter().sum::<f64>() / volume;
+        for k in 0..3 {
+            out.virial[k][k] -= out.net_charge * net_charge;
+        }
+    }
+    // The spectral derivatives of the potential and of the adjoint strain with the box.
+    for i in 0..n {
+        for a in 0..3 {
+            for b in 0..3 {
+                out.virial[a][b] += (eps[i] - 1.0) * grad[a][i] * grad_phi_vac[b][i]
+                    + eps[i]
+                        * (grad[a][i] * solved.grad_phi_pol[b][i]
+                            + solved.grad_phi_pol[a][i] * grad[b][i]);
+            }
+        }
+    }
+    // The cavitation energy: the volume element and the gradient of the cavity function.
+    if model.surface_tension > 0.0 {
+        let grad_s = spectral_gradient(fft, &g_vecs, &is_nyquist, &s, &mut work)?;
+        for i in 0..n {
+            let norm2: f64 = (0..3).map(|k| grad_s[k][i].powi(2)).sum();
+            let reg = (norm2 + 1e-4).sqrt();
+            let iso = model.surface_tension * (reg - 1e-2) * dv;
+            for a in 0..3 {
+                out.virial[a][a] += iso;
+                for b in 0..3 {
+                    out.virial[a][b] -=
+                        model.surface_tension * grad_s[a][i] * grad_s[b][i] / reg * dv;
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

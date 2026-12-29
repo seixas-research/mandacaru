@@ -294,7 +294,7 @@ def confined_eigenstate(pp, l: int, r_c: float, *,
 _FREE_CACHE: dict = {}
 
 
-def free_energy(pp, l: int, state: int = 0) -> float:
+def free_energy(pp, l: int, state: int = 0, precision: str = "float64") -> float:
     """Eigenvalue (Hartree) of channel ``l``'s free bound state **in the
     dataset's own operator**, solved exactly as a confined one is but with the
     wall at the end of the radial table.
@@ -307,12 +307,12 @@ def free_energy(pp, l: int, state: int = 0) -> float:
     error from the shift.
     """
     l, state = int(l), int(state)
-    entry = _FREE_CACHE.get((id(pp), l, state))
+    entry = _FREE_CACHE.get(key := (id(pp), l, state, precision))
     if entry is not None and entry[0] is pp:
         return entry[1]
     energy = _native.confinement_free_energy(
-        _context(), *channel_arrays(pp, l, state), state)
-    _FREE_CACHE[(id(pp), l, state)] = (pp, energy)
+        _context(), *channel_arrays(pp, l, state), state, precision)
+    _FREE_CACHE[key] = (pp, energy)
     return energy
 
 

@@ -44,16 +44,23 @@ impl<T: Scalar> Handover<T> {
         Ok(self)
     }
 }
-/// The orbitals of the molecular engine (`f64`, as it stores them) in the Lowdin-orthonormal
-/// frame, both factors rounded once into `T` and multiplied in it.
+/// `value` as a `T`: itself when the two types are one (no other width is passed through, so a
+/// float32 run stays in float32), else rounded once from its own type.
+fn converted<T: Real, S: Real>(value: S) -> T {
+    match (&value as &dyn std::any::Any).downcast_ref::<T>() {
+        Some(same) => *same,
+        None => T::constant(value.report()),
+    }
+}
+/// The orbitals of the molecular engine, in its own type, in the Lowdin-orthonormal frame: both
+/// factors converted into `T` and multiplied in it.
 fn lowdin_coefficients<T: Real, R: MolecularReal>(
     lowdin: &DMatrix<R>,
     orbitals: &DMatrix<Complex<R>>,
     spinor: bool,
 ) -> DMatrix<Complex<T>> {
-    let lowdin_c = lowdin.map(|v| Complex::new(T::constant(v.report()), T::ZERO));
-    let orbitals =
-        orbitals.map(|z| Complex::new(T::constant(z.re.report()), T::constant(z.im.report())));
+    let lowdin_c = lowdin.map(|v| Complex::new(converted::<T, R>(v), T::ZERO));
+    let orbitals = orbitals.map(|z| Complex::new(converted(z.re), converted(z.im)));
     if !spinor {
         return lowdin_c * orbitals;
     }
@@ -176,8 +183,10 @@ fn normalized_overlap<P: Scalar, T: Scalar, R: MolecularReal>(
     current: &Frame<'_, T, R>,
 ) -> Result<DMatrix<Complex<T>>> {
     let ctx = &current.integrals.context;
-    let grid = &current.integrals.grid;
-    let points = grid.index.points();
+    // An all-electron frame is sampled on its atom-centered points, any other on its grid.
+    let integrals = current.integrals;
+    let atomic = integrals.atomic.is_some();
+    let points = integrals.quadrature_points();
     let a = previous.basis.orbitals.len();
     let b = current.integrals.m();
     let element = size_of::<T>();
@@ -187,9 +196,19 @@ fn normalized_overlap<P: Scalar, T: Scalar, R: MolecularReal>(
     // current stored rows read per block): no sample stack of either basis
     // exists. The small orbital transforms retain complex phases without
     // clipping.
-    let mut blocks = SampleBlocks::<T>::new_in(ctx, &current.integrals.samples, b, points)?;
-    let stride = blocks.stride();
-    let _old_block = ctx.reserve(product(&[stride, a, element])?)?;
+    let mut blocks = match atomic {
+        true => None,
+        false => Some(SampleBlocks::<T>::new_in(
+            ctx,
+            &integrals.samples,
+            b,
+            points,
+        )?),
+    };
+    let stride = blocks
+        .as_ref()
+        .map_or(points.min(SampleBlocks::<f64>::BLOCK), SampleBlocks::stride);
+    let _old_block = ctx.reserve(product(&[stride, a + b, element])?)?;
     let mut old = DMatrix::<T>::zeros(stride, a);
     // The basis functions are evaluated from their tabulated radial forms (`f64` setup data of
     // the basis); each value is rounded once into `T` as it enters the contraction.
@@ -198,35 +217,63 @@ fn normalized_overlap<P: Scalar, T: Scalar, R: MolecularReal>(
     let mut old_metric = DMatrix::<T>::zeros(a, a);
     let mut new_metric = DMatrix::<T>::zeros(b, b);
     for start in (0..points).step_by(stride) {
-        let count = blocks.load(start)?;
+        let count = match blocks.as_mut() {
+            Some(blocks) => blocks.load(start)?,
+            None => stride.min(points - start),
+        };
         for i in 0..count {
             previous
                 .basis
-                .evaluate_at(0, grid.point(start + i), &mut raw);
+                .evaluate_at(0, integrals.quadrature_point(start + i), &mut raw);
             for (j, value) in raw.iter().enumerate() {
                 old[(i, j)] = T::constant(*value);
             }
         }
         let old_block = old.rows(0, count);
-        let new_block = nalgebra::DMatrixView::from_slice_with_strides_generic(
-            blocks.values(),
-            nalgebra::Dyn(count),
-            nalgebra::Dyn(b),
-            nalgebra::Const::<1>,
-            nalgebra::Dyn(stride),
-        );
-        cross += old_block.transpose() * new_block;
-        old_metric += old_block.transpose() * old_block;
-        new_metric += new_block.transpose() * new_block;
+        match blocks.as_ref() {
+            Some(blocks) => {
+                let new_block = nalgebra::DMatrixView::from_slice_with_strides_generic(
+                    blocks.values(),
+                    nalgebra::Dyn(count),
+                    nalgebra::Dyn(b),
+                    nalgebra::Const::<1>,
+                    nalgebra::Dyn(stride),
+                );
+                cross += old_block.transpose() * new_block;
+                old_metric += old_block.transpose() * old_block;
+                new_metric += new_block.transpose() * new_block;
+            }
+            None => {
+                let new_block = integrals
+                    .atomic_values(start, count)
+                    .ok_or_else(|| {
+                        mandacaru_math::Error::Invalid(
+                            "an all-electron frame has atom-centered values".into(),
+                        )
+                    })?
+                    .map(converted::<T, R>);
+                let weight: Vec<T> = (start..start + count)
+                    .map(|g| converted(integrals.quadrature_weight(g)))
+                    .collect();
+                let old_weighted = DMatrix::from_fn(count, a, |i, j| old_block[(i, j)] * weight[i]);
+                let new_weighted = DMatrix::from_fn(count, b, |i, j| new_block[(i, j)] * weight[i]);
+                cross += old_weighted.transpose() * &new_block;
+                old_metric += old_weighted.transpose() * old_block;
+                new_metric += new_weighted.transpose() * &new_block;
+            }
+        }
     }
-    let dv = T::constant(grid.index.dv());
+    let dv = match atomic {
+        true => T::ONE,
+        false => T::constant(integrals.grid.index.dv()),
+    };
     let cross = cross * dv;
     let old_metric = old_metric * dv;
     let new_metric = new_metric * dv;
     // The coefficients of the handover (of its own precision) enter the frame's precision.
     let old_coeff = previous
         .coefficients
-        .map(|z| Complex::new(T::constant(z.re.report()), T::constant(z.im.report())));
+        .map(|z| Complex::new(converted(z.re), converted(z.im)));
     let new_orb = response::orbitals(current.reference, current.model)?;
     let new_coeff =
         lowdin_coefficients::<T, R>(&current.integrals.lowdin, &new_orb, current.model.spinor);
@@ -529,7 +576,7 @@ pub fn carry<T: Scalar, P: Scalar, R: MolecularReal>(
                 ));
             };
             moved.push(index);
-            angles.push(T::constant(angle.report()) * weight);
+            angles.push(converted::<T, P>(angle) * weight);
             jacobian.push((old_idx, weight));
         }
     }
@@ -540,7 +587,7 @@ pub fn carry<T: Scalar, P: Scalar, R: MolecularReal>(
             .map(|k| {
                 let (oi, wi) = jacobian[k / n_new];
                 let (oj, wj) = jacobian[k % n_new];
-                T::constant(h[oi * n_old + oj].report()) * wi * wj
+                converted::<T, P>(h[oi * n_old + oj]) * wi * wj
             })
             .collect::<Vec<_>>()
     });

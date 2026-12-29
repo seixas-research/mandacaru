@@ -435,13 +435,23 @@ impl PyContext {
         &self,
         py: Python<'_>,
         labels: Vec<String>,
-        state: numpy::PyReadonlyArray1<'_, mandacaru_math::C64>,
+        state: super::StateAmplitudes<'_>,
     ) -> PyResult<Vec<f64>> {
-        let state = state.as_slice()?.to_vec();
-        py.detach(|| {
-            mandacaru_quantum::measurement::state_expectations(&self.inner, &labels, &state)
-        })
-        .map_err(error)
+        use mandacaru_quantum::measurement::state_expectations;
+        match state {
+            super::StateAmplitudes::Float32(state) => {
+                let state = state.as_slice()?.to_vec();
+                // Computed in float32; the answer is Python floats.
+                py.detach(|| state_expectations(&self.inner, &labels, &state))
+                    .map(|values| values.into_iter().map(f64::from).collect())
+                    .map_err(error)
+            }
+            super::StateAmplitudes::Float64(state) => {
+                let state = state.as_slice()?.to_vec();
+                py.detach(|| state_expectations(&self.inner, &labels, &state))
+                    .map_err(error)
+            }
+        }
     }
 
     pub(super) fn compile_circuit_impl(

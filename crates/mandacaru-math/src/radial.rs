@@ -11,7 +11,7 @@ pub fn integrate(r: &[f64], values: &[f64]) -> Result<f64> {
 
 /// [`integrate`] on a mesh and values in the scalar `R`; at `f64` it is `integrate`, operation
 /// for operation.
-pub fn integrate_in<R: crate::Real + std::iter::Sum>(r: &[R], values: &[R]) -> Result<R> {
+pub fn integrate_in<R: crate::Real>(r: &[R], values: &[R]) -> Result<R> {
     if r.len() < 4
         || values.len() != r.len()
         || r[0] < R::ZERO
@@ -28,7 +28,7 @@ pub fn integrate_in<R: crate::Real + std::iter::Sum>(r: &[R], values: &[R]) -> R
     Ok(r.windows(2)
         .zip(values.windows(2))
         .map(|(r, v)| half * (r[1] - r[0]) * (v[0] + v[1]))
-        .sum())
+        .fold(-R::ZERO, |sum, term| sum + term))
 }
 pub fn validate(r: &[f64], values: &[f64]) -> Result<()> {
     if r.len() < 4 || values.len() != r.len() || r[0] < 0. || r.windows(2).any(|w| w[1] <= w[0]) {
@@ -44,19 +44,33 @@ pub fn validate(r: &[f64], values: &[f64]) -> Result<()> {
 /// nonuniform ones otherwise.
 pub fn gradient(x: &[f64], f: &[f64]) -> Result<Vec<f64>> {
     validate(x, f)?;
+    gradient_in::<f64>(x, f)
+}
+/// [`gradient`] on a mesh and values in the scalar `R`; at `f64` it is `gradient`, operation for
+/// operation.
+pub fn gradient_in<R: crate::Real>(x: &[R], f: &[R]) -> Result<Vec<R>> {
+    if x.len() != f.len() || x.windows(2).any(|w| w[1] <= w[0]) {
+        return Err(invalid(
+            "a radial gradient needs increasing radii and matching values",
+        ));
+    }
+    if x.iter().chain(f).any(|v| !v.is_finite_value()) {
+        return Err(invalid("radial mesh and values must be finite"));
+    }
     let n = x.len();
     if n < 3 {
         return Err(invalid("a second-order gradient needs three points"));
     }
+    let [half, two, three_halves] = [0.5, 2., 1.5].map(R::constant);
     let steps = x.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
-    let mut out = vec![0.; n];
+    let mut out = vec![R::ZERO; n];
     if steps.iter().all(|s| *s == steps[0]) {
         let h = steps[0];
         for i in 1..n - 1 {
-            out[i] = (f[i + 1] - f[i - 1]) / (2. * h);
+            out[i] = (f[i + 1] - f[i - 1]) / (two * h);
         }
-        out[0] = (-1.5 * f[0] + 2. * f[1] - 0.5 * f[2]) / h;
-        out[n - 1] = (0.5 * f[n - 3] - 2. * f[n - 2] + 1.5 * f[n - 1]) / h;
+        out[0] = (-three_halves * f[0] + two * f[1] - half * f[2]) / h;
+        out[n - 1] = (half * f[n - 3] - two * f[n - 2] + three_halves * f[n - 1]) / h;
         return Ok(out);
     }
     for i in 1..n - 1 {
@@ -65,11 +79,11 @@ pub fn gradient(x: &[f64], f: &[f64]) -> Result<Vec<f64>> {
             / (hs * hd * (hd + hs));
     }
     let (d1, d2) = (steps[0], steps[1]);
-    out[0] = -(2. * d1 + d2) / (d1 * (d1 + d2)) * f[0] + (d1 + d2) / (d1 * d2) * f[1]
+    out[0] = -(two * d1 + d2) / (d1 * (d1 + d2)) * f[0] + (d1 + d2) / (d1 * d2) * f[1]
         - d1 / (d2 * (d1 + d2)) * f[2];
     let (d1, d2) = (steps[n - 3], steps[n - 2]);
     out[n - 1] = d2 / (d1 * (d1 + d2)) * f[n - 3] - (d2 + d1) / (d1 * d2) * f[n - 2]
-        + (2. * d2 + d1) / (d2 * (d1 + d2)) * f[n - 1];
+        + (two * d2 + d1) / (d2 * (d1 + d2)) * f[n - 1];
     Ok(out)
 }
 /// Gauss–Legendre nodes and weights, generated natively by Newton iteration.

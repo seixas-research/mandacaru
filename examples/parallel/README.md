@@ -8,7 +8,7 @@ refused.
 
 | File | What it is |
 | --- | --- |
-| `01_h4_rhf_ranks.py` | A four-atom hydrogen chain, restricted Hartree-Fock (HAO, grid spacing 0.4): the Cholesky vectors are split over the ranks |
+| `01_h4_rhf_ranks.py` | A four-atom hydrogen chain, restricted Hartree-Fock (NAO-AE SZ): the Cholesky vectors are split over the ranks |
 | `02_lih_crystal_ranks.py` | A two-atom LiH crystal, PAW-LCAO SZ, 4 k-points, with forces and stress: the k-points are split over the ranks (needs `MANDACARU_PAW_PATH`) |
 | `job_script.sh` | A batch job template: nodes, ranks per node, threads per rank, walltime, node-local scratch, the build line and the launch |
 

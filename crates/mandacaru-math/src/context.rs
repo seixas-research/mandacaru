@@ -133,7 +133,7 @@ pub struct Context {
     /// The `auto` layout: the processors, `kpts = bands = 1` in `layout`, spread over the
     /// k-point tasks of each region (see [`Context::with_auto_layout`]).
     auto: bool,
-    /// Whether the float32 kernels may run on the system device ([`Context::device`]).
+    /// Whether the kernels may run on the system device ([`Context::device`]).
     device: bool,
     /// The device kernels this calculation has run ([`Context::device_report`]).
     device_use: Arc<crate::device::DeviceUse>,
@@ -502,14 +502,14 @@ impl Context {
             cancel: Arc::new(AtomicBool::new(false)),
         })
     }
-    /// This context with the device off: every float32 kernel runs on the host. A calculation
-    /// that must give the same bits on a machine without a device asks for it.
+    /// This context with the device off: every kernel, float32 and float64, runs on the host. A
+    /// calculation that must give the same bits on a machine without a device asks for it.
     pub fn without_device(mut self) -> Self {
         self.device = false;
         self
     }
-    /// The system device the float32 kernels of large shapes run on (Metal on Apple silicon), or
-    /// `None` on a machine without one or in a context [`without_device`](Self::without_device).
+    /// The system device the kernels of large shapes run on (CUDA on Linux, float32 and float64;
+    /// Metal on Apple silicon, float32), or `None` on a machine without one or in a context [`without_device`](Self::without_device).
     /// It is opened on the first call in the process.
     pub fn device(&self) -> Option<&'static mandacaru_gpu::Device> {
         if self.device {
@@ -584,12 +584,26 @@ impl Context {
         let on_host_below = h_products + h_transforms + h_solves + h_rotations + h_overlaps;
         let on_host_refused = r_products + r_transforms + r_solves + r_rotations + r_overlaps;
         if on_device == 0 && on_host_below + on_host_refused == 0 {
-            return format!("CPU (GPU available: {name}, {backend}; no GPU kernels dispatched)");
+            let f32_only = if device.supports_f64() {
+                ""
+            } else {
+                "; float32 only"
+            };
+            return format!(
+                "CPU (GPU available: {name}, {backend}; no GPU kernels dispatched{f32_only})"
+            );
         }
         let prefix = if on_device > 0 {
             format!("GPU ({name}, {backend})")
         } else {
             format!("CPU (GPU available: {name}, {backend})")
+        };
+        // A device with no float64 (Metal) leaves every float64 kernel to the host; that route
+        // is not in the counts.
+        let note = if device.supports_f64() {
+            ""
+        } else {
+            "; float64 kernels run on the host (the device computes float32 only)"
         };
         format!(
             "{prefix}: {products} matrix products, {transforms} transforms, {solves} \
@@ -598,7 +612,7 @@ impl Context {
              transforms, {h_solves} Poisson solves, {h_rotations} rotations, {h_overlaps} \
              overlaps; on the host, above it but not taken by the device: {r_products} matrix \
              products, {r_transforms} transforms, {r_solves} Poisson solves, {r_rotations} \
-             rotations, {r_overlaps} overlaps"
+             rotations, {r_overlaps} overlaps{note}"
         )
     }
     /// This context with its processors arranged as `kpts x bands x threads`, `threads` being the
@@ -769,23 +783,32 @@ impl Context {
         crate::StageGuard::start(&self.stages, name)
     }
     /// Runs `f` inside this context's Rayon thread pool so every nested `.par_iter()` /
-    /// `.into_par_iter()` obeys `parallelization` (never leaking onto Rayon's global pool) and
-    /// records the pool's width in [`Context::workers_peak`], while marking the driving thread
-    /// so [`Context::report`] and [`Context::stage`] remain active.
+    /// `.into_par_iter()` obeys `parallelization` (never leaking onto Rayon's global pool),
+    /// while marking the driving thread so [`Context::report`] and [`Context::stage`] remain
+    /// active. A pool of more than one worker records its width in [`Context::workers_peak`];
+    /// a one-processor context runs `f` on a pool of one thread and records no worker. Inside a
+    /// lane of a parallel region, or when the operating system refuses the threads, `f` runs on
+    /// the calling thread.
     pub fn install_pool<R: Send>(&self, f: impl FnOnce() -> R + Send) -> R {
         let workers = self.layout.workers().max(1);
-        if let Some(pool) = self.pool() {
-            self.workers.record_peak(workers);
-            let id = self.id();
-            pool.install(|| {
-                let _scope = enter_scope(id, workers, false);
-                let _driver = crate::stages::DriverMark::enter(id);
-                f()
-            })
+        let pool = if workers == 1 {
+            // Without a pool of its own a `.par_iter()` would run on Rayon's global pool.
+            self.pool.get_or_init(|| build_pool(1)).as_ref()
         } else {
-            self.workers.record_peak(1);
-            f()
+            self.pool()
+        };
+        let Some(pool) = pool else {
+            return f();
+        };
+        if workers > 1 {
+            self.workers.record_peak(workers);
         }
+        let id = self.id();
+        pool.install(|| {
+            let _scope = enter_scope(id, workers, false);
+            let _driver = crate::stages::DriverMark::enter(id);
+            f()
+        })
     }
     /// Temporarily suspends live progress reporting on this context while running `f` (for
     /// example, backup SCF guesses that should not open duplicate iteration tables).

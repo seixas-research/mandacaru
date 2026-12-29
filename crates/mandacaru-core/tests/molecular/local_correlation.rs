@@ -23,7 +23,7 @@ fn full_domains_and_zero_pno_cutoff_recover_canonical_mp2_energy_and_density() {
             &ctx,
             geometry,
             grid,
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::NAO_SZ,
             "spectral",
             Some(1e-10),
         )
@@ -115,7 +115,7 @@ fn open_shell_dlpno_mp2_matches_rhf_on_closed_shell_and_canonical_ump2_at_full_d
             &ctx,
             h4,
             grid4,
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::NAO_SZ,
             "spectral",
             Some(1e-10),
         )
@@ -160,7 +160,7 @@ fn open_shell_dlpno_mp2_matches_rhf_on_closed_shell_and_canonical_ump2_at_full_d
             &ctx,
             h3,
             grid3,
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::NAO_SZ,
             "spectral",
             Some(1e-10),
         )

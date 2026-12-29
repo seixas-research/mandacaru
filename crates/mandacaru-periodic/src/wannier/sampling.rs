@@ -819,28 +819,3 @@ where
     }
     Ok(out)
 }
-
-impl<R: PeriodicReal> Frame<R> {
-    /// This frame as the float64 frame the stored Wannier channel holds: every value widened
-    /// exactly (the stored Bloch states are read as float64 whatever their archive).
-    pub fn widened(self, ctx: &mandacaru_math::Context) -> Result<Frame<f64>> {
-        let wide = |m: &DMatrix<Complex<R>>| {
-            DMatrix::<C64>::from_fn(m.nrows(), m.ncols(), |i, j| {
-                C64::new(m[(i, j)].re.report(), m[(i, j)].im.report())
-            })
-        };
-        let buffer = |b: &Buffer<R>| -> Result<Buffer<f64>> {
-            ctx.copy_slice(&b.as_slice().iter().map(|v| v.report()).collect::<Vec<_>>())
-        };
-        Ok(Frame {
-            fractional: self.fractional,
-            projections: wide(&self.projections),
-            coefficients: wide(&self.coefficients),
-            energies: buffer(&self.energies)?,
-            levels: buffer(&self.levels)?,
-            components: self.components,
-            samples: self.samples,
-            _memory: self._memory,
-        })
-    }
-}

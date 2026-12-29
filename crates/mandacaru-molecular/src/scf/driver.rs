@@ -462,6 +462,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     options,
                     projector,
                     current.coefficients.clone(),
+                    0,
                 )?;
                 if better(&second, Some(&current)) {
                     second
@@ -469,6 +470,23 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     current
                 }
             });
+        }
+        // A run no stage above converged: the level-shifted descent from its best point.
+        if let Some(current) = best.as_ref().filter(|b| !b.converged) {
+            let shifted = self.context.without_progress(|| {
+                shifted_descent(
+                    &source,
+                    method,
+                    &h,
+                    particles,
+                    options,
+                    projector,
+                    current.coefficients.clone(),
+                )
+            })?;
+            if better(&shifted, Some(current)) {
+                best = Some(shifted);
+            }
         }
         let best = best.ok_or_else(|| invalid("SCF requires at least one start"))?;
         let best = follow_instabilities(&source, method, &h, particles, options, projector, best)?;
@@ -559,10 +577,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             aufbau_inversion: best.aufbau_inversion,
             entropy_energy: best.entropy,
             smearing_width: None,
+            raised: Raised {
+                residual: self.raised_residual(options.tolerance, best.energy),
+                multigrid: None,
+            },
             natural_occupations,
             model_orbitals,
             frame_error: None,
             frame_adapted: false,
+            frame_unresolved: false,
             model: Mutex::new(None),
             kramers_pairing,
             functional: None,
@@ -571,6 +594,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             hubbard_energy: None,
             hubbard: None,
             projection: projector.map(|projector| projector.record()),
+            grid_wedge: None,
             periodic_reference: None,
             solvation: self.solvent.as_ref().and_then(|s| s.last_state()),
             _memory: workspace,

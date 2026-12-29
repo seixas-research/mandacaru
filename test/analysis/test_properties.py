@@ -4,6 +4,8 @@ IR/Raman spectroscopy with Non-Analytical Correction (NAC), real-space LDOS, and
 from __future__ import annotations
 
 from ase import Atoms
+from ase.build import molecule
+from ase.io import read as ase_read
 import matplotlib
 import numpy as np
 
@@ -211,3 +213,40 @@ def test_ldos_volumetric_export_and_stm_simulation(tmp_path):
     fig, _ = stm_cc.plot(path=png_path)
     assert csv_path.is_file() and npz_path.is_file() and json_path.is_file() and png_path.is_file()
     matplotlib.pyplot.close(fig)
+
+
+def test_h2o_normal_mode_trajectory_and_static_vectors(tmp_path):
+    h2o = molecule("H2O")
+    calc = Mandacaru(
+        method="dft",
+        xc="lda",
+        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+        txt=str(tmp_path / "h2o.txt"),
+    )
+    h2o.calc = calc
+    try:
+        h2o.get_potential_energy()
+        spec = calc.get_ir_raman_spectrum(compute_raman=False)
+        traj_path = tmp_path / "h2o_bend.traj"
+        axsf_path = tmp_path / "h2o_bend.axsf"
+        vec_path = tmp_path / "h2o_bend_vec.extxyz"
+        xsf_path = tmp_path / "h2o_bend_vec.xsf"
+
+        raw_t = spec.export_normal_mode(traj_path, mode_index=6, style="trajectory", amplitude=0.2, n_frames=16)
+        spec.export_normal_mode(axsf_path, mode_index=6, style="trajectory", amplitude=0.2, n_frames=16)
+        raw_v = spec.export_normal_mode(vec_path, mode_index=6, style="vectors", amplitude=0.25, vector_scale="velocity_ang_fs")
+        spec.export_normal_mode(xsf_path, mode_index=6, style="vectors", amplitude=0.25, vector_scale="displacement")
+
+        frames = ase_read(str(traj_path), index=":")
+        assert len(frames) == 16
+        assert frames[0].get_velocities().shape == (3, 3)
+        assert "ANIMSTEPS 16" in axsf_path.read_text(encoding="utf-8")
+
+        static_atoms = ase_read(str(vec_path))
+        assert np.allclose(static_atoms.positions, h2o.positions, atol=1e-5)
+        assert np.linalg.norm(static_atoms.get_velocities()) > 0.0
+        assert raw_v["vectors"].shape == (3, 3)
+        assert "ATOMS" in xsf_path.read_text(encoding="utf-8")
+        assert raw_t["period_fs"] > 0.0
+    finally:
+        calc.close()

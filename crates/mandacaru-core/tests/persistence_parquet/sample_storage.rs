@@ -124,7 +124,8 @@ fn hydrogen_pair() -> (Geometry, SpatialGrid) {
         LengthUnit::Bohr,
     )
     .unwrap();
-    let grid = SpatialGrid::from_geometry(&geometry, [0.5; 3], false, false).unwrap();
+    // Fine enough that the orbital stacks, not the basis build, set the peak.
+    let grid = SpatialGrid::from_geometry(&geometry, [0.2; 3], false, false).unwrap();
     (geometry, grid)
 }
 
@@ -132,7 +133,7 @@ fn hydrogen_pair() -> (Geometry, SpatialGrid) {
 fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
     let (geometry, grid) = hydrogen_pair();
     let points = grid.index.points();
-    let spec = r#"{"name":"HAO","virtual_orbitals":1}"#;
+    let spec = crate::basis_specs::GTO_SPLIT;
     fn build<R: MolecularReal>(
         context: &Context,
         (geometry, grid): (&Geometry, &SpatialGrid),
@@ -174,7 +175,7 @@ fn float32_construction_never_holds_a_float64_stack_and_follows_geometry() {
     );
     let context = Context::new(Some(1), 64 << 20).unwrap();
     {
-        let plain = r#"{"name":"HAO"}"#;
+        let plain = crate::basis_specs::GTO_MINIMAL;
         let float64 = build::<f64>(&context, parts, plain);
         let float32 = build::<f32>(&context, parts, plain);
         // The float32 build contracts its matrices from the rounded stored

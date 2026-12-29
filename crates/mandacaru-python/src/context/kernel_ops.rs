@@ -180,21 +180,15 @@ impl PyContext {
     ) -> PyResult<molecular::PyIntegrals> {
         let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
         let geometry = geometry.inner.clone();
-        let is_nao_ae = serde_json::from_str::<serde_json::Value>(basis_spec)
-            .ok()
-            .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s == "NAO-AE"))
-            .unwrap_or(false);
-        let zero_cell = !geometry.pbc().iter().any(|&p| p)
-            && geometry
-                .cell()
-                .iter()
-                .all(|row| row.iter().all(|&v| v == 0.0));
+        let is_nao_ae = crate::molecular::is_all_electron(basis_spec);
         let grid = match grid {
             Some(grid) => grid.inner.clone(),
-            None if is_nao_ae && zero_cell => mandacaru_math::SpatialGrid::from_geometry_padded(
+            // The default grid of an all-electron molecule's sampled output: its integrals are
+            // atom-centered, so the requested spacing is ignored.
+            None if is_nao_ae => mandacaru_molecular::integrals::output_grid_of(
                 &geometry,
-                [spacing_bohr; 3],
-                4.0 * mandacaru_math::units::ANGSTROM_TO_BOHR,
+                mandacaru_molecular::integrals::OUTPUT_GRID_SPACING
+                    * mandacaru_math::units::ANGSTROM_TO_BOHR,
             )
             .map_err(error)?,
             None => mandacaru_math::SpatialGrid::from_geometry(
@@ -205,7 +199,7 @@ impl PyContext {
             )
             .map_err(error)?,
         };
-        py.detach(|| {
+        let build = move || -> mandacaru_math::Result<_> {
             // A `"hubbard"` key of the recipe is the `hubbard_u` request of an all-electron basis
             // (the shells are formed from the built basis); the recipe reader never sees it.
             let (basis_spec, request) = split_hubbard(basis_spec)?;
@@ -213,7 +207,12 @@ impl PyContext {
             match precision {
                 mandacaru_math::storage::Precision::Float32 => {
                     let basis = mandacaru_basis::Basis::build(&self.inner, &geometry, basis_spec)?;
-                    let samples = basis.sample(&self.inner, &grid, precision)?;
+                    let samples = mandacaru_molecular::integrals::orbital_samples(
+                        &self.inner,
+                        &basis,
+                        &grid,
+                        precision,
+                    )?;
                     let built = mandacaru_molecular::MolecularIntegrals::<f32>::build(
                         &self.inner,
                         (geometry, grid, basis),
@@ -242,8 +241,9 @@ impl PyContext {
                     Ok(molecular::PyIntegrals::wide(built))
                 }
             }
-        })
-        .map_err(error)
+        };
+        py.detach(|| crate::cancel::on_pool(&self.inner, build))
+            .map_err(error)
     }
 
     pub(super) fn paw_molecular_integrals_impl(
@@ -276,7 +276,7 @@ impl PyContext {
             }
         }
         let _metadata = self.inner.reserve(metadata.len()).map_err(error)?;
-        py.detach(|| match precision {
+        py.detach(crate::cancel::pooled(&self.inner, || match precision {
             mandacaru_math::storage::Precision::Float32 => Ok(molecular::PyIntegrals::float32(
                 mandacaru_molecular::paw::build_float32(
                     &self.inner,
@@ -299,7 +299,7 @@ impl PyContext {
                     cholesky_tolerance,
                 )?,
             )),
-        })
+        }))
         .map_err(error)
     }
 

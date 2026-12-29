@@ -1,294 +1,158 @@
 (finite-size)=
 # Finite-size corrections for periodic supercells
 
-In periodic electronic-structure calculations, a finite simulation cell (the supercell)
-is periodically replicated throughout space. While this eliminates artificial surface effects,
-it introduces spurious finite-size errors arising from the periodic boundary conditions.
-Mandacaru provides three complementary, physics-based finite-size correction schemes
-implemented entirely in its native Rust core (`mandacaru-core`):
+A many-body method on a crystal solves a finite supercell, repeated periodically. Each electron
+and its exchange-correlation hole then meet their own images, and the `k = 0` term of the Coulomb
+sum is missing. `Mandacaru.finite_size_correction(scheme)` estimates what that costs from the
+state the run converged: its one- and two-body density matrices, the orbitals and the lattice.
 
-1. **Model Periodic Coulomb (MPC)**: A real-space and reciprocal-space modification of
-   the electron–electron Coulomb interaction replacing the periodic Ewald kernel with the
-   truncated Wigner–Seitz kernel for exchange and correlation.
-2. **Kwee–Zhang–Krakauer (KZK)**: A size-dependent local density approximation (LDA) functional
-   parameterized from quantum Monte Carlo simulations of the finite uniform electron gas.
-3. **Chiesa–Ceperley–Martin–Holzmann (CCMH)**: An analytic reciprocal-space extrapolation of the
-   static structure factor $S(\mathbf{k})$ that accounts for long-wavelength plasmon excitations
-   missing at $\mathbf{k} = \mathbf{0}$.
+| scheme | what it evaluates |
+| --- | --- |
+| `"mpc"` | model periodic Coulomb: the minimum-image kernel in place of the periodic one, on the exchange-correlation hole |
+| `"ccmh"` | Chiesa-Ceperley-Martin-Holzmann: the missing `k = 0` term from the small-`k` limit of the structure factor |
+| `"kzk"` | Kwee-Zhang-Krakauer: a size-dependent LDA evaluated on the density of the state |
 
----
-
-## Physical origins of finite-size errors
-
-Finite-size errors in periodic supercells belong to two distinct physical classes:
-
-### One-body (kinetic) errors
-One-body finite-size errors arise from the discrete sampling of the Brillouin zone.
-For a supercell of linear dimension $L$, momentum space is sampled on a grid with spacing
-$\Delta k \sim 2\pi/L$. In metallic systems with a sharp Fermi surface, this leads to an
-oscillatory error decaying as $\mathcal{O}(L^{-1})$ or $\mathcal{O}(L^{-2})$. In insulating
-systems with a band gap, the density matrix decays exponentially, leading to an exponential
-convergence with supercell size.
-
-### Two-body (Coulomb and correlation) errors
-Two-body finite-size errors stem from the periodic Ewald summation used to evaluate Coulomb
-interactions:
-
-$$
-v_E(\mathbf{r}) = \sum_{\mathbf{R}} \frac{1}{|\mathbf{r} - \mathbf{R}|}
-$$
-
-Because of periodic boundary conditions:
-- **Exchange–correlation hole self-interaction**: The localized exchange–correlation hole
-  $\rho_{\text{xc}}(\mathbf{r}_1, \mathbf{r}_2)$ surrounding an electron interacts not only with
-  that electron but also with periodic image holes in neighboring replica cells. This creates an
-  artificial attractive self-interaction that decays slowly as $\mathcal{O}(L^{-1})$.
-- **Missing long-wavelength excitations**: In a finite supercell, collective charge fluctuations
-  (plasmons) with wavelengths $\lambda > L$ (i.e., $|\mathbf{k}| < 2\pi/L$) cannot fit inside the box.
-  The long-range $1/k^2$ Coulomb singularity at $\mathbf{k} = \mathbf{0}$ is conventionally dropped,
-  omitting the zero-point energy of long-wavelength plasmons.
-
----
-
-## Model Periodic Coulomb (MPC)
-
-The Model Periodic Coulomb method replaces the periodic Ewald interaction $v_E(\mathbf{r})$
-with the truncated Wigner–Seitz potential $v_{\text{WS}}(\mathbf{r})$ when evaluating the
-electron–electron exchange and correlation energy.
-
-Inside the Wigner–Seitz primitive cell $\Omega_{\text{WS}}$, $v_{\text{WS}}(\mathbf{r}) = 1/|\mathbf{r}|$,
-and outside it conforms to the minimum-image convention:
-
-$$
-v_{\text{WS}}(\mathbf{r}) = \frac{1}{|\mathbf{r} - \mathbf{R}_{\text{min}}(\mathbf{r})|}
-$$
-
-### The exchange–correlation hole correction
-The hole energy difference between the periodic Ewald kernel and the Wigner–Seitz kernel is:
-
-$$
-\Delta E_{\text{hole}} = \frac{1}{2} \int_\Omega d\mathbf{r}_1 \int_\Omega d\mathbf{r}_2\,
-\left[ v_E(\mathbf{r}_1 - \mathbf{r}_2) - v_{\text{WS}}(\mathbf{r}_1 - \mathbf{r}_2) \right]
-\rho_{\text{xc}}(\mathbf{r}_1, \mathbf{r}_2)
-$$
-
-In a correlated wavefunction or variational state, the exchange–correlation hole is computed
-from the one-body reduced density matrix (1-RDM) $D_{pr}$ and two-body reduced density matrix
-(2-RDM) $\Gamma_{pqrs}$:
-
-$$
-\rho_{\text{xc}}(\mathbf{r}_1, \mathbf{r}_2) = \rho_2(\mathbf{r}_1, \mathbf{r}_2) - \rho(\mathbf{r}_1)\rho(\mathbf{r}_2)
-$$
-
-A fundamental exact trace identity guarantees electron conservation in the hole:
-
-$$
-\sum_q \left( \Gamma_{pqrq} - D_{pr} D_{qq} \right) = -D_{pr}
-$$
-
-Mandacaru verifies this trace identity to machine precision before contracting tensors.
-
-### Madelung double-counting resolution
-A standard periodic Hamiltonian already includes single-particle Madelung self-interaction
-corrections $v_M/2$ per electron in the total energy. Evaluating $\Delta E_{\text{hole}}$ without
-accounting for the single-particle self-energy double-counts the Madelung contribution.
-Mandacaru applies the exact corrected relation:
-
-$$
-\Delta E_{\text{MPC}} = \Delta E_{\text{hole}} - \frac{1}{2} N_e v_M
-$$
-
-where $N_e$ is the number of electrons in the supercell and $v_M$ is the lattice Madelung constant:
-
-$$
-v_M = \lim_{\mathbf{r} \to \mathbf{0}} \left[ v_E(\mathbf{r}) - \frac{1}{|\mathbf{r}|} \right]
-$$
-
-### Numerical implementation in Rust
-- **Voxel self-potential**: The self-potential of an orthogonal grid voxel is integrated analytically
-  using the divergence theorem over the six polyhedral faces (12 planar triangles):
-  $$
-  \Phi_{\text{voxel}} = \frac{1}{V_{\text{box}}} \int_{\text{box}} \frac{d\mathbf{r}}{|\mathbf{r}|}
-  $$
-- **FFT circular convolution**: The truncated Wigner–Seitz convolution is evaluated in $\mathcal{O}(N \log N)$
-  time using 3D fast Fourier transforms.
-- **Richardson extrapolation**: On discretized grids, the contact potential exhibits an $\mathcal{O}(h^2)$
-  quadrature discretization error. Mandacaru employs Richardson extrapolation across grid densities
-  to satisfy analytic integration gates within 1%.
-
----
-
-## Kwee–Zhang–Krakauer (KZK) functional
-
-The KZK method replaces the conventional uniform electron gas (LDA) exchange and correlation
-functional with a size-dependent functional $e_{\text{KZK}}(r_s, L)$ parameterized from
-quantum Monte Carlo calculations in finite periodic cubic boxes:
-
-$$
-\Delta E_{\text{KZK}} = \int_\Omega \rho(\mathbf{r}) \left[ e_{\text{KZK}}(\rho(\mathbf{r}), L) - e_{\text{LDA}}(\rho(\mathbf{r})) \right] d\mathbf{r}
-$$
-
-where $r_s(\mathbf{r}) = \left(\frac{3}{4\pi \rho(\mathbf{r})}\right)^{1/3}$ is the local Seitz radius
-and $L = \Omega^{1/3}$ is the effective cubic box length.
-
-### Functional formulation
-KZK partitions the Seitz radius into three distinct regimes:
-1. **Low $r_s$ (high density)**:
-   $$
-   e_x(r_s, L) = -\frac{A_0}{r_s} + \frac{A_1}{L} + \frac{A_2 r_s}{L^2} + \frac{A_3 r_s^2}{L^3}
-   $$
-   where $A_0 = \frac{3}{4}\left(\frac{3}{2\pi}\right)^{2/3} \approx 0.45816529$ is the Slater exchange constant.
-2. **High $r_s$ (low density)**:
-   $$
-   e_{\text{KZK}}(r_s, L) = e_{\text{LDA}}(r_s) + \frac{G_1}{L} + \frac{G_2}{L^2 r_s^{1/2}} + \frac{G_3}{L^3 r_s} + \frac{G_4}{L^4 r_s^{3/2}}
-   $$
-3. **Intermediate $r_s$**:
-   A continuous $C^1$ cubic polynomial matches values and first derivatives continuously across the
-   boundaries $\gamma_l$, $\gamma$, and $\gamma_h$.
-
-Mandacaru uses the exact derivative from the Perdew–Zunger correlation relation:
-
-$$
-v_c(r_s) = e_c(r_s) - \frac{r_s}{3} \frac{de_c(r_s)}{dr_s} \implies \frac{de_c}{dr_s} = \frac{3}{r_s} \left( e_c - v_c \right)
-$$
-
-Compensated summation guarantees that in the thermodynamic limit $L \to \infty$, the difference
-$e_{\text{KZK}} - e_{\text{LDA}}$ cancels identically to machine precision ($0.0$).
-
----
-
-## Chiesa–Ceperley–Martin–Holzmann (CCMH)
-
-The CCMH scheme corrects the Coulomb potential energy by extrapolating the static structure factor
-$S(\mathbf{k})$ to the long-wavelength limit $\mathbf{k} \to \mathbf{0}$.
-
-The structure factor measures electron–electron pair correlations in reciprocal space:
-
-$$
-S(\mathbf{k}) = \frac{1}{N_e} \langle \rho_{\mathbf{k}} \rho_{-\mathbf{k}} \rangle
-$$
-
-### Asymptotic behavior and plasmon model
-In the uniform electron gas and isotropic solids, long-range Coulomb interactions cause $S(k)$
-to vanish quadratically as $k \to 0$:
-
-$$
-\lim_{k \to 0} \frac{S(k)}{k^2} = \frac{\hbar \omega_p}{8\pi \rho_0}
-$$
-
-where $\omega_p = \sqrt{4\pi \rho_0 / m}$ is the plasma frequency and $\rho_0 = N_e / \Omega$ is the
-average electron density.
-
-The missing potential energy per electron due to the omission of the $\mathbf{k} = \mathbf{0}$
-component in the periodic supercell is:
-
-$$
-\Delta V = \frac{2\pi}{\Omega} \lim_{k \to 0} \frac{S(k)}{k^2}
-$$
-
-For the entire supercell containing $N_e$ electrons, the total supercell correction is:
-
-$$
-\Delta E_{\text{CCMH}} = N_e \Delta V
-$$
-
-### Structure factor from density matrices
-Mandacaru computes the connected structure factor $S_c(\mathbf{k})$ directly from the native 1-RDM and 2-RDM:
-
-$$
-S_c(\mathbf{k}) = \frac{1}{N_e} \sum_{pqrs} M_{pr}(\mathbf{k}) M_{qs}(-\mathbf{k}) \left( \Gamma_{prqs} - D_{pr} D_{qs} \right)
-$$
-
-where $M_{pr}(\mathbf{k}) = \langle \phi_p | e^{i\mathbf{k}\cdot\mathbf{r}} | \phi_r \rangle$ are the plane-wave
-matrix elements. The vectors $\mathbf{k}$ are grouped into symmetry shells $|\mathbf{k}|$, and a polynomial fit
-$S_c(k) = a k^2 + b k^4$ reliably extracts the curvature $\lim_{k \to 0} S_c(k)/k^2 = a$.
-
----
-
-## Usage in Mandacaru
-
-### Python interface
-
-Finite-size corrections are accessible via the `finite_size_correction` method on the calculator
-(a quantum method on a periodic structure; `method="dft"` raises `ValueError`. A spin-orbit
-crystal's spinor model runs too: its density matrices are reduced to spin-summed spatial ones
-first):
+The corrections run on a `NAO-AE` crystal (the default basis; a chain, a layer or a bulk, at
+Gamma or on a Gamma-centered k mesh, with or without `active_space`) and on the real-space
+supercell of the other bases (PAW-LCAO and Gaussian recipes, spin-orbit datasets included). They
+are computed in the precision of the run: the cell vectors (and the positions and basis reach of
+a chain or a layer) are converted once, and the reciprocal vectors, lattice sums, volume and
+truncation box follow in that precision. One number is not: on the real-space supercell `v_M` is
+the Madelung constant of the run's own energy, whose Ewald engine takes the cell in float64.
+`method="dft"`, a molecule, a plane-wave calculation
+and a `NAO-AE` embedding raise. They are diagnostics: the run's energy is not changed.
 
 ```python
 from ase import Atoms
 from mandacaru import Mandacaru
 
-# The primitive cell of a hydrogen chain; the mesh is solved as its 2-cell supercell
-# (see the crystal guide, bloch.md)
-atoms = Atoms("H", positions=[[0, 0, 0]], cell=[2.0, 10.0, 10.0], pbc=[True, False, False])
+atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5.0, 5.0, 5.0], pbc=True)
+atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"})
+atoms.get_potential_energy()
 
-calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
-                 grid_spacing=0.35,
-                 kpts={"size": (2, 1, 1), "gamma": True})
-atoms.calc = calc
-energy = atoms.get_potential_energy()
-
-# Evaluate Model Periodic Coulomb correction
-mpc = calc.finite_size_correction(scheme="mpc")
-print(f"Supercell MPC correction: {mpc.correction:.6f} Ha")
-print(f"Per-cell MPC correction:   {mpc.correction_per_cell:.6f} Ha")
+mpc = atoms.calc.finite_size_correction("mpc")
 print(mpc.summary())
-
-# Convert to electronvolts
-mpc_ev = mpc.in_units("eV")
-print(f"Corrected energy: {mpc_ev.mpc_energy_per_cell:.4f} eV per cell")
+print(mpc.correction_per_cell, mpc.corrected_energy_per_cell)  # Hartree
+ccmh = atoms.calc.finite_size_correction("ccmh", shells=3)
+kzk = atoms.calc.finite_size_correction("kzk")
 ```
 
-Low-level functions are also available in `mandacaru.core`:
+`correction` is the total of the supercell, `correction_per_cell` is that divided by the number
+of primitive cells, and `corrected_energy_per_cell` adds it to the energy per cell of the run.
+All records are in Hartree; `FiniteSizeCorrection.in_units("eV")` converts the MPC one.
 
-```python
-from mandacaru.core.kzk import kzk_correction
-from mandacaru.core.mpc import wigner_seitz_kernel, voxel_self_potential
-from mandacaru.core.ccmh import ccmh_extrapolate
+## Model periodic Coulomb (MPC)
 
-# Direct KZK evaluation from a real-space density grid
-delta_e = kzk_correction(density_array, cell_matrix)
+With the hole `h_pqrs = Gamma_pqrs - D_pr D_qs` (the 2-RDM
+`Gamma_pqrs = <a+_p a+_q a_s a_r>`, spin summed),
 
-# Compute Wigner-Seitz kernel via Rust
-kernel = wigner_seitz_kernel(grid_shape=(32, 32, 32), step=step_matrix)
-```
+$$
+\Delta E_{\text{MPC}} = \frac{1}{2} \sum_{pqrs} \left( f_{pqrs} - v_{pqrs} \right) h_{pqrs}
+- \frac{1}{2} N_e v_M ,
+$$
 
-### Native Rust API
+`v` the periodic Coulomb integrals, `f` those of the minimum-image kernel `1/|u_min|`, `N_e` the
+electrons of the supercell and `v_M` its Madelung constant (negative). The last term removes what
+the energy already carries through `N_e v_M / 2`. `shells` is the number of lattice translations
+searched for the minimum image (default 2).
 
-In native Rust code, finite-size routines reside under `mandacaru_core::periodic::finite_size`:
+On the atom-centered grid the difference `f - v` is evaluated in Fourier space: the pair
+densities are transformed by quadrature (wave vectors up to 10 Bohr^-1), and the minimum-image
+kernel is split into `erfc(a u)/u`, analytic, and `erf(a u)/u`, sampled on a uniform grid of the
+cell with a Richardson step. A chain or a layer keeps its truncated periodic kernel on the
+auxiliary box of its non-periodic directions. On a real-space supercell `v` comes from FFT
+convolutions on the grid and `f - v` is added in Fourier space in the same way, at the wave
+vectors the grid resolves.
 
-```rust
-use mandacaru_core::periodic::finite_size::{
-    kzk::{kzk, kzk_energy_correction},
-    mpc::{Mpc, mpc_from_hole_energies},
-    ccmh::{Ccmh, ccmh_extrapolate},
-};
-use mandacaru_core::math::wigner_seitz::RealKernel;
+## Chiesa-Ceperley-Martin-Holzmann (CCMH)
 
-// Evaluate KZK exchange-correlation difference
-let delta_kzk = kzk(rs, box_length);
+$$
+\Delta E_{\text{CCMH}} = N_e \frac{2\pi}{\Omega} \lim_{k \to 0} \frac{S_c(k)}{k^2},
+\qquad
+N_e S_c(k) = N_e + \sum M_{pq} M^*_{sr} \Gamma_{prqs}
+- \Big| \sum M_{pq} D_{pq} \Big|^2 ,
+$$
 
-// Compute MPC from exchange-correlation hole energies
-let mpc_result = mpc_from_hole_energies(
-    e_periodic_hole,
-    e_truncated_hole,
-    n_electrons,
-    madelung_constant,
-);
+with `M_pq(k) = <p| exp(-i k.r) |q>` at the reciprocal vectors of the supercell. `S_c` is the
+connected structure factor; the term of each electron with itself is the exact `N_e`, not its
+projection on the orbitals of the basis, so `S_c(0) = 0` in any basis. The limit is a linear fit of `S_c/k^2` in `k^2` over the `shells`
+smallest reciprocal shells (default 3); `reliable` is false, with a warning, when the ratio varies
+by more than 50 % across them.
 
-// CCMH quadratic extrapolation from reciprocal shells
-let ccmh_result = ccmh_extrapolate(&k_magnitudes, &s_values, cell_volume, n_electrons)?;
-```
+### Chains and layers
 
----
+A `NAO-AE` chain or layer truncates the Coulomb kernel to its periodic directions, and the
+`k = 0` term it drops is the interaction of the fluctuating dipoles of the cell with their
+periodic images:
 
-## Conventions and units
+$$
+\Delta E_{\text{CCMH}} = \frac{N_e}{2} \sum_{\mathbf R \neq 0}
+\frac{3\,\hat{\mathbf R}^T A \hat{\mathbf R} - \operatorname{tr} A}{R^3},
+\qquad A_{ij} = \lim_{k\to0} \frac{S_c(k\,\hat e)}{k^2},
+$$
 
-- **Internal units**: All native Rust routines operate in atomic units (distances in Bohr, energies in Hartree).
-- **Python reporting**: The Python interface reports energies in Hartree by default and converts to electronvolts
-  via `correction.in_units("eV")`.
-- **Per-cell vs. per-supercell**: A supercell with $N_{\text{cells}}$ primitive units has:
-  $$
-  E_{\text{per-cell}} = \frac{E_{\text{supercell}}}{N_{\text{cells}}}
-  $$
-  `FiniteSizeCorrection` explicitly tracks `n_cells` to prevent mixing per-cell and per-supercell quantities.
+`R` over the one- or two-dimensional periodic lattice; a chain sums to
+`zeta(3) N_e (2 A_par - A_perp1 - A_perp2) / L^3`. `A` is read along the periodic directions at
+the supercell's reciprocal vectors (the first two multiples; `shells` changes that) and across
+them at the same wave number, so that the errors of the two fits cancel for an isotropic density.
+The images fall as `1/L^3` and vanish for isotropic fluctuations; MPC, which evaluates them in
+real space, applies to chains and layers unchanged.
+
+For H2 (`NAO-AE` SZ, level 0, VQE) with the bond along the chain or in the layer, in Hartree:
+
+| period | chain MPC | chain CCMH | layer MPC | layer CCMH |
+|---|---|---|---|---|
+| 5 A | 0.000468 | 0.000595 | 0.000385 | 0.000760 |
+| 7 A | 0.000130 | 0.000127 | 0.000113 | 0.000119 |
+
+At 5 A the fit of `A` is outside the quadratic regime (`reliable` is false and the calculator
+warns). With the bond across the periodic directions MPC is negative and CCMH is less accurate:
+at 7 A, -0.000070 and -0.000056 (chain), -0.000228 and -0.000193 (layer).
+
+### The kinetic term
+
+Chiesa et al. also correct the kinetic energy: a Jastrow factor `exp(-sum u(r_ij))` adds
+`sum_k k^2 u(k)^2` over the reciprocal vectors of the supercell, and that sum too misses its
+`k = 0` term. The states corrected here are determinants and configuration-interaction states on
+the orbitals of the cell. They have no Jastrow factor, and their kinetic energy is the trace
+`sum_pq h_pq D_pq` over those orbitals, with no lattice sum to complete, so the kinetic
+correction is zero and is not evaluated.
+
+## Kwee-Zhang-Krakauer (KZK)
+
+$$
+\Delta E_{\text{KZK}} = \int n(\mathbf r) \left[ \epsilon_{xc}^{\infty}(n)
+- \epsilon_{xc}^{\text{FS}}(n, L) \right] d\mathbf r, \qquad L = \Omega^{1/3} .
+$$
+
+`n` is the density of the state, `eps_inf` Slater exchange with Perdew-Zunger correlation and
+`eps_FS` the finite-size fit of Phys. Rev. Lett. 100, 126404 (equations (3) and (6) and Table I
+agree with arXiv:0711.0921). The fit assumes a cubic cell (`cubic_deviation` reports how far the
+supercell is from one).
+
+On a `NAO-AE` crystal the integral is taken on atom-centered rays: each radial ray is cut where the
+density crosses the branch points of the fit (`n = 12/Omega`, `2/Omega`, `1/(2 Omega)`), with a
+Gauss rule on every piece, and the angular points are turned into the frame of the cell, so that
+the jump described below is integrated exactly along each ray and a rigid rotation carries the
+quadrature with the crystal. A real-space supercell integrates on its uniform grid.
+
+The exchange branch changes at `r_s = gamma = r_s(N = 2)`, where the cell holds two electrons of
+the local density. The coefficient of the low-density branch makes the exchange *potential*
+continuous there, so the exchange energy per electron jumps from `-2.83/L` to `-1.05/L` Ry. That
+is the published functional: beyond `gamma` a region holds less than one electron of each spin,
+and the branch is the self-interaction of a fractional electron. It is a functional of extended
+systems. Where the low-density branch carries more than 10 % of the rest of the correction,
+`reliable` is false, `KZKCorrection.warning` says so and the run warns
+(`electrons_beyond_gamma`, `correction_beyond_gamma` give the numbers).
+
+A molecule in a box is such a case. For H2 (minimal basis) the branch below `gamma` gives
++0.0186 Ha in a 5 Å cube and +0.0088 Ha in a 7 Å one (MPC: +0.0195 and +0.0070), and the tail
+beyond it -0.0198 and -0.0061 Ha, so the total changes sign, -0.0012 to +0.0027 Ha. The tail
+(13 % and 5 % of the electrons) shrinks as the box grows.
+
+## Limits
+
+MPC and CCMH remove the leading image term of a localized hole (`1/Omega` in a crystal periodic
+in three directions, `1/L^3` in a chain or a layer), and agree with each other there; neither
+corrects the sampling error of the one-body terms, which a larger k mesh
+addresses (see [the crystal guide](bloch.md)).

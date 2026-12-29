@@ -1,5 +1,5 @@
 //! Born effective charge tensors $Z^*_{\kappa,\alpha\beta}$ for isolated molecules (`NAO-AE`,
-//! `PAW-LCAO`, `HAO`, and Gaussian bases).
+//! `PAW-LCAO`, and Gaussian bases).
 //!
 //! Conventions (atomic units, elementary charge $e = 1$):
 //! - $Z^*_{\kappa,\alpha\beta} = \partial \mu_\alpha / \partial R_{\kappa\beta}

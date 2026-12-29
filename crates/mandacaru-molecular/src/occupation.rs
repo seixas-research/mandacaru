@@ -27,6 +27,25 @@ pub const DEFAULT_WIDTH: f64 = 1e-4;
 /// a symmetry degeneracy split only by rounding, the tolerance of the aufbau test.
 pub const DEGENERACY_WINDOW: f64 = super::scf::AUFBAU_TOLERANCE;
 
+/// The window in use for a spectrum whose lowest level is `deepest`. float32 knows a level only
+/// to the rounding of the deepest one, so the pi pair of a linear radical comes out split by
+/// noise and its hole swaps between the two members from step to step; there the window is never
+/// below 16 rounding units of that level (fluorine 2.5e-5 Ha, bromine 5e-4 Ha). float64 keeps
+/// [`DEGENERACY_WINDOW`].
+pub(crate) fn degeneracy_window<R: Erfc>(deepest: R) -> R {
+    let window = R::constant(DEGENERACY_WINDOW);
+    if std::mem::size_of::<R>() != 4 {
+        return window;
+    }
+    let magnitude = if deepest < R::ZERO { -deepest } else { deepest };
+    let resolved = R::constant(16.) * R::EPS * magnitude;
+    if resolved > window {
+        resolved
+    } else {
+        window
+    }
+}
+
 /// The width (Hartree) at which an annealed SCF starts, about 3 mHa (0.08 eV): wide enough that
 /// DIIS converges a degenerate frontier shell from the core guess (restricted O2, OH).
 pub const ANNEALING_START: f64 = 3e-3;
@@ -101,7 +120,7 @@ pub fn occupations_and_entropy<R: Erfc + Sum>(
     // symmetry of the shell (restricted O2's pi*, OH's beta pi on the axis).
     let mut order: Vec<usize> = (0..size).collect();
     order.sort_by(|&a, &b| levels[a].total_order(levels[b]));
-    let window = R::constant(DEGENERACY_WINDOW);
+    let window = degeneracy_window(levels[order[0]]);
     let mut first = 0;
     while first < size {
         let mut last = first;

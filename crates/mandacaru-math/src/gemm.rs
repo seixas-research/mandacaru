@@ -1074,6 +1074,81 @@ pub fn real_product<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
     out
 }
 
+/// The inner dimension of one tile of [`quadrature_product_in`] in float32.
+const QUADRATURE_TILE: usize = 1024;
+
+/// [`real_product_in`] of a sum over many quadrature points (the inner dimension). A scalar with
+/// compensated series (float32) takes the points in tiles of [`QUADRATURE_TILE`] and adds the
+/// tiles' products with Neumaier's compensation: one product over a quarter of a million points
+/// loses digits in its running sum, and different amounts of them on the host and on the device
+/// (HBr: 0.4 eV). Float64 is `real_product_in`, bit for bit.
+pub fn quadrature_product_in<T: Real>(ctx: &Context, a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
+    if !T::COMPENSATED_SERIES || a.ncols() <= QUADRATURE_TILE {
+        return real_product_in(ctx, a, b);
+    }
+    quadrature_tiles(a, b, |left, right, out| {
+        multiply_in(ctx, false, left, right, out, T::ONE, T::ZERO)
+    })
+}
+
+/// [`quadrature_product_in`] on the host (float64 is [`real_product`], bit for bit).
+pub fn quadrature_product<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
+    if !T::COMPENSATED_SERIES || a.ncols() <= QUADRATURE_TILE {
+        return real_product(a, b);
+    }
+    quadrature_tiles(a, b, |left, right, out| {
+        multiply(left, right, out, T::ONE, T::ZERO)
+    })
+}
+
+/// The compensated sum of the tiles' products, each formed by `product`.
+fn quadrature_tiles<T: Real>(
+    a: &DMatrix<T>,
+    b: &DMatrix<T>,
+    product: impl Fn(MatrixRef<'_, T>, MatrixRef<'_, T>, MatrixMut<'_, T>) -> Result<()>,
+) -> DMatrix<T> {
+    let inner = a.ncols();
+    assert_eq!(inner, b.nrows(), "matrix product dimensions disagree");
+    let (rows, columns) = (a.nrows(), b.ncols());
+    let mut sum = DMatrix::<T>::zeros(rows, columns);
+    let mut lost = DMatrix::<T>::zeros(rows, columns);
+    let mut part = DMatrix::<T>::zeros(rows, columns);
+    for at in (0..inner).step_by(QUADRATURE_TILE) {
+        let n = QUADRATURE_TILE.min(inner - at);
+        product(
+            MatrixRef {
+                values: &a.as_slice()[at * rows..(at + n) * rows],
+                rows,
+                columns: n,
+                leading: rows,
+            },
+            MatrixRef {
+                values: &b.as_slice()[at..],
+                rows: n,
+                columns,
+                leading: inner,
+            },
+            MatrixMut {
+                rows,
+                columns,
+                leading: rows,
+                values: part.as_mut_slice(),
+            },
+        )
+        .expect("the checked dimensions of a matrix product agree");
+        for ((sum, lost), &term) in sum.iter_mut().zip(lost.iter_mut()).zip(part.iter()) {
+            let total = *sum + term;
+            *lost += if sum.mag() >= term.mag() {
+                (*sum - total) + term
+            } else {
+                (term - total) + *sum
+            };
+            *sum = total;
+        }
+    }
+    sum + lost
+}
+
 /// Like [`real_product`], routed through `ctx` so the product executes on GPU when available.
 pub fn real_product_in<T: Real>(ctx: &Context, a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
     assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");

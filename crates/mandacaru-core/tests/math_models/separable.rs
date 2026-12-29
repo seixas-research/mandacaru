@@ -1,5 +1,9 @@
-use mandacaru_math::{linalg::real_eigen, separable::eigenpair, separable::Pencil, Context};
-use nalgebra::DMatrix;
+use mandacaru_math::{
+    linalg::real_eigen,
+    separable::{eigenpair, eigenpair_in, Pencil},
+    Context, Real,
+};
+use nalgebra::{ComplexField, DMatrix};
 
 #[test]
 fn separable_states_match_an_independent_dense_generalized_solve() {
@@ -207,6 +211,100 @@ fn a_separable_correction_can_cross_an_exact_tridiagonal_pole() {
         .unwrap();
         assert!((result.energy - [1., 2., 4.][state]).abs() < 1e-10);
     }
+}
+
+/// The `state`-th pair of a radial operator on `n` nodes of spacing `h` with one projector.
+fn radial<R: Real>(l: f64, h: f64, n: usize, coupling: f64, state: usize) -> (f64, Vec<f64>) {
+    let ctx = Context::new(Some(1), 1 << 26).unwrap();
+    let step = R::constant(h);
+    let (mut diagonal, mut projector) = (Vec::new(), Vec::new());
+    for i in 1..=n {
+        let x = R::constant(i as f64) * step;
+        diagonal.push(
+            R::ONE / (step * step) - R::constant(3.) / (R::ONE + x)
+                + R::constant(l * (l + 1.) / 2.) / (x * x),
+        );
+        projector.push(ComplexField::sqrt(step) * x * ComplexField::exp(-(x * x)));
+    }
+    let off = vec![R::constant(-0.5) / (step * step); n - 1];
+    let pencil = Pencil {
+        diagonal: diagonal.as_slice(),
+        off_diagonal: off.as_slice(),
+        projectors: projector.as_slice(),
+        coupling: &[R::constant(coupling)],
+        metric: &[R::constant(0.3)],
+        rank: 1,
+    };
+    let out = eigenpair_in::<R>(&ctx, pencil, state, true).unwrap();
+    let vector = out.vector.unwrap();
+    (
+        out.energy.report(),
+        vector.as_slice().iter().map(|v| v.report()).collect(),
+    )
+}
+
+/// On a fine radial grid the largest element is 2e4 to 2e5 Ha, so a float32 Sturm count alone
+/// resolves an eigenvalue to 1e-3 Ha: the float32 pair is the Rayleigh quotient of its vector.
+#[test]
+fn float32_radial_pairs_follow_the_float64_ones() {
+    for (l, h, n, coupling, state) in [
+        (0., 0.01, 1200, 2., 0),
+        (0., 0.005, 2400, -4., 0),
+        (2., 0.005, 2400, 5., 0),
+        (0., 0.01, 1200, 30., 1),
+        (1., 0.01, 2000, 0.5, 2),
+        (0., 0.0025, 4000, 3., 0),
+    ] {
+        let (wide, a) = radial::<f64>(l, h, n, coupling, state);
+        let (narrow, b) = radial::<f32>(l, h, n, coupling, state);
+        assert!((wide - narrow).abs() < 2e-4, "l={l} h={h}: {wide} {narrow}");
+        let peak = a.iter().fold(0f64, |m, v| m.max(v.abs()));
+        let gap = a
+            .iter()
+            .zip(&b)
+            .fold(0f64, |m, (x, y)| m.max((x - y).abs()));
+        assert!(gap < 2e-2 * peak, "l={l} h={h}: {}", gap / peak);
+    }
+}
+
+/// Every level of the discrete Laplacian against its closed form `2 - 2 cos((k+1) pi/(n+1))`,
+/// which the bisection has to bracket one index at a time.
+fn laplacian_levels<R: Real>(tolerance: f64) {
+    let ctx = Context::new(Some(1), 1 << 24).unwrap();
+    let n = 60;
+    let diagonal = vec![R::constant(2.); n];
+    let off = vec![R::constant(-1.); n - 1];
+    for state in 0..n {
+        // Without projectors a float64 pencil goes to the tridiagonal kernel.
+        let pencil = Pencil {
+            diagonal: diagonal.as_slice(),
+            off_diagonal: off.as_slice(),
+            projectors: &[],
+            coupling: &[],
+            metric: &[],
+            rank: 0,
+        };
+        let value = eigenpair_in::<R>(&ctx, pencil, state, false)
+            .unwrap()
+            .energy
+            .report();
+        let angle = std::f64::consts::PI * (state + 1) as f64 / (n + 1) as f64;
+        let exact = 2. - 2. * angle.cos();
+        assert!(
+            (value - exact).abs() < tolerance,
+            "state={state}: {value} {exact}"
+        );
+    }
+}
+
+#[test]
+fn tridiagonal_levels_follow_the_discrete_laplacian() {
+    laplacian_levels::<f64>(1e-10);
+}
+
+#[test]
+fn float32_tridiagonal_levels_follow_the_discrete_laplacian() {
+    laplacian_levels::<f32>(1e-5);
 }
 
 #[test]

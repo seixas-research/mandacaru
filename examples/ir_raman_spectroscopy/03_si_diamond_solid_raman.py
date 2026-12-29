@@ -24,8 +24,11 @@ si = bulk("Si", "diamond", a=5.431)
 calc = Mandacaru(
     method="dft",
     xc="pbe",
-    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
-    kpts={"size": (4, 4, 4), "gamma": True},
+    # The minimal basis, the lightest grid and a coarse k mesh keep the run to a few minutes. The
+    # selection rules hold (IR silent, Raman-active triplet), but neither the frequency nor the
+    # activity is converged: use a larger basis, grid and k mesh for numbers to quote.
+    basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+    kpts={"size": (2, 2, 2), "gamma": True},
     smearing={"method": "fermi-dirac", "width": 0.0},
     txt=os.path.join(DATA, "si_raman.txt"),
 )
@@ -36,7 +39,7 @@ spec = calc.get_ir_raman_spectrum(
     displacement=0.01,
     compute_raman=True,
     nac=False,
-    kpts=(4, 4, 4),
+    kpts=(2, 2, 2),
 )
 
 max_z = float(np.max(np.abs(spec.born_charges)))
@@ -68,7 +71,7 @@ fig, ax = plt.subplots(figsize=(6.8, 3.6))
 ax.plot(grid, ram_curve, color="#1f618d", lw=1.7)
 ax.set_xlabel(r"Raman shift ($\mathrm{cm}^{-1}$)")
 ax.set_ylabel("Raman activity (arb. units)")
-ax.set_title("Diamond Silicon First-Order Raman Spectrum (NAO-AE PBE/DZP)")
+ax.set_title("Diamond Silicon First-Order Raman Spectrum (NAO-AE PBE/SZ)")
 ax.grid(alpha=0.25)
 fig.tight_layout()
 

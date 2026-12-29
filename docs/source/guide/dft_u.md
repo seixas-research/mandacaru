@@ -52,6 +52,22 @@ Each atom of a listed element receives the correction on that shell; an element 
 one shell. Specifying no `hubbard_u` runs plain DFT, and passing $U = 0$ reproduces plain DFT
 to the precision of the SCF (`result.hubbard_energy` is then 0.0 eV).
 
+(dft-u-shell)=
+### Which shell is projected on `NAO-AE`
+
+`"l"` names an angular momentum, not a principal quantum number. On the all-electron `NAO-AE`
+basis, which holds the core shells too, the correction acts on the **valence shell of that `l`**:
+the outermost shell of that angular momentum occupied in the free atom the basis is built from.
+Br `"p"` is 4p (not the filled 2p and 3p cores), Si and Cl `"p"` are 3p, Li `"s"` is 2s, Cu and Fe
+`"d"` are 3d, Mo `"d"` is 4d, O `"p"` is 2p. When the free atom has no occupied shell of that `l`
+(H `"p"`), the first function of that `l` is used. A lanthanide or an actinide whose free atom
+puts no electron in the 5d or 6d shell (the aufbau filling, La 4f 6s$^2$) still has that shell in
+its basis, and `"d"` is that shell, not the filled 4d or 5d (La holds about 2 electrons there).
+The same shell serves molecules and crystals, the energy, forces and
+stress, spin-orbit runs, excited states and the linear-response $U$. The occupations in
+`result.hubbard` show which shell was taken: the 4p shell of HBr holds about 5.2 electrons, a
+filled core shell exactly 6.
+
 `hubbard_u` requires `method="dft"`: any other method raises `ValueError`
 ([the methods reference](#methods-table)).
 
@@ -548,7 +564,9 @@ $N/2p$ for a restricted run), and the SCF can run to `max_iterations` without co
 
 When the **periodic** SCF ends unconverged from this seed, it is repeated from every integer diagonal occupation start
 that the shell's electron counts allow, and the converged run of lowest free energy is kept in place of the unconverged
-one. A run that converges is returned unchanged. The molecular SCF has no such retry.
+one. A run that converges is returned unchanged. The molecular SCF has no such retry. For the starts, $N$ is rounded to
+the nearest integer (a dataset's reference occupation may be fractional, such as 3d$^{8.375}$ for Ni); a moment that
+leaves a spin channel with a fractional count gives no start.
 
 The retry runs only when all of these hold:
 
@@ -599,7 +617,7 @@ Every unsupported combination raises an explicit error; none silently runs a dif
 | Isolated molecule (`pbc=False`) | **Supported** for `method="dft"` on a PAW-LCAO basis ([Molecules](#dft-u-molecules)), both collinear and spinor (a spin-orbit dataset or noncollinear moments, both forms); its analytic forces include the +U term. |
 | Molecule stress with `hubbard_u` | `get_stress()` raises `PropertyNotImplementedError`: stress is only available for periodic structures. |
 | Excited-state forces (`excited_state=`) of a spinor molecule with `hubbard_u` | Raises `NotImplementedError`; the forces of a collinear +U molecule run. |
-| Basis without PAW datasets (`HAO`, Gaussian STO-3G) | Raises `ValueError` ("hubbard_u needs a PAW-LCAO basis"). |
+| Gaussian basis (`STO-3G` and the other recipes) or a per-element mapping | Raises `ValueError` ("hubbard_u needs a PAW-LCAO basis"). |
 | Element not in system, or channel absent from dataset | Raises `ValueError` naming element and shell. |
 | Shell with no occupied reference wave (e.g. Ba 5d, Au 5f in `lda-sr`) | Raises `ValueError` naming the element and channel. |
 | Crystal forces or stress with `hubbard_u` | **Supported** for collinear and spinor semilocal crystals ([Forces and stresses](#dft-u-forces)). A DFT+U hybrid crystal has them wherever its collinear SCF runs ([Crystals on the screened hybrid](#dft-u-hybrid-crystals)); a spinor hybrid crystal raises `NotImplementedError` naming the case. |

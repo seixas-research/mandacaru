@@ -22,8 +22,15 @@ fn chain(a: f64) -> Geometry {
 }
 
 fn supercell(ctx: &Context, primitive: &Geometry, mesh: [usize; 3], h: f64) -> MolecularIntegrals {
-    MolecularIntegrals::supercell(ctx, primitive, mesh, r#"{"name":"HAO"}"#, h / BOHR, None)
-        .unwrap()
+    MolecularIntegrals::supercell(
+        ctx,
+        primitive,
+        mesh,
+        crate::basis_specs::GTO_MINIMAL,
+        h / BOHR,
+        None,
+    )
+    .unwrap()
 }
 
 #[test]
@@ -167,7 +174,7 @@ fn unfolded_bands_at_the_mesh_points_are_the_supercell_spectrum() {
         &ctx,
         &primitive,
         [3, 1, 1],
-        r#"{"name":"HAO","virtual_orbitals":1}"#,
+        crate::basis_specs::GTO_SPLIT,
         0.4 / BOHR,
         None,
     )
@@ -214,7 +221,8 @@ fn unfolding_a_nearest_neighbor_chain_gives_the_analytic_band_everywhere() {
     let n = 8;
     let (supercell, geometry) = Supercell::new(&primitive, [n, 1, 1]).unwrap();
     let ctx = Context::new(Some(1), 64 << 20).unwrap();
-    let basis = mandacaru_basis::Basis::build(&ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+    let basis =
+        mandacaru_basis::Basis::build(&ctx, &geometry, crate::basis_specs::GTO_MINIMAL).unwrap();
     let cells = supercell.orbital_cells(&basis).unwrap();
     let centers: Vec<_> = basis.orbitals.iter().map(|o| o.center).collect();
     let (e0, t) = (-0.3, -0.1);
@@ -254,15 +262,10 @@ fn unfolding_a_nearest_neighbor_chain_gives_the_analytic_band_everywhere() {
 
 #[test]
 fn a_metallic_chain_reaches_the_rhf_minimum_not_the_level_shifted_saddle() {
-    // Four cells of the a = 2 A chain: the k = +-1/4 pair is degenerate at the Fermi level. The
-    // level-shifted SCF used to stop on a symmetric, non-aufbau stationary point (-9.321676 eV per
-    // cell, the occupied orbital 0.03 Ha above an empty one) and call it converged; the minimum
-    // mixes the pair and lies 0.46 eV per cell lower (-9.781445 eV, an independent dense RHF from
-    // the same integrals, 2026-11-09). The aufbau gate restarts from the saddle with the pair
-    // mixed. Re-pinned 2026-11-10 for the band-limited supercell Hamiltonian (orbitals truncated
-    // at pi / (2h), G-space ion potential): -9.781445 -> -11.114980 eV per cell at h = 0.35 A,
-    // still the aufbau minimum (occupied below empty, checked below).
-    const HARTREE_EV: f64 = 27.211386245988;
+    // Four cells of the a = 2 A chain: the k = +-1/4 pair is degenerate at the Fermi level. A
+    // level-shifted SCF can stop on a symmetric, non-aufbau stationary point and call it
+    // converged; the minimum mixes the pair. The aufbau gate restarts from such a saddle with the
+    // pair mixed, so the state is aufbau and no determinant rotated out of it lies lower.
     let ctx = Context::new(Some(1), 512 << 20).unwrap();
     // A cell with 10 A of vacuum transversely.
     let primitive = Geometry::new(
@@ -277,14 +280,46 @@ fn a_metallic_chain_reaches_the_rhf_minimum_not_the_level_shifted_saddle() {
     let reference = integrals
         .mean_field("rhf", [2, 2], &ScfOptions::default())
         .unwrap();
-    let per_cell = (reference.electronic_energy + integrals.nuclear) / 4. * HARTREE_EV;
     assert!(reference.converged);
     let levels = &reference.energies[0];
     assert!(levels[1] < levels[2], "not aufbau: {levels:?}");
+    // The closed-shell energy of the determinant with the occupied orbitals `occupied` (columns
+    // in the molecular-orbital basis of the model).
+    let model = reference.model(&integrals).unwrap();
+    let m = model.m;
+    assert_eq!(m, 4);
+    let energy = |occupied: [[f64; 4]; 2]| {
+        let d = |p: usize, q: usize| occupied.iter().map(|c| c[p] * c[q]).sum::<f64>();
+        let mut e = 0.;
+        for p in 0..m {
+            for q in 0..m {
+                e += 2. * model.one.as_slice()[p * m + q].re * d(q, p);
+                for r in 0..m {
+                    for s in 0..m {
+                        e += model.two.get(p, q, r, s).re
+                            * (2. * d(r, p) * d(s, q) - d(s, p) * d(r, q));
+                    }
+                }
+            }
+        }
+        e
+    };
+    let ground = [[1., 0., 0., 0.], [0., 1., 0., 0.]];
+    let e0 = energy(ground);
     assert!(
-        (per_cell + 11.114980).abs() < 1e-4,
-        "{per_cell} eV per cell"
+        (e0 - reference.electronic_energy).abs() < 1e-8,
+        "{e0} against {}",
+        reference.electronic_energy
     );
+    for angle in [-1.2f64, -0.5, -0.1, 0.1, 0.5, 1.2] {
+        for (i, a) in [(0, 2), (0, 3), (1, 2), (1, 3)] {
+            let mut rotated = ground;
+            rotated[i][i] = angle.cos();
+            rotated[i][a] = angle.sin();
+            let e = energy(rotated);
+            assert!(e > e0 - 1e-10, "{i} -> {a} by {angle}: {e} below {e0}");
+        }
+    }
 }
 
 /// RHF energy per cell (Hartree) of the H2 chain (a = 3 A, d = 0.74 A, 8 A vacuum, 2 cells) with
@@ -368,14 +403,14 @@ fn a_band_limited_orbital_peaks_at_its_center() {
     assert!(distance < 0.2 / BOHR, "peak {point:?} vs center {center:?}");
 }
 
-/// The orbital stack and the one-body matrices of a float32 HAO supercell are the float64 ones to
+/// The orbital stack and the one-body matrices of a float32 supercell are the float64 ones to
 /// float32 accuracy.
 #[test]
-fn the_float32_hao_supercell_stack_follows_the_float64_stack() {
+fn the_float32_supercell_stack_follows_the_float64_stack() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
     let primitive = chain(2.0);
     let spacing = 0.35 / BOHR;
-    let basis = r#"{"name":"HAO"}"#;
+    let basis = crate::basis_specs::GTO_MINIMAL;
     let wide =
         MolecularIntegrals::supercell(&ctx, &primitive, [2, 1, 1], basis, spacing, None).unwrap();
     // The float32 supercell is formed in float32 (a `MolecularIntegrals<f32>`).
@@ -439,7 +474,7 @@ fn inverse_power_fit(rows: &[(f64, f64)]) -> (f64, f64, f64) {
     (x[0], x[1], x[2])
 }
 
-/// A measurement: the box scatter of the HAO supercell's one-body integrals. H2 in
+/// A measurement: the box scatter of the all-electron supercell's one-body integrals. H2 in
 /// cubic boxes of side `n x grid_spacing` (`n` from 24 to 60 step 4, at 0.3 and 0.2 A, one offset):
 /// the 1s kinetic and overlap diagonals, which an isolated molecule's box leaves constant once the
 /// tails fit, against their mean over the boxes of 12 A and more, and the RHF HOMO's residual from
@@ -455,7 +490,7 @@ fn inverse_power_fit(rows: &[(f64, f64)]) -> (f64, f64, f64) {
 /// limit. Gates the measured floor of the kinetic
 /// scatter (1e-3 and 2e-4 Ha).
 #[test]
-fn the_box_scatter_of_the_hao_supercell_is_measured_against_its_band_limit() {
+fn the_box_scatter_of_the_supercell_is_measured_against_its_band_limit() {
     let ctx = Context::new(Some(4), 1800 << 20).unwrap();
     let options = ScfOptions {
         tolerance: 1e-11,
@@ -486,7 +521,7 @@ fn the_box_scatter_of_the_hao_supercell_is_measured_against_its_band_limit() {
             assert!(rhf.converged);
             let l = side / BOHR;
             let (t, s) = (crystal.kinetic.as_slice()[0], crystal.overlap.as_slice()[0]);
-            println!("HAO H2 {spacing} A n {n} (L {side:.1} A): <1s|T|1s> {t:.9} <1s|1s> {s:.9} HOMO {:.8} Ha ({m} orbitals)", rhf.energies[0][0]);
+            println!("H2 {spacing} A n {n} (L {side:.1} A): <1s|T|1s> {t:.9} <1s|1s> {s:.9} HOMO {:.8} Ha ({m} orbitals)", rhf.energies[0][0]);
             kinetic.push((side, t));
             overlap.push((side, s));
             levels.push((l, rhf.energies[0][0]));
@@ -500,7 +535,7 @@ fn the_box_scatter_of_the_hao_supercell_is_measured_against_its_band_limit() {
         let residual = levels.iter().fold(0f64, |w, &(l, e)| {
             w.max((e - a - c / l - b / l.powi(3)).abs())
         });
-        println!("HAO H2 {spacing} A: boxes of 12 A and more, largest departure from the mean: kinetic {:.2e} Ha, overlap {:.2e}; HOMO residual of a + c/L + b/L^3 {residual:.2e} Ha", spread(&kinetic), spread(&overlap));
+        println!("H2 {spacing} A: boxes of 12 A and more, largest departure from the mean: kinetic {:.2e} Ha, overlap {:.2e}; HOMO residual of a + c/L + b/L^3 {residual:.2e} Ha", spread(&kinetic), spread(&overlap));
         assert!(
             spread(&kinetic) < if spacing > 0.25 { 1e-3 } else { 2e-4 },
             "{spacing}: {:e}",
@@ -585,7 +620,7 @@ fn correlated_bands_match_spectral_on_mesh_and_interpolate_periodically() {
         &ctx,
         &primitive,
         [2, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.45 / BOHR,
         None,
     )

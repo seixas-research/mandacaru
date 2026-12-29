@@ -210,3 +210,12 @@ examples/*/data/*
 
 *.parquet
 *.npz
+
+# LaTeX intermediates of the user guide
+user_guide/*.aux
+user_guide/*.log
+user_guide/*.toc
+user_guide/*.out
+user_guide/*.fls
+user_guide/*.fdb_latexmk
+user_guide/*.synctex.gz

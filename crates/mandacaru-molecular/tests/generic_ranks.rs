@@ -8,6 +8,8 @@ use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{real::MolecularReal, MolecularIntegrals, ScfOptions};
 
 const BOHR: f64 = 0.529177210903;
+/// One contracted Gaussian per occupied shell.
+const BASIS: &str = r#"{"name":"gaussian","recipe":{"core":[3],"valence":[3],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#;
 
 /// Water (Angstrom) in a 8 Angstrom cell on a 0.4 Angstrom grid.
 fn integrals<R: MolecularReal>(ctx: &Context) -> MolecularIntegrals<R> {
@@ -20,7 +22,7 @@ fn integrals<R: MolecularReal>(ctx: &Context) -> MolecularIntegrals<R> {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.4 / BOHR; 3], false, false).unwrap();
-    let basis = Basis::build(ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+    let basis = Basis::build(ctx, &geometry, BASIS).unwrap();
     let samples = basis.sample(ctx, &grid, R::precision()).unwrap();
     MolecularIntegrals::<R>::build(ctx, (geometry, grid, basis), samples, ("spectral", None))
         .unwrap()

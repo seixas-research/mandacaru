@@ -1,9 +1,9 @@
 //! A quantum method (VQE, ADAPT-VQE) on a crystal, run by the engine from one request: the
-//! Born-von Karman supercell of the hydrogen-like (HAO) basis at a geometry, its mean-field
+//! Born-von Karman supercell of a Gaussian basis at a geometry, its mean-field
 //! reference, the model, the quantum problem and the variational solve
 //! ([`PeriodicQuantum::supercell_energy`]); and the central-difference force on the primitive
 //! atoms ([`PeriodicQuantum::finite_difference_forces`]), whose 6N displaced energies are full
-//! calculations of the same request. The HAO supercell keeps finite differences; the PAW-LCAO
+//! calculations of the same request. The Gaussian supercell keeps finite differences; the PAW-LCAO
 //! supercell has its analytic force elsewhere.
 //!
 //! Every stage takes typed options, parsed once ([`PeriodicQuantum::parse`]) from the values the
@@ -193,7 +193,7 @@ pub fn refuse_finite_difference(
         }
         return Err(unsupported(format!(
             "{name}= supplies the Hamiltonian, which a displaced geometry does not move: the \
-             crystal force of a quantum method on the HAO basis differences supercells built \
+             crystal force of a quantum method on a Gaussian basis differences supercells built \
              from the geometry; leave {name} out to take the force"
         )));
     }
@@ -205,7 +205,7 @@ pub fn refuse_finite_difference(
     }
     if capability.solver == "search" || capability.objective != "single" {
         return Err(unsupported(format!(
-            "method={} has no crystal force on the HAO basis: the force is a central difference \
+            "method={} has no crystal force on a Gaussian basis: the force is a central difference \
              of full calculations at displaced geometries, and an architecture search at each of \
              them is a separate search, so the difference is not a derivative; use \
              method='vqe' or method='adapt-vqe'",
@@ -574,7 +574,7 @@ impl PeriodicQuantum {
         )?;
         if integrals.has_spin_orbit() {
             return Err(Error::Unsupported(
-                "the finite-difference crystal force runs on the HAO supercell, which has no \
+                "the finite-difference crystal force runs on a Gaussian supercell, which has no \
                  spin-orbit term; this supercell has one"
                     .into(),
             ));

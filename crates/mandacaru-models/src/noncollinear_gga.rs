@@ -812,20 +812,18 @@ fn branch<S: Real, P: CollinearPoint<S::Base>>(
     ind: (S::Base, S::Base),
 ) -> Result<Branch<S>> {
     let (h, mut p) = S::lift(point, args)?;
-    // At float32 the partial of a frame channel clamped to zero keeps its value (the potential of
-    // the empty channel, which the SCF and the transverse kernel read) without its slopes. Those
-    // slopes diverge with the polarization gap (LDA's `f''(zeta)` grows as `(1 - zeta)^(-2/3)`):
-    // at a fully polarized H2+ the empty channel's second change is 3.3e4 at float32, and the
-    // Pauli channels `(p_up +- p_dn) / 2` then hold the occupied channel's 0.46 only to the
-    // float32 rounding of 1.65e4 (0.4619 against 0.4594 at float64). They contract with the empty
-    // channel's density, zero there, and cancel in a gradient: dropped at float64 too, the
-    // excited-state force of H2+ moves by 1.5e-8 of 0.565 Ha/Bohr, the gap's own regularization
-    // (`molecular_float32_excited_forces`; float64 keeps them, unchanged).
-    if <S::Base as mandacaru_math::Real>::TOLERANCE_UNIT > S::Base::ZERO {
-        for c in 0..2 {
-            if args[c].re() == S::Base::ZERO {
-                p[c] = S::of_base(p[c].re());
-            }
+    // The partial of a frame channel clamped to zero keeps its value (the potential of the empty
+    // channel, which the SCF and the transverse kernel read) without its slopes. Those slopes
+    // diverge with the polarization gap (LDA's `f''(zeta)` grows as `(1 - zeta)^(-2/3)`) and
+    // contract only with the empty channel's density and its derivatives, zero there at every
+    // geometry. Kept, they reach the Pauli channels as `(p_up +- p_dn) / 2`, where the occupied
+    // channel's part survives only to the rounding of the diverging one: at a fully polarized
+    // H2+ with PBE the excited-state force of a spin-flip state misses the difference of its own
+    // energy by 4e-2 to 0.15 Ha/Bohr, and the two halves of the force fail translation
+    // invariance. (The plain arithmetic of the ground state has no slopes to drop.)
+    for c in 0..2 {
+        if args[c].re() == S::Base::ZERO {
+            p[c] = S::of_base(p[c].re());
         }
     }
     Ok(Branch {

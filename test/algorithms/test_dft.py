@@ -17,8 +17,8 @@ from ase.calculators.calculator import PropertyNotImplementedError
 from mandacaru import Mandacaru
 from mandacaru.units import from_hartree, to_hartree
 
-#: An all-electron grid basis with two functions per H atom (the 1s and one added level).
-HAO_2 = {"name": "HAO", "virtual_orbitals": 1}
+#: An all-electron basis with two functions per H atom.
+NAO_DZ = {"name": "NAO-AE", "size": "DZ"}
 #: The unconfined single-zeta PAW-LCAO basis: the first function is the
 #: dataset's own bound smooth partial wave, the reference atom's solution.
 PAW_SZ_FREE = {"name": "PAW-LCAO", "size": "SZ", "energy_shift": None}
@@ -46,7 +46,7 @@ def _gap(scf):
 def converged(request):
     """An H2 Kohn-Sham run in a basis with more than one function per atom."""
     atoms = h2()
-    energy = _run(atoms, xc=request.param, grid_spacing=0.3, basis=HAO_2)
+    energy = _run(atoms, xc=request.param, grid_spacing=0.3, basis=NAO_DZ)
     return request.param, atoms, energy
 
 
@@ -83,7 +83,9 @@ class TestTheRun:
         expectation = from_hartree(
             np.vdot(state, operator.matrix() @ state).real, "eV")
         rhf = h2()
-        rhf.calc = Mandacaru(method="rhf", grid_spacing=0.3, trace=False, basis=HAO_2)
+        # The NAO-AE reference atom follows the functional, so RHF takes the run's resolved basis.
+        reference = atoms.calc._basis_spec.get("reference_functional")
+        rhf.calc = Mandacaru(method="rhf", trace=False, basis={**NAO_DZ, "reference_functional": reference})
         assert expectation >= rhf.get_potential_energy() - 1e-6
         post = Mandacaru(method="adapt-vqe", trace=False,
                          **result.as_quantum_problem())
@@ -114,14 +116,14 @@ class TestConvergence:
             assert atoms.calc.result.scf.n_iterations < 30
 
     @pytest.mark.parametrize("basis,atomic_units", [
-        ("HAO", False),
+        ({"name": "NAO-AE", "size": "SZ"}, False),
         ({"name": "PAW-LCAO", "size": "SZ"}, False),
         ({"name": "PAW-LCAO", "size": "SZ"}, True),
     ])
     def test_the_history_holds_every_iteration(self, basis, atomic_units):
         """One record per iteration, ending where the convergence test
         stopped and on the electronic energy the state reports."""
-        if basis == "HAO":
+        if basis["name"] == "NAO-AE":
             atoms = h2()
         else:
             from ase.build import molecule
@@ -144,7 +146,7 @@ class TestConvergence:
         # its energy comparison there (the energies before and after describe two Hamiltonians):
         # that row, and only that row after the first, has no change, a dash.
         dashes = [i for i, row in enumerate(rows) if row[2] is None]
-        if basis == "HAO":
+        if basis["name"] == "NAO-AE":
             assert dashes == [0]
         else:
             first_small = next(i for i, row in enumerate(rows) if row[3] < 1e-2)
@@ -353,7 +355,7 @@ def lih_forces():
 @pytest.mark.parametrize("semilocal", ["pbe", "r2scan"])
 def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semilocal):
     """Molecular PAW forces refuse nonlocal correlation, so the rVV10 force
-    runs on the all-electron HAO basis: H2 squeezed to 0.54 Angstrom is pushed
+    runs on the all-electron basis: H2 squeezed to 0.54 Angstrom is pushed
     apart along the bond, with equal and opposite forces, and the nonlocal
     term moves the semilocal force only slightly (it is a small correlation
     correction). The ``r2scan`` case is also the meta-GGA force of a compressed bond: finite,
@@ -363,7 +365,7 @@ def test_the_rvv10_force_repels_a_compressed_bond_in_an_all_electron_basis(semil
         atoms = h2()
         atoms.positions[1, 2] = 0.54
         atoms.calc = Mandacaru(method="dft", xc=xc, grid_spacing=0.3,
-                               basis=HAO_2, trace=False,
+                               basis=NAO_DZ, trace=False,
                                project_translation=False)
         forces = atoms.get_forces()
         assert atoms.calc.xc == xc
@@ -441,7 +443,7 @@ class TestForces:
         """Forces differentiate the spectral kinetic operator only."""
         atoms = h2()
         atoms.calc = Mandacaru(method="dft", xc="lda", grid_spacing=0.3,
-                               basis=HAO_2, kinetic="fd", trace=False)
+                               basis=NAO_DZ, kinetic="fd", trace=False)
         with pytest.raises(PropertyNotImplementedError, match="forces"):
             atoms.get_forces()
 
@@ -490,7 +492,7 @@ class TestForcesAfterTheEnergy:
     def _calculator(calls, **options):
         """A calculator that records every SCF it runs (``run``)."""
         calc = Mandacaru(method="dft", xc=options.pop("xc", "lda"),
-                         grid_spacing=0.35, basis=HAO_2, trace=False,
+                         grid_spacing=0.35, basis=NAO_DZ, trace=False,
                          **options)
         original = calc.run
 
@@ -852,7 +854,7 @@ class TestUnrestricted:
 def h2_hybrid():
     """H2 with HSE06 in a basis with more than one function per atom."""
     atoms = h2()
-    _run(atoms, xc="hse06", grid_spacing=0.3, basis=HAO_2)
+    _run(atoms, xc="hse06", grid_spacing=0.3, basis=NAO_DZ)
     return atoms
 
 
@@ -889,7 +891,7 @@ class TestHybrid:
         eV (an independent all-electron aug-cc-pVQZ calculation: -1.219 eV)."""
         assert h2_hybrid.calc.result.scf.snapshot()["functional"] == "hse06"
         pbe = h2()
-        _run(pbe, xc="pbe", grid_spacing=0.3, basis=HAO_2)
+        _run(pbe, xc="pbe", grid_spacing=0.3, basis=NAO_DZ)
         shift = (h2_hybrid.calc.get_eigenvalues()[0]
                  - pbe.calc.get_eigenvalues()[0])
         assert -1.5 < shift < -0.9
@@ -902,7 +904,7 @@ class TestHybrid:
         opposite forces, and the reported energy is the one the force belongs to."""
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.05, 0, 0.54]],
                       cell=[6] * 3)
-        _run(atoms, xc="hse06", grid_spacing=0.3, basis=HAO_2,
+        _run(atoms, xc="hse06", grid_spacing=0.3, basis=NAO_DZ,
              project_translation=False)
         forces = atoms.get_forces()
         result = atoms.calc.result
@@ -1095,7 +1097,7 @@ class TestHybrid:
     def test_a_divergence_treatment_on_a_molecule_raises(self):
         atoms = h2()
         atoms.calc = Mandacaru(method="dft", xc="hse06", grid_spacing=0.3,
-                               basis=HAO_2, exxdiv_treatment="gygi-baldereschi",
+                               basis=NAO_DZ, exxdiv_treatment="gygi-baldereschi",
                                trace=False)
         with pytest.raises(ValueError, match="molecule"):
             atoms.get_potential_energy()
@@ -1497,7 +1499,7 @@ class TestDoubleHybrids:
     def test_double_hybrid_guardrails(self):
         # 1. Forces / geometry optimization refused cleanly
         h2 = Atoms("H2", positions=[[3, 3, 2.6], [3, 3, 3.4]], cell=[6.0, 6.0, 6.0], pbc=False)
-        h2.calc = Mandacaru(method="dft", xc="b2plyp", basis=HAO_2, grid_spacing=0.35, trace=False)
+        h2.calc = Mandacaru(method="dft", xc="b2plyp", basis=NAO_DZ, grid_spacing=0.35, trace=False)
         with pytest.raises(NotImplementedError, match="double-hybrid"):
             h2.get_forces()
 
@@ -1511,4 +1513,24 @@ class TestDoubleHybrids:
         # 3. vdW combinations refused cleanly
         for vdw in ("ts", "mbd", "mbd-nl"):
             with pytest.raises(NotImplementedError, match="double-hybrid"):
-                Mandacaru(method="dft", xc="b2plyp", vdw=vdw, basis=HAO_2)
+                Mandacaru(method="dft", xc="b2plyp", vdw=vdw, basis=NAO_DZ)
+
+
+def test_multigrid_vcycle_default_on_l2_molecule(tmp_path):
+    # Molecular L2 default ("auto" -> vcycle) matches explicit "off" to < 1e-6 eV
+    from ase.build import molecule
+
+    h2o = molecule("H2O")
+    basis = {"name": "NAO-AE", "size": "SZ", "integration_level": 2}
+    c_auto = Mandacaru(method="dft", xc="pbe", basis=basis, txt=str(tmp_path / "h2o_l2_auto.txt"))
+    c_off = Mandacaru(method="dft", xc="pbe", basis=basis, scf_options={"multigrid_scf": "off"},
+                      txt=str(tmp_path / "h2o_l2_off.txt"))
+    try:
+        h2o.calc = c_auto
+        e_auto = h2o.get_potential_energy()
+        h2o.calc = c_off
+        e_off = h2o.get_potential_energy()
+        assert abs(e_auto - e_off) < 1e-6
+    finally:
+        c_auto.close()
+        c_off.close()

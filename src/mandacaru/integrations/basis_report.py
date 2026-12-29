@@ -118,7 +118,7 @@ def _orbital_rows(symbol, pp, report):
     polarization = [shell.l for shell in shells if shell.polarization]
     zetas = Counter((shell.n, shell.l) for shell in shells
                     if not shell.polarization and not shell.diffuse)
-    states = basis_states(pp)
+    states = basis_states(pp, precision := report["precision"])
     valence = [state for state in states if not state.semicore]
     # The r^k shells sit on the valence channel below their first l.
     base_l = gaussian.base_l if (gaussian := report["polarization"].get(symbol)) else max(
@@ -129,7 +129,7 @@ def _orbital_rows(symbol, pp, report):
         orbital = confined.get(symbol, {}).get((int(state.l), int(state.index)))
         count = len(polarization) if state is base else 0
         if orbital is None:
-            free = from_hartree(float(free_energy(pp, state.l, state.index)), "eV")
+            free = from_hartree(float(free_energy(pp, state.l, state.index, precision)), "eV")
             cells = ("unconfined", "unconfined", f"{free:.6f}", f"{free:.6f}", "0.000000")
         else:
             cells = (f"{orbital.r_c:.4f}", f"{to_angstrom(orbital.r_c):.4f}",

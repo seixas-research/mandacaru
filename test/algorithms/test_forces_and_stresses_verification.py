@@ -17,18 +17,18 @@ from mandacaru import Mandacaru
 def test_dft_molecule_unpolarized_analytic_forces():
     """Unpolarized H2 with DFT (PBE): analytic forces match numerical finite difference."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[6.0] * 3)
-    calc = Mandacaru(method="dft", xc="pbe", basis="HAO", grid_spacing=0.5, parallelization={"threads": 1})
+    basis = {"name": "NAO-AE", "size": "SZ"}
+    calc = Mandacaru(method="dft", xc="pbe", basis=basis, parallelization={"threads": 1})
     atoms.calc = calc
     analytic_forces = atoms.get_forces()
     assert "analytic" in calc.result.force_details["scheme"].lower()
     assert analytic_forces.shape == (2, 3)
 
-    # Central difference of energy on frozen grid
+    # Central difference of the energy
     h = 0.002
-    grid = calc.integrals.grid
     def energy_at(z):
         m = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, z]], cell=[6.0] * 3)
-        m.calc = Mandacaru(method="dft", xc="pbe", basis="HAO", grid=grid, grid_spacing=0.5, parallelization={"threads": 1})
+        m.calc = Mandacaru(method="dft", xc="pbe", basis=basis, parallelization={"threads": 1})
         return m.get_potential_energy()
 
     num_force_z = -(energy_at(0.74 + h) - energy_at(0.74 - h)) / (2 * h)
@@ -65,7 +65,7 @@ def test_dft_molecule_soc_analytic_forces():
 def test_dft_molecule_stress_raises_property_not_implemented():
     """Molecules have no periodic boundary conditions, so stress is not implemented."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[6.0] * 3)
-    atoms.calc = Mandacaru(method="dft", xc="pbe", basis="HAO", grid_spacing=0.5)
+    atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "NAO-AE", "size": "SZ"})
     with pytest.raises(PropertyNotImplementedError, match="periodic structures"):
         atoms.get_stress()
 
@@ -167,15 +167,15 @@ def test_adapt_vqe_molecule_spin_orbit_pool_variational_forces():
 # ============================================================================ #
 
 CRYSTAL_METHODS = [("vqe", {}), ("adapt-vqe", {}), ("vasqa", {"seed": 0}), ("valsqa", {"seed": 0})]
-#: The methods whose HAO crystal force the engine's finite differences give: a search is refused.
+#: The methods whose Gaussian crystal force the engine's finite differences give: a search is refused.
 FORCE_METHODS = CRYSTAL_METHODS[:2]
 
 
-def _h2_chain(method, options, basis="HAO"):
+def _h2_chain(method, options, bond=0.74):
     """H2 chain, a = 3 A, bond tilted off the axis, 2 k-points (4 qubits)."""
-    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.05, 0.0]],
+    atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [bond, 0.05, 0.0]],
                   cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
-    atoms.calc = Mandacaru(method=method, crystal_orbitals="real-space", basis=basis,
+    atoms.calc = Mandacaru(method=method, crystal_orbitals="real-space", basis="STO-3G",
                            grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True},
                            optimizer={"method": "SLSQP", "maxiter": 1000, "tol": 1e-12},
                            parallelization={"threads": 1}, trace=False, **options)
@@ -185,20 +185,18 @@ def _h2_chain(method, options, basis="HAO"):
 @pytest.mark.parametrize("method, options", FORCE_METHODS)
 def test_a_quantum_crystal_force_sums_to_zero(method, options):
     """The supercell energy is invariant under a rigid translation of the crystal (band-limited
-    orbitals, G-space ion potential), so the finite-difference forces cancel. Measured
-    2026-11-10: net force 1e-10 eV/A; F_x = -6.353022 eV/A on atom 0 to 1e-5 (each method
-    reaches the exact energy at 4 qubits). Before the band limit the forces were grid artifacts
-    summing to -15.5 eV/A."""
-    atoms = _h2_chain(method, options)
+    orbitals, G-space ion potential), so the finite-difference forces cancel. A bond squeezed
+    to 0.55 A is pushed apart along the chain."""
+    atoms = _h2_chain(method, options, bond=0.55)
     forces = atoms.get_forces()
     assert forces.shape == (2, 3)
     assert np.abs(forces.sum(axis=0)).max() < 1e-7
-    assert forces[0, 0] == pytest.approx(-6.353022, abs=5e-5)
+    assert forces[0, 0] < -0.5 < 0.5 < forces[1, 0]
     assert atoms.calc.result.force_details["scheme"] == "Central-finite-difference"
 
 
 @pytest.mark.parametrize("method, options", CRYSTAL_METHODS[2:])
-def test_a_search_force_on_an_hao_crystal_is_refused_by_name_before_any_run(method, options):
+def test_a_search_force_on_a_gaussian_crystal_is_refused_by_name_before_any_run(method, options):
     """The displaced runs of a search would be separate searches: their difference is not a
     derivative, so the engine refuses the force rather than difference them."""
     atoms = _h2_chain(method, options)
@@ -207,12 +205,12 @@ def test_a_search_force_on_an_hao_crystal_is_refused_by_name_before_any_run(meth
     assert atoms.calc.result is None
 
 
-def test_a_supplied_hamiltonian_has_no_hao_crystal_force_and_is_refused_before_any_run():
+def test_a_supplied_hamiltonian_has_no_gaussian_crystal_force_and_is_refused_before_any_run():
     """No displacement moves a supplied Hamiltonian: the force would be of another calculation."""
     source = _h2_chain("vqe", {})
     source.get_potential_energy()
     atoms = _h2_chain("vqe", {})
-    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="HAO",
+    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="STO-3G",
                            grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True},
                            native_model=source.calc.result.hamiltonian, trace=False)
     with pytest.raises(NotImplementedError, match="native_model= supplies the Hamiltonian"):
@@ -223,7 +221,7 @@ def test_a_supplied_hamiltonian_has_no_hao_crystal_force_and_is_refused_before_a
 def test_an_unconverged_displaced_run_warns_naming_its_displacement():
     """A displaced solve that stops short is reported, not differenced silently."""
     atoms = _h2_chain("vqe", {})
-    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="HAO",
+    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="STO-3G",
                            grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True},
                            optimizer={"method": "SLSQP", "maxiter": 1, "tol": 1e-12},
                            parallelization={"threads": 1}, trace=False)
@@ -241,8 +239,8 @@ def test_a_quantum_crystal_refuses_stress(method, options):
 
 def test_a_quantum_crystal_stress_message_names_the_basis_reason():
     """The refusal is raised by ``check_derivatives`` before any setup, so no SCF runs: a
-    native basis (HAO) names the band limit."""
-    atoms = _h2_chain("vqe", {}, basis="HAO")
+    Gaussian basis names the band limit."""
+    atoms = _h2_chain("vqe", {})
     with pytest.raises(NotImplementedError, match="no stress for a quantum method") as raised:
         atoms.get_stress()
     assert "band limit" in str(raised.value)

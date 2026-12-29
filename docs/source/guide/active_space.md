@@ -57,12 +57,10 @@ orbitals are counted in the line.
 **The point group prunes the pool.** With `"symmetry"` on, a ground-state `adapt-vqe`
 run drops every operator of its pool whose irrep product is not totally symmetric. Such
 an operator has an exactly zero gradient at a determinant, so the run keeps its path and
-its energy and measures fewer gradients. On an aligned `HAO` water on a 0.20 Angstrom
-grid (frozen oxygen 1s, six active orbitals, fermionic pool with singles) the pool goes
-from 92 operators to 30, 62 of them dropped by the point-group generators C2 and sigma_xz;
-the largest gradient of a dropped operator at the reference is 0.0, the largest kept one is
-0.2075, and one ADAPT step picks the same operator at -39.824360489843 Ha on
-both pools. `pool_size` in the run log counts the pruned pool, and
+its energy and measures fewer gradients. On water in the `NAO-AE` `SZ` basis (frozen
+oxygen 1s, six active orbitals, fermionic pool with singles) the pool goes from 92
+operators to 30, 62 of them dropped by the point-group generators C2 and sigma_xz.
+`pool_size` in the run log counts the pruned pool, and
 `[OPTIMIZATION SETUP]` gains a `pool_point_group` line with the count and the generators
 ([the run log](#run-log-pool-point-group)). There is no option for it: `"symmetry"` is
 the request. The `singlet` pool is pruned the same way: a label such as
@@ -121,7 +119,7 @@ atoms.center(vacuum=3.0)
 for spec in (None,
              {"frozen": "auto"},
              {"frozen": "auto", "method": "mp2", "orbitals": 2}):
-    atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO",
+    atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"},
                            grid_spacing=0.25, active_space=spec)
     energy = atoms.get_potential_energy()
     print(spec, atoms.calc.n_qubits, "qubits", f"{energy:.6f} eV")
@@ -265,11 +263,10 @@ What stays arbitrary, because the frame does not cover it (on a restricted or
 unrestricted reference, an active space that splits an exactly degenerate group of
 such orbitals is guarded, below):
 
-* a cluster of more than two spinors of a `ghf` reference (an atom, a cubic
+* a cluster of more than two spinors of a molecular `ghf` reference (an atom, a cubic
   molecule): a Kramers pair has a deterministic frame
-  ([below](#spinor-active-space)), a larger group does not;
-* a periodic grid and a supercell (a position operator is undefined on a
-  periodic grid);
+  ([below](#spinor-active-space)), a larger group does not (a PAW-LCAO supercell splits its
+  larger groups with lattice-periodic operators, see [crystals](bloch.md));
 * a fractional or non-aufbau occupation, which is not a single determinant;
 * a cluster that no lab-frame moment resolves, which does not stay arbitrary but
   raises: the Hamiltonian or the active space is refused, since a truncated
@@ -386,9 +383,9 @@ and truncated as for a spin-free model, with the eigenvalues of a Kramers double
 dropped together; the frozen core is folded in from the whole leaves. Its energy
 equals the dense model's at a truncation of 0 (to the 1e-12 Hartree cutoff of the
 Pauli coefficients, a few 1e-12 Ha on 16 spinors) and stays inside its error bound,
-`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it is the dense force at a
-truncation of 0 and raises `NotImplementedError` at a truncation above 0 (the derivative
-of the dropped leaf pairs is not implemented). `measurement_scheme="double-factorized"`
+`(1/2) sum_l (S_l^2 - R_l^2)` over the leaves. A force on it is the derivative of its
+truncated energy, the derivative of the dropped leaf pairs included (the dense force at a
+truncation of 0). `measurement_scheme="double-factorized"`
 on a spinor model measures with complex Givens networks: from the tensor's own
 factorization when the two-body representation is dense, and from the model's own leaves
 (its operator, truncation included) when it is double-factorized; the memory of the

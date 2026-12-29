@@ -1940,7 +1940,7 @@ fn bloch_model_k_space_matches_real_space_energy_and_prunes_pool() {
         &ctx,
         &primitive,
         [2, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.45 / BOHR,
         None,
     )
@@ -2136,15 +2136,22 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
                 &ctx,
                 &geom,
                 [2, 1, 1],
-                r#"{"name":"HAO"}"#,
+                crate::basis_specs::GTO_MINIMAL,
                 0.45 / BOHR,
                 None,
             )
             .unwrap()
         } else {
             let grid = SpatialGrid::from_geometry(&geom, [0.45 / BOHR; 3], false, false).unwrap();
-            MolecularIntegrals::new(&ctx, geom, grid, r#"{"name":"HAO"}"#, "spectral", None)
-                .unwrap()
+            MolecularIntegrals::new(
+                &ctx,
+                geom,
+                grid,
+                crate::basis_specs::NAO_SZ,
+                "spectral",
+                None,
+            )
+            .unwrap()
         };
         let mf = integrals
             .mean_field(
@@ -2241,7 +2248,7 @@ fn bg5_multimove_gnn_extension_trains_achieves_ready_spearman_and_accelerates_se
         &ctx,
         &unseen,
         [2, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.45 / BOHR,
         None,
     )
@@ -2321,7 +2328,7 @@ fn crystal_point_group_symmetry_prunes_momentum_allowed_excitations_across_solve
         &ctx,
         &prim,
         [2, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.85,
         Some(1e-9),
     )

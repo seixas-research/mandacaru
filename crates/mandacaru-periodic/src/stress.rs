@@ -45,8 +45,11 @@ pub fn kernel_strain_from_moments(
     let w2 = omega * omega;
     let w4 = w2 * w2;
 
-    // Differentiate v(s) = 4 pi / s * (1 - exp(-s / (4 w^2))) with respect to s.
-    let dv_ds = if s < 1e-4 {
+    // Differentiate v(s) = 4 pi / s * (1 - exp(-s / (4 w^2))) with respect to s; `omega = 0` is
+    // the bare kernel 4 pi / s of Hartree-Fock (the same threshold as `screened_kernel`).
+    let dv_ds = if omega <= 1e-12 {
+        -4.0 * PI / (s * s)
+    } else if s < 1e-4 {
         // Taylor series expansion for numerical stability as s -> 0:
         // dv/ds = -pi / (8 w^4) + pi s / (48 w^6) - pi s^2 / (512 w^8)
         let w6 = w4 * w2;

@@ -277,40 +277,82 @@ pub fn fermion_spatial_terms(
     Ok((n, fermion_term_list(terms)))
 }
 
+/// The RDM plan of a problem, in the problem's scalar.
+pub(super) enum RdmPlan {
+    Float64(mandacaru_quantum::rdm_measurement::RdmMeasurement<f64>),
+    Float32(mandacaru_quantum::rdm_measurement::RdmMeasurement<f32>),
+}
+macro_rules! with_rdm {
+    ($plan:expr, $p:ident => $body:expr) => {
+        match $plan {
+            RdmPlan::Float64($p) => $body,
+            RdmPlan::Float32($p) => $body,
+        }
+    };
+}
+/// The assembled matrices of `plan` as real arrays of its scalar.
+fn assemble_arrays<'py, T: Scalar + numpy::Element>(
+    py: Python<'py>,
+    context: &mandacaru_math::Context,
+    plan: &mandacaru_quantum::rdm_measurement::RdmMeasurement<T>,
+    values: &[f64],
+    errors: Option<&[f64]>,
+    shots: Option<u64>,
+) -> PyResult<RdmAssembleOut<'py>> {
+    let (rdms, spread) = py
+        .detach(|| plan.assemble(context, values, errors, shots))
+        .map_err(error)?;
+    let m = rdms.m;
+    let (one_error, two_error) = match spread {
+        Some((a, b)) => (
+            Some(array(py, &[m, m], a)?.into_any()),
+            Some(array(py, &[m, m, m, m], b)?.into_any()),
+        ),
+        None => (None, None),
+    };
+    let one = rdms.one.as_slice().iter().map(|c| c.re).collect();
+    let two = rdms.two.as_slice().iter().map(|c| c.re).collect();
+    Ok((
+        array(py, &[m, m], one)?.into_any(),
+        array(py, &[m, m, m, m], two)?.into_any(),
+        one_error,
+        two_error,
+    ))
+}
 /// The Pauli strings of the spatial RDMs and their assembly (`quantum::rdm_measurement`).
 #[pyclass(name = "RdmMeasurement", module = "mandacaru._native", frozen)]
 pub struct PyRdmMeasurement {
     pub(super) context: mandacaru_math::Context,
-    pub(super) inner: mandacaru_quantum::rdm_measurement::RdmMeasurement,
+    pub(super) inner: RdmPlan,
 }
 #[pymethods]
 impl PyRdmMeasurement {
     #[getter]
     fn n_spatial_orbitals(&self) -> usize {
-        self.inner.m
+        with_rdm!(&self.inner, plan => plan.m)
     }
     #[getter]
     fn observables(&self) -> Vec<String> {
-        self.inner.observables()
+        with_rdm!(&self.inner, plan => plan.observables())
     }
     #[getter]
     fn bases(&self) -> usize {
-        self.inner.bases()
+        with_rdm!(&self.inner, plan => plan.bases())
     }
     /// The number of values `assemble` takes (the strings, then the covariance products).
     #[getter]
     fn measured(&self) -> usize {
-        self.inner.measured()
+        with_rdm!(&self.inner, plan => plan.measured())
     }
     /// One `(rotations, observables)` per measurement basis (`RdmMeasurement::requests`).
     fn requests(
         &self,
         py: Python<'_>,
     ) -> Vec<mandacaru_quantum::rdm_measurement::MeasurementRequest> {
-        py.detach(|| self.inner.requests())
+        py.detach(|| with_rdm!(&self.inner, plan => plan.requests()))
     }
-    /// `(one, two, one_error, two_error)`: real `(m, m)` and `(m, m, m, m)` arrays, the errors
-    /// `None` without `errors`.
+    /// `(one, two, one_error, two_error)`: real `(m, m)` and `(m, m, m, m)` arrays of the run's
+    /// scalar, the errors `None` without `errors`.
     #[pyo3(signature=(values, errors=None, shots=None))]
     fn assemble<'py>(
         &self,
@@ -319,26 +361,13 @@ impl PyRdmMeasurement {
         errors: Option<Vec<f64>>,
         shots: Option<u64>,
     ) -> PyResult<RdmAssembleOut<'py>> {
-        let (rdms, spread) = py
-            .detach(|| {
-                self.inner
-                    .assemble(&self.context, &values, errors.as_deref(), shots)
-            })
-            .map_err(error)?;
-        let m = rdms.m;
-        let real = |v: &[mandacaru_math::C64]| v.iter().map(|c| c.re).collect::<Vec<_>>();
-        let (one_error, two_error) = match spread {
-            Some((a, b)) => (
-                Some(array(py, &[m, m], a)?),
-                Some(array(py, &[m, m, m, m], b)?),
-            ),
-            None => (None, None),
-        };
-        Ok((
-            array(py, &[m, m], real(rdms.one.as_slice()))?,
-            array(py, &[m, m, m, m], real(rdms.two.as_slice()))?,
-            one_error,
-            two_error,
+        with_rdm!(&self.inner, plan => assemble_arrays(
+            py,
+            &self.context,
+            plan,
+            &values,
+            errors.as_deref(),
+            shots
         ))
     }
 }

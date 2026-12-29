@@ -31,10 +31,21 @@ pub fn bloch_spectral<T: MolecularReal>(
     kpoints: &[[f64; 3]],
     krylov: usize,
 ) -> Result<BlochSpectral<T>> {
-    let supercell = integrals.supercell.as_ref().ok_or_else(|| {
-        invalid("a spectral function on the Brillouin zone needs a periodic supercell calculation")
-    })?;
-    let m = integrals.m();
+    let reference = super::BlochReference::from_molecular(integrals, mean_field)?;
+    bloch_spectral_on(ctx, &reference, model, state, kpoints, krylov)
+}
+
+/// [`bloch_spectral`] on the reference of any engine.
+pub fn bloch_spectral_on<T: MolecularReal>(
+    ctx: &Context,
+    reference: &super::BlochReference<T>,
+    model: &crate::transform::Model<T>,
+    state: &crate::spectral::OccupationState<T>,
+    kpoints: &[[f64; 3]],
+    krylov: usize,
+) -> Result<BlochSpectral<T>> {
+    let supercell = &reference.supercell;
+    let m = reference.m();
     // A spinor model lists its 2m spinors.
     let side = if model.spinor { 2 * m } else { m };
     let full: Vec<usize> = (0..side).collect();
@@ -47,7 +58,7 @@ pub fn bloch_spectral<T: MolecularReal>(
             "the spectral function needs the full orbital space of the supercell: run without active_space",
         ));
     }
-    if mean_field.model_orbitals.shape() != (side, side) {
+    if reference.model_orbitals.shape() != (side, side) {
         return Err(invalid("the mean field does not span the supercell basis"));
     }
     for k in kpoints {
@@ -62,18 +73,18 @@ pub fn bloch_spectral<T: MolecularReal>(
             }
         }
     }
-    let cells = supercell.orbital_cells(&integrals.basis)?;
+    let cells = &reference.cells;
     if model.spinor {
         // A spin-orbit crystal: the Bloch orbital `(k, nu)` of each spin is an expansion over the
         // model's `2m` spinors, through the spin block of their Lowdin coefficients.
         let spinors = model
             .bloch_orbitals
             .as_ref()
-            .unwrap_or(&mean_field.model_orbitals);
+            .unwrap_or(&reference.model_orbitals);
         let blocks: Vec<Vec<DMatrix<Complex<T>>>> = (0..2)
             .map(|s| {
                 let rows = spinors.rows(s * m, m).into_owned();
-                supercell.bloch_operators(&cells, &rows, kpoints)
+                supercell.bloch_operators(cells, &rows, kpoints)
             })
             .collect::<Result<_>>()?;
         let mut rows = Vec::with_capacity(kpoints.len() * cells.n_primitive);
@@ -99,8 +110,8 @@ pub fn bloch_spectral<T: MolecularReal>(
     let orbitals = model
         .bloch_orbitals
         .as_ref()
-        .unwrap_or(&mean_field.model_orbitals);
-    let operators = supercell.bloch_operators(&cells, orbitals, kpoints)?;
+        .unwrap_or(&reference.model_orbitals);
+    let operators = supercell.bloch_operators(cells, orbitals, kpoints)?;
     let mut rows = Vec::with_capacity(kpoints.len() * cells.n_primitive);
     for w in &operators {
         for nu in 0..cells.n_primitive {
@@ -934,6 +945,7 @@ impl<R: MolecularReal> crate::MeanField<R> {
         )?;
         let reps = super::symmetry::periodic_representations(integrals, &detection, &c_bloch)?;
         let attach_crystal_symmetry = |model: &mut crate::transform::Model<R>,
+                                       reps: &super::symmetry::PeriodicRepresentations<R>,
                                        active_indices: &[usize]|
          -> Result<()> {
             let mut pos_of = vec![None; m];
@@ -969,7 +981,7 @@ impl<R: MolecularReal> crate::MeanField<R> {
         if specification.is_none() && matches!(representation, Representation::Dense) {
             let mut model = self.build_model_from_orbitals(integrals, &c_bloch, Some(&basis))?;
             let full_active: Vec<usize> = (0..m).collect();
-            attach_crystal_symmetry(&mut model, &full_active)?;
+            attach_crystal_symmetry(&mut model, &reps, &full_active)?;
             model.bloch_orbitals = Some(c_bloch);
             let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
             return Ok((Arc::new(model), momentum));
@@ -1234,6 +1246,31 @@ impl<R: MolecularReal> crate::MeanField<R> {
             }
         }
 
+        // Levels of different momenta that are one degenerate level (`k` with `-k`, a star of
+        // `k`) differ by rounding alone, so their order is the rounding's. Where the frozen,
+        // active and deleted orbitals cut such a level, its members are put in momentum order,
+        // so that the cut takes the same ones on every run; a level kept whole is not touched.
+        let mut reordered = false;
+        if method == crate::active::ActiveSpaceMethod::Energy {
+            let tolerance = crate::frame::degeneracy_tolerance::<R>();
+            let class = |i: usize| (frozen.contains(&i), active.contains(&i));
+            let mut order: Vec<usize> = (0..m).collect();
+            let mut start = 0;
+            for end in 1..=m {
+                if end == m || (sorted_vals[end] - sorted_vals[end - 1]).mag() > tolerance {
+                    if (start..end).any(|i| class(i) != class(start)) {
+                        order[start..end].sort_by_key(|&i| orbital_k[i]);
+                    }
+                    start = end;
+                }
+            }
+            if order.iter().enumerate().any(|(to, &from)| to != from) {
+                c_bloch = DMatrix::from_fn(m, m, |r, c| c_bloch[(r, order[c])]);
+                orbital_k = order.iter().map(|&i| orbital_k[i]).collect();
+                reordered = true;
+            }
+        }
+
         let ctx = &integrals.context;
         let eri = R::whole_eri(integrals)?;
         let c_active = DMatrix::from_fn(m, active.len(), |r, c| c_bloch[(r, active[c])]);
@@ -1278,11 +1315,18 @@ impl<R: MolecularReal> crate::MeanField<R> {
         };
         model.orbital_indices = active.clone();
         model.frozen_indices = frozen;
-        model.bloch_orbitals = Some(c_bloch);
         model.exchange_madelung = R::constant(integrals.exchange_madelung()?);
         if method == crate::active::ActiveSpaceMethod::Energy {
-            attach_crystal_symmetry(&mut model, &active)?;
+            let moved = if reordered {
+                Some(super::symmetry::periodic_representations(
+                    integrals, &detection, &c_bloch,
+                )?)
+            } else {
+                None
+            };
+            attach_crystal_symmetry(&mut model, moved.as_ref().unwrap_or(&reps), &active)?;
         }
+        model.bloch_orbitals = Some(c_bloch);
         if let Some(energy) = mp2_energy {
             model.orbital_rotation = Some(Arc::new(transform::OrbitalRotation {
                 matrix: mp2_rotation,
@@ -1331,26 +1375,29 @@ pub fn correlated_bands<T: MolecularReal>(
     kpoints: &[[f64; 3]],
     krylov: usize,
 ) -> Result<CorrelatedBands<T>> {
+    let reference = super::BlochReference::from_molecular(integrals, mean_field)?;
+    correlated_bands_on(ctx, &reference, model, state, kpoints, krylov)
+}
+
+/// [`correlated_bands`] on the reference of any engine.
+pub fn correlated_bands_on<T: MolecularReal>(
+    ctx: &Context,
+    reference: &super::BlochReference<T>,
+    model: &crate::transform::Model<T>,
+    state: &crate::spectral::OccupationState<T>,
+    kpoints: &[[f64; 3]],
+    krylov: usize,
+) -> Result<CorrelatedBands<T>> {
     if kpoints.is_empty() {
         return Err(invalid("kpoints cannot be empty"));
     }
-    let supercell = integrals.supercell.as_ref().ok_or_else(|| {
-        invalid("correlated bands on the primitive cell need a periodic supercell calculation")
-    })?;
+    let supercell = &reference.supercell;
     let mesh_kpoints = supercell.kpoints();
     let nk_mesh = mesh_kpoints.len();
     let nk_target = kpoints.len();
-    let spectral = bloch_spectral(
-        ctx,
-        integrals,
-        mean_field,
-        model,
-        state,
-        &mesh_kpoints,
-        krylov,
-    )?;
-    let mf_mesh = crate::periodic::mean_field_bands(integrals, mean_field, &mesh_kpoints)?;
-    let mf_target = crate::periodic::mean_field_bands(integrals, mean_field, kpoints)?;
+    let spectral = bloch_spectral_on(ctx, reference, model, state, &mesh_kpoints, krylov)?;
+    let mf_mesh = reference.bands(&mesh_kpoints)?;
+    let mf_target = reference.bands(kpoints)?;
     let (qp_energy, _, _) = spectral.summary();
     let (spins, bands, n_prim) = (mf_target.spins, mf_target.bands, spectral.n_primitive);
     let mut delta_mesh = vec![T::ZERO; spins * nk_mesh * bands];

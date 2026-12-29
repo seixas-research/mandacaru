@@ -1,15 +1,12 @@
 //! The float64 one-body matrices, Lowdin frame and pivoted Cholesky factors of a water molecule
-//! on a grid, as the bit patterns of their sums. The generic scalar of the molecular integrals
-//! must leave a float64 calculation exactly as it was.
+//! on a grid: the matrices are symmetric, the frame orthonormalizes the overlap, and the factors
+//! reproduce the pair integrals formed independently of them.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
-use mandacaru_molecular::MolecularIntegrals;
-
-fn bits(values: impl Iterator<Item = f64>) -> u64 {
-    values.fold(0., |sum, v| sum + v).to_bits()
-}
+use mandacaru_molecular::{integrals::pair_integrals, MolecularIntegrals};
+use nalgebra::DMatrix;
 
 #[test]
-fn the_float64_water_integrals_have_their_recorded_digest() {
+fn the_float64_water_integrals_are_consistent_with_their_pair_integrals() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let geometry = Geometry::new(
@@ -22,43 +19,46 @@ fn the_float64_water_integrals_have_their_recorded_digest() {
         .unwrap();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let integrals =
-            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-                .unwrap();
-        let eri = integrals.eri().unwrap();
+        let integrals = MolecularIntegrals::new(
+            &ctx,
+            geometry,
+            grid,
+            crate::basis_specs::GTO_MINIMAL,
+            "spectral",
+            None,
+        )
+        .unwrap();
         let m = integrals.m();
-        let mut pairs = vec![];
+        let square = |values: &[f64]| DMatrix::from_row_slice(m, m, values);
+        for matrix in [
+            square(integrals.overlap.as_slice()),
+            square(integrals.kinetic.as_slice()),
+            square(integrals.one.as_slice()),
+        ] {
+            assert!((&matrix - matrix.transpose()).amax() < 1e-10);
+        }
+        let x = &integrals.lowdin;
+        let frame = x.transpose() * square(integrals.overlap.as_slice()) * x;
+        assert!((frame - DMatrix::identity(m, m)).amax() < 1e-9);
+        assert!(integrals.nuclear > 0.);
+        let eri = integrals.eri().unwrap();
+        let exact = pair_integrals(
+            &ctx,
+            &integrals.grid,
+            integrals.orthonormal_samples.rows().float64().unwrap(),
+            m,
+        )
+        .unwrap();
         for p in 0..m {
-            for q in 0..=p {
+            for q in 0..m {
                 for r in 0..m {
-                    for s in 0..=r {
-                        pairs.push(eri.value(p, q, r, s));
+                    for s in 0..m {
+                        let miss = eri.value(p, q, r, s) - exact.value(p, q, r, s);
+                        assert!(miss.abs() < 1e-6, "({p}{q}|{r}{s}): {miss:e}");
                     }
                 }
             }
         }
-        let report = eri.report();
-        let found = format!(
-            "overlap {:016x} kinetic {:016x} one {:016x} lowdin {:016x} nuclear {:016x} eri \
-             {:016x} rank {:?} residual {:?}",
-            bits(integrals.overlap.as_slice().iter().copied()),
-            bits(integrals.kinetic.as_slice().iter().copied()),
-            bits(integrals.one.as_slice().iter().copied()),
-            bits(integrals.lowdin.iter().copied()),
-            integrals.nuclear.to_bits(),
-            bits(pairs.into_iter()),
-            report.cholesky.map(|c| c.0),
-            report.cholesky.and_then(|c| c.1).map(f64::to_bits),
-        );
-        // Recorded on Linux x86_64 (rustc 1.99.1, glibc libm); the Mac aarch64 values before the
-        // integrals were generic in the scalar differed in `one` by one ulp (...a2) and in the
-        // residual (4465305214222557140): the platform's libm, as the committed HEAD gives the same.
-        assert_eq!(
-            found,
-            "overlap 4058f77d84e2005f kinetic 408b1d75a3494543 one c046dbfe471460a3 lowdin \
-             401b5bb3e575d64e nuclear 4022634895f3beea eri 403c5cc7eb4c5d86 rank Some(25) \
-             residual Some(4465305216169220260)"
-        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }

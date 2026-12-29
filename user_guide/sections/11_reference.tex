@@ -1,0 +1,78 @@
+\chapter{Reference and next steps}
+\label{ch:reference}
+
+\section{Where to read more}
+
+The full manual is at \url{https://mandacaru.readthedocs.io/} and its sources are
+in \file{docs/source/}. Build it locally with
+\opt{make -C docs html SPHINXOPTS="-W"}.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+In \file{docs/source/} & Content \\
+\midrule
+\file{reference/options.md} & every constructor option \\
+\file{reference/methods.md} & methods, functionals and their conditions \\
+\file{reference/cli.md} & command-line flags \\
+\file{reference/run\_log.md} & every block of the run log \\
+\file{reference/not\_yet\_available.md} & what raises, and why \\
+\file{guide/} & one page per topic \\
+\file{tutorial/}, \file{theory/} & worked studies and background \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Runnable scripts are in the repository's \file{examples/} folder, one subfolder
+per category.
+
+\section{What is not yet available}
+
+Mandacaru raises when it cannot do what you asked; it never substitutes another
+calculation. Some limits a new user may meet:
+
+\begin{itemize}
+  \item Circuit execution of the \opt{subspace-*} excited-state methods raises.
+  \item The \opt{singlet} pool raises on a circuit; it runs on the state vector
+    only.
+  \item Symmetry verification of a Qiskit or IBM run raises; it works on Braket
+    only.
+  \item The stress of a molecule, and of a quantum method on a crystal, raises.
+  \item Crystal HSE06 runs but is not validated against an all-electron or
+    literature value.
+  \item Several analyses of a plane-wave crystal (bands, excitations, topology)
+    raise.
+  \item Calculations over several MPI ranks cover only some routes, and the
+    default install links no MPI library.
+\end{itemize}
+
+The full table, with what each request does, is
+\file{reference/not\_yet\_available.md}. Each entry there was checked on an
+earlier version or read from the code, as it says.
+
+\section{Common errors}
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.38\textwidth}X@{}}
+\toprule
+Message or exception & What to do \\
+\midrule
+\opt{LibraryPathError} & set the PAW library (Section~\ref{sec:paw}) \\
+``requires a nondegenerate cell'' & give the atoms a cell, with vacuum \\
+\opt{ValueError} from \opt{rhf} & the system is open shell: use \opt{uhf} \\
+``does not use: xc'' & \opt{xc} belongs to \opt{dft} only \\
+\opt{MemoryError} & raise \opt{memory\_limit\_bytes} or use a smaller model \\
+measurement budget exceeded & smaller pool or basis, or an explicit budget \\
+\opt{RunBudgetExceeded} & the optimizer cannot finish inside the job budget \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\section{Next steps}
+
+\begin{enumerate}
+  \item Run the hydrogen examples of this guide.
+  \item Converge \opt{grid\_spacing} and the basis size for your own molecule.
+  \item Count qubits, then choose an active space.
+  \item Rehearse on a fake backend before any real submission.
+\end{enumerate}

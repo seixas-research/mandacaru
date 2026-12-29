@@ -100,10 +100,17 @@ pub fn molecular_real_time<'py>(
     // A float32 molecule's reference (collinear or spinor) propagates in float32, on the float32
     // integrals its SCF ran on; a float64 one as it is.
     let runs = py
-        .detach(|| match &mean_field.held {
-            Held::Float32(integrals, reference) => runs_of(integrals, reference, &request, single),
-            Held::Float64(integrals, reference) => runs_of(integrals, reference, &request, single),
-        })
+        .detach(crate::cancel::pooled(
+            mean_field.held.context(),
+            || match &mean_field.held {
+                Held::Float32(integrals, reference) => {
+                    runs_of(integrals, reference, &request, single)
+                }
+                Held::Float64(integrals, reference) => {
+                    runs_of(integrals, reference, &request, single)
+                }
+            },
+        ))
         .map_err(error)?;
     let runs = runs.as_slice();
     let run = &runs[0];
@@ -314,14 +321,15 @@ pub fn crystal_real_time<'py>(
     request.mesh = kpts;
     request.formulation = crystal::Formulation::parse(formulation).map_err(error)?;
     let runs = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            match single {
-                Some(_) => Ok(vec![crystal::propagate(&sampler, &request)?]),
-                None => crystal::propagate_axes(&sampler, &request),
-            }
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        match single {
+                            Some(_) => Ok(vec![crystal::propagate(&sampler, &request)?]),
+                            None => crystal::propagate_axes(&sampler, &request),
+                        }
+                    })
+        }))
         .map_err(error)?;
     let runs = runs.as_slice();
     let run = &runs[0];
@@ -614,18 +622,19 @@ pub fn crystal_dielectric_function<'py>(
     let setup = result.resolve_setup(py)?;
     let started = std::time::Instant::now();
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            // `bands=None`: the smallest window holding every transition up to the highest
-            // requested energy and the independent-particle `eps(0)` to `STATIC_TOLERANCE`.
-            optics::dielectric_in_default_window(&sampler, &mesh, &request)
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        let mesh = MeshIndex::new(size, [0.; 3])?;
+                        // `bands=None`: the smallest window holding every transition up to the highest
+                        // requested energy and the independent-particle `eps(0)` to `STATIC_TOLERANCE`.
+                        optics::dielectric_in_default_window(&sampler, &mesh, &request)
+                    })
+        }))
         .map_err(error)?;
     let along = out.along(direction).map_err(error)?;
     let n = out.frequencies.len();
@@ -798,16 +807,17 @@ pub fn crystal_eels_spectrum<'py>(
 
     let setup = result.resolve_setup(py)?;
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            eels::eels_spectrum(&sampler, &mesh, &request)
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        let mesh = MeshIndex::new(size, [0.; 3])?;
+                        eels::eels_spectrum(&sampler, &mesh, &request)
+                    })
+        }))
         .map_err(error)?;
 
     let n = out.energies.len();
@@ -978,7 +988,7 @@ pub fn crystal_excitations<'py>(
     let setup = result.resolve_setup(py)?;
     let started = std::time::Instant::now();
     let (op, excitons, summary, txt) = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
@@ -1001,7 +1011,7 @@ let sampler = Sampler::new(&**periodic, &**state, &setup)?;
                 ))
             }
  })}
-        })
+        }))
         .map_err(error)?;
     let roots = excitons.energies.len();
     let nk = op.mesh.iter().product::<usize>();
@@ -1136,16 +1146,17 @@ pub fn crystal_shg<'py>(
     let setup = result.resolve_setup(py)?;
     let started = std::time::Instant::now();
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            nlo::shg(&sampler, &mesh, &request)
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        let mesh = MeshIndex::new(size, [0.; 3])?;
+                        nlo::shg(&sampler, &mesh, &request)
+                    })
+        }))
         .map_err(error)?;
 
     let n = out.frequencies.len();
@@ -1301,16 +1312,17 @@ pub fn crystal_g0w0<'py>(
 
     let setup = result.resolve_setup(py)?;
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            gw::g0w0(&sampler, &mesh, &request)
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        let mesh = MeshIndex::new(size, [0.; 3])?;
+                        gw::g0w0(&sampler, &mesh, &request)
+                    })
+        }))
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1438,16 +1450,17 @@ pub fn crystal_gw_bands<'py>(
             .collect(),
     );
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
             };
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            gw::bands::gw_band_structure(&sampler, &mesh, &gw_stub, &k_points_frac)
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        let mesh = MeshIndex::new(size, [0.; 3])?;
+                        gw::bands::gw_band_structure(&sampler, &mesh, &gw_stub, &k_points_frac)
+                    })
+        }))
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1517,13 +1530,14 @@ pub fn crystal_gw_dos<'py>(
             .collect(),
     );
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = crystal::scf_mesh(&setup)?;
             with_solved!(&result.inner, (R, periodic, state) => {
-let sampler = Sampler::new(&**periodic, &**state, &setup)?;
-            let mesh = MeshIndex::new(size, [0.; 3])?;
-            gw::bands::gw_dos(&sampler, &mesh, &gw_stub, &energies_ha, width_ha)
-        })})
+            let sampler = Sampler::new(&**periodic, &**state, &setup)?;
+                        let mesh = MeshIndex::new(size, [0.; 3])?;
+                        gw::bands::gw_dos(&sampler, &mesh, &gw_stub, &energies_ha, width_ha)
+                    })
+        }))
         .map_err(error)?;
 
     let user = |values: &[f64], quantity| to_user(values, quantity, atomic_units, 1).map_err(error);
@@ -1757,7 +1771,7 @@ pub fn crystal_xas<'py>(
 
     let setup = result.resolve_setup(py)?;
     let out = py
-        .detach(|| {
+        .detach(crate::cancel::pooled(result.inner.context(), || {
             let size = match kpts {
                 Some(size) => size,
                 None => crystal::scf_mesh(&setup)?,
@@ -1767,7 +1781,7 @@ pub fn crystal_xas<'py>(
                 let mesh = MeshIndex::new(size, [0.; 3])?;
                 xas::xas(&sampler, &mesh, &req)
             })
-        })
+        }))
         .map_err(error)?;
 
     let functional = result.functional_name().clone();

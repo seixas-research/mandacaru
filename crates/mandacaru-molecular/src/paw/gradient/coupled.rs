@@ -19,6 +19,7 @@
 use super::{compensation, projections, Contribution, Occupied, SpinorExchange};
 use crate::{paw::invalid, paw::Setup, real::MolecularReal, MolecularIntegrals};
 use mandacaru_math::{fft::Poisson, linalg::real_eigen, Result};
+use mandacaru_models::noncollinear;
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 
@@ -296,6 +297,99 @@ impl Setup {
             compensation,
             contributions,
         })
+    }
+
+    /// [`Self::hybrid_sphere_derivative`] for a spinor excited state: the reference `d0`, the
+    /// relaxed difference `p` and the transition densities `t` are `2m x 2m` matrices of the
+    /// orthonormal frame, and the polarization is the noncollinear functional of the four Pauli
+    /// channels, so that a spin-flip or noncollinear direction is differentiated like any other:
+    ///
+    /// ```text
+    /// -a sum_atoms [ tr(V dn_0[P]) + tr(O0 dn[P]) + tr(O1[P] dn[D0])
+    ///                + 1/2 sum_j ( tr(O2[T_j, T_j] dn[D0]) + tr(O1[T_j] dn[T_j]) ) ],
+    /// ```
+    ///
+    /// `O2[T, T]` being the second derivative of the operators along `T` over two (their `t^2`
+    /// coefficient doubled by the two equal terms of a second difference). Three per atom.
+    pub fn hybrid_sphere_spinor_derivative<R: crate::real::MolecularReal>(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        omega: f64,
+        fraction: f64,
+        d0: &CMatrix<R>,
+        p: &CMatrix<R>,
+        t: &[CMatrix<R>],
+    ) -> Result<Vec<R>> {
+        let ctx = &integrals.context;
+        let m = integrals.m();
+        if [d0, p]
+            .into_iter()
+            .chain(t)
+            .any(|x| x.shape() != (2 * m, 2 * m))
+        {
+            return Err(invalid("the sphere directions must match the spinor basis"));
+        }
+        let atoms = self.screened_atoms::<R>(ctx, omega, fraction)?;
+        // The raw-AO form of each matrix: every spin block taken through `L X L^T`.
+        let l = lifted_complex(&integrals.lowdin);
+        let ao = |x: &CMatrix<R>| {
+            let mut out = CMatrix::<R>::zeros(2 * m, 2 * m);
+            for (row, column) in [(0, 0), (0, m), (m, 0), (m, m)] {
+                let block = x.view((row, column), (m, m)).into_owned();
+                out.view_mut((row, column), (m, m))
+                    .copy_from(&(&l * block * l.transpose()));
+            }
+            out
+        };
+        let matrices: Vec<CMatrix<R>> = [d0, p].into_iter().chain(t).map(ao).collect();
+        let (raw, _) = projections::project::<R>(self, integrals, &[])?;
+        // `operators[matrix][atom][channel]`, the operators each matrix is contracted with.
+        let mut operators: Vec<Vec<[DMatrix<R>; 4]>> = vec![Vec::new(); matrices.len()];
+        for (a, &species) in self.atoms.iter().enumerate() {
+            let c = raw[a].map(R::constant);
+            let size = c.ncols();
+            let components: Vec<[DMatrix<R>; 4]> = matrices
+                .iter()
+                .map(|x| {
+                    std::array::from_fn(|k| {
+                        let part = noncollinear::component(x, m, k).map(|z| z.re);
+                        c.transpose() * part * &c
+                    })
+                })
+                .collect();
+            let polarization = &atoms[species].polarization;
+            let ground = &components[0];
+            let kernel = R::polarization_vector_kernel(polarization, ctx, ground)?;
+            let first = R::polarization_vector(polarization, ctx, ground)?.operators;
+            let along_p =
+                R::polarization_vector_linear_response(polarization, ctx, &kernel, &components[1])?;
+            let v = lifted_sym(&atoms[species].v.map(R::constant));
+            let mut at_p: [DMatrix<R>; 4] = std::array::from_fn(|k| lifted_sym(&first[k]));
+            at_p[0] += v;
+            let mut at_d0: [DMatrix<R>; 4] = std::array::from_fn(|k| lifted_sym(&along_p[k]));
+            let half = R::constant(0.5);
+            for (j, change) in components[2..].iter().enumerate() {
+                let along_t =
+                    R::polarization_vector_linear_response(polarization, ctx, &kernel, change)?;
+                let second =
+                    R::polarization_vector_second_change(polarization, ctx, ground, change)?;
+                for k in 0..4 {
+                    at_d0[k] += lifted_sym(&second[k]) * half;
+                }
+                operators[2 + j].push(std::array::from_fn(|k| lifted_sym(&along_t[k]) * half));
+            }
+            debug_assert_eq!(at_p[0].ncols(), size);
+            operators[0].push(at_d0);
+            operators[1].push(at_p);
+        }
+        let mut total = vec![R::ZERO; 3 * integrals.geometry.numbers().len()];
+        for (matrix, ops) in matrices.iter().zip(&operators) {
+            let force = super::sphere_spinor_operator_force(self, integrals, matrix, ops)?;
+            for (dst, &src) in total.iter_mut().zip(&force) {
+                *dst += R::constant(-fraction) * src;
+            }
+        }
+        Ok(total)
     }
 
     /// The explicit derivative of `-fraction` times the spheres' frozen short-range semilocal

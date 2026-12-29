@@ -11,11 +11,11 @@
 use super::super::grid::PeriodicGrid;
 use super::{
     batch::{axpy, orders, BLOCK, SPLIT},
-    gamma_half, screening, table, Electrostatics, ALPHA, GCUT,
+    gamma_half, table, Electrostatics, ALPHA, GCUT,
 };
 use crate::atom_centered::{
     angular::{count, harmonics},
-    hartree::{place, Place},
+    hartree::{place_in, Place},
 };
 use mandacaru_math::{gemm::real_product, smearing::Erfc, Result};
 use mandacaru_models::grid_xc::GridReal;
@@ -38,6 +38,10 @@ pub struct Wave<R> {
     pub(super) near_phase: Vec<Vec<(R, R)>>,
     /// `(cos, sin)` of `q.r` at every point.
     point_phase: Vec<(R, R)>,
+    /// `q` and `-q` differ by a reciprocal vector and `kvec` holds one of each pair `K`, `-K`:
+    /// the map is then real (the real and the imaginary part of a density never mix), and its
+    /// reciprocal sums are `2 Re` over the kept vectors, one real density at a time.
+    pub(super) paired: bool,
 }
 
 impl<R: GridReal + Erfc> Wave<R> {
@@ -53,8 +57,27 @@ impl<R: GridReal + Erfc> Wave<R> {
 
 impl<R: GridReal + Erfc> Electrostatics<R> {
     /// The data of the map for the wave vector `fraction` (in the basis of the reciprocal lattice).
-    pub fn wave(&self, grid: &PeriodicGrid, fraction: [f64; 3]) -> Wave<R> {
+    pub fn wave(&self, grid: &PeriodicGrid<R>, fraction: [f64; 3]) -> Wave<R> {
+        self.wave_of(grid, fraction, false)
+    }
+
+    /// [`Self::wave`] over half of the reciprocal vectors when `2q` is a reciprocal vector.
+    pub(in crate::atom_centered::periodic) fn wave_paired(
+        &self,
+        grid: &PeriodicGrid<R>,
+        fraction: [f64; 3],
+    ) -> Wave<R> {
+        self.wave_of(grid, fraction, true)
+    }
+
+    fn wave_of(&self, grid: &PeriodicGrid<R>, fraction: [f64; 3], pair: bool) -> Wave<R> {
         let cell = &self.cell;
+        let paired = pair
+            && fraction
+                .iter()
+                .all(|f| (2. * f - (2. * f).round()).abs() < 1e-9);
+        // `-(G + q) = G' + q` with `G' = -G - 2q`: of each pair the larger index is kept.
+        let twice: [i32; 3] = std::array::from_fn(|i| (2. * fraction[i]).round() as i32);
         let q: [f64; 3] = std::array::from_fn(|k| (0..3).map(|i| fraction[i] * cell.b[i][k]).sum());
         let qn = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2]).sqrt();
         let bound = GCUT.sqrt() + qn;
@@ -74,7 +97,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 std::array::from_fn(|k| (0..3).map(|i| n[i] as f64 * cell.b[i][k]).sum());
             let k: [f64; 3] = std::array::from_fn(|i| g[i] + q[i]);
             let k2 = k[0] * k[0] + k[1] * k[1] + k[2] * k[2];
-            if k2 > 1e-12 && k2 <= GCUT {
+            let partner: [i32; 3] = std::array::from_fn(|i| -n[i] - twice[i]);
+            if k2 > 1e-12 && k2 <= GCUT && !(paired && partner > n) {
                 list.push((n, k));
             }
         };
@@ -89,6 +113,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         for (_, k) in &list {
             let norm = (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).sqrt();
             harmonics(lmax, k.map(|v| v / norm), &mut y);
+            // One value for every `lm`: the truncated kernel of a chain or a layer is a
+            // quadrature.
+            let kernel = cell.kernel_factor(*k, norm * norm, None);
             for lm in 0..nmodel {
                 let l = (lm as f64).sqrt().floor() as usize;
                 model.push(R::constant(
@@ -98,7 +125,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         * (-norm * norm / (4. * ALPHA)).exp()
                         * 4.
                         * PI
-                        * screening(self.omega, norm * norm).0
+                        * kernel
                         / (cell.volume * norm * norm),
                 ));
             }
@@ -140,12 +167,18 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             phase,
             near_phase,
             point_phase,
+            paired,
         }
     }
 
     /// `(cos, sin)` of `K . r` of every reciprocal vector (rows) at the points `first..first +
     /// width` (columns).
-    pub(super) fn wave_phases(&self, wave: &Wave<R>, first: usize, width: usize) -> (DMatrix<R>, DMatrix<R>) {
+    pub(super) fn wave_phases(
+        &self,
+        wave: &Wave<R>,
+        first: usize,
+        width: usize,
+    ) -> (DMatrix<R>, DMatrix<R>) {
         let ng = wave.kvec.len();
         let mut c = DMatrix::<R>::zeros(ng, width);
         let mut s = DMatrix::<R>::zeros(ng, width);
@@ -178,7 +211,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// points`) with the Bloch phase of `wave`: `(re, im)` of the potentials.
     pub fn hartree_wave(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         wave: &Wave<R>,
         rho: (&DMatrix<R>, &DMatrix<R>),
     ) -> Result<(DMatrix<R>, DMatrix<R>)> {
@@ -219,11 +252,14 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     }
                 }
             }
-            // The reciprocal coefficients of the model of every density.
-            let mut cr = DMatrix::<R>::zeros(nb, ng);
-            let mut ci = DMatrix::<R>::zeros(nb, ng);
-            for b in 0..nb {
-                let (mre, mim) = (&solved[b].2, &solved[nb + b].2);
+            // The reciprocal coefficients of the model of every density: of the complex
+            // densities, or (paired) of their real and imaginary rows one by one.
+            let sets = if wave.paired { nb2 } else { nb };
+            let mut cr = DMatrix::<R>::zeros(sets, ng);
+            let mut ci = DMatrix::<R>::zeros(sets, ng);
+            for b in 0..sets {
+                let mre = &solved[b].2;
+                let mim = (!wave.paired).then(|| &solved[nb + b].2);
                 for ig in 0..ng {
                     let mut sum = (R::ZERO, R::ZERO);
                     for a in 0..atoms {
@@ -231,7 +267,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         let (mut xr, mut xi) = (R::ZERO, R::ZERO);
                         for lm in 0..nmodel {
                             let m = wave.model[ig * nmodel + lm];
-                            let (qr, qi) = (mre[a][lm], mim[a][lm]);
+                            let (qr, qi) = (mre[a][lm], mim.map_or(R::ZERO, |v| v[a][lm]));
                             // (-i)^l times the moment.
                             let (zr, zi) = match l_of[lm] % 4 {
                                 0 => (qr, qi),
@@ -252,8 +288,13 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             for first in (0..n).step_by(BLOCK) {
                 let width = BLOCK.min(n - first);
                 let (ec, es) = self.wave_phases(wave, first, width);
-                let rr = real_product(&cr, &ec) - real_product(&ci, &es);
-                let ri = real_product(&cr, &es) + real_product(&ci, &ec);
+                let mut rr = real_product(&cr, &ec) - real_product(&ci, &es);
+                let ri = if wave.paired {
+                    rr *= R::constant(2.);
+                    rr.rows(nb, nb).into_owned()
+                } else {
+                    real_product(&cr, &es) + real_product(&ci, &ec)
+                };
                 let values: Vec<Vec<R>> = (0..width)
                     .into_par_iter()
                     .map_init(
@@ -278,7 +319,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                 harmonics(lmax, u, y);
                                 let rows = &pot[a];
                                 tmp.fill(R::ZERO);
-                                match place(&nodes[a], &rule.radial.r, d) {
+                                match place_in(&nodes[a], R::constant(d)) {
                                     Place::Inside(ratio) => {
                                         for lm in 0..nlm {
                                             let base = lm * nr * nb2;
@@ -327,6 +368,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 }
             }
         }
+        self.remove_long(grid, wave, rho, &mut out);
         Ok(out)
     }
 
@@ -334,7 +376,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// `rho = (re, im)`: the conjugate transpose of every step.
     pub fn adjoint_wave(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         wave: &Wave<R>,
         rho: (&DMatrix<R>, &DMatrix<R>),
     ) -> Result<(DMatrix<R>, DMatrix<R>)> {
@@ -351,10 +393,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         for p0 in (0..np).step_by(batch) {
             let nb = batch.min(np - p0);
             let nb2 = 2 * nb;
-            let wr =
-                DMatrix::<R>::from_fn(nb, n, |b, g| R::constant(grid.weight[g]) * re[(p0 + b, g)]);
-            let wi =
-                DMatrix::<R>::from_fn(nb, n, |b, g| R::constant(grid.weight[g]) * im[(p0 + b, g)]);
+            let wr = DMatrix::<R>::from_fn(nb, n, |b, g| grid.weight[g] * re[(p0 + b, g)]);
+            let wi = DMatrix::<R>::from_fn(nb, n, |b, g| grid.weight[g] * im[(p0 + b, g)]);
             // The real-space sums over the images, with the conjugate phase: one task per atom
             // and block of harmonics, over the points in order.
             let mut tasks = vec![];
@@ -391,7 +431,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                 [R::ZERO, R::ZERO, R::ONE]
                             };
                             harmonics(lmax, u, &mut y);
-                            match place(&nodes[a], &rule.radial.r, d) {
+                            match place_in(&nodes[a], R::constant(d)) {
                                 Place::Inside(ratio) => {
                                     for lm in lo..hi {
                                         let base = (lm - lo) * nr * nb2;
@@ -437,27 +477,42 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 t[a][lo * nr * nb2..lo * nr * nb2 + piece.len()].copy_from_slice(piece);
             }
             // The transposed reciprocal sums `sum_g w e^{-iK.r} v`.
-            let mut rcr = DMatrix::<R>::zeros(nb, ng);
-            let mut rci = DMatrix::<R>::zeros(nb, ng);
+            let sets = if wave.paired { nb2 } else { nb };
+            let mut rcr = DMatrix::<R>::zeros(sets, ng);
+            let mut rci = DMatrix::<R>::zeros(sets, ng);
             for first in (0..n).step_by(BLOCK) {
                 let width = BLOCK.min(n - first);
                 let (ec, es) = self.wave_phases(wave, first, width);
                 let (ect, est) = (ec.transpose(), es.transpose());
                 let vr = wr.columns(first, width).into_owned();
                 let vi = wi.columns(first, width).into_owned();
-                rcr += real_product(&vr, &ect) + real_product(&vi, &est);
-                rci += real_product(&vi, &ect) - real_product(&vr, &est);
+                if wave.paired {
+                    // The real rows then the imaginary rows, each a real density.
+                    let v = DMatrix::<R>::from_fn(nb2, width, |b, i| {
+                        if b < nb {
+                            vr[(b, i)]
+                        } else {
+                            vi[(b - nb, i)]
+                        }
+                    });
+                    rcr += real_product(&v, &ect);
+                    rci -= real_product(&v, &est);
+                } else {
+                    rcr += real_product(&vr, &ect) + real_product(&vi, &est);
+                    rci += real_product(&vi, &ect) - real_product(&vr, &est);
+                }
             }
             // The moments' adjoint from the reciprocal sum, per density (real rows, then
             // imaginary rows).
             let qbar: Vec<Vec<Vec<R>>> = (0..nb2)
                 .into_par_iter()
                 .map(|bb| {
-                    let (b, imaginary) = if bb < nb {
+                    let (b, imaginary) = if wave.paired || bb < nb {
                         (bb, false)
                     } else {
                         (bb - nb, true)
                     };
+                    let both = R::constant(if wave.paired { 2. } else { 1. });
                     let mut q = vec![vec![R::ZERO; nmodel]; atoms];
                     for ig in 0..ng {
                         for a in 0..atoms {
@@ -473,7 +528,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                 // z times the atom phase, conjugated.
                                 let zpr = zr * pc - zi * ps;
                                 let zpi = zr * ps + zi * pc;
-                                let m = wave.model[ig * nmodel + lm];
+                                let m = both * wave.model[ig * nmodel + lm];
                                 let (xr, xi) = (rcr[(b, ig)], rci[(b, ig)]);
                                 q[a][lm] += m * if imaginary {
                                     zpr * xi - zpi * xr
@@ -494,14 +549,31 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 }
             }
         }
+        self.remove_long(grid, wave, rho, &mut out);
         Ok(out)
+    }
+
+    /// Subtracts the long-range potentials of the complex densities `rho` from `out` (the map and
+    /// its adjoint alike: it is its own).
+    fn remove_long(
+        &self,
+        grid: &PeriodicGrid<R>,
+        wave: &Wave<R>,
+        (re, im): (&DMatrix<R>, &DMatrix<R>),
+        out: &mut (DMatrix<R>, DMatrix<R>),
+    ) {
+        if let Some(set) = self.long_set(Some(wave.fraction)) {
+            let (vr, vi) = self.long_potential(grid, &set, (re, Some(im)));
+            out.0 -= vr;
+            out.1 -= vi;
+        }
     }
 
     /// The mean of the map and its adjoint (the potential of the exact route) of the complex
     /// densities `rho`.
     pub fn mean_wave(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         wave: &Wave<R>,
         rho: (&DMatrix<R>, &DMatrix<R>),
     ) -> Result<(DMatrix<R>, DMatrix<R>)> {

@@ -20,7 +20,7 @@ SLSQP = {"method": "SLSQP", "maxiter": 1000, "tol": 1e-12}
 
 def square(size=(2, 2, 1), a=2.6, **options):
     atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]], cell=[a, a, 9.0], pbc=[True, True, False])
-    atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
+    atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="STO-3G",
                            grid_spacing=0.35, kpts={"size": size, "gamma": True},
                            optimizer=SLSQP, trace=False, **options)
     return atoms
@@ -29,7 +29,7 @@ def square(size=(2, 2, 1), a=2.6, **options):
 def chain(size=(4, 1, 1), a=2.0):
     atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]], cell=[a, 10.0, 10.0],
                   pbc=[True, False, False])
-    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="HAO",
+    atoms.calc = Mandacaru(method="vqe", crystal_orbitals="real-space", basis="STO-3G",
                            grid_spacing=0.35, mapping="jordan_wigner",
                            kpts={"size": size, "gamma": True}, optimizer=SLSQP, trace=False)
     return atoms
@@ -60,7 +60,7 @@ class TestTheStructureBeforeAnyRun:
         atoms = Atoms("HHe", positions=[[0, 0, 0], [1.3, 0, 0]], cell=[2.6, 2.6, 9.0],
                       pbc=[True, True, False])
         atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space",
-                               basis="HAO", grid_spacing=0.35, trace=False,
+                               basis="STO-3G", grid_spacing=0.35, trace=False,
                                kpts={"size": (2, 2, 1), "gamma": True})
         assert atoms.calc.symmetry().n_operations < 16
 
@@ -77,7 +77,7 @@ class TestTheStructureBeforeAnyRun:
 
     def test_a_mesh_without_a_vertex_lists_it_as_missing(self):
         atoms = Atoms("H", positions=[[0, 0, 0]], cell=[2.6, 2.6, 9.0], pbc=[True, True, False])
-        atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
+        atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="STO-3G",
                                grid_spacing=0.35, kpts=(3, 3, 1), trace=False)
         path = atoms.calc.band_path("GXMG")
         assert not path.complete and path.missing == ("X", "M") and len(path.kpoints) == 4
@@ -85,7 +85,7 @@ class TestTheStructureBeforeAnyRun:
     def test_explicit_points_make_a_path_on_any_lattice(self):
         atoms = Atoms("H", positions=[[0, 0, 0]], cell=[[2.0, 0, 0], [-0.7, 2.9, 0], [0, 0, 9.0]],
                       pbc=[True, True, False])
-        atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
+        atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="STO-3G",
                                grid_spacing=0.35, kpts={"size": (4, 4, 1), "gamma": True},
                                trace=False)
         with pytest.raises(ValueError, match="explicit points"):
@@ -115,7 +115,7 @@ class TestTheStructureBeforeAnyRun:
                 cell_arr = cell.array
             ase_bp = lat.bandpath(npoints=20)
             atoms = Atoms("H", positions=[[0, 0, 0]], cell=cell_arr, pbc=pbc)
-            atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
+            atoms.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="STO-3G",
                                    grid_spacing=0.35, kpts={"size": (2, 2, 1 if not pbc[2] else 2), "gamma": True},
                                    trace=False)
             bp = atoms.calc.band_path()
@@ -133,7 +133,7 @@ class TestTheStructureBeforeAnyRun:
             square(size=(4, 4, 1)).calc.band_path(bad)
 
     def test_a_calculation_without_a_structure_raises(self):
-        calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="HAO",
+        calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space", basis="STO-3G",
                          grid_spacing=0.35, trace=False)
         with pytest.raises(RuntimeError, match="no structure"):
             calc.symmetry()

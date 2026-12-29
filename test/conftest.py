@@ -306,7 +306,7 @@ class H2Hamiltonian(NamedTuple):
 
 @pytest.fixture(scope="session")
 def h2_hamiltonian(tmp_path_factory):
-    """H2 in a 5 A box (HAO, ``grid_spacing=0.35``): its Hamiltonian file and energy.
+    """H2 in a 5 A box (NAO-AE SZ): its Hamiltonian file and energy.
 
     One public-API run (``Mandacaru(method="adapt-vqe", save_hamiltonian=...)``)
     builds the file the quantum-method tests load; its reported energy is the
@@ -319,7 +319,7 @@ def h2_hamiltonian(tmp_path_factory):
     path = tmp_path_factory.mktemp("h2") / "h2_hamiltonian.parquet"
     geometry = Geometry((1, 1), np.array([[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]]),
                         np.eye(3) * 5)
-    with Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35, trace=False,
+    with Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False,
                    max_iterations=1, save_hamiltonian=path,
                    parallelization={"threads": 1}) as calc:
         result = calc.run(geometry)

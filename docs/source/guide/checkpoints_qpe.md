@@ -69,7 +69,7 @@ path = os.path.join("data", "h2_wavefunction.json")
 atoms = molecule("H2")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis="HAO",
+                       basis={"name": "NAO-AE", "size": "SZ"},
                        grid_spacing=0.25,
                        pool="fermionic",
                        checkpoint=path)
@@ -118,7 +118,7 @@ operators and angles instead of the empty ansatz.
 
 ```python
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis="HAO",
+                       basis={"name": "NAO-AE", "size": "SZ"},
                        grid_spacing=0.25,
                        pool="fermionic",
                        resume=path,

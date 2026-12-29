@@ -13,11 +13,12 @@ use pyo3::{
 
 type MomentumTuple = ([usize; 3], Vec<[i64; 3]>);
 type PointSymmetryTuple = (Vec<String>, Vec<Vec<(f64, f64)>>);
+/// `(one, two, one_error, two_error)` as arrays of the run's scalar.
 type RdmAssembleOut<'py> = (
-    Array<'py, f64>,
-    Array<'py, f64>,
-    Option<Array<'py, f64>>,
-    Option<Array<'py, f64>>,
+    Bound<'py, PyAny>,
+    Bound<'py, PyAny>,
+    Option<Bound<'py, PyAny>>,
+    Option<Bound<'py, PyAny>>,
 );
 
 /// One executor call: hand `requests` to the Python executor and copy its answer (states,
@@ -45,6 +46,18 @@ fn call_executor(
             return Ok(Response::Stop(stop.extract()?));
         }
         if let Ok(states) = response.get_item("states") {
+            // A float32 problem's executor answers complex64 arrays.
+            if let Ok(states) = states.extract::<Vec<PyReadonlyArray1<'_, Complex32>>>() {
+                let mut owned = Vec::with_capacity(states.len());
+                for state in &states {
+                    let mut copy = context.allocate(state.len()).map_err(error)?;
+                    for (out, value) in copy.as_mut_slice().iter_mut().zip(state.as_array()) {
+                        *out = *value;
+                    }
+                    owned.push(copy);
+                }
+                return Ok(Response::States32(owned));
+            }
             let states: Vec<PyReadonlyArray1<'_, C64>> = states.extract()?;
             let mut owned = Vec::with_capacity(states.len());
             for state in &states {
@@ -168,19 +181,26 @@ pub(crate) fn shaped<T: Scalar>(
     mut built: QuantumProblem<T>,
     shape: &Shape<'_>,
 ) -> PyResult<QuantumProblem<T>> {
+    let context = built.context.clone();
     if shape.pool != built.pool_name {
-        py.detach(|| built.use_pool(shape.pool, shape.include_singles))
-            .map_err(error)?;
+        py.detach(crate::cancel::pooled(&context, || {
+            built.use_pool(shape.pool, shape.include_singles)
+        }))
+        .map_err(error)?;
     }
     if shape.taper {
-        py.detach(|| built.taper()).map_err(error)?;
-    }
-    if shape.symmetry_sector {
-        py.detach(|| built.attach_register(mandacaru_quantum::Register::Symmetry, shape.dense))
+        py.detach(crate::cancel::pooled(&context, || built.taper()))
             .map_err(error)?;
     }
+    if shape.symmetry_sector {
+        py.detach(crate::cancel::pooled(&context, || {
+            built.attach_register(mandacaru_quantum::Register::Symmetry, shape.dense)
+        }))
+        .map_err(error)?;
+    }
     if shape.sparse {
-        py.detach(|| built.attach_sparse()).map_err(error)?;
+        py.detach(crate::cancel::pooled(&context, || built.attach_sparse()))
+            .map_err(error)?;
     }
     Ok(built)
 }
@@ -565,8 +585,8 @@ impl PyQuantumProblem {
         seed: u64,
         product_form: bool,
     ) -> PyResult<Array<'py, f64>> {
-        let samples: Vec<f64> = py
-            .detach(|| {
+        let samples: Vec<f64> = self
+            .detached(py, || {
                 with_problem!(&self.inner, p => p
                     .sample_fidelities(&indices, pairs, seed, product_form)
                     .map(|s| s.as_slice().iter().map(|x| x.report()).collect()))
@@ -594,8 +614,8 @@ impl PyQuantumProblem {
             steps: steps.unwrap_or(default.steps),
             seed_angle: seed_angle.unwrap_or(default.seed_angle),
         };
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 Ok::<_, mandacaru_math::Error>(
                     map_problem!(&self.inner, p => p.with_hva(&options)?),
                 )
@@ -639,8 +659,8 @@ impl PyQuantumProblem {
                 optimizer: options,
                 ..Default::default()
             };
-            let result = py
-                .detach(|| p.energy_levels(&options, num_states, restarts, beta, seed))
+            let result = self
+                .detached(py, || p.energy_levels(&options, num_states, restarts, beta, seed))
                 .map_err(error)?;
             out.set_item(
                 "energies_ha",
@@ -681,8 +701,8 @@ impl PyQuantumProblem {
             .ok_or_else(|| error(mandacaru_math::Error::Overflow))?;
         let flat = state.call_method1("reshape", (rows * dimension,))?;
         let input = input_state(self.inner.context(), self.inner.precision(), &flat)?;
-        let out = py
-            .detach(|| {
+        let out = self
+            .detached(py, || {
                 with_state!(&self.inner, input, p, values => {
                     expand_rows(p, values, rows, n).map(AnyState::from)
                 })
@@ -703,8 +723,8 @@ impl PyQuantumProblem {
         trotter: bool,
         indices: Option<Vec<usize>>,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let out = py
-            .detach(|| {
+        let out = self
+            .detached(py, || {
                 with_problem!(&self.inner, p => {
                     let indices = indices.unwrap_or_else(|| screenable(p));
                     let parameters = entered(&parameters);
@@ -739,8 +759,8 @@ impl PyQuantumProblem {
                 "a checkpoint Hessian needs the optimizer that kept it (hessian_optimizer)",
             ));
         }
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 if status_json.len() > mandacaru_core::persistence::MAX_JSON_BYTES {
                     return Err(mandacaru_math::Error::Invalid(
                         "checkpoint status exceeds JSON limit".into(),
@@ -798,8 +818,8 @@ impl PyQuantumProblem {
                 "a checkpoint Hessian needs the optimizer that kept it (hessian_optimizer)",
             ));
         }
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 if status_json.len() > mandacaru_core::persistence::MAX_JSON_BYTES {
                     return Err(mandacaru_math::Error::Invalid(
                         "checkpoint status exceeds JSON limit".into(),
@@ -881,8 +901,8 @@ impl PyQuantumProblem {
         mesh: [usize; 3],
         orbital_k: Vec<[i64; 3]>,
     ) -> PyResult<Self> {
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
                 Ok::<_, mandacaru_math::Error>(
                     map_problem!(&self.inner, p => p.with_momentum(&momentum)?),
@@ -902,8 +922,8 @@ impl PyQuantumProblem {
             .into_iter()
             .map(|row| row.into_iter().map(|(re, im)| C64::new(re, im)).collect())
             .collect();
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 let symmetry = mandacaru_algebra::CrystalPointSymmetry::new(labels, chars)?;
                 Ok::<_, mandacaru_math::Error>(
                     map_problem!(&self.inner, p => p.with_point_symmetry(&symmetry)?),
@@ -925,8 +945,8 @@ impl PyQuantumProblem {
             .into_iter()
             .map(|row| row.into_iter().map(|(re, im)| C64::new(re, im)).collect())
             .collect();
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 let momentum = mandacaru_algebra::CrystalMomentum::new(mesh, orbital_k)?;
                 let symmetry = mandacaru_algebra::CrystalPointSymmetry::new(labels, chars)?;
                 Ok::<_, mandacaru_math::Error>(map_problem!(&self.inner, p => p
@@ -937,8 +957,8 @@ impl PyQuantumProblem {
     }
     /// Return a Z2-tapered copy of this problem (preserving prior momentum/point-symmetry filtering).
     fn with_taper(&self, py: Python<'_>) -> PyResult<Self> {
-        let inner = py
-            .detach(|| {
+        let inner = self
+            .detached(py, || {
                 Ok::<_, mandacaru_math::Error>(map_problem!(&self.inner, p => p.with_taper()?))
             })
             .map_err(error)?;
@@ -1118,7 +1138,7 @@ impl PyQuantumProblem {
     /// number sector's, or the restricted or tapered sector's size.
     #[getter]
     fn haar_dimension(&self, py: Python<'_>) -> PyResult<usize> {
-        py.detach(|| with_problem!(&self.inner, p => p.haar_dimension()))
+        self.detached(py, || with_problem!(&self.inner, p => p.haar_dimension()))
             .map_err(error)
     }
     /// The name of the operator pool the problem was built from (`pool_capabilities` describes it).
@@ -1139,7 +1159,7 @@ impl PyQuantumProblem {
     /// checks of small problems. A measured run reads `pool_paulis`, which never holds them all.
     #[getter]
     fn pool_observables(&self, py: Python<'_>) -> PyResult<Vec<Vec<(String, f64, f64)>>> {
-        py.detach(|| {
+        self.detached(py, || {
             with_problem!(&self.inner, p => p
                 .pool
                 .iter()
@@ -1166,8 +1186,8 @@ impl PyQuantumProblem {
         limit: Option<usize>,
     ) -> PyResult<Bound<'py, PyDict>> {
         use mandacaru_quantum::{pool_measurement::batch_bytes, pool_measurement::PoolWalk};
-        let (walk, pool_size) = with_problem!(&self.inner, p => py
-            .detach(|| {
+        let (walk, pool_size) = with_problem!(&self.inner, p => self
+            .detached(py, || {
                 p.pool_paulis_within(batch_bytes(&p.context), limit)
                     .map(|walk| (walk, p.pool.len()))
             })
@@ -1247,8 +1267,8 @@ impl PyQuantumProblem {
         if !enabled {
             return Ok(None);
         }
-        let verifier = with_problem!(&self.inner, problem => py
-            .detach(|| mandacaru_quantum::verification::Verifier::find(&problem.context, problem))
+        let verifier = with_problem!(&self.inner, problem => self
+            .detached(py, || mandacaru_quantum::verification::Verifier::find(&problem.context, problem))
             .map_err(error)?);
         Ok(Some(crate::verification::PyVerifier::new(verifier)))
     }
@@ -1264,16 +1284,23 @@ impl PyQuantumProblem {
     /// The plan that measures the spatial RDMs on a circuit device (`quantum::rdm_measurement`).
     #[pyo3(signature=(limit=None))]
     fn rdm_measurement(&self, py: Python<'_>, limit: Option<usize>) -> PyResult<PyRdmMeasurement> {
-        with_problem!(&self.inner, problem => {
-            let inner = py
-                .detach(|| {
-                    mandacaru_quantum::rdm_measurement::RdmMeasurement::of_problem(problem, limit)
-                })
-                .map_err(error)?;
-            Ok(PyRdmMeasurement {
-                context: problem.context.clone(),
-                inner,
-            })
+        use helpers::RdmPlan;
+        use mandacaru_quantum::rdm_measurement::RdmMeasurement;
+        let (context, inner) = match &self.inner {
+            Problem::Float64(problem) => (
+                problem.context.clone(),
+                self.detached(py, || RdmMeasurement::of_problem(problem, limit))
+                    .map(RdmPlan::Float64),
+            ),
+            Problem::Float32(problem) => (
+                problem.context.clone(),
+                self.detached(py, || RdmMeasurement::of_problem(problem, limit))
+                    .map(RdmPlan::Float32),
+            ),
+        };
+        Ok(PyRdmMeasurement {
+            context,
+            inner: inner.map_err(error)?,
         })
     }
     /// The (labels, angles) of the ansatz circuit at `indices` and `parameters`
@@ -1332,14 +1359,19 @@ impl PyQuantumProblem {
         parameters: Vec<f64>,
         z: Vec<f64>,
     ) -> PyResult<Vec<(Vec<String>, Vec<f64>, usize, f64)>> {
+        // The coefficients are formed in the run's scalar and handed back as Python floats.
         with_problem!(&self.inner, problem => {
-            mandacaru_quantum::execution::shifted_circuits(
+            let shifted = mandacaru_quantum::execution::shifted_circuits(
                 problem,
                 &indices,
                 &entered(&parameters),
-                &z,
+                &entered(&z),
             )
-            .map_err(error)
+            .map_err(error)?;
+            Ok(shifted
+                .into_iter()
+                .map(|(labels, angles, k, c)| (labels, angles, k, c.report()))
+                .collect())
         })
     }
     #[pyo3(signature=(state,*,two_body=true))]
@@ -1350,8 +1382,8 @@ impl PyQuantumProblem {
         two_body: bool,
     ) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyAny>>)> {
         let input = input_state(self.inner.context(), self.inner.precision(), state)?;
-        let (one, two, n) = py
-            .detach(|| {
+        let (one, two, n) = self
+            .detached(py, || {
                 with_state!(&self.inner, input, p, values => p.rdms(values, two_body).map(|rdms| {
                     (
                         AnyComplex::from(rdms.one.as_slice().to_vec()),
@@ -1369,7 +1401,7 @@ impl PyQuantumProblem {
     /// Total spin expectation `<psi | S^2 | psi> / <psi | psi>` on a spin-blocked fermionic state.
     fn spin_squared(&self, py: Python<'_>, state: &Bound<'_, PyAny>) -> PyResult<f64> {
         let input = input_state(self.inner.context(), self.inner.precision(), state)?;
-        py.detach(|| {
+        self.detached(py, || {
             with_state!(&self.inner, input, p, values => p.spin_squared(values).map(|s| s.report()))
         })
         .map_err(error)
@@ -1381,8 +1413,8 @@ impl PyQuantumProblem {
         state: &Bound<'_, PyAny>,
     ) -> PyResult<Array<'py, f64>> {
         let input = input_state(self.inner.context(), self.inner.precision(), state)?;
-        let values = py
-            .detach(|| {
+        let values = self
+            .detached(py, || {
                 with_state!(&self.inner, input, p, values => p
                     .pool_curvatures_of(values)
                     .map(|v| reported(&v)))
@@ -1399,8 +1431,8 @@ impl PyQuantumProblem {
     ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyAny>)> {
         let bra_in = input_state(self.inner.context(), self.inner.precision(), bra)?;
         let ket_in = input_state(self.inner.context(), self.inner.precision(), ket)?;
-        let (one, two, m) = py
-            .detach(|| match (&self.inner, bra_in, ket_in) {
+        let (one, two, m) = self
+            .detached(py, || match (&self.inner, bra_in, ket_in) {
                 (Problem::Float64(p), Input::Float64(b, _), Input::Float64(k, _)) => {
                     p.transition_rdms(&b, &k).map(|rdms| {
                         (
@@ -1438,8 +1470,8 @@ impl PyQuantumProblem {
         trotter: bool,
         indices: Option<Vec<usize>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let (energy, gradient, state) = py
-            .detach(|| {
+        let (energy, gradient, state) = self
+            .detached(py, || {
                 with_problem!(&self.inner, p => {
                     let indices = indices.unwrap_or_else(|| screenable(p));
                     p.evaluate(&indices, &entered(&parameters), trotter).map(|value| {
@@ -1514,6 +1546,10 @@ impl PyQuantumProblem {
 }
 
 impl PyQuantumProblem {
+    /// Runs `f` detached from the GIL on the problem's own pool (`cancel::on_pool`).
+    fn detached<T: Send>(&self, py: Python<'_>, f: impl FnOnce() -> T + Send) -> T {
+        py.detach(crate::cancel::pooled(self.inner.context(), f))
+    }
     /// The state-vector register, refusing by name when the problem is register-free.
     fn register(&self, what: &str) -> PyResult<&Basis> {
         with_problem!(&self.inner, p => p.register(what)).map_err(error)

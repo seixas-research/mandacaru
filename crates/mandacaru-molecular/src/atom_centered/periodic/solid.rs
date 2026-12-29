@@ -31,6 +31,10 @@ pub(super) type Matrix<R> = DMatrix<Complex<R>>;
 pub struct Options {
     pub functional: String,
     pub mesh: [usize; 3],
+    /// The axes along which the crystal is not periodic (a chain or a layer): the Coulomb
+    /// interaction is truncated there, the mesh has one point, and the stress is that of the
+    /// periodic directions.
+    pub isolated: [bool; 3],
     /// Fermi-Dirac width (Hartree); zero fills the lowest bands (an even electron count).
     pub smearing: f64,
     /// The occupation function the width `smearing` belongs to (Fermi-Dirac, Gaussian or
@@ -110,6 +114,7 @@ impl Default for Options {
         Self {
             functional: "lda".into(),
             mesh: [1, 1, 1],
+            isolated: [false; 3],
             smearing: 0.,
             scheme: Smearing::FermiDirac,
             gygi_baldereschi: false,
@@ -134,6 +139,16 @@ impl Default for Options {
             load_state: None,
             solvent: None,
             multigrid_scf: crate::MultigridScf::Off,
+        }
+    }
+}
+
+impl Options {
+    /// The same run in the gas phase.
+    pub(crate) fn without_solvent(&self) -> Self {
+        Self {
+            solvent: None,
+            ..self.clone()
         }
     }
 }
@@ -193,6 +208,8 @@ pub struct Output {
     pub antiunitary_operations: usize,
     /// The spin-orbit energy `sum f <psi| H_so |psi>` of a spinor state (zero otherwise).
     pub spin_orbit: f64,
+    /// What an explicit `multigrid_scf` request did.
+    pub multigrid: Option<crate::scf::MultigridNote>,
     /// What the spinor eigensolves of a crystal did (blocks of the double group of each k-point,
     /// Kramers pairs, the seconds of the blocked and the whole solves; empty for other routes).
     pub eigensolve: crate::atom_centered::double_group::EigensolveReport,
@@ -212,6 +229,14 @@ pub struct Output {
     /// Integration grid point count, orbital count, working Bloch buffer size (MiB) and per-step
     /// SCF history (energies in Hartree) for structured run logging.
     pub grid_points: usize,
+    /// The points at which the exact exchange of the solve evaluated pair potentials, summed over
+    /// the pairs: the deterministic measure of what a group or a k mesh saves (zero without exact
+    /// exchange).
+    pub exchange_points: usize,
+    /// The grid points swept for the matrix elements of the collinear Fock builds, summed over
+    /// the builds, k-points and spin channels: the deterministic measure of what the k-points and
+    /// points irreducible under a group save.
+    pub collinear_sweep_points: usize,
     pub orbitals: usize,
     pub bloch_memory_mib: f64,
     pub scf_iterations: Vec<ScfRow>,
@@ -259,7 +284,7 @@ pub struct State<R: MolecularReal> {
 }
 
 pub struct Solid<R: MolecularReal> {
-    pub grid: PeriodicGrid,
+    pub grid: PeriodicGrid<R>,
     pub numbers: Vec<u8>,
     /// The atom each basis function sits on.
     pub(super) function_atom: Vec<usize>,
@@ -282,6 +307,11 @@ pub struct Solid<R: MolecularReal> {
     /// The Hartree-map data of the wave vectors of the exact exchange on a k mesh, per kernel and
     /// wave vector (built at first use, kept for every SCF iteration).
     pub(super) waves: super::exact_k::Waves<R>,
+    /// The mesh of the exact exchange on a k mesh (built at first use).
+    pub(super) pairs: std::sync::OnceLock<super::exact_k::PairMesh<R>>,
+    /// Whether the state has time reversal (`k ~ -k`): every state without a noncollinear
+    /// magnetization.
+    pub(super) time_reversal: bool,
     overlap: Vec<Matrix<R>>,
     kinetic: Vec<Matrix<R>>,
     nuclear: Vec<Matrix<R>>,
@@ -294,6 +324,10 @@ pub struct Solid<R: MolecularReal> {
     /// The shells of the basis by atom (None: no group, or the basis is not laid out in shells):
     /// the layout the orbital lift of an operation is built on.
     pub(super) lift_shells: Option<Vec<Vec<Vec<usize>>>>,
+    /// Set while the exact exchange of a pseudo-state with signed band weights runs (the
+    /// excited-state gradient, [`Self::signed_weights`]); `used_bands` then keeps the negative
+    /// ones.
+    pub(super) signed: std::sync::atomic::AtomicBool,
     /// The spin-flip operations of an antiferromagnet (None: the group has none, or the basis is
     /// not laid out in shells).
     pub(super) flip: Option<Flip<R>>,
@@ -302,24 +336,37 @@ pub struct Solid<R: MolecularReal> {
     /// The density fit of the exact exchange (the `"fit"` entry of the basis): its auxiliary
     /// functions and their tables.
     pub(super) fit: Option<super::ri::Fit<R>>,
+    /// The Coulomb term and the two-body tensor are the fit's (a quantum method, see `fitted`);
+    /// otherwise the fit is the exact exchange's alone.
+    pub(super) fit_coulomb: bool,
     /// The size of each cell atom for the charge partition (built at first use).
     radii: std::sync::OnceLock<Vec<f64>>,
     /// The space group was built for start moment vectors (`with_magnetic_symmetry`): its
     /// unitary operations keep them as axial vectors.
-    axial: bool,
+    pub(super) axial: bool,
+    /// The operations of the crystal that the start moments break (0 without a space group).
+    pub(super) broken_operations: usize,
     /// The `+U` shells of the cell (None: no request).
     hubbard: Option<hubbard::CrystalHubbard<R>>,
     /// The little group of each k-point on the point sweeps (built at first use).
     k_groups: std::sync::OnceLock<Vec<Option<kgroups::KGroup<R>>>>,
+    /// The work of the collinear Fock builds (`Output::collinear_sweep_points`).
+    collinear_sweep_points: std::sync::atomic::AtomicUsize,
     /// Lazy reaction-field solvation workspace (initialized on first call when `options.solvent` is set).
     pub(super) solvation: std::sync::OnceLock<super::solvation::CrystalSolvation>,
 }
 
 mod bands;
 mod charges;
+mod density_quadrature;
 mod embedding;
 pub use embedding::EmbeddingReport;
+mod embedding_gradient;
+pub(crate) use embedding_gradient::Densities;
 mod field;
+mod finite_size;
+mod fitted;
+pub use finite_size::FiniteSizeData;
 mod fock;
 mod hubbard;
 mod kgroups;
@@ -328,8 +375,10 @@ pub(in crate::atom_centered::periodic) use kgroups::KGroup;
 pub(in crate::atom_centered::periodic) mod blocks;
 mod model;
 mod spinor;
+mod spinor_model;
+mod spinor_multigrid;
+pub(in crate::atom_centered::periodic) use spinor::assemble;
 pub use spinor::SpinorState;
-pub mod excited;
 pub mod realtime;
 mod variational;
 
@@ -343,11 +392,27 @@ enum Moments<'a> {
 }
 
 impl Moments<'_> {
+    /// The absolute tolerance of the moment match: relative to the largest start moment, at the
+    /// square root of the precision (moments rotated by hand and rounded must still match).
+    fn tolerance<R: MolecularReal>(&self) -> f64 {
+        let relative = if std::mem::size_of::<R>() == 4 {
+            f64::from(f32::EPSILON).sqrt()
+        } else {
+            f64::EPSILON.sqrt()
+        };
+        let largest = match self {
+            Moments::Collinear(starts) => starts.iter().fold(0., |a: f64, v| a.max(v.abs())),
+            Moments::Vector(starts) => starts.iter().flatten().fold(0., |a: f64, v| a.max(v.abs())),
+        };
+        relative * largest
+    }
+
     /// `Some(false)`: the operation keeps the moments (unitary); `Some(true)`: it reverses them
     /// (a spin flip, or the operation combined with time reversal); `None`: it breaks the state.
-    fn class(&self, op: &super::symmetry::Operation) -> Option<bool> {
+    /// `tolerance` is [`Moments::tolerance`].
+    fn class(&self, op: &super::symmetry::Operation, tolerance: f64) -> Option<bool> {
         match self {
-            Moments::Collinear(starts) => spin_class(op, starts),
+            Moments::Collinear(starts) => spin_class(op, starts, tolerance),
             Moments::Vector(starts) => {
                 if starts.len() != op.partner.len() {
                     return Some(false);
@@ -362,7 +427,7 @@ impl Moments<'_> {
                 let maps = |sign: f64| {
                     op.partner.iter().enumerate().all(|(i, p)| {
                         let r = axial(starts[i]);
-                        (0..3).all(|c| (starts[*p][c] - sign * r[c]).abs() < 1e-12)
+                        (0..3).all(|c| (starts[*p][c] - sign * r[c]).abs() <= tolerance)
                     })
                 };
                 if maps(1.) {
@@ -373,6 +438,66 @@ impl Moments<'_> {
             }
         }
     }
+}
+
+/// The aufbau filling without smearing of one spin channel, `filled` bands per cell: the fraction
+/// (zero to one) of every band of every k-point and the highest filled level. Each k-point fills
+/// its lowest `filled` bands, or, with `global`, the mesh fills its levels lowest first whatever
+/// their k-point, as its folded supercell does (equal levels in the order of the list; a star of
+/// the reduced mesh that does not fit whole takes the fraction left).
+fn aufbau<R: MolecularReal>(
+    levels: &[Vec<R>],
+    weights: &[R],
+    filled: usize,
+    global: bool,
+) -> (Vec<Vec<R>>, R) {
+    let mut top = levels[0][0];
+    if !global {
+        let fractions = levels
+            .iter()
+            .map(|e| {
+                (0..e.len())
+                    .map(|i| if i < filled { R::ONE } else { R::ZERO })
+                    .collect()
+            })
+            .collect();
+        if filled > 0 {
+            for e in levels {
+                if e[filled - 1] > top {
+                    top = e[filled - 1];
+                }
+            }
+        }
+        return (fractions, top);
+    }
+    let mut order: Vec<(usize, usize)> = levels
+        .iter()
+        .enumerate()
+        .flat_map(|(k, e)| (0..e.len()).map(move |i| (k, i)))
+        .collect();
+    order.sort_by(|a, b| {
+        levels[a.0][a.1]
+            .partial_cmp(&levels[b.0][b.1])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut fractions: Vec<Vec<R>> = levels.iter().map(|e| vec![R::ZERO; e.len()]).collect();
+    let mut left = R::constant(filled as f64);
+    // The weights are multiples of one over the mesh: this is the rounding of their sum.
+    let slack = R::constant(1e-3);
+    for (k, i) in order {
+        let w = weights[k];
+        if left <= slack * w {
+            break;
+        }
+        fractions[k][i] = if left >= (R::ONE - slack) * w {
+            R::ONE
+        } else {
+            left / w
+        };
+        left -= w;
+        top = levels[k][i];
+    }
+    (fractions, top)
 }
 
 pub(super) fn hermitian<R: MolecularReal>(a: &Matrix<R>) -> Matrix<R> {
@@ -586,6 +711,8 @@ impl<R: MolecularReal> Solid<R> {
             levels,
             kpoints,
             symmetry.map(|(t, s)| (t, Moments::Collinear(s))),
+            None,
+            None,
         )
     }
 
@@ -615,6 +742,71 @@ impl<R: MolecularReal> Solid<R> {
             levels,
             kpoints,
             Some((tolerance, Moments::Vector(moments))),
+            None,
+            None,
+        )
+    }
+
+    /// The solid of a calculation under a uniform field along `field` (Cartesian): the group is
+    /// that of [`Self::with_symmetry`] (`vectors` empty) or [`Self::with_magnetic_symmetry`]
+    /// reduced to the unitary operations that leave the field unchanged, and `k` and `-k` are two
+    /// points, so the irreducible points are those of the little group of the field.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_field_symmetry(
+        ctx: &Context,
+        basis: &Basis,
+        cell: &Cell,
+        labels: (&[u8], &[f64]),
+        positions: &[[f64; 3]],
+        levels: &[Level],
+        kpoints: Vec<lattice::KPoint>,
+        (tolerance, starts, vectors): (f64, &[f64], &[[f64; 3]]),
+        field: [f64; 3],
+    ) -> Result<Self> {
+        let moments = if vectors.is_empty() {
+            Moments::Collinear(starts)
+        } else {
+            Moments::Vector(vectors)
+        };
+        Self::with_moments(
+            ctx,
+            basis,
+            cell,
+            labels,
+            positions,
+            levels,
+            kpoints,
+            Some((tolerance, moments)),
+            Some(field),
+            None,
+        )
+    }
+
+    /// The solid on the subgroup `only` of the space group of a collinear crystal, with `k` and
+    /// `-k` as two points: that of a calculation whose densities only these operations keep.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_subgroup(
+        ctx: &Context,
+        basis: &Basis,
+        cell: &Cell,
+        labels: (&[u8], &[f64]),
+        positions: &[[f64; 3]],
+        levels: &[Level],
+        kpoints: Vec<lattice::KPoint>,
+        (tolerance, starts): (f64, &[f64]),
+        only: &[super::symmetry::Operation],
+    ) -> Result<Self> {
+        Self::with_moments(
+            ctx,
+            basis,
+            cell,
+            labels,
+            positions,
+            levels,
+            kpoints,
+            Some((tolerance, Moments::Collinear(starts))),
+            None,
+            Some(only),
         )
     }
 
@@ -628,7 +820,31 @@ impl<R: MolecularReal> Solid<R> {
         levels: &[Level],
         kpoints: Vec<lattice::KPoint>,
         symmetry: Option<(f64, Moments)>,
+        field: Option<[f64; 3]>,
+        only: Option<&[super::symmetry::Operation]>,
     ) -> Result<Self> {
+        // A chain or a layer: the non-periodic vectors become the truncation box of its atoms and
+        // basis, one k-point along them, and no space group (the group of the auxiliary box would
+        // not be that of the crystal; the energy does not depend on it).
+        let reach = basis
+            .orbitals
+            .iter()
+            .map(bloch::orbital_radius)
+            .fold(0., f64::max);
+        if cell.is_isolated()
+            && kpoints
+                .iter()
+                .any(|k| (0..3).any(|i| !cell.is_periodic_axis(i) && k.fraction[i].abs() > 1e-12))
+        {
+            return Err(invalid(
+                "a direction that is not periodic has one k-point, at zero: give 1 in kpts there",
+            ));
+        }
+        let symmetry = if cell.is_isolated() { None } else { symmetry };
+        let cell = &cell.resolved(positions, reach)?;
+        let matching = symmetry.map_or(0., |(_, s)| s.tolerance::<R>());
+        // The operations of the crystal that the start moments break, for the run log.
+        let mut broken_operations = 0;
         let (grid, sym) = match symmetry {
             None => (PeriodicGrid::new(cell, numbers, positions, levels)?, None),
             Some((tolerance, starts)) => {
@@ -651,7 +867,36 @@ impl<R: MolecularReal> Solid<R> {
                         && levels[i] == levels[j]
                         && signature[i] == signature[j]
                 };
-                let admit = |o: &super::symmetry::Operation| starts.class(o).is_some();
+                // A field keeps the unitary operations that do not turn it.
+                let listed = |o: &super::symmetry::Operation| {
+                    only.is_none_or(|list| {
+                        list.iter().any(|p| p.same_as(o))
+                            && starts.class(o, matching) == Some(false)
+                    })
+                };
+                let admit = |o: &super::symmetry::Operation| {
+                    listed(o)
+                        && match field {
+                            None => starts.class(o, matching).is_some(),
+                            Some(e) => {
+                                starts.class(o, matching) == Some(false)
+                                    && (0..3).all(|i| {
+                                        let turned: f64 =
+                                            (0..3).map(|j| o.rotation[i][j] * e[j]).sum();
+                                        (turned - e[i]).abs() < 1e-8
+                                    })
+                            }
+                        }
+                };
+                if starts.tolerance::<R>() > 0. {
+                    let detect = |keep: &dyn Fn(&super::symmetry::Operation) -> bool| {
+                        super::symmetry::SpaceGroup::detect(
+                            cell, positions, &same, &kpoints, tolerance, keep,
+                        )
+                        .len()
+                    };
+                    broken_operations = detect(&|_| true) - detect(&admit);
+                }
                 let (grid, sym) = PeriodicGrid::symmetric(
                     cell, numbers, positions, levels, &same, &admit, &kpoints, tolerance,
                 )?;
@@ -670,7 +915,11 @@ impl<R: MolecularReal> Solid<R> {
                 let class: Vec<bool> = group
                     .ops
                     .iter()
-                    .map(|o| starts_given.and_then(|s| s.class(o)).unwrap_or(false))
+                    .map(|o| {
+                        starts_given
+                            .and_then(|s| s.class(o, matching))
+                            .unwrap_or(false)
+                    })
                     .collect();
                 if class.iter().any(|&f| f) && !collinear {
                     // A noncollinear magnetic state: the operations combined with time reversal
@@ -703,7 +952,9 @@ impl<R: MolecularReal> Solid<R> {
                 cell,
                 &table.rotations,
                 &table.reversal,
-                !matches!(starts_given, Some(Moments::Vector(_))),
+                field.is_none()
+                    && only.is_none()
+                    && !matches!(starts_given, Some(Moments::Vector(_))),
                 &kpoints,
             ),
             None => Stars::identity(&kpoints),
@@ -717,12 +968,12 @@ impl<R: MolecularReal> Solid<R> {
         });
         let sym_present = sym.is_some();
         let bloch = BlochTable::<R>::new(&basis.orbitals, &grid, &stars.points);
-        let lmax = levels.iter().map(|l| l.lmax).max().unwrap_or(0);
+        let lmax = crate::atom_centered::grid::multipole_cutoff(levels);
         let es = match &sym {
             Some(table) => Electrostatics::<R>::new_symmetric(&grid, lmax, charges, table)?,
             None => Electrostatics::<R>::new(&grid, lmax, charges)?,
         };
-        let weight: Vec<R> = grid.weight.iter().map(|&w| R::constant(w)).collect();
+        let weight: Vec<R> = grid.weight.clone();
         let ones = vec![R::ONE; grid.len()];
         let weighted =
             |f: &[R]| -> Vec<R> { f.iter().zip(&weight).map(|(f, w)| *f * *w).collect() };
@@ -821,6 +1072,8 @@ impl<R: MolecularReal> Solid<R> {
             es,
             screened: std::sync::OnceLock::new(),
             waves: Default::default(),
+            pairs: std::sync::OnceLock::new(),
+            time_reversal: field.is_none() && !matches!(starts_given, Some(Moments::Vector(_))),
             overlap,
             kinetic,
             nuclear,
@@ -830,14 +1083,20 @@ impl<R: MolecularReal> Solid<R> {
             } else {
                 None
             },
+            signed: Default::default(),
             operations,
+            broken_operations,
             flip,
             axial: matches!(starts_given, Some(Moments::Vector(_))),
             ctx: ctx.clone(),
+            // On a chain or a layer the fit's potentials and metric take the truncated kernel
+            // of the lattice Hartree map, like the pair potentials of the exact route.
             fit: super::ri::Fit::new(ctx, basis, numbers)?,
+            fit_coulomb: false,
             radii: std::sync::OnceLock::new(),
             hubbard: None,
             k_groups: std::sync::OnceLock::new(),
+            collinear_sweep_points: Default::default(),
             solvation: std::sync::OnceLock::new(),
         })
     }
@@ -873,7 +1132,11 @@ impl<R: MolecularReal> Solid<R> {
     /// The group a Fock build averages over: the grid's (the solid was built with the group, whose
     /// operations keep the start moments) when the functional is semilocal.
     pub(super) fn active_symmetry(&self, exact: f64) -> Option<&super::grid::Symmetric> {
-        self.sym.as_ref().filter(|_| exact == 0.)
+        // The exact exchange on a k mesh is covariant under the group (its k' points are the
+        // images of the irreducible ones), so its density is averaged like a semilocal one.
+        self.sym
+            .as_ref()
+            .filter(|_| exact == 0. || self.exact_on_mesh() || self.fit_on_mesh())
     }
 
     /// The per-atom sums of the k-points of the star representatives, completed over the group:
@@ -965,21 +1228,19 @@ impl<R: MolecularReal> Solid<R> {
         Ok(self.solve_state(options)?.0)
     }
 
-    /// The solution with the state the derivatives need.
-    pub fn solve_state(&self, options: &Options) -> Result<(Output, State<R>)> {
-        let m = self.m();
-        let n = self.grid.len();
+    /// The exact-exchange fraction and range of the functional of `options` (`(0, 0)` without
+    /// one), with the screened kernel of this solid built when the range needs it.
+    fn prepare_exchange(
+        &self,
+        definition: &mandacaru_models::Functional,
+        options: &Options,
+    ) -> Result<(f64, f64)> {
         let nk = self.kpoints.len();
-        let definition = mandacaru_models::functional(&options.functional)?;
-        if definition.double_hybrid.is_some() && !options.second_order {
-            return Err(invalid(
-                "this route of the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional runs the energy of a restricted closed-shell crystal at Gamma (a k mesh folded into its supercell)",
-            ));
-        }
-        let nonlocal_b = definition.nonlocal_b;
         let mut omega = 0.;
         let exact = match definition.screened_exchange {
-            None if self.fit.is_some() => {
+            // A quantum method fits the Coulomb term and its model too, so a pure functional
+            // (the environment of an embedding) still reads the fit.
+            None if self.fit.is_some() && !self.fit_coulomb => {
                 return Err(invalid(
                     "a density fit (two_body ri-v, ri-lvl) fits the exact exchange, and the functional has none: use a hybrid",
                 ))
@@ -999,6 +1260,11 @@ impl<R: MolecularReal> Solid<R> {
                         )?,
                         None => Electrostatics::<R>::screened(&self.grid, self.es.lmax, omega)?,
                     };
+                    if options.gygi_baldereschi && self.grid.cell.is_isolated() {
+                        return Err(invalid(
+                            "exxdiv_treatment='gygi-baldereschi' is built for three periodic directions: a chain or a layer takes the point limit of the truncated kernel",
+                        ));
+                    }
                     kernel.gygi_baldereschi = options.gygi_baldereschi;
                     let _ = self.screened.set(kernel);
                 }
@@ -1010,9 +1276,28 @@ impl<R: MolecularReal> Solid<R> {
                 fraction
             }
         };
+        Ok((exact, omega))
+    }
+
+    /// The solution with the state the derivatives need.
+    pub fn solve_state(&self, options: &Options) -> Result<(Output, State<R>)> {
+        let m = self.m();
+        let n = self.grid.len();
+        let nk = self.kpoints.len();
+        let definition = mandacaru_models::functional(&options.functional)?;
+        if definition.double_hybrid.is_some() && !options.second_order {
+            return Err(invalid(
+                "this route of the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional runs the energy of a restricted closed-shell crystal (collinear, on any k mesh)",
+            ));
+        }
+        let nonlocal_b = definition.nonlocal_b;
+        let (exact, omega) = self.prepare_exchange(definition, options)?;
         let meta = definition.semilocal.meta();
         let electrons = self.electrons(options.charge);
         let smeared = options.smearing > 0.;
+        // The exchange of a mesh is that of its supercell, so without smearing the bands of a
+        // hybrid are filled as the supercell fills them: lowest first over all k-points.
+        let global_filling = exact != 0. && self.full_kpoints.len() > 1;
         let free = options.free_moment && options.moment.is_none();
         if free && options.smearing <= 0. {
             return Err(invalid("a free magnetic moment needs a smearing width"));
@@ -1139,10 +1424,13 @@ impl<R: MolecularReal> Solid<R> {
             scaled_zora: None,
             fock: StateBlocks::Empty,
             grid_points: n,
+            exchange_points: 0,
+            collinear_sweep_points: 0,
             orbitals: m,
             bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
             scf_iterations: vec![],
             solvation: None,
+            multigrid: None,
         };
         // A hybrid solves the full set of k-points, but its grid is invariant under the group and
         // the exchange derivatives sweep the irreducible points: the group's order is reported.
@@ -1242,27 +1530,14 @@ impl<R: MolecularReal> Solid<R> {
                     if filled > m {
                         return Err(invalid("the basis has fewer functions than occupied bands"));
                     }
-                    for e in own {
-                        occupations.push(
-                            (0..e.len())
-                                .map(|i| {
-                                    if i < filled {
-                                        R::constant(degeneracy)
-                                    } else {
-                                        R::ZERO
-                                    }
-                                })
-                                .collect(),
-                        );
-                    }
+                    let (fractions, top) = aufbau(own, &weights, filled, global_filling);
+                    occupations.extend(
+                        fractions
+                            .into_iter()
+                            .map(|o| o.into_iter().map(|f| R::constant(degeneracy) * f).collect()),
+                    );
                     if filled > 0 {
-                        mus[c] = own.iter().map(|e| e[filled - 1]).fold(own[0][0], |a, b| {
-                            if b > a {
-                                b
-                            } else {
-                                a
-                            }
-                        });
+                        mus[c] = top;
                     }
                 }
             }
@@ -1484,7 +1759,11 @@ impl<R: MolecularReal> Solid<R> {
                 history.remove(0);
             }
             let count = history.len();
-            let diis_ready = if warm_started { count > 1 } else { count > 1 && iteration >= 2 };
+            let diis_ready = if warm_started {
+                count > 1
+            } else {
+                count > 1 && iteration >= 2
+            };
             let weights = if diis_ready {
                 let mut gram = DMatrix::<R>::zeros(count + 1, count + 1);
                 for i in 0..count {
@@ -1546,6 +1825,10 @@ impl<R: MolecularReal> Solid<R> {
             .map(|e| e.iter().map(|v| v.report()).collect())
             .collect();
         out.eigenvalues = self.unfold_blocks(&reported, channels);
+        out.exchange_points = self.exchange_points();
+        out.collinear_sweep_points = self
+            .collinear_sweep_points
+            .load(std::sync::atomic::Ordering::Relaxed);
         out.scaled_zora = self.scaled_zora(&state).map(|mut z| {
             z.eigenvalues = self.unfold_blocks(&z.eigenvalues, channels);
             z
@@ -1572,9 +1855,12 @@ impl<R: MolecularReal> Solid<R> {
         options: &Options,
     ) -> Result<(Output, State<R>)> {
         let definition = mandacaru_models::functional(&options.functional)?;
-        if definition.screened_exchange.is_some() || options.solvent.is_some() {
-            return self.solve_state(options);
-        }
+        let (exact, omega) = self.prepare_exchange(definition, options)?;
+        coarse.prepare_exchange(definition, options)?;
+        // As `solve_state`: a hybrid on a mesh fills its bands as the supercell does.
+        let global_filling = exact != 0. && self.full_kpoints.len() > 1;
+        let (mut target_builds, mut coarse_builds) = (0, 0);
+        let mut stalled = false;
         let m = self.m();
         let n = self.grid.len();
         let nk = self.kpoints.len();
@@ -1613,6 +1899,7 @@ impl<R: MolecularReal> Solid<R> {
         let (init_out, _) = self
             .ctx
             .without_progress(|| coarse.solve_state(&init_opts))?;
+        coarse_builds += init_out.iterations;
         let mut fock = blocks_of::<R>(&init_out.fock, blocks, m)?;
 
         let diag_and_fill = |fock_mats: &[Matrix<R>]| -> Result<(Vec<Matrix<R>>, Vec<Vec<R>>, Vec<Vec<R>>, Vec<R>)> {
@@ -1622,7 +1909,11 @@ impl<R: MolecularReal> Solid<R> {
                 let k = nk_of(b);
                 let transformed = hermitian(&(x[k].adjoint() * &fock_mats[b] * &x[k]));
                 let (values, vectors) = eigen(transformed)?;
-                coefficients.push(&x[k] * vectors);
+                let mut orbitals = &x[k] * vectors;
+                if exact > 0. {
+                    real_phase(&mut orbitals);
+                }
+                coefficients.push(orbitals);
                 eigenvalues.push(values);
             }
             if let Some(f) = flip {
@@ -1674,54 +1965,43 @@ impl<R: MolecularReal> Solid<R> {
                     if filled > m {
                         return Err(invalid("the basis has fewer functions than occupied bands"));
                     }
-                    for e in own {
-                        occupations.push(
-                            (0..e.len())
-                                .map(|i| {
-                                    if i < filled {
-                                        R::constant(degeneracy)
-                                    } else {
-                                        R::ZERO
-                                    }
-                                })
-                                .collect(),
-                        );
-                    }
+                    let (fractions, top) = aufbau(own, &weights, filled, global_filling);
+                    occupations.extend(
+                        fractions
+                            .into_iter()
+                            .map(|o| o.into_iter().map(|f| R::constant(degeneracy) * f).collect()),
+                    );
                     if filled > 0 {
-                        mus[c] = own.iter().map(|e| e[filled - 1]).fold(own[0][0], |a, b| {
-                            if b > a { b } else { a }
-                        });
+                        mus[c] = top;
                     }
                 }
             }
             Ok((coefficients, eigenvalues, occupations, mus))
         };
 
-        let commutator_err = |f_mats: &[Matrix<R>],
-                              coeffs: &[Matrix<R>],
-                              occs: &[Vec<R>]|
-         -> (R, Vec<R>) {
-            let mut error = Vec::new();
-            let mut size = R::ZERO;
-            for b in 0..blocks {
-                let k = nk_of(b);
-                let c = &coeffs[b];
-                let occupied = DMatrix::from_fn(m, m, |i, j| {
-                    if i == j {
-                        Complex::new(occs[b][i], R::ZERO)
-                    } else {
-                        Complex::new(R::ZERO, R::ZERO)
-                    }
-                });
-                let d = c * occupied * c.adjoint();
-                let comm =
-                    &f_mats[b] * &d * &self.overlap[k] - &self.overlap[k] * &d * &f_mats[b];
-                let e = x[k].adjoint() * comm * &x[k];
-                size += e.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
-                error.extend(flatten(&e));
-            }
-            (size.root(), error)
-        };
+        let commutator_err =
+            |f_mats: &[Matrix<R>], coeffs: &[Matrix<R>], occs: &[Vec<R>]| -> (R, Vec<R>) {
+                let mut error = Vec::new();
+                let mut size = R::ZERO;
+                for b in 0..blocks {
+                    let k = nk_of(b);
+                    let c = &coeffs[b];
+                    let occupied = DMatrix::from_fn(m, m, |i, j| {
+                        if i == j {
+                            Complex::new(occs[b][i], R::ZERO)
+                        } else {
+                            Complex::new(R::ZERO, R::ZERO)
+                        }
+                    });
+                    let d = c * occupied * c.adjoint();
+                    let comm =
+                        &f_mats[b] * &d * &self.overlap[k] - &self.overlap[k] * &d * &f_mats[b];
+                    let e = x[k].adjoint() * comm * &x[k];
+                    size += e.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
+                    error.extend(flatten(&e));
+                }
+                (size.root(), error)
+            };
 
         let mut out = Output {
             energy: 0.,
@@ -1762,10 +2042,13 @@ impl<R: MolecularReal> Solid<R> {
             scaled_zora: None,
             fock: StateBlocks::Empty,
             grid_points: n,
+            exchange_points: 0,
+            collinear_sweep_points: 0,
             orbitals: m,
             bloch_memory_mib: self.bloch.working_bytes() as f64 / (1024. * 1024.),
             scf_iterations: vec![],
             solvation: None,
+            multigrid: None,
         };
 
         let mut captured: Option<State<R>> = None;
@@ -1798,12 +2081,13 @@ impl<R: MolecularReal> Solid<R> {
                 solvation_eval,
             } = self.fock_pass(
                 options,
-                (0.0, 0.0),
+                (exact, omega),
                 &coefficients,
                 &occupations,
                 (channels, degeneracy),
                 flip,
             )?;
+            target_builds += 1;
 
             out.grid_electrons = grid_electrons;
             out.magnetic_moment = 0.;
@@ -1834,14 +2118,14 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
-            if self.active_symmetry(0.0).is_some() {
+            if self.active_symmetry(exact).is_some() {
                 let mut population: Vec<f64> = self
                     .charges
                     .iter()
                     .zip(&out.mulliken_charges)
                     .map(|(z, q)| z - q)
                     .collect();
-                self.average_atoms(&mut population, 0.0);
+                self.average_atoms(&mut population, exact);
                 for ((q, z), p) in out
                     .mulliken_charges
                     .iter_mut()
@@ -1850,7 +2134,7 @@ impl<R: MolecularReal> Solid<R> {
                 {
                     *q = z - p;
                 }
-                self.average_atoms(&mut out.mulliken_spin, 0.0);
+                self.average_atoms(&mut out.mulliken_spin, exact);
             }
             let mut entropy = R::ZERO;
             if smeared {
@@ -1901,8 +2185,8 @@ impl<R: MolecularReal> Solid<R> {
                 total_gradient,
                 nonlocal_b,
                 nonlocal_reach: options.nonlocal_reach,
-                exchange_fraction: 0.0,
-                exchange_omega: 0.0,
+                exchange_fraction: exact,
+                exchange_omega: omega,
                 degeneracy,
                 solvation: solvation_eval,
             });
@@ -1951,6 +2235,9 @@ impl<R: MolecularReal> Solid<R> {
                         let transformed = hermitian(&(x[k].adjoint() * &f_fine[b] * &x[k]));
                         let (values, vectors) = eigen(transformed)?;
                         state.coefficients[b] = &x[k] * vectors;
+                        if exact > 0. {
+                            real_phase(&mut state.coefficients[b]);
+                        }
                         state.eigenvalues[b] = values;
                     }
                     if let Some(f) = flip {
@@ -1967,6 +2254,7 @@ impl<R: MolecularReal> Solid<R> {
             // Safeguard: if V-cycle stops contracting after 2 cycles, finish via fine DIIS.
             if outer >= 2 && res_f > 0.5 * prev_res {
                 fallback_needed = true;
+                stalled = true;
                 fock = f_fine;
                 break;
             }
@@ -1975,12 +2263,13 @@ impl<R: MolecularReal> Solid<R> {
             // Coarse defect evaluation: Delta_F = F_fine[C, occ] - F_coarse[C, occ]
             let c_pass = coarse.fock_pass(
                 options,
-                (0.0, 0.0),
+                (exact, omega),
                 &coefficients,
                 &occupations,
                 (channels, degeneracy),
                 flip,
             )?;
+            coarse_builds += 1;
             let defect: Vec<Matrix<R>> = f_fine
                 .iter()
                 .zip(&c_pass.next)
@@ -1996,12 +2285,13 @@ impl<R: MolecularReal> Solid<R> {
                 let (c_in, _, occ_in, _) = diag_and_fill(&fock_c)?;
                 let p_in = coarse.fock_pass(
                     options,
-                    (0.0, 0.0),
+                    (exact, omega),
                     &c_in,
                     &occ_in,
                     (channels, degeneracy),
                     flip,
                 )?;
+                coarse_builds += 1;
                 let f_eff: Vec<Matrix<R>> = p_in
                     .next
                     .iter()
@@ -2065,11 +2355,20 @@ impl<R: MolecularReal> Solid<R> {
             fock = fock_c;
         }
 
+        let note = crate::scf::MultigridNote {
+            mode: "vcycle",
+            target: target_builds,
+            coarse: coarse_builds,
+            reason: crate::multigrid::reason(stalled, false)
+                .or((exact != 0.).then_some(crate::multigrid::CRYSTAL_HYBRID)),
+        };
         if fallback_needed || !out.converged {
             let mut fin_opts = options.clone();
             fin_opts.multigrid_scf = crate::MultigridScf::Off;
             fin_opts.guess = numbers_of(&fock);
-            return self.solve_state(&fin_opts);
+            let (mut out, state) = self.solve_state(&fin_opts)?;
+            out.multigrid = Some(note);
+            return Ok((out, state));
         }
 
         let state = captured.ok_or_else(|| invalid("the V-cycle SCF ran no iteration"))?;
@@ -2080,10 +2379,15 @@ impl<R: MolecularReal> Solid<R> {
             .map(|e| e.iter().map(|v| v.report()).collect())
             .collect();
         out.eigenvalues = self.unfold_blocks(&reported, channels);
+        out.exchange_points = self.exchange_points();
+        out.collinear_sweep_points = self
+            .collinear_sweep_points
+            .load(std::sync::atomic::Ordering::Relaxed);
         out.scaled_zora = self.scaled_zora(&state).map(|mut z| {
             z.eigenvalues = self.unfold_blocks(&z.eigenvalues, channels);
             z
         });
+        out.multigrid = Some(note);
         Ok((out, state))
     }
 

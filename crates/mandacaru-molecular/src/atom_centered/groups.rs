@@ -51,6 +51,16 @@ pub struct GroupSummary {
     pub points: usize,
 }
 
+impl GroupSummary {
+    /// The group, its order and the wedge's share of the grid, as the run log states them.
+    pub fn describe(&self) -> String {
+        format!(
+            "{}, order {} ({} of {} points)",
+            self.label, self.order, self.wedge, self.points
+        )
+    }
+}
+
 /// The point group of the grid and its wedge of points.
 pub struct Wedge<R: GridReal> {
     pub label: String,
@@ -147,13 +157,32 @@ impl<R: GridReal> Engine<R> {
             .group
             .get_or_init(|| self.build_wedge(tolerance).ok().flatten());
         self.group_on.store(built.is_some(), Ordering::Relaxed);
-        built.as_ref().map(|w| GroupSummary {
+        self.group_swept.store(false, Ordering::Relaxed);
+        built.as_ref().map(|w| self.summary(w))
+    }
+
+    fn summary(&self, w: &Wedge<R>) -> GroupSummary {
+        GroupSummary {
             label: w.label.clone(),
             order: w.order(),
             geometric_order: w.geometric_order,
             wedge: w.rep.len(),
             points: self.grid.len(),
-        })
+        }
+    }
+
+    /// The group whose wedge a sweep has run on since it was turned on, `None` when every sweep
+    /// covered the whole grid.
+    pub fn swept_group(&self) -> Option<GroupSummary> {
+        if !self.group_swept.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.group.get()?.as_ref().map(|w| self.summary(w))
+    }
+
+    fn sweeps<T>(&self, wedge: T) -> Option<T> {
+        self.group_swept.store(true, Ordering::Relaxed);
+        Some(wedge)
     }
 
     /// Whether the exchange-correlation sweep of the spin densities `ds` runs on the wedge now
@@ -176,6 +205,7 @@ impl<R: GridReal> Engine<R> {
     /// Back to the sweeps over the whole grid.
     pub fn disable_group(&self) {
         self.group_on.store(false, Ordering::Relaxed);
+        self.group_swept.store(false, Ordering::Relaxed);
     }
 
     /// The wedge, when the group is on and every density matrix of `ds` is invariant under it.
@@ -195,7 +225,7 @@ impl<R: GridReal> Engine<R> {
                 }
             }
         }
-        Some(wedge)
+        self.sweeps(wedge)
     }
 
     /// [`Self::symmetric_wedge`] for the spin densities of an exchange-correlation sweep, with
@@ -230,7 +260,7 @@ impl<R: GridReal> Engine<R> {
                 return None;
             }
         }
-        Some((wedge, flips))
+        self.sweeps((wedge, flips))
     }
 
     /// The wedge for the nuclear gradient of a collinear state: [`Self::symmetric_wedge_spins`]
@@ -408,7 +438,7 @@ impl<R: GridReal> Engine<R> {
             }
             actions.push(found?);
         }
-        Some((wedge, actions))
+        self.sweeps((wedge, actions))
     }
 }
 

@@ -6,7 +6,8 @@
 //! - Shell grouping, input validation and the RPA correction.
 
 use mandacaru_periodic::{
-    finite_size::ccmh_extrapolate, finite_size::CcmhShell, finite_size::StructureFactor,
+    finite_size::ccmh_extrapolate, finite_size::dipole_images, finite_size::CcmhShell,
+    finite_size::LowDimensional, finite_size::StructureFactor,
 };
 
 /// In a Gaussian xc hole, `S(k) = 1 - exp(-k^2 a^2 / 4)`, so `S(k) / k^2 -> a^2 / 4` as `k -> 0`
@@ -122,7 +123,8 @@ fn input_validation_and_errors() {
 #[test]
 fn a_uniform_orbital_has_no_structure_at_finite_k() {
     // One orbital constant over a 4^3 box of unit volume: psi^2 dv integrates to one and its FFT
-    // vanishes off k = 0, so M'(0) = 1 (zero overlap error) and S(k) = 0 for every k != 0.
+    // vanishes off k = 0, so M'(0) = 1 (zero overlap error). Two electrons in it are uncorrelated
+    // and uniform: S(k) = 1 for every k != 0.
     use mandacaru_periodic::finite_size::structure_factor;
     use num_complex::Complex64 as C64;
     let ctx = mandacaru_math::Context::new(Some(1), 64 << 20).unwrap();
@@ -132,12 +134,62 @@ fn a_uniform_orbital_has_no_structure_at_finite_k() {
     let psi = vec![1.0; points];
     let cell = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
     let a = [C64::new(1., 0.)];
-    let out = structure_factor(&ctx, &psi, (shape, dv, &cell), 1, (&a, 1), (&[2.], &[0.])).unwrap();
+    let out = structure_factor(&ctx, &psi, (shape, dv, &cell), 1, (&a, 1), (&[2.], &[2.])).unwrap();
     assert_eq!(out.values.len(), 26);
     assert!(out.overlap_error < 1e-14 && out.n_electrons == 2.);
-    assert!(out.values.iter().all(|s| s.abs() < 1e-14));
+    assert!(out.values.iter().all(|s| (s - 1.).abs() < 1e-14));
     assert!((out.magnitudes[0] - (3f64).sqrt() * 2. * std::f64::consts::PI).abs() < 1e-12);
     assert!(structure_factor(&ctx, &psi, (shape, dv, &cell), 1, (&a, 2), (&[2.], &[0.]),).is_err());
+}
+
+/// The images of a dipole fluctuation tensor: a chain sums to `zeta(3)`, a square layer to the
+/// lattice sum `sum' 1/R^3 = 9.033621683` over `L^3`; isotropic fluctuations leave nothing.
+#[test]
+fn the_dipole_images_of_a_chain_and_a_layer_are_their_lattice_sums() {
+    let l = 7.0_f64;
+    let zeta3 = 1.202_056_903_159_594;
+    let diagonal = |a: f64, b: f64, c: f64| [[a, 0., 0.], [0., b, 0.], [0., 0., c]];
+    let chain = [[l, 0., 0.]];
+    let along = dipole_images::<f64>(&diagonal(1.5, 1.0, 1.0), &chain).unwrap();
+    assert!((along - zeta3 / l.powi(3)).abs() < 1e-15);
+    let across = dipole_images::<f64>(&diagonal(1.0, 1.5, 1.0), &chain).unwrap();
+    assert!((across + 0.5 * zeta3 / l.powi(3)).abs() < 1e-15);
+    let square = [[l, 0., 0.], [0., l, 0.]];
+    let normal = dipole_images::<f64>(&diagonal(1.0, 1.0, 1.5), &square).unwrap();
+    let exact = -0.5 * 9.033_621_683 * 0.5 / l.powi(3);
+    assert!((normal / exact - 1.0).abs() < 1e-5, "{normal} {exact}");
+    for lattice in [&chain[..], &square[..]] {
+        let isotropic = dipole_images::<f64>(&diagonal(1.0, 1.0, 1.0), lattice).unwrap();
+        assert!(isotropic.abs() < 1e-9, "{isotropic}");
+    }
+    let narrow = chain.map(|row| row.map(|x| x as f32));
+    let single = dipole_images::<f32>(&[[1.5, 0., 0.], [0., 1., 0.], [0., 0., 1.]], &narrow);
+    assert!((f64::from(single.unwrap()) / along - 1.0).abs() < 1e-5);
+}
+
+/// The tensor read back from its limits along the sampling waves of a skew layer and of a chain
+/// has the images of the tensor itself.
+#[test]
+fn the_low_dimensional_sampling_recovers_the_fluctuation_tensor() {
+    let tensor = [[1.4, 0.3, 0.], [0.3, 0.9, 0.], [0., 0., 0.7]];
+    for lattice in [vec![[5.0_f64, 0., 0.], [1.5, 4.0, 0.]], vec![[0., 6.0, 0.]]] {
+        let sampling = LowDimensional::new(&lattice).unwrap();
+        let limits: Vec<f64> = sampling
+            .waves
+            .iter()
+            .map(|k| {
+                let k2: f64 = k.iter().map(|x| x * x).sum();
+                let quadratic: f64 = (0..3)
+                    .map(|i| (0..3).map(|j| k[i] * tensor[i][j] * k[j]).sum::<f64>())
+                    .sum();
+                quadratic / k2
+            })
+            .collect();
+        let read = sampling.tensor(&limits).unwrap();
+        let images = dipole_images(&read, &lattice).unwrap();
+        let reference = dipole_images(&tensor, &lattice).unwrap();
+        assert!((images - reference).abs() < 1e-12, "{images} {reference}");
+    }
 }
 
 #[test]

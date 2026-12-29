@@ -1228,12 +1228,13 @@ impl<'a, R: MolecularReal> Coupled<'a, R> {
                     .collect::<Vec<_>>(),
             );
         }
+        let magnetic = self.ground.magnetic;
         let plus = self
             .solid
-            .hubbard_spinor_occupations(&orbitals, &positive, 0.);
+            .hubbard_spinor_occupations(&orbitals, &positive, 0., magnetic);
         let minus = self
             .solid
-            .hubbard_spinor_occupations(&orbitals, &negative, 0.);
+            .hubbard_spinor_occupations(&orbitals, &negative, 0., magnetic);
         Ok(plus
             .iter()
             .zip(&minus)

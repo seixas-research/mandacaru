@@ -1,6 +1,6 @@
-//! The device routes of the float32 transforms: a transform or a Poisson solve of enough points
-//! runs on the context's device (Metal on Apple silicon), in float32 like the host's; the products
-//! have their route in [`crate::gemm`].
+//! The device routes of the transforms, Poisson solves and Gram tiles: enough points run on the
+//! context's device (CUDA on Linux, in float32 and in float64; Metal on Apple silicon, in float32
+//! only), in the precision of the host's; the products have their route in [`crate::gemm`].
 //!
 //! A route is a function of the shape: at least [`TRANSFORM_POINTS`] points, an extent the device
 //! can transform, and a context with a device. Never the thread count, the lane or the free
@@ -105,31 +105,40 @@ pub(crate) fn float64_gram_tile(
     {
         return Ok(false);
     }
+    // Two planes and one result staged, and the four host results held until all have run.
     let staged = mandacaru_gpu::staging_bytes(crate::product(&[count, n, 8])?)
         .saturating_mul(2)
-        .saturating_add(mandacaru_gpu::staging_bytes(crate::product(&[n, n, 8])?));
+        .saturating_add(mandacaru_gpu::staging_bytes(crate::product(&[n, n, 8])?))
+        .saturating_add(crate::product(&[n, n, 4, 8])?);
     let Ok(_held) = ctx.reserve(staged) else {
         ctx.note_host_or_refused(Kernel::Product, false);
         return Ok(false);
     };
-    let mut tmp = vec![0.0f64; n * n];
     let ops = [
-        (planes[0], planes[0], 1.0f64, true),
-        (planes[1], planes[1], 1.0f64, true),
-        (planes[0], planes[1], 1.0f64, false),
-        (planes[1], planes[0], -1.0f64, false),
+        (planes[0], planes[0]),
+        (planes[1], planes[1]),
+        (planes[0], planes[1]),
+        (planes[1], planes[0]),
     ];
-    for (left, right, sign, is_real) in ops {
+    // `real` and `imag` are written only after all four products have run: a failure part way
+    // leaves them as they were, and the host forms the whole tile.
+    let mut products = [(); 4].map(|_| vec![0.0f64; n * n]);
+    for ((left, right), out) in ops.into_iter().zip(&mut products) {
         if device
-            .gemm_f64(true, n, n, count, 1.0, left, count, right, count, 0.0, &mut tmp, n)
+            .gemm_f64(
+                true, n, n, count, 1.0, left, count, right, count, 0.0, out, n,
+            )
             .is_err()
         {
             ctx.note_host_or_refused(Kernel::Product, false);
             return Ok(false);
         }
+    }
+    for (index, product) in products.iter().enumerate() {
         ctx.note_device(Kernel::Product);
-        let dst = if is_real { &mut *real } else { &mut *imag };
-        for (d, &t) in dst.iter_mut().zip(&tmp) {
+        let dst = if index < 2 { &mut *real } else { &mut *imag };
+        let sign = if index == 3 { -1.0f64 } else { 1.0 };
+        for (d, &t) in dst.iter_mut().zip(product) {
             *d += sign * t;
         }
     }
@@ -158,9 +167,9 @@ pub(crate) fn float64_transform(
         ctx.note_host_or_refused(Kernel::Transform, false);
         return Ok(false);
     };
-    let Ok(_staging) =
-        ctx.reserve(mandacaru_gpu::staging_bytes(values.len().saturating_mul(16)))
-    else {
+    let Ok(_staging) = ctx.reserve(mandacaru_gpu::staging_bytes(
+        values.len().saturating_mul(16),
+    )) else {
         ctx.note_host_or_refused(Kernel::Transform, false);
         return Ok(false);
     };

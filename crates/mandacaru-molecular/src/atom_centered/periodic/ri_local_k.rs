@@ -18,11 +18,13 @@
 //! on the basis functions of the block at `k` (the bra slots are the same terms of the reversed
 //! pairs).
 use super::{
+    bloch::Bloch,
     exchange::Terms,
     ri::FIT_FLOOR,
     ri_k::{reduced, WaveTables},
-    ri_k_terms::wave_groups,
+    ri_k_terms::{wave_groups, KetSide},
     ri_local::SPIN_BLOCKS,
+    ri_mesh::MeshPairs,
     solid::Solid,
 };
 use crate::atom_centered::ri::inverse_root_above;
@@ -118,7 +120,7 @@ impl<R: MolecularReal> Solid<R> {
         degeneracy: R,
     ) -> (Vec<Matrix<R>>, Matrix<R>) {
         let m = self.m();
-        let used = Self::used_bands(occupation);
+        let used = self.used_bands(occupation);
         let d = Self::local_density(c, occupation, &used, degeneracy);
         let blocks = if c.nrows() == m {
             vec![d.clone()]
@@ -173,10 +175,15 @@ impl<R: MolecularReal> Solid<R> {
 
     /// The pair densities `rho_{l b}(g) = conj(phi^{k'}_l(g)) phi^k_b(g)` of the grid points
     /// `first..first + width` (`width x m^2`, column `l m + b`).
-    fn pair_rho(&self, kp: usize, k: usize, first: usize, width: usize) -> Planes<R> {
+    fn pair_rho(
+        &self,
+        bra_basis: &Bloch<R>,
+        ket_basis: &Bloch<R>,
+        first: usize,
+        width: usize,
+    ) -> Planes<R> {
         let m = self.m();
-        let (bra_b, ket_b) = (self.bloch_k(kp), self.bloch_k(k));
-        let (bra, ket) = (&bra_b.value, &ket_b.value);
+        let (bra, ket) = (&bra_basis.value, &ket_basis.value);
         let mut re = DMatrix::<R>::zeros(width, m * m);
         let mut im = DMatrix::<R>::zeros(width, m * m);
         for l in 0..m {
@@ -201,7 +208,12 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// `T^P_{l b} = (Phi_P | rho_{l b})` (`naux x m^2`).
-    fn local_t(&self, tables: &WaveTables<R>, kp: usize, k: usize) -> Planes<R> {
+    fn local_t(
+        &self,
+        tables: &WaveTables<R>,
+        bra_basis: &Bloch<R>,
+        ket_basis: &Bloch<R>,
+    ) -> Planes<R> {
         let (naux, n, m) = (tables.phi_w.0.nrows(), self.grid.len(), self.m());
         let mut t = (
             DMatrix::<R>::zeros(naux, m * m),
@@ -209,7 +221,7 @@ impl<R: MolecularReal> Solid<R> {
         );
         for first in (0..n).step_by(CHUNK) {
             let width = CHUNK.min(n - first);
-            let (rr, ri) = self.pair_rho(kp, k, first, width);
+            let (rr, ri) = self.pair_rho(bra_basis, ket_basis, first, width);
             let pr = tables.phi_w.0.columns(first, width).into_owned();
             let pi = tables.phi_w.1.columns(first, width).into_owned();
             t.0 += real_product(&pr, &rr) + real_product(&pi, &ri);
@@ -318,20 +330,40 @@ impl<R: MolecularReal> Solid<R> {
             .zip(occupations)
             .map(|(c, o)| self.density_blocks(c, o, deg))
             .collect();
+        // The density matrices of the ket points: the blocks' own, or those of the orbitals the
+        // group carries from them to the whole mesh.
+        let mesh = self.mesh_pairs()?;
+        let nj = mesh.fraction.len();
+        let carried: Option<Vec<Vec<Matrix<R>>>> = if mesh.reduced {
+            Some(
+                self.reduced_kets(&mesh, coefficients, occupations)?
+                    .iter()
+                    .map(|(c, occ)| self.density_blocks(c, occ, deg).0)
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let ket_density = |channel: usize, j: usize| match &carried {
+            Some(c) => &c[channel * nj + j],
+            None => &dens[channel * nk + j].0,
+        };
         let mut ops = vec![Matrix::<R>::zeros(size, size); coefficients.len()];
-        for (q, pairs) in wave_groups(self, true) {
+        for (q, pairs) in wave_groups(self, &mesh, true) {
             let tables = self.local_wave_tables(omega, q)?;
             for channel in 0..channels {
-                for &(k, kp) in &pairs {
-                    let (b, bp) = (channel * nk + k, channel * nk + kp);
-                    let t = self.local_t(&tables, kp, k);
+                for &(k, j, weight) in &pairs {
+                    let b = channel * nk + k;
+                    let basis = self.ket_bloch(&mesh, j)?;
+                    let t = self.local_t(&tables, &basis, &self.bloch_k(k));
                     let c = self.local_solve_c(&tables.local, &t);
                     let (cm, tm) = (self.rows_as_matrices(&c), self.rows_as_matrices(&t));
-                    let wp = frac * R::constant(self.kpoints[kp].weight);
-                    for (i, &(s, sp)) in SPIN_BLOCKS.iter().take(dens[bp].0.len()).enumerate() {
+                    let wp = frac * R::constant(weight);
+                    let density = ket_density(channel, j);
+                    for (i, &(s, sp)) in SPIN_BLOCKS.iter().take(density.len()).enumerate() {
                         let mut acc = Matrix::<R>::zeros(m, m);
                         for (cp, tp) in cm.iter().zip(&tm) {
-                            acc += cp.adjoint() * &dens[bp].0[i] * tp;
+                            acc += cp.adjoint() * &density[i] * tp;
                         }
                         let mut view = ops[b].view_mut((s * m, sp * m), (m, m));
                         view += acc.map(|z| z * Complex::new(-wp, R::ZERO));
@@ -344,6 +376,8 @@ impl<R: MolecularReal> Solid<R> {
         let mut energy = R::ZERO;
         for (b, mut op) in ops.into_iter().enumerate() {
             let k = b % nk;
+            // A reduced mesh sums one ket point of each orbit of the little group.
+            op = self.mesh_average(&mesh, k, op)?;
             // The potential of an isolated hole of the supercell of the mesh: `v_M S D S`.
             let one = self.one_body(k).0;
             let s = if spinor {
@@ -354,7 +388,7 @@ impl<R: MolecularReal> Solid<R> {
             op += (&s * &dens[b].1 * &s) * Complex::new(frac * R::constant(vm), R::ZERO);
             let hermitian = (&op + op.adjoint()).map(|z| z * half);
             let wk = R::constant(self.kpoints[k].weight);
-            for i in Self::used_bands(&occupations[b]) {
+            for i in self.used_bands(&occupations[b]) {
                 let ci = coefficients[b].column(i);
                 energy += wk
                     * R::constant(0.5)
@@ -367,12 +401,14 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// The terms of the localized fit on the k mesh itself (see [`Self::fit_terms_mesh_of`]; the
-    /// density blocks of every block are those of [`Self::density_blocks`]).
+    /// density blocks of every block are those of [`Self::density_blocks`], those of the ket points
+    /// `kets`).
     #[allow(clippy::type_complexity)]
     pub(super) fn fit_local_terms_mesh(
         &self,
         (values, occupations): (&[Vec<Planes<R>>], &[Vec<R>]),
         densities: &[Vec<Matrix<R>>],
+        (mesh, kets): (&MeshPairs, &KetSide<R>),
         (fraction, omega, degeneracy): (f64, f64, f64),
         stress: bool,
     ) -> Result<Terms<R>> {
@@ -431,7 +467,8 @@ impl<R: MolecularReal> Solid<R> {
             ao_im: None,
         };
         let mut at_gamma: Option<Sums<R>> = None;
-        for (q, pairs) in wave_groups(self, true) {
+        let nj = mesh.fraction.len();
+        for (q, pairs) in wave_groups(self, mesh, true) {
             let gamma_group = reduced(q).1;
             let tables = self.local_wave_tables(omega, q)?;
             let phi = self.unweighted(&tables.phi_w);
@@ -444,11 +481,16 @@ impl<R: MolecularReal> Solid<R> {
                 ),
             };
             for channel in 0..channels {
-                for &(k, kp) in &pairs {
+                for &(k, j, weight) in &pairs {
+                    let basis = self.ket_bloch(mesh, j)?;
                     self.local_pair_terms(
                         (&tables, &phi),
-                        (channel * nk + k, k, kp),
-                        (&densities[channel * nk + kp], &densities[channel * nk + k]),
+                        (channel * nk + k, k),
+                        (&basis, weight),
+                        (
+                            &kets.densities[channel * nj + j],
+                            &densities[channel * nk + k],
+                        ),
                         -R::constant(0.5) * frac * deg,
                         &mut sums,
                         (&mut ao_re, &mut ao_im),
@@ -504,13 +546,15 @@ impl<R: MolecularReal> Solid<R> {
         Ok(terms)
     }
 
-    /// The sums of one pair of k-points (`k` the block's, `kp` the density's): the fit
-    /// coefficients, the dual ones, `R_P`, `Gamma` and the action on the basis functions of `k`.
+    /// The sums of one pair of k-points (`k` the block's, the ket point's basis `bra_basis` of
+    /// weight `weight`): the fit coefficients, the dual ones, `R_P`, `Gamma` and the action on the
+    /// basis functions of `k`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn local_pair_terms(
         &self,
         (tables, phi): (&WaveTables<R>, &Planes<R>),
-        (b, k, kp): (usize, usize, usize),
+        (b, k): (usize, usize),
+        (bra_basis, weight): (&Bloch<R>, f64),
         (bra, ket): (&[Matrix<R>], &[Matrix<R>]),
         scale: R,
         sums: &mut Sums<R>,
@@ -518,20 +562,19 @@ impl<R: MolecularReal> Solid<R> {
     ) {
         let (n, m) = (self.grid.len(), self.m());
         let naux = phi.0.nrows();
-        let (wk, wkp) = (
-            R::constant(self.kpoints[k].weight),
-            R::constant(self.kpoints[kp].weight),
-        );
+        let (wk, wkp) = (R::constant(self.kpoints[k].weight), R::constant(weight));
         let scale = scale * wk * wkp;
-        let t = self.local_t(tables, kp, k);
+        let ket_basis = self.bloch_k(k);
+        let t = self.local_t(tables, bra_basis, &ket_basis);
         let c = self.local_solve_c(&tables.local, &t);
         let u = self.apply_weight(&t, (bra, ket), scale);
         let d = self.local_solve_c(&tables.local, &u);
         let bc = self.apply_weight(&c, (bra, ket), scale);
         let e = (&d.0 + &bc.0, &d.1 + &bc.1);
-        // `G_QP = d^Q conj(c^P)`, and its Hermitian part twice.
+        // `Gamma_PQ = conj(d^P) c^Q + conj(c^P) d^Q`, the weight of `-1/2 dV_PQ` (the convention
+        // of the Coulomb-metric fit, `conj(c^P) c^Q`).
         let g_re = real_product(&d.0, &c.0.transpose()) + real_product(&d.1, &c.1.transpose());
-        let g_im = real_product(&d.1, &c.0.transpose()) - real_product(&d.0, &c.1.transpose());
+        let g_im = real_product(&d.0, &c.1.transpose()) - real_product(&d.1, &c.0.transpose());
         sums.gamma.0 += &g_re + g_re.transpose();
         sums.gamma.1 += &g_im - g_im.transpose();
         // `e` as rows `(P, nu)` against the bra function `l`.
@@ -539,11 +582,10 @@ impl<R: MolecularReal> Solid<R> {
             DMatrix::from_fn(naux * m, m, |row, l| e.0[(row / m, l * m + row % m)]),
             DMatrix::from_fn(naux * m, m, |row, l| e.1[(row / m, l * m + row % m)]),
         );
-        let bra_b = self.bloch_k(kp);
-        let bra_values = &bra_b.value;
+        let bra_values = &bra_basis.value;
         for first in (0..n).step_by(CHUNK) {
             let width = CHUNK.min(n - first);
-            let (rr, ri) = self.pair_rho(kp, k, first, width);
+            let (rr, ri) = self.pair_rho(bra_basis, &ket_basis, first, width);
             let add_re = real_product(&e.0, &rr.transpose()) + real_product(&e.1, &ri.transpose());
             let add_im = real_product(&e.0, &ri.transpose()) - real_product(&e.1, &rr.transpose());
             let mut view = sums.r.0.columns_mut(first, width);
@@ -565,9 +607,10 @@ impl<R: MolecularReal> Solid<R> {
                         xr += fr * zr - fi * zi;
                         xi += fr * zi + fi * zr;
                     }
-                    // The sweep weights the block by its own k-point.
-                    ao_re[b][(first + g, nu)] += xr / wk;
-                    ao_im[b][(first + g, nu)] -= xi / wk;
+                    // The sweep adds this action as it is, so it carries the weights of both
+                    // k-points (those of `e`).
+                    ao_re[b][(first + g, nu)] += xr;
+                    ao_im[b][(first + g, nu)] -= xi;
                 }
             }
         }

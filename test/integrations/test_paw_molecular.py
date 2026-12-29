@@ -12,15 +12,21 @@ def _oxygen(cell):
     return Atoms("O2", positions=[[0, 0, 0], [0, 0, 1.21]], cell=cell)
 
 
-def test_a_molecule_without_a_cell_raises_as_on_every_molecular_route():
+def test_a_molecule_without_a_cell_raises_on_paw_and_needs_none_all_electron():
     """A zero cell used to become a 2 x 2 x 2 box on the PAW route, and the SCF
     converged there to an energy thousands of eV off (O2: -3902 eV against
-    -860 eV in a real box). The all-electron route raised; both raise now."""
-    for basis in ("HAO", {"name": "PAW-LCAO", "size": "SZ"}):
-        atoms = _oxygen(None)
-        atoms.calc = Mandacaru(method="rhf", basis=basis, grid_spacing=0.3)
-        with pytest.raises(ValueError, match="nondegenerate cell or an explicit grid"):
-            atoms.get_potential_energy()
+    -860 eV in a real box), so the PAW route raises. The all-electron basis integrates on
+    atom-centered points and needs no box: its energy is the boxed one."""
+    atoms = _oxygen(None)
+    atoms.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.3)
+    with pytest.raises(ValueError, match="nondegenerate cell or an explicit grid"):
+        atoms.get_potential_energy()
+    energies = []
+    for cell in (None, [6.0, 6.0, 7.0]):
+        atoms = _oxygen(cell)
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, trace=False)
+        energies.append(atoms.get_potential_energy())
+    assert energies[0] == pytest.approx(energies[1], abs=1e-8)
 
 
 def test_the_box_is_the_shared_molecular_box():

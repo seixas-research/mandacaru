@@ -119,6 +119,9 @@ def test_float32_crystal_forces_and_stress_match_float64():
     f32 = atoms.get_forces()
     s32 = atoms.get_stress(voigt=False)
 
+    # The engine's arrays leave in the run's precision; ASE widens them.
+    engine = atoms.calc.result.periodic
+    assert engine.forces().dtype == engine.stress()["sigma"].dtype == np.float32
     assert f32.shape == f64.shape and np.all(np.isfinite(f32))
     assert s32.shape == (3, 3) and np.all(np.isfinite(s32))
     # The overlap, kinetic and projection blocks of a float32 crystal are formed in float32; the

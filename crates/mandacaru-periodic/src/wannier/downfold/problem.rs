@@ -35,28 +35,6 @@ pub struct Basis<R: Real = f64> {
     pub two_body: Vec<Vec<Complex<R>>>,
 }
 
-impl<R: Real> Basis<R> {
-    /// Every tensor widened exactly to float64: what crosses the interface.
-    pub fn reported(&self) -> Basis<f64> {
-        Basis {
-            one_body: self.one_body.iter().map(widened).collect(),
-            two_body: self
-                .two_body
-                .iter()
-                .map(|t| t.iter().map(|z| widen(*z)).collect())
-                .collect(),
-        }
-    }
-}
-
-fn widen<R: Real>(z: Complex<R>) -> Complex<f64> {
-    Complex::new(z.re.report(), z.im.report())
-}
-
-fn widened<R: Real>(m: &Matrix<R>) -> Matrix<f64> {
-    m.map(widen)
-}
-
 pub struct Problem<R: PeriodicReal = f64> {
     /// The fragment's modes `(function, R)`.
     pub modes: Vec<(usize, [i64; 3])>,
@@ -78,29 +56,6 @@ pub struct Problem<R: PeriodicReal = f64> {
 }
 
 impl<R: PeriodicReal> Problem<R> {
-    /// The problem widened exactly to float64, which is what the interface hands over.
-    pub fn reported(&self) -> Problem<f64> {
-        Problem {
-            modes: self.modes.clone(),
-            spins: self.spins,
-            spinor: self.spinor,
-            n: self.n,
-            kohn_sham: self.kohn_sham.iter().map(widened).collect(),
-            density_matrix: self.density_matrix.iter().map(widened).collect(),
-            double_counting: self.double_counting.iter().map(widened).collect(),
-            wannier: self.wannier.reported(),
-            natural: self.natural.reported(),
-            occupations: self
-                .occupations
-                .iter()
-                .map(|o| o.iter().map(|v| v.report()).collect())
-                .collect(),
-            rotation: self.rotation.iter().map(widened).collect(),
-            num_particles: self.num_particles,
-            dielectric_head: self.dielectric_head.map(|v| v.report()),
-        }
-    }
-
     /// The spatial orbitals of the fragment: `n`, or the `n / 2` spin pairs of a spinor fragment
     /// (`n` spin-orbitals), which must pair up.
     pub fn spatial_orbitals(&self) -> Result<usize> {

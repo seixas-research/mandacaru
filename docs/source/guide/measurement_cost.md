@@ -208,16 +208,16 @@ $$H = E_0 + \sum_k \epsilon_k \tilde n_k + \tfrac12\sum_\ell \lambda_\ell
 \Bigl(\sum_k g_{\ell k}\, \tilde n^{(\ell)}_k\Bigr)^2 .$$
 
 ```python
-calc = Mandacaru(method="vqe", basis="HAO", shots=20000, backend_provider="qiskit",
-                 measurement_scheme="double-factorized")
+calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, shots=20000,
+                 backend_provider="qiskit", measurement_scheme="double-factorized")
 ```
 
 Everything numerical is Rust: the factorization, the Givens networks, the diagonal
 observables and the assembly of the energy. The calculator measures the energy of the
 molecular Hamiltonian that the calculation built, so the energy equals the
 commuting-group energy up to the leaf truncation (leaves below `1e-8` of the largest weight
-are dropped; the energy differs from the exact one by about $4\times10^{-13}$ Ha for LiH and
-$3\times10^{-14}$ Ha for H$_2$ in the `HAO` basis). `problem.factorized_measurement` reports
+are dropped; measured on the `NAO-AE` `SZ` basis, the discarded tensor norm is below
+$10^{-16}$ for H$_2$ (4 bases) and LiH (7 bases)). `problem.factorized_measurement` reports
 the number of bases, the longest Givens network and the discarded tensor norm.
 
 A model whose `two_body` is already double-factorized is not factorized a second time: the
@@ -236,10 +236,7 @@ observable of at most $n^2$ strings.
 
 The price of reading the model's leaves is more bases than the plan of the dense tensor, whose
 factorization has the rank of the pair spectrum, not the rank of the Cholesky vectors times the
-parts. On the H$_2$ chain in the `HAO` basis the plan has 19 bases on 2 cells (the dense tensor's
-own: 11), 64 on 3 cells (22) and 137 on 4 cells (37), with 541, 4268 and 16305 diagonal strings
-against 331, 1480 and 4485 (the model's truncation is 0 on 2 and 3 cells and 1e-4 Ha on 4
-cells). What the extra bases buy is that the operator a device measures is the
+parts. What the extra bases buy is that the operator a device measures is the
 model's operator, truncation and momentum selection included, and that no dense tensor is
 formed.
 
@@ -254,7 +251,7 @@ formed.
   basis appends its network to the ansatz, and a rotation of two neighboring modes is two
   commuting two-qubit Pauli rotations, four two-qubit gates before transpilation. The longest
   network is `problem.factorized_measurement["rotations"]` (6 for LiH in the three-orbital
-  `HAO` basis, so at most 24 more entanglers). On a processor this is the third wall, the fidelity wall,
+  `NAO-AE` `SZ` basis, so at most 24 more entanglers). On a processor this is the third wall, the fidelity wall,
   not the second.
 * **The pool gradients of `adapt-vqe` stay on the commuting groups** while the Pauli strings of
   the commutators $[H, A_k]$ fit the `observables` budget (the commutator is not diagonal in any

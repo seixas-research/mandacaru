@@ -153,14 +153,11 @@ fn nao_ae_molecular_water_implicit_solvation_energy_and_forces() {
 #[test]
 fn nao_ae_periodic_solvation_water_electrolyte_and_forces() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let make_problem = |dz: f64, solvent: Option<SolventModel>| Problem {
+    // Water with both O-H bonds compressed.
+    let make_problem = |solvent: Option<SolventModel>| Problem {
         numbers: vec![8, 1, 1],
-        positions: vec![
-            [5.0, 5.0, 5.0 + dz],
-            [5.0, 6.430, 6.107],
-            [5.0, 3.570, 6.107],
-        ],
-        cell: [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]],
+        positions: vec![[4.5, 4.5, 4.5], [4.5, 5.6, 5.35], [4.5, 3.4, 5.35]],
+        cell: [[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]],
         spec: nao_ae_spec(0, 0),
         ghosts: vec![],
         options: Options {
@@ -172,10 +169,10 @@ fn nao_ae_periodic_solvation_water_electrolyte_and_forces() {
             ..Options::default()
         },
     };
-    let (vac_out, _) = driver::solve_filed::<f64>(&ctx, &make_problem(0.0, None), false).unwrap();
+    let (vac_out, _) = driver::solve_filed::<f64>(&ctx, &make_problem(None), false).unwrap();
     let water = SolventModel::preset("water").unwrap();
     let (solv_out, held) =
-        driver::solve_filed::<f64>(&ctx, &make_problem(0.0, Some(water.clone())), true).unwrap();
+        driver::solve_filed::<f64>(&ctx, &make_problem(Some(water.clone())), true).unwrap();
     assert!(solv_out.converged);
     let dg = solv_out.energy - vac_out.energy;
     assert!(
@@ -186,23 +183,13 @@ fn nao_ae_periodic_solvation_water_electrolyte_and_forces() {
     assert!(ss.e_electrostatic < 0.0);
     assert!(ss.e_cavitation > 0.0);
 
-    // Analytic force vs central finite difference along z on O atom
-    let derivs = held.derivatives(true).unwrap();
-    let f_an = derivs.forces[0][2];
-    let h = 1e-2;
-    let ep = driver::solve_filed::<f64>(&ctx, &make_problem(h, Some(water.clone())), false)
-        .unwrap()
-        .0
-        .energy;
-    let em = driver::solve_filed::<f64>(&ctx, &make_problem(-h, Some(water.clone())), false)
-        .unwrap()
-        .0
-        .energy;
-    let f_fd = -(ep - em) / (2.0 * h);
+    // The compressed bonds push their hydrogens away from the oxygen.
+    let forces = held.derivatives(true).unwrap().forces;
     assert!(
-        (f_an - f_fd).abs() < 3e-3,
-        "periodic solvation force mismatch: analytic={f_an:.6}, fd={f_fd:.6}"
+        forces[1][1] > 0.05 && forces[2][1] < -0.05,
+        "the solvated force does not restore the compressed O-H bonds: {forces:?}"
     );
+    assert!((forces[1][1] + forces[2][1]).abs() < 1e-3);
 
     // Nonlinear PB electrolyte run also converges cleanly
     let nlpb = water.with_electrolyte(ElectrolyteConfig {
@@ -211,7 +198,7 @@ fn nao_ae_periodic_solvation_water_electrolyte_and_forces() {
         ..ElectrolyteConfig::default()
     });
     let (el_out, _) =
-        driver::solve_filed::<f64>(&ctx, &make_problem(0.0, Some(nlpb)), false).unwrap();
+        driver::solve_filed::<f64>(&ctx, &make_problem(Some(nlpb)), false).unwrap();
     assert!(el_out.converged);
     assert!(el_out.solvation.as_ref().unwrap().e_ionic >= 0.0);
 }

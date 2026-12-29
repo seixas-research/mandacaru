@@ -1,3 +1,5 @@
+#[path = "../common/basis_specs.rs"]
+mod basis_specs;
 mod hubbard_response_support;
 mod hubbard_slater_support;
 mod hubbard_spinor_support;
@@ -11,6 +13,7 @@ mod context_layout;
 mod context_reclaim;
 mod context_threads;
 mod derived;
+mod device_routes;
 mod farm_layout;
 mod fft;
 mod float32_eigen;

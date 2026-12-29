@@ -188,7 +188,7 @@ fn one_center_xc<R: MolecularReal>(
     if !["lda", "pbe", "pbe+rvv10", "r2scan", "r2scan+rvv10"].contains(&functional) {
         return Ok(None);
     }
-    let spheres = setup.xc_spheres(functional)?;
+    let spheres = <R as crate::sphere_terms::SphereScalar>::xc_spheres(setup, functional)?;
     let half = R::constant(std::f64::consts::FRAC_1_SQRT_2);
     let mut shifts = Vec::with_capacity(out.energies.len());
     for root in 0..out.energies.len() {

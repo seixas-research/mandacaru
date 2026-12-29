@@ -312,7 +312,15 @@ fn create_setup_with(
 ) -> Result<PeriodicSetup> {
     // A meta-GGA the records were not generated with reads their sphere terms for its own
     // functional (`mandacaru_paw::meta_sphere`); every other functional reads them as stored.
-    let datasets = mandacaru_paw::meta_sphere::spheres_for(ctx, datasets, &input.functional)?;
+    // The shift is formed in the scalar of the calculation.
+    let datasets = match mandacaru_math::storage::Precision::parse(&input.precision)? {
+        mandacaru_math::storage::Precision::Float32 => {
+            <f32 as crate::real::PeriodicReal>::spheres_for(ctx, datasets, &input.functional)?
+        }
+        mandacaru_math::storage::Precision::Float64 => {
+            <f64 as crate::real::PeriodicReal>::spheres_for(ctx, datasets, &input.functional)?
+        }
+    };
     // The request as given, before the mesh is reduced: what `PeriodicSetup::with_geometry`
     // rebuilds a perturbed cell from.
     let recipe = input.clone();
@@ -579,7 +587,16 @@ fn create_setup_with(
         let cached = if let Some(ref cached) = species_shells[species_idx] {
             cached
         } else {
-            let (shells, _report) = basis_recipe::species(ctx, ds, &recipe_of(&ds.symbol)?)?;
+            let recipe = recipe_of(&ds.symbol)?;
+            let (shells, _report) =
+                match mandacaru_math::storage::Precision::parse(&input.precision)? {
+                    mandacaru_math::storage::Precision::Float64 => {
+                        basis_recipe::species(ctx, ds, &recipe)?
+                    }
+                    mandacaru_math::storage::Precision::Float32 => {
+                        basis_recipe::species_in::<f32>(ctx, ds, &recipe)?
+                    }
+                };
             let mut cached = Vec::with_capacity(shells.len());
             for shell in shells {
                 let table_idx = tables.len();
@@ -999,7 +1016,7 @@ fn create_setup_with(
 
     let hubbard = if let Some(ref request) = input.hubbard_u {
         use crate::{
-            hubbard_table::build_paw, hubbard_table::PawLayout,
+            hubbard_table::build_paw_in, hubbard_table::PawLayout,
             hubbard_table::Projector as HubbardProjector,
         };
         let labels: Vec<_> = projectors
@@ -1022,7 +1039,11 @@ fn create_setup_with(
                     .unwrap_or_default()
             })
             .collect();
-        Some(build_paw(
+        let build = match mandacaru_math::storage::Precision::parse(&input.precision)? {
+            mandacaru_math::storage::Precision::Float32 => build_paw_in::<f32>,
+            mandacaru_math::storage::Precision::Float64 => build_paw_in::<f64>,
+        };
+        Some(build(
             ctx,
             request,
             &PawLayout {

@@ -13,6 +13,7 @@ use super::{
     ewald::{ALPHA, NUCLEAR_REACH},
     lattice::Cell,
     solid::{Solid, State},
+    truncation::FiniteCell,
 };
 use crate::real::MolecularReal;
 use mandacaru_math::Result;
@@ -46,20 +47,58 @@ pub(super) fn madelung(cell: &Cell, gvectors: &[([i32; 3], [f64; 3])]) -> (f64, 
     }
     for (_, g) in gvectors {
         let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-        let e = 4. * PI / volume * (-g2 / (4. * ALPHA)).exp() / g2;
+        let e =
+            4. * PI / volume * (-g2 / (4. * ALPHA)).exp() / g2 * cell.kernel_factor(*g, g2, None);
         energy += e;
+        let truncated = cell
+            .is_isolated()
+            .then(|| cell.truncated_slope(*g, None, ALPHA));
         for i in 0..3 {
             for k in 0..3 {
                 let delta = if i == k { 1. } else { 0. };
-                vir[i][k] += e * (-delta + 2. * g[i] * g[k] / g2 + g[i] * g[k] / (2. * ALPHA));
+                vir[i][k] += e * truncated.map_or(
+                    -delta + 2. * g[i] * g[k] / g2 + g[i] * g[k] / (2. * ALPHA),
+                    |slope| slope[i][k],
+                );
             }
         }
     }
-    energy += -PI / (2. * ALPHA * volume) - (ALPHA / PI).sqrt();
+    energy += cell.background(-PI / (2. * ALPHA * volume)) - (ALPHA / PI).sqrt();
     for (i, row) in vir.iter_mut().enumerate() {
-        row[i] += PI / (2. * ALPHA * volume);
+        row[i] += cell.background(PI / (2. * ALPHA * volume));
     }
     (2. * energy, vir)
+}
+
+/// `v_M` of [`madelung`] in the scalar `R`, the same terms in the same order: the lattice
+/// translations and the reciprocal vectors within `cutoff` are formed in `R`.
+pub(super) fn madelung_in<R: MolecularReal>(cell: &FiniteCell<R>, cutoff: f64) -> R {
+    use nalgebra::ComplexField;
+    let alpha = R::constant(ALPHA);
+    let sa = ComplexField::sqrt(alpha);
+    let volume = cell.lattice.volume;
+    // A float32 sum over thousands of waves adds in runs; float64 is the plain running sum.
+    let mut energy = mandacaru_models::grid_xc::RunningSum::<R>::new();
+    for r in cell.lattice.translations(R::constant(NUCLEAR_REACH)) {
+        let d = ComplexField::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        if d < R::constant(1e-9) || d >= R::constant(NUCLEAR_REACH) {
+            continue;
+        }
+        energy.add(R::constant(0.5) * (sa * d).erfc() / d);
+    }
+    for g in cell.lattice.half_space(R::constant(cutoff)) {
+        let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+        let e = R::constant(4. * PI) / volume * ComplexField::exp(-g2 / (R::constant(4.) * alpha))
+            / g2
+            * cell.kernel_factor(g, g2);
+        energy.add(e);
+    }
+    let background = if cell.is_isolated() {
+        R::ZERO
+    } else {
+        -R::constant(PI) / (R::constant(2.) * alpha * volume)
+    };
+    R::constant(2.) * (energy.value() + (background - ComplexField::sqrt(alpha / R::constant(PI))))
 }
 
 /// What the gradient of the exchange needs, at the points.
@@ -89,6 +128,15 @@ pub(super) struct Terms<R> {
 }
 
 impl<R: MolecularReal> Solid<R> {
+    /// The work of the exact exchange on the kernels (`Output::exchange_points`).
+    pub(super) fn exchange_points(&self) -> usize {
+        let load = |es: &Electrostatics<R>| {
+            es.exchange_points
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        load(&self.es) + self.screened.get().map_or(0, load)
+    }
+
     /// The electrostatics of the exchange kernel: the Coulomb one, or the short-range one of
     /// range `omega`.
     pub(super) fn exchange_es(&self, omega: f64) -> &Electrostatics<R> {
@@ -103,7 +151,7 @@ impl<R: MolecularReal> Solid<R> {
 
     pub(super) fn mean_potential(
         es: &Electrostatics<R>,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         x: &[R],
     ) -> Result<Vec<R>> {
         let v = es.hartree(grid, x)?;
@@ -116,10 +164,12 @@ impl<R: MolecularReal> Solid<R> {
     /// density is real.
     pub(super) fn pair_potential(
         es: &Electrostatics<R>,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         re: &[R],
         im: &[R],
     ) -> Result<(Vec<R>, Vec<R>)> {
+        es.exchange_points
+            .fetch_add(re.len(), std::sync::atomic::Ordering::Relaxed);
         let small = R::constant(1e-9);
         let vr = Self::mean_potential(es, grid, re)?;
         let vi = if im.iter().any(|v| v.mag() > small) {
@@ -130,12 +180,57 @@ impl<R: MolecularReal> Solid<R> {
         Ok((vr, vi))
     }
 
+    /// [`Self::pair_potential_at`] of many pair densities in one pass over the points, with the
+    /// bits of one at a time.
+    pub(super) fn pair_potentials_at(
+        es: &Electrostatics<R>,
+        grid: &PeriodicGrid<R>,
+        sweep: Option<&Symmetric>,
+        pairs: &[(Vec<R>, Vec<R>)],
+    ) -> Result<Vec<(Vec<R>, Vec<R>)>> {
+        let small = R::constant(1e-9);
+        let complex: Vec<bool> = pairs
+            .iter()
+            .map(|(_, im)| im.iter().any(|v| v.mag() > small))
+            .collect();
+        let rows: Vec<&Vec<R>> = pairs
+            .iter()
+            .zip(&complex)
+            .flat_map(|((re, im), &c)| std::iter::once(re).chain(c.then_some(im)))
+            .collect();
+        let densities = DMatrix::from_fn(rows.len(), grid.len(), |p, g| rows[p][g]);
+        let Some(many) = es.mean_potential_exact(grid, &densities, sweep)? else {
+            return pairs
+                .iter()
+                .map(|(re, im)| Self::pair_potential_at(es, grid, sweep, re, im))
+                .collect();
+        };
+        let points = many.ncols();
+        es.exchange_points
+            .fetch_add(points * pairs.len(), std::sync::atomic::Ordering::Relaxed);
+        let row = |p: usize| (0..points).map(|g| many[(p, g)]).collect::<Vec<R>>();
+        let mut next = 0;
+        Ok(complex
+            .iter()
+            .map(|&c| {
+                let vr = row(next);
+                let vi = if c {
+                    row(next + 1)
+                } else {
+                    vec![R::ZERO; points]
+                };
+                next += 1 + usize::from(c);
+                (vr, vi)
+            })
+            .collect())
+    }
+
     /// [`Self::pair_potential`] at the irreducible points of `sym` only (`out[q]` at
     /// `sym.irr[q]`) when given, at every point otherwise: the mean of the Hartree map evaluated
     /// there and of its adjoint (whole grid, picked at those points).
     pub(super) fn pair_potential_at(
         es: &Electrostatics<R>,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         sym: Option<&Symmetric>,
         re: &[R],
         im: &[R],
@@ -143,6 +238,8 @@ impl<R: MolecularReal> Solid<R> {
         let Some(sym) = sym else {
             return Self::pair_potential(es, grid, re, im);
         };
+        es.exchange_points
+            .fetch_add(sym.irr.len(), std::sync::atomic::Ordering::Relaxed);
         let half = R::constant(0.5);
         let mean = |x: &[R]| -> Result<Vec<R>> {
             let v = es.hartree_irreducible(grid, sym, x)?;
@@ -164,10 +261,27 @@ impl<R: MolecularReal> Solid<R> {
         Ok((vr, vi))
     }
 
-    pub(super) fn used_bands(occupation: &[R]) -> Vec<usize> {
+    /// The bands the exact exchange visits: the occupied ones, and under
+    /// [`Self::signed_weights`] those of negative weight too.
+    pub(super) fn used_bands(&self, occupation: &[R]) -> Vec<usize> {
+        let signed = self.reads_signed_weights();
+        let floor = R::constant(1e-14);
         (0..occupation.len())
-            .filter(|&i| occupation[i] > R::constant(1e-14))
+            .filter(|&i| occupation[i] > floor || (signed && occupation[i] < -floor))
             .collect()
+    }
+
+    pub(super) fn reads_signed_weights(&self) -> bool {
+        self.signed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Runs `work` with the exact exchange reading band weights of either sign.
+    pub(super) fn signed_weights<T>(&self, work: impl FnOnce() -> T) -> T {
+        use std::sync::atomic::Ordering::Relaxed;
+        let before = self.signed.swap(true, Relaxed);
+        let out = work();
+        self.signed.store(before, Relaxed);
+        out
     }
 
     /// The exchange matrices of the blocks (the operator, not yet added to a Fock matrix) and the
@@ -218,7 +332,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut energy = R::ZERO;
         for (b, c) in coefficients.iter().enumerate() {
             let (pr, pi) = self.bloch_k(0).value.bands(c);
-            let used = Self::used_bands(&occupations[b]);
+            let used = self.used_bands(&occupations[b]);
             let mut op = Matrix::<R>::zeros(m, m);
             if self.fit_active() {
                 let tables = self.fit_tables(omega)?;
@@ -234,7 +348,6 @@ impl<R: MolecularReal> Solid<R> {
                 let nj = occupations[b][j] / R::constant(degeneracy);
                 // rho_ja = conj(psi_j) psi_a for every band a, and its potential.
                 let mut rho: Vec<(Vec<R>, Vec<R>)> = Vec::with_capacity(m);
-                let mut pot: Vec<(Vec<R>, Vec<R>)> = Vec::with_capacity(m);
                 for a in 0..m {
                     let re: Vec<R> = (0..n)
                         .map(|g| pr[(g, j)] * pr[(g, a)] + pi[(g, j)] * pi[(g, a)])
@@ -242,9 +355,9 @@ impl<R: MolecularReal> Solid<R> {
                     let im: Vec<R> = (0..n)
                         .map(|g| pr[(g, j)] * pi[(g, a)] - pi[(g, j)] * pr[(g, a)])
                         .collect();
-                    pot.push(Self::pair_potential(es, &self.grid, &re, &im)?);
                     rho.push((re, im));
                 }
+                let pot = Self::pair_potentials_at(es, &self.grid, None, &rho)?;
                 for a in 0..m {
                     for bb in 0..m {
                         let (mut re, mut im) = (R::ZERO, R::ZERO);
@@ -302,6 +415,7 @@ impl<R: MolecularReal> Solid<R> {
         let es = self.exchange_es(omega);
         if !es.is_symmetric()
             || sym.len() < 2
+            || self.full_kpoints.len() != 1
             || self.kpoints.len() != 1
             || sym.reversal.iter().any(|&r| r)
             || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12)
@@ -316,7 +430,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut densities = Vec::with_capacity(coefficients.len());
         for (c, occ) in coefficients.iter().zip(occupations) {
             let mut p = Matrix::<R>::zeros(m, m);
-            for i in Self::used_bands(occ) {
+            for i in self.used_bands(occ) {
                 p += c.column(i) * c.column(i).adjoint() * Complex::new(occ[i], R::ZERO);
             }
             let scale = p
@@ -354,7 +468,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut energy = R::ZERO;
         for (b, c) in coefficients.iter().enumerate() {
             let occ = &occupations[b];
-            let used = Self::used_bands(occ);
+            let used = self.used_bands(occ);
             let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
             let (ur, ui) = self.bloch_k(0).value.bands(&cu);
             let mut partial = Matrix::<R>::zeros(m, m);
@@ -364,16 +478,41 @@ impl<R: MolecularReal> Solid<R> {
                 let mut rho_im = DMatrix::<R>::zeros(nirr, m);
                 let mut pot_re = DMatrix::<R>::zeros(nirr, m);
                 let mut pot_im = DMatrix::<R>::zeros(nirr, m);
-                for a in 0..m {
-                    let re: Vec<R> = (0..n)
-                        .map(|g| ur[(g, ji)] * pr[(g, a)] + ui[(g, ji)] * pi[(g, a)])
-                        .collect();
-                    let im: Vec<R> = (0..n)
-                        .map(|g| ur[(g, ji)] * pi[(g, a)] - ui[(g, ji)] * pr[(g, a)])
-                        .collect();
-                    let vr = es.hartree_irreducible(&self.grid, sym, &re)?;
-                    let vi = if im.iter().any(|v| v.mag() > R::constant(1e-9)) {
-                        es.hartree_irreducible(&self.grid, sym, &im)?
+                let pairs: Vec<(Vec<R>, Vec<R>)> = (0..m)
+                    .map(|a| {
+                        let re = (0..n)
+                            .map(|g| ur[(g, ji)] * pr[(g, a)] + ui[(g, ji)] * pi[(g, a)])
+                            .collect();
+                        let im = (0..n)
+                            .map(|g| ur[(g, ji)] * pi[(g, a)] - ui[(g, ji)] * pr[(g, a)])
+                            .collect();
+                        (re, im)
+                    })
+                    .collect();
+                let complex: Vec<bool> = pairs
+                    .iter()
+                    .map(|(_, im)| im.iter().any(|v| v.mag() > R::constant(1e-9)))
+                    .collect();
+                let rows: Vec<&Vec<R>> = pairs
+                    .iter()
+                    .zip(&complex)
+                    .flat_map(|((re, im), &c)| std::iter::once(re).chain(c.then_some(im)))
+                    .collect();
+                let densities = DMatrix::from_fn(rows.len(), n, |p, g| rows[p][g]);
+                let many = es.hartree_irreducible_exact(&self.grid, sym, &densities)?;
+                let mut next = 0;
+                // The potential of the next row, `x` its density.
+                let mut potential = |x: &[R]| -> Result<Vec<R>> {
+                    next += 1;
+                    match &many {
+                        Some(v) => Ok((0..nirr).map(|i| v[(next - 1, i)]).collect()),
+                        None => es.hartree_irreducible(&self.grid, sym, x),
+                    }
+                };
+                for (a, ((re, im), &c)) in pairs.iter().zip(&complex).enumerate() {
+                    let vr = potential(re)?;
+                    let vi = if c {
+                        potential(im)?
                     } else {
                         vec![R::ZERO; nirr]
                     };
@@ -427,6 +566,18 @@ impl<R: MolecularReal> Solid<R> {
         if self.fit_active() {
             return self.fit_terms(state, sweep, stress);
         }
+        if self.exact_on_mesh() {
+            return self.exact_terms_mesh(
+                &state.coefficients,
+                &state.occupations,
+                (
+                    state.exchange_fraction,
+                    state.exchange_omega,
+                    state.degeneracy,
+                ),
+                stress,
+            );
+        }
         let n = self.grid.len();
         let points: Vec<usize> = match sweep {
             Some(s) => s.irr.iter().map(|&p| p as usize).collect(),
@@ -448,22 +599,27 @@ impl<R: MolecularReal> Solid<R> {
         let mut virial = [[R::ZERO; 3]; 3];
         let mut action = vec![];
         for (b, c) in state.coefficients.iter().enumerate() {
-            let used = Self::used_bands(&state.occupations[b]);
+            let used = self.used_bands(&state.occupations[b]);
             let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
             let (pr, pi) = self.bloch_k(0).value.bands(&cu);
             let mut ar = DMatrix::<R>::zeros(n, used.len());
             let mut ai = DMatrix::<R>::zeros(n, used.len());
             for (ji, &j) in used.iter().enumerate() {
                 let nj = state.occupations[b][j] / degeneracy;
-                for (ii, &i) in used.iter().enumerate() {
-                    let fi = state.occupations[b][i];
-                    let re: Vec<R> = (0..n)
-                        .map(|g| pr[(g, ji)] * pr[(g, ii)] + pi[(g, ji)] * pi[(g, ii)])
-                        .collect();
-                    let im: Vec<R> = (0..n)
-                        .map(|g| pr[(g, ji)] * pi[(g, ii)] - pi[(g, ji)] * pr[(g, ii)])
-                        .collect();
-                    let (vr, vi) = Self::pair_potential_at(es, &self.grid, sweep, &re, &im)?;
+                let pairs: Vec<(Vec<R>, Vec<R>)> = (0..used.len())
+                    .map(|ii| {
+                        let re = (0..n)
+                            .map(|g| pr[(g, ji)] * pr[(g, ii)] + pi[(g, ji)] * pi[(g, ii)])
+                            .collect();
+                        let im = (0..n)
+                            .map(|g| pr[(g, ji)] * pi[(g, ii)] - pi[(g, ji)] * pr[(g, ii)])
+                            .collect();
+                        (re, im)
+                    })
+                    .collect();
+                let potentials = Self::pair_potentials_at(es, &self.grid, sweep, &pairs)?;
+                for (ii, ((re, im), (vr, vi))) in pairs.into_iter().zip(potentials).enumerate() {
+                    let fi = state.occupations[b][used[ii]];
                     let gamma = -frac * fi * nj;
                     let imaginary = im.iter().any(|v| v.mag() > R::constant(1e-9));
                     for (q, &g) in points.iter().enumerate() {

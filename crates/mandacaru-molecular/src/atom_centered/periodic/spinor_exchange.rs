@@ -3,6 +3,7 @@
 //! pair density is the density of the lattice multipole/Ewald Hartree map exactly as in the
 //! collinear route (`exchange`), the operator acts on both components of a spinor, and every band
 //! carries one electron (no spin degeneracy).
+use super::ewald::Electrostatics;
 use super::exchange::{madelung, Terms};
 use super::grid::Symmetric;
 use super::ri::Bands;
@@ -96,6 +97,9 @@ impl<R: MolecularReal> Solid<R> {
                 1.,
             );
         }
+        if self.exact_on_mesh() {
+            return self.exact_exchange_mesh(coefficients, occupations, (fraction, omega), 1.);
+        }
         let n = self.grid.len();
         let es = self.exchange_es(omega);
         let vm = if omega > 0. {
@@ -109,7 +113,7 @@ impl<R: MolecularReal> Solid<R> {
         for (b, c) in coefficients.iter().enumerate() {
             let m2 = c.nrows();
             let values = self.spinor_values(b, c);
-            let used = Self::used_bands(&occupations[b]);
+            let used = self.used_bands(&occupations[b]);
             let mut op = Matrix::<R>::zeros(m2, m2);
             if self.fit_active() {
                 let tables = self.fit_tables(omega)?;
@@ -131,9 +135,10 @@ impl<R: MolecularReal> Solid<R> {
                 let mut rho_im = DMatrix::<R>::zeros(n, m2);
                 let mut pot_re = DMatrix::<R>::zeros(n, m2);
                 let mut pot_im = DMatrix::<R>::zeros(n, m2);
-                for a in 0..m2 {
-                    let (re, im) = Self::spinor_pair(&values, j, a);
-                    let (vr, vi) = Self::pair_potential(es, &self.grid, &re, &im)?;
+                let pairs: Vec<(Vec<R>, Vec<R>)> =
+                    (0..m2).map(|a| Self::spinor_pair(&values, j, a)).collect();
+                let potentials = Self::pair_potentials_at(es, &self.grid, None, &pairs)?;
+                for (a, ((re, im), (vr, vi))) in pairs.iter().zip(&potentials).enumerate() {
                     for g in 0..n {
                         rho_re[(g, a)] = re[g] * self.weight[g];
                         rho_im[(g, a)] = im[g] * self.weight[g];
@@ -166,6 +171,51 @@ impl<R: MolecularReal> Solid<R> {
         Ok((matrices, energy))
     }
 
+    /// The Hartree potential at the irreducible points of `sym` of every complex pair density (the
+    /// imaginary part zero where it is negligible), the densities together through one pass.
+    fn irreducible_potentials(
+        &self,
+        es: &Electrostatics<R>,
+        sym: &Symmetric,
+        pairs: &[(Vec<R>, Vec<R>)],
+    ) -> Result<Vec<(Vec<R>, Vec<R>)>> {
+        let nirr = sym.irr.len();
+        let small = R::constant(1e-9);
+        let complex: Vec<bool> = pairs
+            .iter()
+            .map(|(_, im)| im.iter().any(|v| v.mag() > small))
+            .collect();
+        let rows: Vec<&Vec<R>> = pairs
+            .iter()
+            .zip(&complex)
+            .flat_map(|((re, im), &c)| std::iter::once(re).chain(c.then_some(im)))
+            .collect();
+        es.exchange_points
+            .fetch_add(nirr * pairs.len(), std::sync::atomic::Ordering::Relaxed);
+        let densities = DMatrix::from_fn(rows.len(), self.grid.len(), |p, g| rows[p][g]);
+        let many = es.hartree_irreducible_exact(&self.grid, sym, &densities)?;
+        let one = |p: usize| -> Result<Vec<R>> {
+            match &many {
+                Some(v) => Ok((0..nirr).map(|i| v[(p, i)]).collect()),
+                // The cached tables of the images: one density at a time.
+                None => es.hartree_irreducible(&self.grid, sym, rows[p]),
+            }
+        };
+        let mut next = 0;
+        let mut out = Vec::with_capacity(pairs.len());
+        for &c in &complex {
+            let vr = one(next)?;
+            let vi = if c {
+                one(next + 1)?
+            } else {
+                vec![R::ZERO; nirr]
+            };
+            next += 1 + usize::from(c);
+            out.push((vr, vi));
+        }
+        Ok(out)
+    }
+
     /// [`Self::spinor_exchange_matrices`] on the pair classes of the space group, for a state whose
     /// occupied space is invariant under every operation (a closed-shell, time-reversal
     /// invariant spinor state of one k-point at Gamma): the pair densities of the occupied bands
@@ -190,6 +240,7 @@ impl<R: MolecularReal> Solid<R> {
         }
         let es = self.exchange_es(omega);
         if !es.is_symmetric()
+            || self.full_kpoints.len() != 1
             || coefficients.len() != 1
             || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12)
         {
@@ -199,7 +250,7 @@ impl<R: MolecularReal> Solid<R> {
         let occ = &occupations[0];
         let (m2, n) = (c.nrows(), self.grid.len());
         let m = m2 / 2;
-        let used = Self::used_bands(occ);
+        let used = self.used_bands(occ);
         // The density matrix of the occupied space and its invariance under every operation.
         let mut p = Matrix::<R>::zeros(m2, m2);
         for &i in &used {
@@ -264,25 +315,25 @@ impl<R: MolecularReal> Solid<R> {
             let mut rho_im = DMatrix::<R>::zeros(nirr, m2);
             let mut pot_re = DMatrix::<R>::zeros(nirr, m2);
             let mut pot_im = DMatrix::<R>::zeros(nirr, m2);
-            for a in 0..m2 {
-                let (mu, up) = (a % m, a < m);
-                let (ur, ui) = if up {
-                    (&values.0, &values.1)
-                } else {
-                    (&values.2, &values.3)
-                };
-                let re: Vec<R> = (0..n)
-                    .map(|g| ur[(g, ji)] * pr[(g, mu)] + ui[(g, ji)] * pi[(g, mu)])
-                    .collect();
-                let im: Vec<R> = (0..n)
-                    .map(|g| ur[(g, ji)] * pi[(g, mu)] - ui[(g, ji)] * pr[(g, mu)])
-                    .collect();
-                let vr = es.hartree_irreducible(&self.grid, sym, &re)?;
-                let vi = if im.iter().any(|v| v.mag() > R::constant(1e-9)) {
-                    es.hartree_irreducible(&self.grid, sym, &im)?
-                } else {
-                    vec![R::ZERO; nirr]
-                };
+            let pairs: Vec<(Vec<R>, Vec<R>)> = (0..m2)
+                .map(|a| {
+                    let (mu, up) = (a % m, a < m);
+                    let (ur, ui) = if up {
+                        (&values.0, &values.1)
+                    } else {
+                        (&values.2, &values.3)
+                    };
+                    let re = (0..n)
+                        .map(|g| ur[(g, ji)] * pr[(g, mu)] + ui[(g, ji)] * pi[(g, mu)])
+                        .collect();
+                    let im = (0..n)
+                        .map(|g| ur[(g, ji)] * pi[(g, mu)] - ui[(g, ji)] * pr[(g, mu)])
+                        .collect();
+                    (re, im)
+                })
+                .collect();
+            let potentials = self.irreducible_potentials(es, sym, &pairs)?;
+            for (a, ((re, im), (vr, vi))) in pairs.iter().zip(&potentials).enumerate() {
                 for i in 0..nirr {
                     let g = sym.irr[i] as usize;
                     rho_re[(i, a)] = re[g] * share[i];
@@ -342,23 +393,9 @@ impl<R: MolecularReal> Solid<R> {
             );
         }
         if self.fit_on_mesh() {
-            let mut values = vec![];
-            let mut used_occupations = vec![];
-            let local = self.fit.as_ref().is_some_and(|f| f.local);
-            let mut densities = vec![];
-            for (b, c) in coefficients.iter().enumerate() {
-                if local {
-                    densities.push(self.density_blocks(c, &occupations[b], R::ONE).0);
-                }
-                let used = Self::used_bands(&occupations[b]);
-                let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
-                let v = self.spinor_values(b, &cu);
-                values.push(vec![(v.0, v.1), (v.2, v.3)]);
-                used_occupations.push(used.iter().map(|&i| occupations[b][i]).collect());
-            }
             return self.fit_terms_mesh_of(
-                (&values, &used_occupations),
-                &densities,
+                coefficients,
+                occupations,
                 (fraction, omega, 1.),
                 stress,
             );
@@ -368,7 +405,7 @@ impl<R: MolecularReal> Solid<R> {
                 .iter()
                 .enumerate()
                 .map(|(b, c)| {
-                    let used = Self::used_bands(&occupations[b]);
+                    let used = self.used_bands(&occupations[b]);
                     let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
                     let v = self.spinor_values(b, &cu);
                     let occ = used.iter().map(|&i| occupations[b][i]).collect();
@@ -376,6 +413,9 @@ impl<R: MolecularReal> Solid<R> {
                 })
                 .collect();
             return self.fit_terms_of(&blocks, (fraction, omega, 1.), sweep, stress);
+        }
+        if self.exact_on_mesh() {
+            return self.exact_terms_mesh(coefficients, occupations, (fraction, omega, 1.), stress);
         }
         let n = self.grid.len();
         let points: Vec<usize> = match sweep {
@@ -396,7 +436,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut virial = [[R::ZERO; 3]; 3];
         let mut action = vec![];
         for (b, c) in coefficients.iter().enumerate() {
-            let used = Self::used_bands(&occupations[b]);
+            let used = self.used_bands(&occupations[b]);
             let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
             let values = self.spinor_values(b, &cu);
             let mut ar = [
@@ -413,10 +453,14 @@ impl<R: MolecularReal> Solid<R> {
             };
             for (ji, &j) in used.iter().enumerate() {
                 let nj = occupations[b][j];
+                let pairs: Vec<(Vec<R>, Vec<R>)> = (0..used.len())
+                    .map(|ii| Self::spinor_pair(&values, ji, ii))
+                    .collect();
+                let potentials = Self::pair_potentials_at(es, &self.grid, sweep, &pairs)?;
                 for (ii, &i) in used.iter().enumerate() {
                     let fi = occupations[b][i];
-                    let (re, im) = Self::spinor_pair(&values, ji, ii);
-                    let (vr, vi) = Self::pair_potential_at(es, &self.grid, sweep, &re, &im)?;
+                    let (re, im) = &pairs[ii];
+                    let (vr, vi) = &potentials[ii];
                     let gamma = -frac * fi * nj;
                     let imaginary = im.iter().any(|v| v.mag() > R::constant(1e-9));
                     for (q, &g) in points.iter().enumerate() {
@@ -428,7 +472,7 @@ impl<R: MolecularReal> Solid<R> {
                         density[g] += gamma * (re[g] * vr[q] + im[g] * vi[q]);
                     }
                     for (a, f) in es
-                        .hartree_fields_at(&self.grid, &re, sweep)
+                        .hartree_fields_at(&self.grid, re, sweep)
                         .iter()
                         .enumerate()
                     {
@@ -440,7 +484,7 @@ impl<R: MolecularReal> Solid<R> {
                     }
                     if imaginary {
                         for (a, f) in es
-                            .hartree_fields_at(&self.grid, &im, sweep)
+                            .hartree_fields_at(&self.grid, im, sweep)
                             .iter()
                             .enumerate()
                         {
@@ -454,9 +498,9 @@ impl<R: MolecularReal> Solid<R> {
                     if stress {
                         // On the irreducible points when swept: the caller's average over the
                         // group completes the (invariant) sum over the pairs.
-                        let v_re = es.virial_at(&self.grid, &re, &none, sweep);
+                        let v_re = es.virial_at(&self.grid, re, &none, sweep);
                         let v_im = if imaginary {
-                            es.virial_at(&self.grid, &im, &none, sweep)
+                            es.virial_at(&self.grid, im, &none, sweep)
                         } else {
                             [[R::ZERO; 3]; 3]
                         };

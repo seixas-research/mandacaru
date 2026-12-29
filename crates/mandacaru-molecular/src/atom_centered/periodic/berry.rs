@@ -121,9 +121,11 @@ fn solid_matches_regular_mesh<R: MolecularReal>(solid: &Solid<R>, size: [usize; 
         return false;
     }
     let expected = regular_mesh_points(size);
-    solid.kpoints.iter().zip(&expected).all(|(a, b)| {
-        (0..3).all(|d| (a.fraction[d] - b.fraction[d]).abs() < 1e-12)
-    })
+    solid
+        .kpoints
+        .iter()
+        .zip(&expected)
+        .all(|(a, b)| (0..3).all(|d| (a.fraction[d] - b.fraction[d]).abs() < 1e-12))
 }
 
 fn occupied_counts<R: MolecularReal>(state: &State<R>) -> Result<Vec<usize>> {
@@ -243,13 +245,16 @@ pub fn polarization_from_state<R: MolecularReal>(
     state: &State<R>,
     size: [usize; 3],
 ) -> Result<Polarization> {
+    problem.require_periodic("the Berry-phase polarization")?;
     if size.iter().any(|&n| n < 2) {
         return Err(invalid(format!(
             "Berry-phase polarization requires at least 2 k-points along every reciprocal axis; got {size:?}"
         )));
     }
     if problem.options.charge.abs() > 1e-10 {
-        return Err(invalid("a charged crystal cell has no well-defined Berry polarization"));
+        return Err(invalid(
+            "a charged crystal cell has no well-defined Berry polarization",
+        ));
     }
     let occ_counts = occupied_counts(state)?;
     let channels = state.channels;
@@ -406,7 +411,11 @@ pub fn polarization<R: MolecularReal>(
     polarization_from_held(ctx, problem, &held, size)
 }
 
-pub(crate) fn folded_delta_polarization(ground: &Polarization, plus: &Polarization, minus: &Polarization) -> Result<[f64; 3]> {
+pub(crate) fn folded_delta_polarization(
+    ground: &Polarization,
+    plus: &Polarization,
+    minus: &Polarization,
+) -> Result<[f64; 3]> {
     let mut delta_coords = [0.0f64; 3];
     for j in 0..3 {
         let dp = plus.raw[j] - ground.raw[j];
@@ -442,6 +451,7 @@ pub fn born_effective_charges<R: MolecularReal>(
     problem: &Problem,
     request: &PeriodicBornRequest,
 ) -> Result<PeriodicBornResult> {
+    problem.require_periodic("Born effective charges")?;
     let h = request.displacement;
     if !(h.is_finite() && h > 0.0 && h <= MAX_DISPLACEMENT) {
         return Err(invalid(format!(
@@ -489,7 +499,8 @@ pub fn born_effective_charges<R: MolecularReal>(
 
     if request.symmetry_reduce {
         let structure = Structure::from_columns(lattice_cols, &fractional, &labels);
-        let detection = space_group::detect(ctx, &structure, &Magnetism::None, Tolerances::default())?;
+        let detection =
+            space_group::detect(ctx, &structure, &Magnetism::None, Tolerances::default())?;
         let ops = &detection.operations;
         let cart_rots: Vec<Matrix3<f64>> = ops
             .rotations
@@ -533,7 +544,8 @@ pub fn born_effective_charges<R: MolecularReal>(
                     "displaced SCF (+{h} Bohr on atom {rep} axis {beta}) did not converge"
                 )));
             }
-            if (out_p.magnetic_moment - ground_out.magnetic_moment).abs() > MAGNETIZATION_TOLERANCE {
+            if (out_p.magnetic_moment - ground_out.magnetic_moment).abs() > MAGNETIZATION_TOLERANCE
+            {
                 return Err(invalid(
                     "magnetic moment jumped under atomic displacement; reduce displacement step",
                 ));
@@ -546,7 +558,8 @@ pub fn born_effective_charges<R: MolecularReal>(
                     "displaced SCF (-{h} Bohr on atom {rep} axis {beta}) did not converge"
                 )));
             }
-            if (out_m.magnetic_moment - ground_out.magnetic_moment).abs() > MAGNETIZATION_TOLERANCE {
+            if (out_m.magnetic_moment - ground_out.magnetic_moment).abs() > MAGNETIZATION_TOLERANCE
+            {
                 return Err(invalid(
                     "magnetic moment jumped under atomic displacement; reduce displacement step",
                 ));
@@ -575,7 +588,8 @@ pub fn born_effective_charges<R: MolecularReal>(
         }
         // Symmetrize each atom's tensor under its site stabilizer subgroup for exact symmetry.
         let structure = Structure::from_columns(lattice_cols, &fractional, &labels);
-        let detection = space_group::detect(ctx, &structure, &Magnetism::None, Tolerances::default())?;
+        let detection =
+            space_group::detect(ctx, &structure, &Magnetism::None, Tolerances::default())?;
         let ops = &detection.operations;
         let cart_rots: Vec<Matrix3<f64>> = ops
             .rotations

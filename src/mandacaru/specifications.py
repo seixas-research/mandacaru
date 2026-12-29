@@ -37,17 +37,15 @@ def _element_key(value):
 def basis_specification(value):
     spec = {"name": value} if isinstance(value, str) else dict(value)
     if "name" not in spec:
-        return {
-            "name": "per_element",
-            "elements": {
-                _element_key(key): basis_specification(val) for key, val in spec.items()
-            },
-        }
+        from .pseudopotentials.families import lookup_family
+
+        for key, val in spec.items():
+            entry = val if isinstance(val, str) else dict(val).get("name")
+            if lookup_family(entry) is not None:
+                raise ValueError(f"basis entry {key!r}: {entry!r} is not accepted per element; each entry of a per-element basis is 'NAO-AE' or a named Gaussian recipe (such as 'sto-3g'). "
+                                 "PAW-LCAO is one basis for every atom, with per-element choices in its options, e.g. basis={'name': 'PAW-LCAO', 'size': {'O': 'DZP', '*': 'SZ'}}")
+        return {"name": "per_element", "elements": {_element_key(key): basis_specification(val) for key, val in spec.items()}}
     name = spec.pop("name")
-    if name == "HAO":
-        if set(spec) - {"virtual_orbitals"}:
-            raise TypeError("HAO accepts virtual_orbitals")
-        return dict(name=name, **spec)
     if name == "NAO-AE":
         from .models.radial import NAO_AE_DEFAULTS, ZETA_NAMES, resolve_zeta
         if set(spec) - NAO_AE_DEFAULTS.keys():
@@ -80,7 +78,7 @@ class QubitEstimate:
     mapping: str
 
 
-def estimate_qubits(atoms, *, basis="HAO", mapping="jordan_wigner", resources=None):
+def estimate_qubits(atoms, *, basis="NAO-AE", mapping="jordan_wigner", resources=None):
     """Count the native basis without constructing molecular integrals."""
     import json
     from .structure import geometry_value
@@ -88,10 +86,5 @@ def estimate_qubits(atoms, *, basis="HAO", mapping="jordan_wigner", resources=No
     if mapping not in MAPPINGS:
         raise ValueError(f"expected a canonical mapping in {MAPPINGS}")
     context = native_context(resources)
-    count = context.basis_size(
-        geometry_value(atoms).native(),
-        basis_spec=json.dumps(basis_specification(basis)),
-    )
-    return QubitEstimate(
-        _native.register_qubits(mapping, _native.spin_orbital_count(count)), count, mapping
-    )
+    count = context.basis_size(geometry_value(atoms).native(), basis_spec=json.dumps(basis_specification(basis)))
+    return QubitEstimate(_native.register_qubits(mapping, _native.spin_orbital_count(count)), count, mapping)

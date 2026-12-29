@@ -71,26 +71,13 @@ def write_record(driver, title, view):
 
 def write_hubbard_response(driver, resp):
     """Append ``[HUBBARD RESPONSE]`` for a linear-response ``U`` measurement to the run log."""
-    from ..utils.logging import append_block
-
-    targets = _targets(driver)
-    if not targets:
-        return
-    fields = _native.run_log_hubbard_response(resp)
-    for target in targets:
-        append_block(target, "[HUBBARD RESPONSE]", fields)
+    write_property_block(driver, "[HUBBARD RESPONSE]", _native.run_log_hubbard_response(resp))
 
 
 def write_stress(driver, stress):
     """Append ``[STRESS]`` when stress was requested without forces."""
-    from ..utils.logging import append_block
-
-    targets = _targets(driver)
-    if not targets:
-        return
-    fields = _native.stress_log_fields([float(v) for v in stress])
-    for target in targets:
-        append_block(target, "[STRESS]", fields)
+    fields = dict(_native.stress_log_fields([float(v) for v in stress]))
+    write_property_block(driver, "[STRESS]", fields)
 
 
 def write_property_block(driver, header, fields):
@@ -174,7 +161,7 @@ def _write_scf(log, driver, result, *, skip_iterations=False, scf_clock_times=()
     """``[SCF SETUP]`` and ``[SCF ITERATIONS]`` from the native SCF's saved history."""
     snapshot = driver.native_reference.snapshot() if result._problem is not None else result._raw
     setup = dict(_native.run_log_scf_setup(snapshot, driver._scf_options))
-    setup["compute_device"] = driver.context.compute_device()
+    setup.update({"compute_device": driver.context.compute_device()} | getattr(driver.native_reference, "raised_thresholds", {}))
     log.write_block("SCF SETUP", setup)
     if not skip_iterations:
         log.write_scf_iterations(
@@ -266,6 +253,7 @@ def _write_variational(log, driver, result, log_expressivity, *, live_emitted=fr
         extra={**(_native.run_log_search_summary(result._raw, result.final_energy, result.energy_unit)
                   if searching else {}),
                "termination": result.timings["termination"],
+               **_native.run_log_verification(result._raw),
                **({"pruned_operators": len(result.pruned_operators)} if driver._prune else {})},
     )
 
@@ -286,6 +274,12 @@ def write_step_header(driver, geometry):
                 cell=geometry.cell, pbc=geometry.pbc,
                 magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
             )
+
+
+def _write_unframed(log, driver):
+    """``[DEGENERATE FRAME]``: the levels of a crystal's model whose orbitals keep the eigensolver's frame."""
+    for energy, degeneracy in getattr(driver._supplied_model, "unframed_levels", ()):
+        log.write_block("DEGENERATE FRAME", {"level_Ha": f"{energy:.8f}", "degeneracy": degeneracy, "frame": "eigensolver (no operator resolves the level; a truncated ansatz on it is not unique)"})
 
 
 def write_quantum_preface(driver, reference, geometry):
@@ -313,8 +307,9 @@ def write_quantum_preface(driver, reference, geometry):
                 spin_orbit=bool(driver._has_spin_orbit_dataset(geometry)), context=driver.context))
         if geometry is not None and driver.native_reference is not None:
             snapshot = driver.native_reference.snapshot()
-            log.write_block("SCF SETUP", _native.run_log_scf_setup(snapshot, driver._scf_options))
+            log.write_block("SCF SETUP", {**_native.run_log_scf_setup(snapshot, driver._scf_options), **getattr(driver.native_reference, "raised_thresholds", {})})
             log.write_scf_iterations(_native.run_log_scf_rows(snapshot, unit), unit)
+        _write_unframed(log, driver)
         if driver._active_spec is not None and reference is not None:
             log.write_tabled("ACTIVE SPACE", *_native.run_log_active_space(
                 model, reference.scf.split_groups(model), driver._active_spec.get("method", "energy"), driver.integrals.n_orbitals))
@@ -397,6 +392,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
                 if "SCF ITERATIONS" not in live_emitted:
                     log.write_scf_iterations(_native.run_log_crystal_scf_rows(result.periodic, result.energy_unit),
                                              result.energy_unit, energy_name="free_energy", clock_times=scf_clock_times)
+            _write_unframed(log, driver)
             if driver._active_spec is not None and result._reference is not None:
                 _write_active_space(log, driver, result)
             if quantum and driver._embedded is not None:

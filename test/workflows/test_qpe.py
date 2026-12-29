@@ -8,7 +8,7 @@
 
 """Quantum phase estimation on H2 in a minimal basis, from a checkpoint.
 
-The variationally optimized H2 state (ADAPT-VQE, HAO, 4 qubits) is written as
+The variationally optimized H2 state (ADAPT-VQE, NAO-AE SZ, 4 qubits) is written as
 a wavefunction checkpoint and handed to QPE with nothing else.  Pinned: the
 most probable reading is the exact ground-state energy to within one
 resolution bin, the register collapses onto the exact eigenvector, a tight
@@ -36,12 +36,12 @@ from mandacaru import _native
 
 @pytest.fixture(scope="module")
 def h2_checkpoint(tmp_path_factory):
-    """ADAPT-VQE ground state of H2/HAO, checkpointed with its Hamiltonian."""
+    """ADAPT-VQE ground state of H2 (NAO-AE SZ), checkpointed with its Hamiltonian."""
     path = str(tmp_path_factory.mktemp("qpe") / "h2.json")
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6.0] * 3)
     atoms.center()
-    atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic", basis="HAO",
-                           grid_spacing=0.4, trace=False, max_iterations=6,
+    atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic", basis={"name": "NAO-AE", "size": "SZ"},
+                           trace=False, max_iterations=6,
                            convergence={"gradient": 1e-8}, checkpoint=path)
     atoms.get_total_energy()
     return load_checkpoint(path)

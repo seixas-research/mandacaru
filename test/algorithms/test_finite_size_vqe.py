@@ -9,12 +9,17 @@ from ase import Atoms
 from ase.build import molecule
 
 from mandacaru import Mandacaru
-from mandacaru.core.ccmh import CCMHCorrection
-from mandacaru.core.kzk import KZKCorrection
-from mandacaru.core.mpc import FiniteSizeCorrection, spatial_rdms
-from mandacaru.optimizers import Optimizer
+from mandacaru.core.finite_size import CCMHCorrection, FiniteSizeCorrection, KZKCorrection
 
-SLSQP = Optimizer(method="SLSQP", maxiter=500, tol=1e-10)
+SLSQP = {"method": "SLSQP", "maxiter": 500, "tol": 1e-10}
+
+
+def spatial_rdms(gamma, gamma2, m):
+    """The spin-summed matrices of spin-blocked spin-orbital ones."""
+    blocks = (slice(0, m), slice(m, 2 * m))
+    d = sum(gamma[a, a] for a in blocks)
+    pairs = sum(gamma2[a][:, b][:, :, a][:, :, :, b] for a in blocks for b in blocks)
+    return d, pairs
 
 
 @pytest.fixture(scope="module")
@@ -144,7 +149,7 @@ class TestFiniteSizeValidation:
 
     def test_dft_method_raises_value_error(self):
         atoms = Atoms("H", positions=[[0, 0, 0]], cell=np.diag([4.0] * 3), pbc=True)
-        calc = Mandacaru(method="dft", basis="HAO")
+        calc = Mandacaru(method="dft", basis="STO-3G")
         atoms.calc = calc
         with pytest.raises(ValueError, match="not supported for method='dft'"):
             calc.finite_size_correction("kzk")

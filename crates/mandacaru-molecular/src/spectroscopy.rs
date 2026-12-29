@@ -12,14 +12,15 @@ use mandacaru_math::units::{
     SPEED_OF_LIGHT_METER_PER_SECOND,
 };
 use mandacaru_math::Result;
+use mandacaru_models::grid_xc::GridReal;
 use nalgebra::{DMatrix, SymmetricEigen};
 use std::f64::consts::PI;
 
 /// Electron masses per unified atomic mass unit (CODATA 2018).
 pub const AMU_TO_ME: f64 = 1_822.888_486_209;
 /// Hartree to spectroscopic wavenumber $\text{cm}^{-1}$ ($E_h / (100 h c)$).
-pub const HARTREE_TO_CM1: f64 =
-    HARTREE_TO_EV * ELEMENTARY_CHARGE_COULOMB / (PLANCK_JOULE_SECOND * SPEED_OF_LIGHT_METER_PER_SECOND * 100.0);
+pub const HARTREE_TO_CM1: f64 = HARTREE_TO_EV * ELEMENTARY_CHARGE_COULOMB
+    / (PLANCK_JOULE_SECOND * SPEED_OF_LIGHT_METER_PER_SECOND * 100.0);
 /// Hartree to THz ($E_h / h \times 10^{-12}$).
 pub const HARTREE_TO_THZ: f64 =
     HARTREE_TO_EV * ELEMENTARY_CHARGE_COULOMB / PLANCK_JOULE_SECOND * 1e-12;
@@ -39,18 +40,124 @@ pub const BOHR4_TO_ANG4: f64 =
 /// Standard IUPAC atomic weights (amu) for Z = 1..=118.
 pub fn atomic_mass_amu(z: u8) -> Result<f64> {
     const MASSES: [f64; 118] = [
-        1.00794, 4.002602, 6.941, 9.012182, 10.811, 12.0107, 14.0067, 15.9994, 18.9984032, 20.1797,
-        22.98976928, 24.305, 26.9815386, 28.0855, 30.973762, 32.065, 35.453, 39.948, 39.0983,
-        40.078, 44.955912, 47.867, 50.9415, 51.9961, 54.938045, 55.845, 58.933195, 58.6934, 63.546,
-        65.38, 69.723, 72.64, 74.9216, 78.96, 79.904, 83.798, 85.4678, 87.62, 88.90585, 91.224,
-        92.90638, 95.96, 98.0, 101.07, 102.9055, 106.42, 107.8682, 112.411, 114.818, 118.71,
-        121.76, 127.6, 126.90447, 131.293, 132.9054519, 137.327, 138.90547, 140.116, 140.90765,
-        144.242, 145.0, 150.36, 151.964, 157.25, 158.92535, 162.5, 164.93032, 167.259, 168.93421,
-        173.054, 174.9668, 178.49, 180.94788, 183.84, 186.207, 190.23, 192.217, 195.084,
-        196.966569, 200.59, 204.3833, 207.2, 208.9804, 209.0, 210.0, 222.0, 223.0, 226.0, 227.0,
-        232.03806, 231.03588, 238.02891, 237.0, 244.0, 243.0, 247.0, 247.0, 251.0, 252.0, 257.0,
-        258.0, 259.0, 262.0, 267.0, 268.0, 269.0, 270.0, 269.0, 278.0, 281.0, 281.0, 285.0, 286.0,
-        289.0, 288.0, 293.0, 294.0, 294.0,
+        1.00794,
+        4.002602,
+        6.941,
+        9.012182,
+        10.811,
+        12.0107,
+        14.0067,
+        15.9994,
+        18.9984032,
+        20.1797,
+        22.98976928,
+        24.305,
+        26.9815386,
+        28.0855,
+        30.973762,
+        32.065,
+        35.453,
+        39.948,
+        39.0983,
+        40.078,
+        44.955912,
+        47.867,
+        50.9415,
+        51.9961,
+        54.938045,
+        55.845,
+        58.933195,
+        58.6934,
+        63.546,
+        65.38,
+        69.723,
+        72.64,
+        74.9216,
+        78.96,
+        79.904,
+        83.798,
+        85.4678,
+        87.62,
+        88.90585,
+        91.224,
+        92.90638,
+        95.96,
+        98.0,
+        101.07,
+        102.9055,
+        106.42,
+        107.8682,
+        112.411,
+        114.818,
+        118.71,
+        121.76,
+        127.6,
+        126.90447,
+        131.293,
+        132.9054519,
+        137.327,
+        138.90547,
+        140.116,
+        140.90765,
+        144.242,
+        145.0,
+        150.36,
+        151.964,
+        157.25,
+        158.92535,
+        162.5,
+        164.93032,
+        167.259,
+        168.93421,
+        173.054,
+        174.9668,
+        178.49,
+        180.94788,
+        183.84,
+        186.207,
+        190.23,
+        192.217,
+        195.084,
+        196.966569,
+        200.59,
+        204.3833,
+        207.2,
+        208.9804,
+        209.0,
+        210.0,
+        222.0,
+        223.0,
+        226.0,
+        227.0,
+        232.03806,
+        231.03588,
+        238.02891,
+        237.0,
+        244.0,
+        243.0,
+        247.0,
+        247.0,
+        251.0,
+        252.0,
+        257.0,
+        258.0,
+        259.0,
+        262.0,
+        267.0,
+        268.0,
+        269.0,
+        270.0,
+        269.0,
+        278.0,
+        281.0,
+        281.0,
+        285.0,
+        286.0,
+        289.0,
+        288.0,
+        293.0,
+        294.0,
+        294.0,
     ];
     if z == 0 || usize::from(z) > MASSES.len() {
         return Err(invalid(format!("unsupported atomic number Z={z}")));
@@ -182,7 +289,9 @@ pub fn dynamical_matrix(fc: &DMatrix<f64>, masses_amu: &[f64]) -> Result<DMatrix
     let natoms = masses_amu.len();
     let n = 3 * natoms;
     if fc.nrows() != n || fc.ncols() != n {
-        return Err(invalid("force-constant matrix dimensions do not match atoms"));
+        return Err(invalid(
+            "force-constant matrix dimensions do not match atoms",
+        ));
     }
     if masses_amu.iter().any(|&m| !m.is_finite() || m <= 0.0) {
         return Err(invalid("atomic masses must be positive and finite"));
@@ -211,48 +320,47 @@ pub fn dynamical_matrix(fc: &DMatrix<f64>, masses_amu: &[f64]) -> Result<DMatrix
 ///   \frac{4\pi}{\Omega \sqrt{M_\kappa M_{\kappa'}}}
 ///   \frac{(\sum_\gamma \hat{q}_\gamma Z^*_{\kappa,\gamma\alpha})(\sum_\delta \hat{q}_\delta Z^*_{\kappa',\delta\beta})}
 ///        {\sum_{\gamma\delta} \hat{q}_\gamma \epsilon^\infty_{\gamma\delta} \hat{q}_\delta}.$$
-pub fn non_analytical_dynamical_matrix(
-    masses_amu: &[f64],
+pub fn non_analytical_dynamical_matrix<R: GridReal>(
+    masses_amu: &[R],
     nac: &NacParams,
-) -> Result<(DMatrix<f64>, [f64; 3])> {
+) -> Result<(DMatrix<R>, [R; 3])> {
     let natoms = masses_amu.len();
     if nac.born_charges.len() != natoms {
-        return Err(invalid("Born effective charges count must match atom count"));
+        return Err(invalid(
+            "Born effective charges count must match atom count",
+        ));
     }
     if !(nac.volume_bohr3.is_finite() && nac.volume_bohr3 > 0.0) {
         return Err(invalid("cell volume must be positive and finite"));
     }
-    let qn = (nac.q_direction[0].powi(2) + nac.q_direction[1].powi(2) + nac.q_direction[2].powi(2))
-        .sqrt();
-    if !(qn.is_finite() && qn > 1e-12) {
+    let q = nac.q_direction.map(R::constant);
+    let qn = (q[0].powi(2) + q[1].powi(2) + q[2].powi(2)).sqrt();
+    if !(qn.is_finite_value() && qn > R::constant(1e-12)) {
         return Err(invalid("NAC q_direction must be a nonzero finite vector"));
     }
-    let q_hat = [
-        nac.q_direction[0] / qn,
-        nac.q_direction[1] / qn,
-        nac.q_direction[2] / qn,
-    ];
-    let mut q_eps_q = 0.0;
+    let q_hat = [q[0] / qn, q[1] / qn, q[2] / qn];
+    let mut q_eps_q = R::ZERO;
     for a in 0..3 {
         for b in 0..3 {
-            q_eps_q += q_hat[a] * nac.dielectric_inf[a][b] * q_hat[b];
+            q_eps_q += q_hat[a] * R::constant(nac.dielectric_inf[a][b]) * q_hat[b];
         }
     }
-    if !(q_eps_q.is_finite() && q_eps_q > 1e-12) {
+    if !(q_eps_q.is_finite_value() && q_eps_q > R::constant(1e-12)) {
         return Err(invalid(format!(
-            "q^T eps_inf q must be positive for NAC; got {q_eps_q}"
+            "q^T eps_inf q must be positive for NAC; got {}",
+            q_eps_q.report()
         )));
     }
-    let pref = 4.0 * PI / (nac.volume_bohr3 * q_eps_q);
+    let pref = R::constant(4.0 * PI) / (R::constant(nac.volume_bohr3) * q_eps_q);
     // Vector v_{kappa, alpha} = (1 / sqrt(M_kappa)) * sum_gamma q_hat_gamma Z*_{kappa, gamma, alpha}
     let n = 3 * natoms;
-    let mut v = vec![0.0f64; n];
+    let mut v = vec![R::ZERO; n];
     for a in 0..natoms {
-        let inv_sqrt_m = 1.0 / (masses_amu[a] * AMU_TO_ME).sqrt();
+        let inv_sqrt_m = R::ONE / (masses_amu[a] * R::constant(AMU_TO_ME)).sqrt();
         for alpha in 0..3 {
-            let mut dot = 0.0;
+            let mut dot = R::ZERO;
             for gamma in 0..3 {
-                dot += q_hat[gamma] * nac.born_charges[a][gamma][alpha];
+                dot += q_hat[gamma] * R::constant(nac.born_charges[a][gamma][alpha]);
             }
             v[3 * a + alpha] = dot * inv_sqrt_m;
         }
@@ -362,7 +470,11 @@ pub fn solve_normal_modes(
 
     dyn_mat = project_rigid_modes(&dyn_mat, masses_amu, positions_bohr);
 
-    let eig = SymmetricEigen::new(dyn_mat);
+    let (eigenvalues, eigenvectors) = mandacaru_math::linalg::checked_lower_symmetric(dyn_mat)?;
+    let eig = SymmetricEigen {
+        eigenvalues,
+        eigenvectors,
+    };
     let n = 3 * natoms;
     let mut pairs: Vec<(f64, Vec<f64>)> = (0..n)
         .map(|i| {
@@ -404,7 +516,9 @@ pub fn ir_intensities(
 ) -> Result<Vec<IrMode>> {
     let natoms = modes.masses_amu.len();
     if born_charges.len() != natoms {
-        return Err(invalid("Born effective charges count must match atom count"));
+        return Err(invalid(
+            "Born effective charges count must match atom count",
+        ));
     }
     let mut out = Vec::with_capacity(modes.frequencies_cm1.len());
     for (nu, e_vec) in modes.eigenvectors.iter().enumerate() {
@@ -521,7 +635,9 @@ pub fn broaden_spectrum(
     min_freq_cm1: f64,
 ) -> Result<Vec<f64>> {
     if positions_cm1.len() != intensities.len() {
-        return Err(invalid("mode positions and intensities must have equal length"));
+        return Err(invalid(
+            "mode positions and intensities must have equal length",
+        ));
     }
     if !(width_cm1.is_finite() && width_cm1 > 0.0) {
         return Err(invalid("broadening width must be positive and finite"));

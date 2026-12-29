@@ -13,9 +13,10 @@ use std::any::Any;
 
 // The circuit device is an outside interface of 64 bits: the angles, the Pauli strings and the
 // values it reads are `f64`, as is the plan of a factorized measurement. A problem of any other
-// precision `T` meets it at this module only: the parameters and the coefficients of the circuit
-// are widened exactly on the way out, and what the device answers (an energy, a gradient, a
-// state vector read back) is rounded once into `T` on the way in.
+// precision `T` meets it at this module only: the angles are widened exactly on the way out, each
+// value the device answers is rounded once into `T` on the way in, and everything formed from
+// those values is `T`: the energies, their parameter and pool gradients, the sampled error plan
+// and the device Hessian behind the forces (`DeviceHessian`).
 
 /// One circuit of a batch: the Pauli rotations that prepare the state to measure, and the Pauli
 /// strings the executor reads off it.
@@ -31,6 +32,8 @@ pub struct Request {
 pub enum Response {
     /// The state vector each circuit prepares (an exact simulator).
     States(Vec<Buffer<C64>>),
+    /// The same states as float32, from an executor serving a float32 problem.
+    States32(Vec<Buffer<Complex<f32>>>),
     /// The expectation of each request's `observables`, in their order (a device).
     Expectations(Vec<Vec<f64>>),
     /// The executor refuses further circuits (its run budget is exhausted).
@@ -46,10 +49,7 @@ pub struct CircuitExecution<'a> {
     /// Shots per basis of a sampled device: a register-free energy is then measured basis by
     /// basis with its standard error ([`super::energy_error`]).
     shots: Option<u64>,
-    error_plan: Option<(
-        super::energy_error::Plan,
-        Vec<(Vec<String>, Vec<usize>, Vec<usize>)>,
-    )>,
+    error_plan: Option<ErrorPlan>,
     /// The standard error of every energy measured, keyed by the energy's bits.
     errors: std::collections::HashMap<u64, f64>,
     /// The verifier the device reads its bit strings through, when the run post-selects on the
@@ -59,6 +59,20 @@ pub struct CircuitExecution<'a> {
     /// rotation of each generator) instead of the commutators `[H, A_k]`: the energy is measured
     /// by the problem's own plan, so a fit-leaf Hamiltonian never forms its Pauli expansion.
     shifted_pool: bool,
+}
+/// The sampled energy's measurement plan in the scalar of the problem it was built for, with the
+/// position of each basis's strings and products among its observables.
+struct ErrorPlan {
+    plan: Box<dyn Any + Send + Sync>,
+    positions: Vec<(Vec<String>, Vec<usize>, Vec<usize>)>,
+    unavailable: Option<String>,
+}
+impl ErrorPlan {
+    fn of<T: Scalar>(&self) -> Result<&super::energy_error::Plan<T>> {
+        self.plan
+            .downcast_ref()
+            .ok_or_else(|| invalid("the sampled energy plan was built at another precision"))
+    }
 }
 /// The answers to a batch, with the register they live on when they are state vectors.
 struct Readings {
@@ -70,6 +84,7 @@ struct Readings {
 }
 enum Reading {
     State(Buffer<C64>),
+    State32(Buffer<Complex<f32>>),
     /// Expectations, in the order of the request's observables.
     Values(Vec<f64>),
 }
@@ -106,7 +121,7 @@ impl<T: Scalar> Observed<'_, T> {
         problem: &QuantumProblem<T>,
         request: usize,
         set: &PauliSet,
-    ) -> Result<f64> {
+    ) -> Result<T> {
         match self {
             Self::Hamiltonian(o) => readings.read(problem, request, o, &|t| set.position(t)),
             Self::Factorized(o) => readings.read(problem, request, o, &|t| set.position(t)),
@@ -127,9 +142,9 @@ impl<U: Scalar> Narrowed<'_, U> {
         }
     }
 }
-fn narrowed_state<'a, U: Scalar>(
+fn narrowed_state<'a, S: Scalar, U: Scalar>(
     ctx: &mandacaru_math::Context,
-    state: &'a Buffer<C64>,
+    state: &'a Buffer<Complex<S>>,
 ) -> Result<Narrowed<'a, U>> {
     let any: &dyn Any = state;
     if let Some(same) = any.downcast_ref::<Buffer<Complex<U>>>() {
@@ -137,9 +152,30 @@ fn narrowed_state<'a, U: Scalar>(
     }
     let mut out = ctx.allocate::<Complex<U>>(state.as_slice().len())?;
     for (o, v) in out.as_mut_slice().iter_mut().zip(state.as_slice()) {
-        *o = Complex::new(U::constant(v.re), U::constant(v.im));
+        *o = Complex::new(U::constant(v.re.report()), U::constant(v.im.report()));
     }
     Ok(Narrowed::Rounded(out))
+}
+/// Whether each of `states` has `len` finite amplitudes and unit norm to `tolerance`.
+fn valid_states<S: Scalar>(states: &[Buffer<Complex<S>>], len: usize, tolerance: f64) -> bool {
+    states.iter().all(|state| {
+        let state = state.as_slice();
+        state.len() == len
+            && state.iter().all(|c| c.re.is_finite() && c.im.is_finite())
+            && (evolution::inner(state, state).re.report() - 1.).abs() <= tolerance
+    })
+}
+/// `<state|operator|state>`, the state rounded into the operator's precision.
+fn state_expectation<S: Scalar, U: Scalar>(
+    ctx: &mandacaru_math::Context,
+    basis: &Basis,
+    state: &Buffer<Complex<S>>,
+    operator: &Operator<U>,
+) -> Result<U> {
+    let narrowed = narrowed_state::<S, U>(ctx, state)?;
+    let state = narrowed.as_slice();
+    let action = operator.apply(ctx, basis, state)?;
+    Ok(evolution::inner(state, action.as_slice()).re)
 }
 impl Circuit {
     /// The request that measures `observables` after this circuit and then `tail`, a basis
@@ -203,7 +239,7 @@ impl<'a> CircuitExecution<'a> {
     pub fn energy_error_reason(&self) -> Option<&str> {
         self.error_plan
             .as_ref()
-            .and_then(|(plan, _)| plan.unavailable.as_deref())
+            .and_then(|plan| plan.unavailable.as_deref())
     }
     /// Form the pool commutators of a gradient measurement in batches of about `bytes` accounted
     /// bytes, instead of the context's default ([`pool_measurement::batch_bytes`]).
@@ -324,18 +360,26 @@ impl CircuitExecution<'_> {
                     return Err(register_free_refusal("a state-vector response"));
                 }
                 let basis = Basis::register(&problem.context, problem.hamiltonian.n)?;
-                if states.len() != requests.len()
-                    || states.iter().any(|state| {
-                        let state = state.as_slice();
-                        state.len() != basis.len()
-                            || state.iter().any(|c| !c.re.is_finite() || !c.im.is_finite())
-                            || (evolution::inner(state, state).re - 1.).abs() > 1e-7
-                    })
-                {
+                if states.len() != requests.len() || !valid_states(&states, basis.len(), 1e-7) {
                     return Err(invalid("circuit executor returned an invalid state vector"));
                 }
                 Ok(Readings {
                     readings: states.into_iter().map(Reading::State).collect(),
+                    basis: Some(basis),
+                    shots: None,
+                })
+            }
+            Response::States32(states) => {
+                if problem.is_register_free() {
+                    return Err(register_free_refusal("a state-vector response"));
+                }
+                let basis = Basis::register(&problem.context, problem.hamiltonian.n)?;
+                // A float32 norm resolves a few 1e-4 at the largest registers simulated.
+                if states.len() != requests.len() || !valid_states(&states, basis.len(), 1e-3) {
+                    return Err(invalid("circuit executor returned an invalid state vector"));
+                }
+                Ok(Readings {
+                    readings: states.into_iter().map(Reading::State32).collect(),
                     basis: Some(basis),
                     shots: None,
                 })
@@ -405,33 +449,32 @@ impl Readings {
         request: usize,
         operator: &Operator<U>,
         position: &dyn Fn(&Term<U>) -> Option<usize>,
-    ) -> Result<f64> {
+    ) -> Result<U> {
         match (&self.readings[request], &self.basis) {
             (Reading::State(state), Some(basis)) => {
-                let narrowed = narrowed_state::<U>(&problem.context, state)?;
-                let state = narrowed.as_slice();
-                let action = operator.apply(&problem.context, basis, state)?;
-                Ok(evolution::inner(state, action.as_slice()).re.report())
+                state_expectation(&problem.context, basis, state, operator)
+            }
+            (Reading::State32(state), Some(basis)) => {
+                state_expectation(&problem.context, basis, state, operator)
             }
             (Reading::Values(values), _) => {
                 if !operator.is_hermitian() {
                     return Err(invalid("measured observables must be Hermitian"));
                 }
-                operator
-                    .terms
-                    .iter()
-                    .map(|t| {
-                        if (t.x, t.z) == (0, 0) {
-                            return Ok(t.coefficient.re.report());
-                        }
-                        let k = position(t).ok_or_else(|| {
-                            invalid("an observable was not among the requested strings")
-                        })?;
-                        Ok(t.coefficient.re.report() * values[k])
-                    })
-                    .sum()
+                // From -0, as `Sum` of floats starts.
+                operator.terms.iter().try_fold(-U::ZERO, |sum, t| {
+                    if (t.x, t.z) == (0, 0) {
+                        return Ok(sum + t.coefficient.re);
+                    }
+                    let k = position(t).ok_or_else(|| {
+                        invalid("an observable was not among the requested strings")
+                    })?;
+                    Ok(sum + t.coefficient.re * U::constant(values[k]))
+                })
             }
-            (Reading::State(_), None) => Err(invalid("a state reading has no register")),
+            (Reading::State(_) | Reading::State32(_), None) => {
+                Err(invalid("a state reading has no register"))
+            }
         }
     }
 }
@@ -441,7 +484,7 @@ impl CircuitExecution<'_> {
     /// observable per basis, each measured after that basis's Givens network. The objective and
     /// every parameter-shift evaluation go through here, so energy and gradient always use the
     /// same measurement.
-    fn energy<T: Scalar>(&mut self, problem: &QuantumProblem<T>, circuit: &Circuit) -> Result<f64> {
+    fn energy<T: Scalar>(&mut self, problem: &QuantumProblem<T>, circuit: &Circuit) -> Result<T> {
         if let (true, Some(shots)) = (problem.is_register_free(), self.shots) {
             return self.energy_with_error(problem, circuit, shots);
         }
@@ -476,7 +519,7 @@ impl CircuitExecution<'_> {
             .collect::<Result<Vec<_>>>()?;
         match &problem.factorized {
             None => Ok(values[0]),
-            Some(plan) => plan.energy_reported(&values),
+            Some(plan) => plan.energy(&values),
         }
     }
 }
@@ -488,16 +531,18 @@ impl CircuitExecution<'_> {
         problem: &QuantumProblem<T>,
         circuit: &Circuit,
         shots: u64,
-    ) -> Result<f64> {
+    ) -> Result<T> {
         self.prepare_error_plan(problem)?;
         let requests = {
-            let (plan, positions) = self
+            let sampled = self
                 .error_plan
                 .as_ref()
                 .ok_or_else(|| invalid("missing sampled energy measurement plan"))?;
-            plan.bases
+            sampled
+                .of::<T>()?
+                .bases
                 .iter()
-                .zip(positions)
+                .zip(&sampled.positions)
                 .map(|(basis, (labels, strings, _))| {
                     let mut request = circuit.request(&basis.tail, labels.clone());
                     // The basis's strings come first; its products follow and are not priced.
@@ -512,18 +557,23 @@ impl CircuitExecution<'_> {
             .iter()
             .map(|r| match r {
                 Reading::Values(v) => Ok(v.clone()),
-                Reading::State(_) => Err(invalid("a sampled energy needs Pauli expectations")),
+                Reading::State(_) | Reading::State32(_) => {
+                    Err(invalid("a sampled energy needs Pauli expectations"))
+                }
             })
             .collect::<Result<Vec<_>>>()?;
-        let (plan, positions) = self
+        let sampled = self
             .error_plan
             .as_ref()
             .ok_or_else(|| invalid("missing sampled energy measurement plan"))?;
-        let (energy, error) = plan.energy(positions, &values, &readings.counted(shots)?)?;
+        let (energy, error) =
+            sampled
+                .of::<T>()?
+                .energy(&sampled.positions, &values, &readings.counted(shots)?)?;
         if let Some(error) = error {
-            // Keyed by the energy as the run holds it (rounded into `T`), which the caller reads.
+            // Keyed by the energy the caller reads.
             self.errors
-                .insert(T::constant(energy).report().to_bits(), error);
+                .insert(energy.report().to_bits(), error.report());
         }
         Ok(energy)
     }
@@ -531,23 +581,33 @@ impl CircuitExecution<'_> {
 impl CircuitExecution<'_> {
     /// Build the sampled energy's measurement plan once per execution.
     fn prepare_error_plan<T: Scalar>(&mut self, problem: &QuantumProblem<T>) -> Result<()> {
-        if self.error_plan.is_none() {
+        if self
+            .error_plan
+            .as_ref()
+            .is_none_or(|sampled| sampled.of::<T>().is_err())
+        {
             let plan = error_plan(problem)?;
-            let positions = plan.observables();
-            self.error_plan = Some((plan, positions));
+            self.error_plan = Some(ErrorPlan {
+                positions: plan.observables(),
+                unavailable: plan.unavailable.clone(),
+                plan: Box::new(plan),
+            });
         }
         Ok(())
     }
 }
 /// The measurement of a sampled energy with its error: the Hamiltonian's commuting bases, or the
 /// factorized plan's.
-fn error_plan<T: Scalar>(problem: &QuantumProblem<T>) -> Result<super::energy_error::Plan> {
+fn error_plan<T: Scalar>(problem: &QuantumProblem<T>) -> Result<super::energy_error::Plan<T>> {
     match &problem.factorized {
         None => super::energy_error::Plan::commuting(&problem.context, &problem.hamiltonian),
         Some(plan) => super::energy_error::Plan::factorized(&problem.context, plan),
     }
 }
 impl<T: Scalar> Execution<T> for CircuitExecution<'_> {
+    fn standard_error(&self, energy: T) -> Option<f64> {
+        self.energy_error(energy)
+    }
     fn evaluate(
         &mut self,
         problem: &QuantumProblem<T>,
@@ -603,7 +663,7 @@ impl CircuitExecution<'_> {
         gradients: bool,
     ) -> Result<evolution::Evaluation<T>> {
         let energy = self.energy(problem, &circuit)?;
-        let mut gradient = vec![0.; parameters.len()];
+        let mut gradient = vec![T::ZERO; parameters.len()];
         if gradients {
             for k in 0..circuit.angles.len() {
                 let (index, scale) = circuit.links[k];
@@ -616,12 +676,12 @@ impl CircuitExecution<'_> {
                 circuit.angles[k] = original - std::f64::consts::FRAC_PI_4;
                 let minus = self.energy(problem, &circuit)?;
                 circuit.angles[k] = original;
-                gradient[index] += scale * (plus - minus);
+                gradient[index] += T::constant(scale) * (plus - minus);
             }
         }
         Ok(evolution::Evaluation {
-            energy: T::constant(energy),
-            gradient: gradient.into_iter().map(T::constant).collect(),
+            energy,
+            gradient,
             state: problem.result_state(indices, parameters, true)?,
         })
     }
@@ -644,9 +704,7 @@ impl CircuitExecution<'_> {
         let mut gradients = Vec::with_capacity(problem.pool.len());
         problem.for_each_pool_commutator_batch(bound, |batch| {
             for operator in batch {
-                gradients.push(T::constant(
-                    readings.read(problem, 0, operator, &|t| paulis.set.position(t))?,
-                ));
+                gradients.push(readings.read(problem, 0, operator, &|t| paulis.set.position(t))?);
             }
             Ok(())
         })?;
@@ -686,12 +744,12 @@ impl CircuitExecution<'_> {
                     }
                 }
             }
-            let mut gradient = 0.0;
+            let mut gradient = T::ZERO;
             for (label, coefficient) in operator.labels() {
                 if label.chars().all(|c| c == 'I') {
                     continue;
                 }
-                let sine = coefficient.im.report();
+                let sine = coefficient.im;
                 extended.labels.truncate(base);
                 extended.angles.truncate(base);
                 extended.links.truncate(base);
@@ -703,7 +761,7 @@ impl CircuitExecution<'_> {
                 let minus = self.energy(problem, &extended)?;
                 gradient += sine * (plus - minus);
             }
-            gradients.push(T::constant(gradient));
+            gradients.push(gradient);
         }
         Ok(gradients)
     }
@@ -711,10 +769,10 @@ impl CircuitExecution<'_> {
 
 /// The parameter gradient and Hessian of an ansatz measured on the device by the shift rule of
 /// its Pauli rotations (see [`CircuitExecution::gradient_and_hessian`]).
-pub struct DeviceHessian {
-    pub energy: f64,
-    pub gradient: Vec<f64>,
-    pub hessian: nalgebra::DMatrix<f64>,
+pub struct DeviceHessian<T = f64> {
+    pub energy: T,
+    pub gradient: Vec<T>,
+    pub hessian: nalgebra::DMatrix<T>,
     /// The Pauli rotations of the circuit (`R`).
     pub rotations: usize,
     /// Energy evaluations spent: `1 + 2 R^2`.
@@ -723,7 +781,7 @@ pub struct DeviceHessian {
     pub circuits: usize,
     /// How each of the `1 + 2 R^2` energies enters `gradient` and `hessian`, with its standard
     /// error (zero on an exact device), for [`super::lagrangian::measured_z`].
-    pub energies: Vec<super::lagrangian::MeasuredEnergy>,
+    pub energies: Vec<super::lagrangian::MeasuredEnergy<T>>,
     /// On a sampled device whose energies carry no error (`energy_error::Plan::unavailable`), the
     /// reason; `energies` then hold zero errors, which `measured_z` takes as no error at all (no
     /// curvature check, no covariance), and the device force reports no error.
@@ -770,9 +828,9 @@ pub fn shifted_circuits<T: Scalar>(
     problem: &QuantumProblem<T>,
     indices: &[usize],
     parameters: &[T],
-    z: &[f64],
-) -> Result<Vec<(Vec<String>, Vec<f64>, usize, f64)>> {
-    if z.len() != parameters.len() || z.iter().any(|v| !v.is_finite()) {
+    z: &[T],
+) -> Result<Vec<(Vec<String>, Vec<f64>, usize, T)>> {
+    if z.len() != parameters.len() || z.iter().any(|v| !v.is_finite_value()) {
         return Err(invalid(
             "the Z vector must be finite with one entry per parameter",
         ));
@@ -786,7 +844,12 @@ pub fn shifted_circuits<T: Scalar>(
         ] {
             let mut angles = circuit.angles.clone();
             angles[a] += shift;
-            out.push((circuit.labels.clone(), angles, index, sign * scale));
+            out.push((
+                circuit.labels.clone(),
+                angles,
+                index,
+                T::constant(sign * scale),
+            ));
         }
     }
     Ok(out)
@@ -804,7 +867,7 @@ impl CircuitExecution<'_> {
         problem: &QuantumProblem<T>,
         indices: &[usize],
         parameters: &[T],
-    ) -> Result<DeviceHessian> {
+    ) -> Result<DeviceHessian<T>> {
         use std::f64::consts::FRAC_PI_4;
         let circuit = Self::circuit(problem, indices, parameters)?;
         let r = circuit.angles.len();
@@ -839,19 +902,20 @@ impl CircuitExecution<'_> {
         };
         // `(E, sigma_E)` of every variant, all in one call.
         let mut error_unavailable = None;
-        let measured: Vec<(f64, f64)> = if let Some(shots) = self.shots {
+        let measured: Vec<(T, T)> = if let Some(shots) = self.shots {
             // A sampled device: each energy basis by basis with the product strings of its
             // covariance (`energy_error`), so every energy carries its standard error.
             self.prepare_error_plan(problem)?;
             let requests = {
-                let (plan, positions) = self
+                let sampled = self
                     .error_plan
                     .as_ref()
                     .ok_or_else(|| invalid("missing sampled energy measurement plan"))?;
+                let plan = sampled.of::<T>()?;
                 let mut requests = Vec::with_capacity(circuits);
                 for angles in &variants {
                     let variant = shifted(angles);
-                    for (basis, (labels, strings, _)) in plan.bases.iter().zip(positions) {
+                    for (basis, (labels, strings, _)) in plan.bases.iter().zip(&sampled.positions) {
                         let mut request = variant.request(&basis.tail, labels.clone());
                         // The basis's strings come first; its products follow and are not priced.
                         request.priced = strings.len();
@@ -861,17 +925,20 @@ impl CircuitExecution<'_> {
                 requests
             };
             let readings = self.call(problem, requests)?;
-            let (plan, positions) = self
+            let sampled = self
                 .error_plan
                 .as_ref()
                 .ok_or_else(|| invalid("missing sampled energy measurement plan"))?;
+            let plan = sampled.of::<T>()?;
             let nb = plan.bases.len();
             let values = readings
                 .readings
                 .iter()
                 .map(|r| match r {
                     Reading::Values(v) => Ok(v.clone()),
-                    Reading::State(_) => Err(invalid("a sampled energy needs Pauli expectations")),
+                    Reading::State(_) | Reading::State32(_) => {
+                        Err(invalid("a sampled energy needs Pauli expectations"))
+                    }
                 })
                 .collect::<Result<Vec<_>>>()?;
             // A basis with too many covariance products leaves the energies without an error
@@ -882,8 +949,8 @@ impl CircuitExecution<'_> {
             (0..evaluations)
                 .map(|v| {
                     let (from, to) = (v * nb, (v + 1) * nb);
-                    plan.energy(positions, &values[from..to], &counted[from..to])
-                        .map(|(energy, error)| (energy, error.unwrap_or(0.)))
+                    plan.energy(&sampled.positions, &values[from..to], &counted[from..to])
+                        .map(|(energy, error)| (energy, error.unwrap_or(T::ZERO)))
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
@@ -929,22 +996,27 @@ impl CircuitExecution<'_> {
                 energies.push((
                     match &problem.factorized {
                         None => values[0],
-                        Some(plan) => plan.energy_reported(&values)?,
+                        Some(plan) => plan.energy(&values)?,
                     },
-                    0.,
+                    T::ZERO,
                 ));
             }
             energies
         };
-        let energies: Vec<f64> = measured.iter().map(|&(e, _)| e).collect();
-        let dependences = energy_dependences(&circuit.links, &measured);
+        let energies: Vec<T> = measured.iter().map(|&(e, _)| e).collect();
+        let links: Vec<(usize, T)> = circuit
+            .links
+            .iter()
+            .map(|&(i, s)| (i, T::constant(s)))
+            .collect();
+        let dependences = energy_dependences(&links, &measured);
         let base = energies[0];
         let plus = |a: usize| energies[1 + 2 * a];
         let minus = |a: usize| energies[2 + 2 * a];
-        let mut angle_hessian = nalgebra::DMatrix::<f64>::zeros(r, r);
+        let mut angle_hessian = nalgebra::DMatrix::<T>::zeros(r, r);
         let mut cursor = 1 + 2 * r;
         for a in 0..r {
-            angle_hessian[(a, a)] = 2. * (plus(a) + minus(a)) - 4. * base;
+            angle_hessian[(a, a)] = T::constant(2.) * (plus(a) + minus(a)) - T::constant(4.) * base;
             for b in a + 1..r {
                 let e = &energies[cursor..cursor + 4];
                 let value = e[0] - e[1] - e[2] + e[3];
@@ -954,18 +1026,18 @@ impl CircuitExecution<'_> {
             }
         }
         let n = parameters.len();
-        let mut gradient = vec![0.; n];
-        let mut hessian = nalgebra::DMatrix::<f64>::zeros(n, n);
-        for (a, &(i, si)) in circuit.links.iter().enumerate() {
+        let mut gradient = vec![T::ZERO; n];
+        let mut hessian = nalgebra::DMatrix::<T>::zeros(n, n);
+        for (a, &(i, si)) in links.iter().enumerate() {
             gradient[i] += si * (plus(a) - minus(a));
-            for (b, &(j, sj)) in circuit.links.iter().enumerate() {
+            for (b, &(j, sj)) in links.iter().enumerate() {
                 hessian[(i, j)] += si * sj * angle_hessian[(a, b)];
             }
         }
         if gradient
             .iter()
             .chain(hessian.iter())
-            .any(|v| !v.is_finite())
+            .any(|v| !v.is_finite_value())
         {
             return Err(Error::Kernel("nonfinite measured parameter Hessian".into()));
         }
@@ -986,24 +1058,27 @@ impl CircuitExecution<'_> {
 /// parameter gradient and Hessian, with its error: the base `-4 s_a^2` on every diagonal; `E(+-a)`
 /// `+-s_a` in the gradient and `2 s_a^2` on the diagonal; the four energies of a pair
 /// `(+-1) s_a s_b` on `(k_a, k_b)` and `(k_b, k_a)`.
-fn energy_dependences(
-    links: &[(usize, f64)],
-    measured: &[(f64, f64)],
-) -> Vec<super::lagrangian::MeasuredEnergy> {
+fn energy_dependences<T: Scalar>(
+    links: &[(usize, T)],
+    measured: &[(T, T)],
+) -> Vec<super::lagrangian::MeasuredEnergy<T>> {
     use super::lagrangian::MeasuredEnergy;
     let r = links.len();
     let mut out = Vec::with_capacity(measured.len());
     out.push(MeasuredEnergy {
         error: measured[0].1,
         gradient: vec![],
-        hessian: links.iter().map(|&(i, s)| (i, i, -4. * s * s)).collect(),
+        hessian: links
+            .iter()
+            .map(|&(i, s)| (i, i, T::constant(-4.) * s * s))
+            .collect(),
     });
     for &(i, s) in links {
         for sign in [1., -1.] {
             out.push(MeasuredEnergy {
                 error: measured[out.len()].1,
-                gradient: vec![(i, sign * s)],
-                hessian: vec![(i, i, 2. * s * s)],
+                gradient: vec![(i, T::constant(sign) * s)],
+                hessian: vec![(i, i, T::constant(2.) * s * s)],
             });
         }
     }
@@ -1011,7 +1086,7 @@ fn energy_dependences(
         for b in a + 1..r {
             let ((i, si), (j, sj)) = (links[a], links[b]);
             for sign in [1., -1., -1., 1.] {
-                let c = sign * si * sj;
+                let c = T::constant(sign) * si * sj;
                 out.push(MeasuredEnergy {
                     error: measured[out.len()].1,
                     gradient: vec![],

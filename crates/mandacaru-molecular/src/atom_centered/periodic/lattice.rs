@@ -31,6 +31,15 @@ pub struct Cell {
     pub b: [[f64; 3]; 3],
     /// The distance between the lattice planes of each axis.
     spacing: [f64; 3],
+    /// The axes along which the crystal is not periodic (a chain, a layer): no images, one
+    /// k-point, a truncated Coulomb kernel.
+    pub(super) isolated: [bool; 3],
+    /// The truncation radius of the non-periodic directions (Bohr); zero until resolved, when `a`
+    /// is the auxiliary box.
+    pub(super) range: f64,
+    /// The vectors and volume of the cell as given (the frame of output grids and of the stress).
+    given: [[f64; 3]; 3],
+    given_volume: f64,
 }
 
 impl Cell {
@@ -55,7 +64,131 @@ impl Cell {
             volume,
             b,
             spacing,
+            isolated: [false; 3],
+            range: 0.,
+            given: a,
+            given_volume: volume,
         })
+    }
+    /// The same cell with the axes of `isolated` not periodic.
+    pub fn with_isolated(mut self, isolated: [bool; 3]) -> Result<Self> {
+        if isolated.iter().all(|&i| i) {
+            return Err(invalid("a crystal needs at least one periodic direction"));
+        }
+        self.isolated = isolated;
+        self.range = 0.;
+        Ok(self)
+    }
+    /// Whether some direction is not periodic.
+    pub fn is_isolated(&self) -> bool {
+        self.isolated.iter().any(|&i| i)
+    }
+    /// Whether axis `i` is periodic.
+    pub fn is_periodic_axis(&self, i: usize) -> bool {
+        !self.isolated[i]
+    }
+    /// The cell vectors as given (the auxiliary box replaces the non-periodic ones in `a`).
+    pub fn given_vectors(&self) -> [[f64; 3]; 3] {
+        self.given
+    }
+    /// The volume of the cell as given, the one the stress is normalized by.
+    pub fn given_volume(&self) -> f64 {
+        self.given_volume
+    }
+    /// The projector onto the span of the periodic lattice vectors (the identity for a crystal
+    /// periodic along all three).
+    pub fn periodic_projector(&self) -> [[f64; 3]; 3] {
+        if !self.is_isolated() {
+            return [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        }
+        let mut frame: Vec<[f64; 3]> = vec![];
+        for i in 0..3 {
+            if self.isolated[i] {
+                continue;
+            }
+            let mut v = self.given[i];
+            for u in &frame {
+                let along = dot(v, *u);
+                for k in 0..3 {
+                    v[k] -= along * u[k];
+                }
+            }
+            let norm = dot(v, v).sqrt();
+            frame.push(v.map(|x| x / norm));
+        }
+        std::array::from_fn(|i| std::array::from_fn(|j| frame.iter().map(|u| u[i] * u[j]).sum()))
+    }
+    /// `x` where the cell is periodic in all directions (the compensating background terms of the
+    /// `G = 0` convention), zero for a truncated one.
+    pub(super) fn background(&self, x: f64) -> f64 {
+        if self.is_isolated() {
+            0.
+        } else {
+            x
+        }
+    }
+    /// The strain derivative `t` restricted to the periodic directions (`P t P`): a chain or a
+    /// layer has no stress across its vacuum.
+    pub(super) fn periodic_strain(&self, t: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+        if !self.is_isolated() {
+            return t;
+        }
+        let p = self.periodic_projector();
+        std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                (0..3)
+                    .flat_map(|k| (0..3).map(move |l| (k, l)))
+                    .map(|(k, l)| p[i][k] * t[k][l] * p[l][j])
+                    .sum()
+            })
+        })
+    }
+    /// The supercell of `n` copies along each axis (`n = 1` along the non-periodic ones).
+    pub(super) fn scaled(&self, n: [usize; 3]) -> Result<Self> {
+        let a: [[f64; 3]; 3] = std::array::from_fn(|i| self.a[i].map(|v| v * n[i] as f64));
+        let mut cell = Self::new(a)?;
+        cell.isolated = self.isolated;
+        cell.range = self.range;
+        Ok(cell)
+    }
+    /// The cell with its non-periodic vectors replaced by the auxiliary box of the truncation:
+    /// orthogonal to the periodic ones and twice the truncation radius long, which covers the
+    /// atoms at `positions` and the basis radius `reach`. A fully periodic or already resolved
+    /// cell is returned as it is.
+    pub fn resolved(&self, positions: &[[f64; 3]], reach: f64) -> Result<Self> {
+        if !self.is_isolated() || self.range > 0. {
+            return Ok(self.clone());
+        }
+        let radius = self.truncation_radius(positions, reach);
+        let periodic: Vec<usize> = (0..3).filter(|&i| !self.isolated[i]).collect();
+        let free: Vec<usize> = (0..3).filter(|&i| self.isolated[i]).collect();
+        let unit = |v: [f64; 3]| {
+            let n = dot(v, v).sqrt();
+            v.map(|x| x / n)
+        };
+        let normals: Vec<[f64; 3]> = if periodic.len() == 2 {
+            vec![unit(cross(self.a[periodic[0]], self.a[periodic[1]]))]
+        } else {
+            let u = unit(self.a[periodic[0]]);
+            let seed = if u[0].abs() <= 0.6 {
+                [1., 0., 0.]
+            } else {
+                [0., 1., 0.]
+            };
+            let along = dot(seed, u);
+            let first = unit(std::array::from_fn(|k| seed[k] - along * u[k]));
+            vec![first, cross(u, first)]
+        };
+        let mut a = self.a;
+        for (&axis, n) in free.iter().zip(&normals) {
+            a[axis] = n.map(|x| 2. * radius * x);
+        }
+        let mut cell = Self::new(a)?;
+        cell.isolated = self.isolated;
+        cell.range = radius;
+        cell.given = self.given;
+        cell.given_volume = self.given_volume;
+        Ok(cell)
     }
     /// The Cartesian vector of integer coordinates `n`.
     pub fn vector(&self, n: [i32; 3]) -> [f64; 3] {
@@ -69,6 +202,9 @@ impl Cell {
     pub fn translations_around(&self, center: [f64; 3], radius: f64) -> Vec<Translation> {
         let f = self.fractional(center);
         let range: [(i32, i32); 3] = std::array::from_fn(|i| {
+            if self.isolated[i] {
+                return (0, 0);
+            }
             let reach = radius / self.spacing[i];
             ((f[i] - reach).floor() as i32, (f[i] + reach).ceil() as i32)
         });

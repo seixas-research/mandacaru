@@ -164,6 +164,12 @@ pub trait Execution<T: Scalar = f64> {
         parameters: &[T],
         gradients: bool,
     ) -> Result<evolution::Evaluation<T>>;
+    /// The standard error (Hartree) of the measured energy `energy`, `None` for an executor that
+    /// measured none.
+    fn standard_error(&self, energy: T) -> Option<f64> {
+        let _ = energy;
+        None
+    }
     fn pool_gradients(
         &mut self,
         problem: &QuantumProblem<T>,

@@ -36,11 +36,7 @@ use super::{
 use crate::atom_centered::{engine::column_scaled, ri::inverse_root_above};
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
-use mandacaru_math::{
-    gemm::real_product,
-    linalg::eigen,
-    Error, Result,
-};
+use mandacaru_math::{gemm::real_product, linalg::eigen, Error, Result};
 use mandacaru_periodic::{
     bloch_mesh::MeshIndex,
     gw::{
@@ -169,9 +165,7 @@ impl<R: MolecularReal> FullMeshData<'_, R> {
             let nb = c.ncols();
             let up = DMatrix::from_fn(m, nb, |i, n| c[(i, n)]);
             let dn = DMatrix::from_fn(m, nb, |i, n| c[(m + i, n)]);
-            std::array::from_fn(|a| {
-                up.adjoint() * &p_ao[a] * &up + dn.adjoint() * &p_ao[a] * &dn
-            })
+            std::array::from_fn(|a| up.adjoint() * &p_ao[a] * &up + dn.adjoint() * &p_ao[a] * &dn)
         }
     }
 }
@@ -328,11 +322,10 @@ fn spinor_vxc_diagonal<R: MolecularReal>(
         let v_w: Vec<R> = (0..n)
             .map(|g| state.potential[c_idx][g] * solid.weight[g])
             .collect();
-        let flux_w: Option<[Vec<R>; 3]> = state
-            .flux
-            .get(c_idx)
-            .filter(|f| f[0].len() == n)
-            .map(|f| std::array::from_fn(|a| (0..n).map(|g| f[a][g] * solid.weight[g]).collect()));
+        let flux_w: Option<[Vec<R>; 3]> =
+            state.flux.get(c_idx).filter(|f| f[0].len() == n).map(|f| {
+                std::array::from_fn(|a| (0..n).map(|g| f[a][g] * solid.weight[g]).collect())
+            });
         let tau_w: Vec<R> = state
             .tau
             .get(c_idx)
@@ -446,10 +439,16 @@ pub(crate) fn with_full_mesh<R: MolecularReal, T>(
 ) -> Result<T> {
     match held {
         Held::Folded { held, .. } => with_full_mesh(held, f),
-        Held::Refold { ctx, problem } => {
+        Held::Refold { ctx, problem, .. } => {
             let (_, solved) = super::driver::solve_filed::<R>(ctx, problem, true)?;
             with_full_mesh(&solved, f)
         }
+        Held::Collinear { solid, .. } if solid.grid.cell.is_isolated() => Err(invalid(
+            "G0W0, the Bethe-Salpeter equation and second-harmonic generation of a NAO-AE crystal are built for three periodic directions, not for a chain or a layer",
+        )),
+        Held::Spinor { solid, .. } if solid.grid.cell.is_isolated() => Err(invalid(
+            "G0W0, the Bethe-Salpeter equation and second-harmonic generation of a NAO-AE crystal are built for three periodic directions, not for a chain or a layer",
+        )),
         Held::Collinear {
             basis,
             solid,
@@ -493,135 +492,135 @@ fn build_full_mesh_collinear<'a, R: MolecularReal>(
     let full_solid = if exact_match {
         SolidRef::Borrowed(solid)
     } else {
-        SolidRef::Owned(Box::new(clone_solid_on_kpoints(solid, basis, full_kpts.clone())?))
+        SolidRef::Owned(Box::new(clone_solid_on_kpoints(
+            solid,
+            basis,
+            full_kpts.clone(),
+        )?))
     };
 
-            let (eigenvalues, coefficients) = if exact_match {
-                let evals: Vec<Vec<Vec<f64>>> = (0..channels)
-                    .map(|ch| {
-                        (0..nk)
-                            .map(|k| {
-                                state.eigenvalues[ch * nk + k]
-                                    .iter()
-                                    .map(|e| e.report())
-                                    .collect()
-                            })
+    let (eigenvalues, coefficients) = if exact_match {
+        let evals: Vec<Vec<Vec<f64>>> = (0..channels)
+            .map(|ch| {
+                (0..nk)
+                    .map(|k| {
+                        state.eigenvalues[ch * nk + k]
+                            .iter()
+                            .map(|e| e.report())
                             .collect()
                     })
-                    .collect();
-                let coeffs: Vec<Vec<Matrix<R>>> = (0..channels)
-                    .map(|ch| {
-                        (0..nk)
-                            .map(|k| state.coefficients[ch * nk + k].clone())
-                            .collect()
-                    })
-                    .collect();
-                (evals, coeffs)
-            } else if state.exchange_fraction == 0.0 {
-                // One fast NSCF pass using the exact converged point fields.
-                let bloch = full_solid.bloch_states(state)?;
-                let evals: Vec<Vec<Vec<f64>>> = bloch
-                    .iter()
-                    .map(|ch| ch.iter().map(|(e, _)| e.clone()).collect())
-                    .collect();
-                let coeffs: Vec<Vec<Matrix<R>>> = bloch
-                    .into_iter()
-                    .map(|ch| ch.into_iter().map(|(_, c)| c).collect())
-                    .collect();
-                (evals, coeffs)
-            } else {
-                // Hybrid state: expand time-reversal partners k -> -k via complex conjugation.
-                let mut evals = vec![vec![Vec::new(); nk]; channels];
-                let mut coeffs = vec![vec![Matrix::<R>::zeros(m, m); nk]; channels];
-                for (ki, kp) in full_kpts.iter().enumerate() {
-                    let neg = [-kp.fraction[0], -kp.fraction[1], -kp.fraction[2]];
-                    if let Some(src) = solid
-                        .kpoints
-                        .iter()
-                        .position(|p| same_k(p.fraction, kp.fraction))
-                    {
-                        for ch in 0..channels {
-                            let b = ch * ibz_kpoints + src;
-                            evals[ch][ki] =
-                                state.eigenvalues[b].iter().map(|e| e.report()).collect();
-                            coeffs[ch][ki] = state.coefficients[b].clone();
-                        }
-                    } else if let Some(src) =
-                        solid.kpoints.iter().position(|p| same_k(p.fraction, neg))
-                    {
-                        for ch in 0..channels {
-                            let b = ch * ibz_kpoints + src;
-                            evals[ch][ki] =
-                                state.eigenvalues[b].iter().map(|e| e.report()).collect();
-                            coeffs[ch][ki] = state.coefficients[b].map(|z| z.conj());
-                        }
-                    } else {
-                        return Err(Error::Unsupported(
-                            "hybrid NAO-AE GW/BSE with IBZ point-group reduction requires symmetry=False"
-                                .into(),
-                        ));
-                    }
+                    .collect()
+            })
+            .collect();
+        let coeffs: Vec<Vec<Matrix<R>>> = (0..channels)
+            .map(|ch| {
+                (0..nk)
+                    .map(|k| state.coefficients[ch * nk + k].clone())
+                    .collect()
+            })
+            .collect();
+        (evals, coeffs)
+    } else if state.exchange_fraction == 0.0 {
+        // One fast NSCF pass using the exact converged point fields.
+        let bloch = full_solid.bloch_states(state)?;
+        let evals: Vec<Vec<Vec<f64>>> = bloch
+            .iter()
+            .map(|ch| ch.iter().map(|(e, _)| e.clone()).collect())
+            .collect();
+        let coeffs: Vec<Vec<Matrix<R>>> = bloch
+            .into_iter()
+            .map(|ch| ch.into_iter().map(|(_, c)| c).collect())
+            .collect();
+        (evals, coeffs)
+    } else {
+        // Hybrid state: expand time-reversal partners k -> -k via complex conjugation.
+        let mut evals = vec![vec![Vec::new(); nk]; channels];
+        let mut coeffs = vec![vec![Matrix::<R>::zeros(m, m); nk]; channels];
+        for (ki, kp) in full_kpts.iter().enumerate() {
+            let neg = [-kp.fraction[0], -kp.fraction[1], -kp.fraction[2]];
+            if let Some(src) = solid
+                .kpoints
+                .iter()
+                .position(|p| same_k(p.fraction, kp.fraction))
+            {
+                for ch in 0..channels {
+                    let b = ch * ibz_kpoints + src;
+                    evals[ch][ki] = state.eigenvalues[b].iter().map(|e| e.report()).collect();
+                    coeffs[ch][ki] = state.coefficients[b].clone();
                 }
-                (evals, coeffs)
-            };
+            } else if let Some(src) = solid.kpoints.iter().position(|p| same_k(p.fraction, neg)) {
+                for ch in 0..channels {
+                    let b = ch * ibz_kpoints + src;
+                    evals[ch][ki] = state.eigenvalues[b].iter().map(|e| e.report()).collect();
+                    coeffs[ch][ki] = state.coefficients[b].map(|z| z.conj());
+                }
+            } else {
+                return Err(Error::Unsupported(
+                    "hybrid NAO-AE GW/BSE with IBZ point-group reduction requires symmetry=False"
+                        .into(),
+                ));
+            }
+        }
+        (evals, coeffs)
+    };
 
-            // Determine occupied band counts per channel from original SCF occupations.
-            let mut occ_count = Vec::with_capacity(channels);
-            for ch in 0..channels {
-                let mut count_ref: Option<usize> = None;
-                for k_orig in 0..ibz_kpoints {
-                    let occs = &state.occupations[ch * ibz_kpoints + k_orig];
-                    let n_occ = occs
-                        .iter()
-                        .filter(|f| f.report() > 0.5 * degeneracy)
-                        .count();
-                    let fractional = occs.iter().any(|f| {
-                        let v = f.report();
-                        v > 1e-3 * degeneracy && (degeneracy - v) > 1e-3 * degeneracy
-                    });
-                    if fractional {
-                        return Err(Error::Unsupported(
+    // Determine occupied band counts per channel from original SCF occupations.
+    let mut occ_count = Vec::with_capacity(channels);
+    for ch in 0..channels {
+        let mut count_ref: Option<usize> = None;
+        for k_orig in 0..ibz_kpoints {
+            let occs = &state.occupations[ch * ibz_kpoints + k_orig];
+            let n_occ = occs
+                .iter()
+                .filter(|f| f.report() > 0.5 * degeneracy)
+                .count();
+            let fractional = occs.iter().any(|f| {
+                let v = f.report();
+                v > 1e-3 * degeneracy && (degeneracy - v) > 1e-3 * degeneracy
+            });
+            if fractional {
+                return Err(Error::Unsupported(
                             "NAO-AE periodic GW/BSE/SHG requires an insulating crystal (no partial metallic occupations)"
                                 .into(),
                         ));
-                    }
-                    if let Some(prev) = count_ref {
-                        if prev != n_occ {
-                            return Err(Error::Unsupported(
+            }
+            if let Some(prev) = count_ref {
+                if prev != n_occ {
+                    return Err(Error::Unsupported(
                                 "NAO-AE periodic GW/BSE/SHG requires a constant number of occupied bands across the k-mesh"
                                     .into(),
                             ));
-                        }
-                    }
-                    count_ref = Some(n_occ);
                 }
-                let n_occ = count_ref.unwrap_or(0);
-                if n_occ == 0 || n_occ >= m {
-                    return Err(invalid(
-                        "NAO-AE periodic GW/BSE/SHG requires at least one occupied and one unoccupied band",
-                    ));
-                }
-                occ_count.push(n_occ);
             }
+            count_ref = Some(n_occ);
+        }
+        let n_occ = count_ref.unwrap_or(0);
+        if n_occ == 0 || n_occ >= m {
+            return Err(invalid(
+                "NAO-AE periodic GW/BSE/SHG requires at least one occupied and one unoccupied band",
+            ));
+        }
+        occ_count.push(n_occ);
+    }
 
-            let vxc_semilocal = collinear_vxc_diagonal(&full_solid, state, &coefficients);
+    let vxc_semilocal = collinear_vxc_diagonal(&full_solid, state, &coefficients);
 
-            Ok(FullMeshData {
-                solid: full_solid,
-                mesh,
-                kpoints_frac: full_kpts.iter().map(|k| k.fraction).collect(),
-                spinor: false,
-                channels,
-                degeneracy,
-                n_bands: m,
-                eigenvalues,
-                coefficients,
-                occ_count,
-                ibz_kpoints,
-                vxc_semilocal,
-                exchange_fraction: state.exchange_fraction,
-                exchange_omega: state.exchange_omega,
-            })
+    Ok(FullMeshData {
+        solid: full_solid,
+        mesh,
+        kpoints_frac: full_kpts.iter().map(|k| k.fraction).collect(),
+        spinor: false,
+        channels,
+        degeneracy,
+        n_bands: m,
+        eigenvalues,
+        coefficients,
+        occ_count,
+        ibz_kpoints,
+        vxc_semilocal,
+        exchange_fraction: state.exchange_fraction,
+        exchange_omega: state.exchange_omega,
+    })
 }
 
 fn build_full_mesh_spinor<'a, R: MolecularReal>(
@@ -629,67 +628,66 @@ fn build_full_mesh_spinor<'a, R: MolecularReal>(
     solid: &'a Solid<R>,
     state: &SpinorState<R>,
 ) -> Result<FullMeshData<'a, R>> {
-            let (mesh, shifted) = infer_mesh(&solid.full_kpoints);
-            let full_kpts = lattice::mesh_unreduced(mesh, shifted)?;
-            let nk = full_kpts.len();
-            let ibz_kpoints = solid.kpoints.len();
-            let nb = 2 * solid.m();
+    let (mesh, shifted) = infer_mesh(&solid.full_kpoints);
+    let full_kpts = lattice::mesh_unreduced(mesh, shifted)?;
+    let nk = full_kpts.len();
+    let ibz_kpoints = solid.kpoints.len();
+    let nb = 2 * solid.m();
 
-            let exact_match = solid.kpoints.len() == nk
-                && solid
-                    .kpoints
-                    .iter()
-                    .zip(&full_kpts)
-                    .all(|(a, b)| same_k(a.fraction, b.fraction));
-            if !exact_match {
+    let exact_match = solid.kpoints.len() == nk
+        && solid
+            .kpoints
+            .iter()
+            .zip(&full_kpts)
+            .all(|(a, b)| same_k(a.fraction, b.fraction));
+    if !exact_match {
+        return Err(Error::Unsupported(
+            "spinor NAO-AE GW/BSE/SHG currently requires symmetry=False on a full k-mesh".into(),
+        ));
+    }
+    let full_solid = SolidRef::Borrowed(solid);
+    let evals: Vec<Vec<f64>> = (0..nk)
+        .map(|k| state.eigenvalues[k].iter().map(|e| e.report()).collect())
+        .collect();
+    let coeffs: Vec<Matrix<R>> = (0..nk).map(|k| state.coefficients[k].clone()).collect();
+    let mut count_ref: Option<usize> = None;
+    for k in 0..nk {
+        let n_occ = state.occupations[k]
+            .iter()
+            .filter(|f| f.report() > 0.5)
+            .count();
+        if let Some(prev) = count_ref {
+            if prev != n_occ {
                 return Err(Error::Unsupported(
-                    "spinor NAO-AE GW/BSE/SHG currently requires symmetry=False on a full k-mesh"
-                        .into(),
+                    "spinor NAO-AE GW/BSE/SHG requires an insulating crystal".into(),
                 ));
             }
-            let full_solid = SolidRef::Borrowed(solid);
-            let evals: Vec<Vec<f64>> = (0..nk)
-                .map(|k| state.eigenvalues[k].iter().map(|e| e.report()).collect())
-                .collect();
-            let coeffs: Vec<Matrix<R>> = (0..nk).map(|k| state.coefficients[k].clone()).collect();
-            let mut count_ref: Option<usize> = None;
-            for k in 0..nk {
-                let n_occ = state.occupations[k]
-                    .iter()
-                    .filter(|f| f.report() > 0.5)
-                    .count();
-                if let Some(prev) = count_ref {
-                    if prev != n_occ {
-                        return Err(Error::Unsupported(
-                            "spinor NAO-AE GW/BSE/SHG requires an insulating crystal".into(),
-                        ));
-                    }
-                }
-                count_ref = Some(n_occ);
-            }
-            let n_occ = count_ref.unwrap_or(0);
-            if n_occ == 0 || n_occ >= nb {
-                return Err(invalid(
-                    "spinor NAO-AE GW/BSE/SHG requires both occupied and unoccupied bands",
-                ));
-            }
-            let vxc = spinor_vxc_diagonal(&full_solid, state, &coeffs);
-            Ok(FullMeshData {
-                solid: full_solid,
-                mesh,
-                kpoints_frac: full_kpts.iter().map(|k| k.fraction).collect(),
-                spinor: true,
-                channels: 1,
-                degeneracy: 1.0,
-                n_bands: nb,
-                eigenvalues: vec![evals],
-                coefficients: vec![coeffs],
-                occ_count: vec![n_occ],
-                ibz_kpoints,
-                vxc_semilocal: vec![vxc],
-                exchange_fraction: state.exchange_fraction,
-                exchange_omega: state.exchange_omega,
-            })
+        }
+        count_ref = Some(n_occ);
+    }
+    let n_occ = count_ref.unwrap_or(0);
+    if n_occ == 0 || n_occ >= nb {
+        return Err(invalid(
+            "spinor NAO-AE GW/BSE/SHG requires both occupied and unoccupied bands",
+        ));
+    }
+    let vxc = spinor_vxc_diagonal(&full_solid, state, &coeffs);
+    Ok(FullMeshData {
+        solid: full_solid,
+        mesh,
+        kpoints_frac: full_kpts.iter().map(|k| k.fraction).collect(),
+        spinor: true,
+        channels: 1,
+        degeneracy: 1.0,
+        n_bands: nb,
+        eigenvalues: vec![evals],
+        coefficients: vec![coeffs],
+        occ_count: vec![n_occ],
+        ibz_kpoints,
+        vxc_semilocal: vec![vxc],
+        exchange_fraction: state.exchange_fraction,
+        exchange_omega: state.exchange_omega,
+    })
 }
 
 /// Pre-multiplied Coulomb-orthogonalized RI-V projection operator `L(q) = R^dagger(q) Phi_w^dagger(q)`
@@ -782,7 +780,10 @@ fn build_ri_projector<R: MolecularReal>(
         // 8x faster than the real `2*naux x 2*naux` embedding, with no duplicated eigenmodes!
         let v_herm = DMatrix::from_fn(naux, naux, |i, j| Complex::new(a[(i, j)], b[(i, j)]));
         let (vals, vecs) = eigen(v_herm)?;
-        let top = vals.iter().copied().fold(R::ZERO, |m, v| if v > m { v } else { m });
+        let top = vals
+            .iter()
+            .copied()
+            .fold(R::ZERO, |m, v| if v > m { v } else { m });
         let cutoff = top * R::constant(FIT_FLOOR);
         let kept: Vec<usize> = vals
             .iter()
@@ -910,7 +911,10 @@ fn macroscopic_dielectric_pair<R: MolecularReal>(
             }
         }
     }
-    ((eps0 + eps0.transpose()) * 0.5, (epsp + epsp.transpose()) * 0.5)
+    (
+        (eps0 + eps0.transpose()) * 0.5,
+        (epsp + epsp.transpose()) * 0.5,
+    )
 }
 
 /// Supercell Madelung constant `-v_M > 0` for the uniform mesh `mesh`.
@@ -1240,25 +1244,26 @@ pub fn g0w0_cached<R: MolecularReal>(
     }
 
     with_full_mesh(held, |basis, data| {
-    let nk = data.nk();
-    let screening: Arc<RiScreening<R>> = match cached {
-        Some(s)
-            if s.dynamic_omega_p
-                .is_some_and(|w| (w - request.omega_p).abs() < 1e-12) =>
+        let nk = data.nk();
+        let screening: Arc<RiScreening<R>> = match cached {
+            Some(s)
+                if s.dynamic_omega_p
+                    .is_some_and(|w| (w - request.omega_p).abs() < 1e-12) =>
+            {
+                s.clone()
+            }
+            _ => Arc::new(compute_screening(basis, data, request.omega_p, true)?),
+        };
+
+        // Precompute real-space orbitals for every (ch, k).
+        let all_planes: Vec<Vec<Vec<Planes<R>>>> = (0..data.channels)
+            .map(|ch| (0..nk).map(|k| data.band_planes(ch, k)).collect())
+            .collect();
+
+        // Optional short-range RI projectors for range-separated hybrid V_xc (e.g. HSE06).
+        let sr_projectors: Option<Vec<RiProjector<R>>> = if data.exchange_fraction > 0.0
+            && data.exchange_omega > 0.0
         {
-            s.clone()
-        }
-        _ => Arc::new(compute_screening(basis, data, request.omega_p, true)?),
-    };
-
-    // Precompute real-space orbitals for every (ch, k).
-    let all_planes: Vec<Vec<Vec<Planes<R>>>> = (0..data.channels)
-        .map(|ch| (0..nk).map(|k| data.band_planes(ch, k)).collect())
-        .collect();
-
-    // Optional short-range RI projectors for range-separated hybrid V_xc (e.g. HSE06).
-    let sr_projectors: Option<Vec<RiProjector<R>>> =
-        if data.exchange_fraction > 0.0 && data.exchange_omega > 0.0 {
             let fit = Fit::<R>::build_default(&data.solid.ctx, basis, &data.solid.numbers)?;
             let projs = (0..nk)
                 .into_par_iter()
@@ -1269,271 +1274,276 @@ pub fn g0w0_cached<R: MolecularReal>(
             None
         };
 
-    // Determine target band window per spin channel.
-    let mut windows: Vec<(usize, usize)> = Vec::with_capacity(data.channels);
-    for ch in 0..data.channels {
-        let nv = data.occ_count[ch];
-        let nc = data.n_bands - nv;
-        let (lo, hi) = match request.bands {
-            Some((v_win, c_win)) => {
-                let v_take = v_win.min(nv).max(1);
-                let c_take = c_win.min(nc).max(1);
-                (nv - v_take, nv + c_take)
-            }
-            None => (0, data.n_bands),
-        };
-        windows.push((lo, hi));
-    }
+        // Determine target band window per spin channel.
+        let mut windows: Vec<(usize, usize)> = Vec::with_capacity(data.channels);
+        for ch in 0..data.channels {
+            let nv = data.occ_count[ch];
+            let nc = data.n_bands - nv;
+            let (lo, hi) = match request.bands {
+                Some((v_win, c_win)) => {
+                    let v_take = v_win.min(nv).max(1);
+                    let c_take = c_win.min(nc).max(1);
+                    (nv - v_take, nv + c_take)
+                }
+                None => (0, data.n_bands),
+            };
+            windows.push((lo, hi));
+        }
 
-    let inv_nk = 1.0 / nk as f64;
-    let eta = request.damping;
-    let mut qp_states: Vec<QpState> = Vec::new();
-    let mut qp_eigenvalues: Vec<Vec<f64>> = vec![Vec::new(); data.channels * nk];
+        let inv_nk = 1.0 / nk as f64;
+        let eta = request.damping;
+        let mut qp_states: Vec<QpState> = Vec::new();
+        let mut qp_eigenvalues: Vec<Vec<f64>> = vec![Vec::new(); data.channels * nk];
 
-    for ch in 0..data.channels {
-        let nv = data.occ_count[ch];
-        let nb = data.n_bands;
-        let (lo, hi) = windows[ch];
-        let target_bands: Vec<usize> = (lo..hi).collect();
-        let n_target = target_bands.len();
+        for ch in 0..data.channels {
+            let nv = data.occ_count[ch];
+            let nb = data.n_bands;
+            let (lo, hi) = windows[ch];
+            let target_bands: Vec<usize> = (lo..hi).collect();
+            let n_target = target_bands.len();
 
-        // Compute QP energies for all (k, n in lo..hi) in parallel over k.
-        let per_k_results: Vec<(Vec<QpState>, Vec<f64>)> = (0..nk)
-            .into_par_iter()
-            .map(|k| -> Result<(Vec<QpState>, Vec<f64>)> {
-                data.solid.ctx.check_cancelled()?;
-                // Accumulate Sigma_x, optional Sigma_x^sr, and mode weights |B~^I_{nm}(k, q)|^2.
-                let mut sigma_x = vec![0.0f64; n_target];
-                let mut sigma_x_sr = vec![0.0f64; n_target];
-                // For correlation we store, for each target band ti, contributions from (q, m).
-                // Direct on-the-fly accumulation of Sigma_c(w) at any trial w:
-                // To support both linearized and self_consistent_omega without storing all B,
-                // keep the compact spectral pole list `(eps_m, occ, om, weight)` per target band?
-                // Wait: storing `n_target x (nk * nb)` would be small, OR compute `(sigma_c, dsigma_c)`
-                // directly for linearized and keep a tiny cache only when `self_consistent_omega`!
-                let mut sigma_c_lin = vec![0.0f64; n_target];
-                let mut dsigma_c_lin = vec![0.0f64; n_target];
-                let mut sc_terms: Vec<Vec<(f64, bool, f64, f64)>> = if request.self_consistent_omega
-                {
-                    vec![Vec::new(); n_target]
-                } else {
-                    vec![]
-                };
-
-                // q = 0 head contributions (m = n diagonal).
-                for (ti, &n_band) in target_bands.iter().enumerate() {
-                    let is_occ = n_band < nv;
-                    if is_occ {
-                        sigma_x[ti] -= screening.v_head;
-                    }
-                    if let Some((om_h, res_h)) = screening.head_ppm {
-                        let e_n = data.eigenvalues[ch][k][n_band];
-                        let (sc, dsc) = ppm_term(e_n, e_n, is_occ, om_h, res_h, eta);
-                        sigma_c_lin[ti] += sc;
-                        dsigma_c_lin[ti] += dsc;
+            // Compute QP energies for all (k, n in lo..hi) in parallel over k.
+            let per_k_results: Vec<(Vec<QpState>, Vec<f64>)> = (0..nk)
+                .into_par_iter()
+                .map(|k| -> Result<(Vec<QpState>, Vec<f64>)> {
+                    data.solid.ctx.check_cancelled()?;
+                    // Accumulate Sigma_x, optional Sigma_x^sr, and mode weights |B~^I_{nm}(k, q)|^2.
+                    let mut sigma_x = vec![0.0f64; n_target];
+                    let mut sigma_x_sr = vec![0.0f64; n_target];
+                    // For correlation we store, for each target band ti, contributions from (q, m).
+                    // Direct on-the-fly accumulation of Sigma_c(w) at any trial w:
+                    // To support both linearized and self_consistent_omega without storing all B,
+                    // keep the compact spectral pole list `(eps_m, occ, om, weight)` per target band?
+                    // Wait: storing `n_target x (nk * nb)` would be small, OR compute `(sigma_c, dsigma_c)`
+                    // directly for linearized and keep a tiny cache only when `self_consistent_omega`!
+                    let mut sigma_c_lin = vec![0.0f64; n_target];
+                    let mut dsigma_c_lin = vec![0.0f64; n_target];
+                    let mut sc_terms: Vec<Vec<(f64, bool, f64, f64)>> =
                         if request.self_consistent_omega {
-                            sc_terms[ti].push((e_n, is_occ, om_h, res_h));
+                            vec![Vec::new(); n_target]
+                        } else {
+                            vec![]
+                        };
+
+                    // q = 0 head contributions (m = n diagonal).
+                    for (ti, &n_band) in target_bands.iter().enumerate() {
+                        let is_occ = n_band < nv;
+                        if is_occ {
+                            sigma_x[ti] -= screening.v_head;
                         }
-                    }
-                }
-
-                // Loop over all q in 0..nk.
-                let mut pairs = Vec::with_capacity(n_target * nb);
-                for &n_band in &target_bands {
-                    for m_band in 0..nb {
-                        pairs.push((n_band, m_band));
-                    }
-                }
-                for q in 0..nk {
-                    let kq = data.k_plus_q(k, q);
-                    let qblk = &screening.q_blocks[q];
-                    let rank = qblk.projector.rank;
-                    if rank == 0 {
-                        continue;
-                    }
-                    let (rho_re, rho_im) =
-                        pair_densities_block(&all_planes[ch][k], &all_planes[ch][kq], &pairs);
-                    let (b_re, b_im) = qblk.projector.project(&rho_re, &rho_im);
-
-                    // Optional short-range exchange for range-separated hybrids.
-                    if let Some(sr_projs) = &sr_projectors {
-                        let srp = &sr_projs[q];
-                        let (sr_re, sr_im) = srp.project(&rho_re, &rho_im);
-                        for ti in 0..n_target {
-                            for m_band in 0..nv {
-                                let p = ti * nb + m_band;
-                                let mut s = 0.0f64;
-                                for r in 0..srp.rank {
-                                    let re = sr_re[(r, p)].report();
-                                    let im = sr_im[(r, p)].report();
-                                    s += re * re + im * im;
-                                }
-                                sigma_x_sr[ti] -= inv_nk * s;
+                        if let Some((om_h, res_h)) = screening.head_ppm {
+                            let e_n = data.eigenvalues[ch][k][n_band];
+                            let (sc, dsc) = ppm_term(e_n, e_n, is_occ, om_h, res_h, eta);
+                            sigma_c_lin[ti] += sc;
+                            dsigma_c_lin[ti] += dsc;
+                            if request.self_consistent_omega {
+                                sc_terms[ti].push((e_n, is_occ, om_h, res_h));
                             }
                         }
                     }
 
-                    // Rotate B into dielectric eigenbasis: B_rot = U^dagger * B (`rank x n_pairs`).
-                    let u_re = DMatrix::from_fn(rank, rank, |i, j| qblk.eigenvecs[(i, j)].re);
-                    let u_im = DMatrix::from_fn(rank, rank, |i, j| qblk.eigenvecs[(i, j)].im);
-                    let u_re_t = u_re.transpose();
-                    let u_im_t = u_im.transpose();
-                    let br_re = real_product(&u_re_t, &b_re) + real_product(&u_im_t, &b_im);
-                    let br_im = real_product(&u_re_t, &b_im) - real_product(&u_im_t, &b_re);
-
-                    let ev_kq = &data.eigenvalues[ch][kq];
-                    for (ti, &n_band) in target_bands.iter().enumerate() {
-                        let e_n = data.eigenvalues[ch][k][n_band];
+                    // Loop over all q in 0..nk.
+                    let mut pairs = Vec::with_capacity(n_target * nb);
+                    for &n_band in &target_bands {
                         for m_band in 0..nb {
-                            let p = ti * nb + m_band;
-                            let is_occ = m_band < nv;
-                            let e_m = ev_kq[m_band];
-                            // Bare exchange (U is unitary, so sum_I |B_rot|^2 == sum_P |B|^2!).
-                            let mut norm2 = 0.0f64;
-                            for mode in 0..rank {
-                                let re = br_re[(mode, p)].report();
-                                let im = br_im[(mode, p)].report();
-                                let w2 = re * re + im * im;
-                                norm2 += w2;
-                                let res = qblk.ppm_residue[mode];
-                                if res > 0.0 && w2 > 1e-18 {
-                                    let om = qblk.ppm_omega[mode];
-                                    let eff_res = inv_nk * w2 * res;
-                                    let (sc, dsc) = ppm_term(e_n, e_m, is_occ, om, eff_res, eta);
-                                    sigma_c_lin[ti] += sc;
-                                    dsigma_c_lin[ti] += dsc;
-                                    if request.self_consistent_omega {
-                                        sc_terms[ti].push((e_m, is_occ, om, eff_res));
+                            pairs.push((n_band, m_band));
+                        }
+                    }
+                    for q in 0..nk {
+                        let kq = data.k_plus_q(k, q);
+                        let qblk = &screening.q_blocks[q];
+                        let rank = qblk.projector.rank;
+                        if rank == 0 {
+                            continue;
+                        }
+                        let (rho_re, rho_im) =
+                            pair_densities_block(&all_planes[ch][k], &all_planes[ch][kq], &pairs);
+                        let (b_re, b_im) = qblk.projector.project(&rho_re, &rho_im);
+
+                        // Optional short-range exchange for range-separated hybrids.
+                        if let Some(sr_projs) = &sr_projectors {
+                            let srp = &sr_projs[q];
+                            let (sr_re, sr_im) = srp.project(&rho_re, &rho_im);
+                            for ti in 0..n_target {
+                                for m_band in 0..nv {
+                                    let p = ti * nb + m_band;
+                                    let mut s = 0.0f64;
+                                    for r in 0..srp.rank {
+                                        let re = sr_re[(r, p)].report();
+                                        let im = sr_im[(r, p)].report();
+                                        s += re * re + im * im;
+                                    }
+                                    sigma_x_sr[ti] -= inv_nk * s;
+                                }
+                            }
+                        }
+
+                        // Rotate B into dielectric eigenbasis: B_rot = U^dagger * B (`rank x n_pairs`).
+                        let u_re = DMatrix::from_fn(rank, rank, |i, j| qblk.eigenvecs[(i, j)].re);
+                        let u_im = DMatrix::from_fn(rank, rank, |i, j| qblk.eigenvecs[(i, j)].im);
+                        let u_re_t = u_re.transpose();
+                        let u_im_t = u_im.transpose();
+                        let br_re = real_product(&u_re_t, &b_re) + real_product(&u_im_t, &b_im);
+                        let br_im = real_product(&u_re_t, &b_im) - real_product(&u_im_t, &b_re);
+
+                        let ev_kq = &data.eigenvalues[ch][kq];
+                        for (ti, &n_band) in target_bands.iter().enumerate() {
+                            let e_n = data.eigenvalues[ch][k][n_band];
+                            for m_band in 0..nb {
+                                let p = ti * nb + m_band;
+                                let is_occ = m_band < nv;
+                                let e_m = ev_kq[m_band];
+                                // Bare exchange (U is unitary, so sum_I |B_rot|^2 == sum_P |B|^2!).
+                                let mut norm2 = 0.0f64;
+                                for mode in 0..rank {
+                                    let re = br_re[(mode, p)].report();
+                                    let im = br_im[(mode, p)].report();
+                                    let w2 = re * re + im * im;
+                                    norm2 += w2;
+                                    let res = qblk.ppm_residue[mode];
+                                    if res > 0.0 && w2 > 1e-18 {
+                                        let om = qblk.ppm_omega[mode];
+                                        let eff_res = inv_nk * w2 * res;
+                                        let (sc, dsc) =
+                                            ppm_term(e_n, e_m, is_occ, om, eff_res, eta);
+                                        sigma_c_lin[ti] += sc;
+                                        dsigma_c_lin[ti] += dsc;
+                                        if request.self_consistent_omega {
+                                            sc_terms[ti].push((e_m, is_occ, om, eff_res));
+                                        }
                                     }
                                 }
-                            }
-                            if is_occ {
-                                sigma_x[ti] -= inv_nk * norm2;
+                                if is_occ {
+                                    sigma_x[ti] -= inv_nk * norm2;
+                                }
                             }
                         }
                     }
-                }
 
-                // Assemble QP states and full band vector for this (ch, k).
-                let mut states_k = Vec::with_capacity(n_target);
-                let mut qp_row = data.eigenvalues[ch][k].clone();
-                let mut shift_v = 0.0f64;
-                let mut shift_c = 0.0f64;
-                let mut has_v = false;
-                let mut has_c = false;
+                    // Assemble QP states and full band vector for this (ch, k).
+                    let mut states_k = Vec::with_capacity(n_target);
+                    let mut qp_row = data.eigenvalues[ch][k].clone();
+                    let mut shift_v = 0.0f64;
+                    let mut shift_c = 0.0f64;
+                    let mut has_v = false;
+                    let mut has_c = false;
 
-                for (ti, &n_band) in target_bands.iter().enumerate() {
-                    let e_ks = data.eigenvalues[ch][k][n_band];
-                    let sx = sigma_x[ti];
-                    let vxc_hyb = if data.exchange_fraction > 0.0 {
-                        if data.exchange_omega > 0.0 {
-                            data.exchange_fraction * sigma_x_sr[ti]
+                    for (ti, &n_band) in target_bands.iter().enumerate() {
+                        let e_ks = data.eigenvalues[ch][k][n_band];
+                        let sx = sigma_x[ti];
+                        let vxc_hyb = if data.exchange_fraction > 0.0 {
+                            if data.exchange_omega > 0.0 {
+                                data.exchange_fraction * sigma_x_sr[ti]
+                            } else {
+                                data.exchange_fraction * sx
+                            }
                         } else {
-                            data.exchange_fraction * sx
-                        }
-                    } else {
-                        0.0
-                    };
-                    let vxc = data.vxc_semilocal[ch][k][n_band] + vxc_hyb;
-                    let z = (1.0 / (1.0 - dsigma_c_lin[ti])).clamp(0.1, 1.0);
-                    let mut sc_final = sigma_c_lin[ti];
-                    let mut e_qp = e_ks + z * (sx + sc_final - vxc);
+                            0.0
+                        };
+                        let vxc = data.vxc_semilocal[ch][k][n_band] + vxc_hyb;
+                        let z = (1.0 / (1.0 - dsigma_c_lin[ti])).clamp(0.1, 1.0);
+                        let mut sc_final = sigma_c_lin[ti];
+                        let mut e_qp = e_ks + z * (sx + sc_final - vxc);
 
-                    if request.self_consistent_omega {
-                        let mut w = e_qp;
-                        for _ in 0..16 {
-                            let mut sc_w = 0.0;
-                            let mut dsc_w = 0.0;
-                            for &(e_m, is_occ, om, eff_res) in &sc_terms[ti] {
-                                let (a, da) = ppm_term(w, e_m, is_occ, om, eff_res, eta);
-                                sc_w += a;
-                                dsc_w += da;
+                        if request.self_consistent_omega {
+                            let mut w = e_qp;
+                            for _ in 0..16 {
+                                let mut sc_w = 0.0;
+                                let mut dsc_w = 0.0;
+                                for &(e_m, is_occ, om, eff_res) in &sc_terms[ti] {
+                                    let (a, da) = ppm_term(w, e_m, is_occ, om, eff_res, eta);
+                                    sc_w += a;
+                                    dsc_w += da;
+                                }
+                                let residual = e_ks + sx + sc_w - vxc - w;
+                                let denom = (1.0 - dsc_w).max(0.2);
+                                let step = residual / denom;
+                                w += step;
+                                sc_final = sc_w;
+                                if step.abs() < 1e-7 {
+                                    break;
+                                }
                             }
-                            let residual = e_ks + sx + sc_w - vxc - w;
-                            let denom = (1.0 - dsc_w).max(0.2);
-                            let step = residual / denom;
-                            w += step;
-                            sc_final = sc_w;
-                            if step.abs() < 1e-7 {
-                                break;
-                            }
+                            e_qp = w;
                         }
-                        e_qp = w;
+
+                        qp_row[n_band] = e_qp;
+                        if n_band == nv - 1 {
+                            shift_v = e_qp - e_ks;
+                            has_v = true;
+                        }
+                        if n_band == nv {
+                            shift_c = e_qp - e_ks;
+                            has_c = true;
+                        }
+                        states_k.push(QpState {
+                            spin: ch,
+                            k_index: k,
+                            band: n_band,
+                            k_frac: data.kpoints_frac[k],
+                            e_ks,
+                            sigma_x: sx,
+                            sigma_c: sc_final,
+                            v_xc: vxc,
+                            z,
+                            e_qp,
+                        });
                     }
 
-                    qp_row[n_band] = e_qp;
-                    if n_band == nv - 1 {
-                        shift_v = e_qp - e_ks;
-                        has_v = true;
+                    // Scissor-shift bands outside the requested window so BSE gets a smooth full spectrum.
+                    if has_v {
+                        for b in 0..lo {
+                            qp_row[b] = data.eigenvalues[ch][k][b] + shift_v;
+                        }
                     }
-                    if n_band == nv {
-                        shift_c = e_qp - e_ks;
-                        has_c = true;
+                    if has_c {
+                        for b in hi..nb {
+                            qp_row[b] = data.eigenvalues[ch][k][b] + shift_c;
+                        }
                     }
-                    states_k.push(QpState {
-                        spin: ch,
-                        k_index: k,
-                        band: n_band,
-                        k_frac: data.kpoints_frac[k],
-                        e_ks,
-                        sigma_x: sx,
-                        sigma_c: sc_final,
-                        v_xc: vxc,
-                        z,
-                        e_qp,
-                    });
-                }
 
-                // Scissor-shift bands outside the requested window so BSE gets a smooth full spectrum.
-                if has_v {
-                    for b in 0..lo {
-                        qp_row[b] = data.eigenvalues[ch][k][b] + shift_v;
-                    }
-                }
-                if has_c {
-                    for b in hi..nb {
-                        qp_row[b] = data.eigenvalues[ch][k][b] + shift_c;
-                    }
-                }
+                    Ok((states_k, qp_row))
+                })
+                .collect::<Result<Vec<_>>>()?;
 
-                Ok((states_k, qp_row))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        for (k, (sts, row)) in per_k_results.into_iter().enumerate() {
-            qp_states.extend(sts);
-            qp_eigenvalues[ch * nk + k] = row;
+            for (k, (sts, row)) in per_k_results.into_iter().enumerate() {
+                qp_states.extend(sts);
+                qp_eigenvalues[ch * nk + k] = row;
+            }
         }
-    }
 
-    // Compute KS and QP direct & indirect gaps.
-    let (ks_direct, ks_indirect) = compute_gaps(&data.eigenvalues, &data.occ_count);
-    let qp_nested: Vec<Vec<Vec<f64>>> = (0..data.channels)
-        .map(|ch| (0..nk).map(|k| qp_eigenvalues[ch * nk + k].clone()).collect())
-        .collect();
-    let (qp_direct, qp_indirect) = compute_gaps(&qp_nested, &data.occ_count);
+        // Compute KS and QP direct & indirect gaps.
+        let (ks_direct, ks_indirect) = compute_gaps(&data.eigenvalues, &data.occ_count);
+        let qp_nested: Vec<Vec<Vec<f64>>> = (0..data.channels)
+            .map(|ch| {
+                (0..nk)
+                    .map(|k| qp_eigenvalues[ch * nk + k].clone())
+                    .collect()
+            })
+            .collect();
+        let (qp_direct, qp_indirect) = compute_gaps(&qp_nested, &data.occ_count);
 
-    Ok((
-        GwResult {
-            states: qp_states,
-            qp_eigenvalues,
-            ks_direct_gap: ks_direct,
-            ks_indirect_gap: ks_indirect,
-            qp_direct_gap: qp_direct,
-            qp_indirect_gap: qp_indirect,
-            cutoff: request.cutoff,
-            exchange_cutoff: request.exchange_cutoff.unwrap_or(request.cutoff),
-            omega_p: request.omega_p,
-            damping: request.damping,
-            symmetry: request.symmetry,
-            ibz_kpoints: data.ibz_kpoints,
-            ibz_qpoints: nk,
-            full_kpoints: nk,
-            wall_time_s: started.elapsed().as_secs_f64(),
-            precision: <R as mandacaru_math::Real>::PRECISION,
-        },
-        screening,
-    ))
+        Ok((
+            GwResult {
+                states: qp_states,
+                qp_eigenvalues,
+                ks_direct_gap: ks_direct,
+                ks_indirect_gap: ks_indirect,
+                qp_direct_gap: qp_direct,
+                qp_indirect_gap: qp_indirect,
+                cutoff: request.cutoff,
+                exchange_cutoff: request.exchange_cutoff.unwrap_or(request.cutoff),
+                omega_p: request.omega_p,
+                damping: request.damping,
+                symmetry: request.symmetry,
+                ibz_kpoints: data.ibz_kpoints,
+                ibz_qpoints: nk,
+                full_kpoints: nk,
+                wall_time_s: started.elapsed().as_secs_f64(),
+                precision: <R as mandacaru_math::Real>::PRECISION,
+            },
+            screening,
+        ))
     })
 }
 
@@ -1573,111 +1583,115 @@ pub fn gw_band_structure<R: MolecularReal>(
         return Err(invalid("GW band structure requires at least one k-point"));
     }
     with_full_mesh(held, |_basis, data| {
-    let nk_mesh = data.nk();
-    let nk_path = k_points_frac.len();
-    let spins = data.channels;
-    let nb = data.n_bands;
+        let nk_mesh = data.nk();
+        let nk_path = k_points_frac.len();
+        let spins = data.channels;
+        let nb = data.n_bands;
 
-    // Evaluate KS eigenvalues along the path.
-    let ks_path: Vec<Vec<Vec<f64>>> = match held {
-        Held::Collinear { basis, solid, state } => {
-            let pts: Vec<KPoint> = k_points_frac
-                .iter()
-                .map(|&fraction| KPoint {
-                    fraction,
-                    weight: 1.0 / nk_path as f64,
-                })
-                .collect();
-            let along = clone_solid_on_kpoints(solid, basis, pts)?;
-            along.bands(state)?
-        }
-        Held::Folded { held, .. } => return gw_band_structure(held, gw, k_points_frac),
-        _ => {
-            return Err(Error::Unsupported(
+        // Evaluate KS eigenvalues along the path.
+        let ks_path: Vec<Vec<Vec<f64>>> = match held {
+            Held::Collinear {
+                basis,
+                solid,
+                state,
+            } => {
+                let pts: Vec<KPoint> = k_points_frac
+                    .iter()
+                    .map(|&fraction| KPoint {
+                        fraction,
+                        weight: 1.0 / nk_path as f64,
+                    })
+                    .collect();
+                let along = clone_solid_on_kpoints(solid, basis, pts)?;
+                along.bands(state)?
+            }
+            Held::Folded { held, .. } => return gw_band_structure(held, gw, k_points_frac),
+            _ => {
+                return Err(Error::Unsupported(
                 "NAO-AE GW band interpolation is built for semilocal/meta-GGA collinear crystals"
                     .into(),
             ));
-        }
-    };
-
-    // Build Wigner–Seitz R vectors of the uniform mesh.
-    let [n0, n1, n2] = data.mesh;
-    let mut r_vecs: Vec<[f64; 3]> = Vec::with_capacity(nk_mesh);
-    for i0 in 0..n0 {
-        let r0 = if i0 <= n0 / 2 {
-            i0 as f64
-        } else {
-            i0 as f64 - n0 as f64
+            }
         };
-        for i1 in 0..n1 {
-            let r1 = if i1 <= n1 / 2 {
-                i1 as f64
+
+        // Build Wigner–Seitz R vectors of the uniform mesh.
+        let [n0, n1, n2] = data.mesh;
+        let mut r_vecs: Vec<[f64; 3]> = Vec::with_capacity(nk_mesh);
+        for i0 in 0..n0 {
+            let r0 = if i0 <= n0 / 2 {
+                i0 as f64
             } else {
-                i1 as f64 - n1 as f64
+                i0 as f64 - n0 as f64
             };
-            for i2 in 0..n2 {
-                let r2 = if i2 <= n2 / 2 {
-                    i2 as f64
+            for i1 in 0..n1 {
+                let r1 = if i1 <= n1 / 2 {
+                    i1 as f64
                 } else {
-                    i2 as f64 - n2 as f64
+                    i1 as f64 - n1 as f64
                 };
-                r_vecs.push([r0, r1, r2]);
-            }
-        }
-    }
-
-    let inv_nk = 1.0 / nk_mesh as f64;
-    let mut qp_path = vec![vec![vec![0.0f64; nb]; nk_path]; spins];
-    for ch in 0..spins {
-        for b in 0..nb {
-            let delta_k: Vec<f64> = (0..nk_mesh)
-                .map(|k| gw.qp_eigenvalues[ch * nk_mesh + k][b] - data.eigenvalues[ch][k][b])
-                .collect();
-            let delta_r: Vec<Complex<f64>> = r_vecs
-                .iter()
-                .map(|r| {
-                    let mut sum = Complex::new(0.0, 0.0);
-                    for k in 0..nk_mesh {
-                        let kf = data.kpoints_frac[k];
-                        let phase = -2.0 * PI * (kf[0] * r[0] + kf[1] * r[1] + kf[2] * r[2]);
-                        sum += Complex::from_polar(delta_k[k] * inv_nk, phase);
-                    }
-                    sum
-                })
-                .collect();
-            for (ki, kf) in k_points_frac.iter().enumerate() {
-                let mut corr = 0.0f64;
-                for (r, &dr) in r_vecs.iter().zip(&delta_r) {
-                    let phase = 2.0 * PI * (kf[0] * r[0] + kf[1] * r[1] + kf[2] * r[2]);
-                    corr += (dr * Complex::from_polar(1.0, phase)).re;
+                for i2 in 0..n2 {
+                    let r2 = if i2 <= n2 / 2 {
+                        i2 as f64
+                    } else {
+                        i2 as f64 - n2 as f64
+                    };
+                    r_vecs.push([r0, r1, r2]);
                 }
-                qp_path[ch][ki][b] = ks_path[ch][ki][b] + corr;
             }
         }
-    }
 
-    let (direct_gap_ha, indirect_gap_ha) = compute_gaps(&qp_path, &data.occ_count);
-    let mut vbm_ha = f64::NEG_INFINITY;
-    let mut cbm_ha = f64::INFINITY;
-    for ch in 0..spins {
-        let nv = data.occ_count[ch];
-        for row in &qp_path[ch] {
-            vbm_ha = vbm_ha.max(row[nv - 1]);
-            cbm_ha = cbm_ha.min(row[nv]);
+        let inv_nk = 1.0 / nk_mesh as f64;
+        let mut qp_path = vec![vec![vec![0.0f64; nb]; nk_path]; spins];
+        for ch in 0..spins {
+            for b in 0..nb {
+                let delta_k: Vec<f64> = (0..nk_mesh)
+                    .map(|k| gw.qp_eigenvalues[ch * nk_mesh + k][b] - data.eigenvalues[ch][k][b])
+                    .collect();
+                let delta_r: Vec<Complex<f64>> = r_vecs
+                    .iter()
+                    .map(|r| {
+                        let mut sum = Complex::new(0.0, 0.0);
+                        for k in 0..nk_mesh {
+                            let kf = data.kpoints_frac[k];
+                            let phase = -2.0 * PI * (kf[0] * r[0] + kf[1] * r[1] + kf[2] * r[2]);
+                            sum += Complex::from_polar(delta_k[k] * inv_nk, phase);
+                        }
+                        sum
+                    })
+                    .collect();
+                for (ki, kf) in k_points_frac.iter().enumerate() {
+                    let mut corr = 0.0f64;
+                    for (r, &dr) in r_vecs.iter().zip(&delta_r) {
+                        let phase = 2.0 * PI * (kf[0] * r[0] + kf[1] * r[1] + kf[2] * r[2]);
+                        corr += (dr * Complex::from_polar(1.0, phase)).re;
+                    }
+                    qp_path[ch][ki][b] = ks_path[ch][ki][b] + corr;
+                }
+            }
         }
-    }
 
-    Ok(GwBandStructure {
-        k_points_frac: k_points_frac.to_vec(),
-        spins,
-        bands: nb,
-        ks_eigenvalues: ks_path,
-        qp_eigenvalues: qp_path,
-        vbm_ha,
-        cbm_ha,
-        direct_gap_ha,
-        indirect_gap_ha,
-    })
+        let (direct_gap_ha, indirect_gap_ha) = compute_gaps(&qp_path, &data.occ_count);
+        let mut vbm_ha = f64::NEG_INFINITY;
+        let mut cbm_ha = f64::INFINITY;
+        for ch in 0..spins {
+            let nv = data.occ_count[ch];
+            for row in &qp_path[ch] {
+                vbm_ha = vbm_ha.max(row[nv - 1]);
+                cbm_ha = cbm_ha.min(row[nv]);
+            }
+        }
+
+        Ok(GwBandStructure {
+            k_points_frac: k_points_frac.to_vec(),
+            spins,
+            bands: nb,
+            ks_eigenvalues: ks_path,
+            qp_eigenvalues: qp_path,
+            vbm_ha,
+            cbm_ha,
+            direct_gap_ha,
+            indirect_gap_ha,
+        })
     })
 }
 
@@ -1694,84 +1708,84 @@ pub fn gw_dos<R: MolecularReal>(
         ));
     }
     with_full_mesh(held, |_basis, data| {
-    let nk = data.nk();
-    let spins = data.channels;
-    let nb = data.n_bands;
-    let ne = energies_ha.len();
-    let norm = 1.0 / (width_ha * (2.0 * PI).sqrt());
-    let inv_2w2 = 0.5 / (width_ha * width_ha);
-    let wk = data.degeneracy / nk as f64;
+        let nk = data.nk();
+        let spins = data.channels;
+        let nb = data.n_bands;
+        let ne = energies_ha.len();
+        let norm = 1.0 / (width_ha * (2.0 * PI).sqrt());
+        let inv_2w2 = 0.5 / (width_ha * width_ha);
+        let wk = data.degeneracy / nk as f64;
 
-    let mut total_dos = vec![0.0f64; spins * ne];
-    let mut vbm_ha = f64::NEG_INFINITY;
-    for ch in 0..spins {
-        let nv = data.occ_count[ch];
-        for k in 0..nk {
-            let row = &gw.qp_eigenvalues[ch * nk + k];
-            if nv > 0 && nv <= row.len() {
-                vbm_ha = vbm_ha.max(row[nv - 1]);
-            }
-            for &e_qp in row.iter().take(nb) {
-                for (ei, &e_grid) in energies_ha.iter().enumerate() {
-                    let dx = e_grid - e_qp;
-                    let g = norm * (-dx * dx * inv_2w2).exp();
-                    total_dos[ch * ne + ei] += wk * g;
+        let mut total_dos = vec![0.0f64; spins * ne];
+        let mut vbm_ha = f64::NEG_INFINITY;
+        for ch in 0..spins {
+            let nv = data.occ_count[ch];
+            for k in 0..nk {
+                let row = &gw.qp_eigenvalues[ch * nk + k];
+                if nv > 0 && nv <= row.len() {
+                    vbm_ha = vbm_ha.max(row[nv - 1]);
+                }
+                for &e_qp in row.iter().take(nb) {
+                    for (ei, &e_grid) in energies_ha.iter().enumerate() {
+                        let dx = e_grid - e_qp;
+                        let g = norm * (-dx * dx * inv_2w2).exp();
+                        total_dos[ch * ne + ei] += wk * g;
+                    }
                 }
             }
         }
-    }
-    if !vbm_ha.is_finite() {
-        vbm_ha = 0.0;
-    }
+        if !vbm_ha.is_finite() {
+            vbm_ha = 0.0;
+        }
 
-    // Per-atom Mulliken-projected PDOS (`[spin * n_atoms * ne]`).
-    let n_atoms = data.solid.numbers.len();
-    let mut pdos = vec![0.0f64; spins * n_atoms * ne];
-    for ch in 0..spins {
-        for k in 0..nk {
-            let s_mat = data.solid.overlap_k(k);
-            let c = &data.coefficients[ch][k];
-            let m = data.solid.m();
-            let row = &gw.qp_eigenvalues[ch * nk + k];
-            let sc = if !data.spinor {
-                vec![s_mat * c]
-            } else {
-                let up = DMatrix::from_fn(m, nb, |a, b| c[(a, b)]);
-                let dn = DMatrix::from_fn(m, nb, |a, b| c[(m + a, b)]);
-                vec![s_mat * up, s_mat * dn]
-            };
-            for b in 0..nb {
-                let mut atom_w = vec![0.0f64; n_atoms];
-                if !data.spinor {
-                    for a in 0..m {
-                        let w = (c[(a, b)].conj() * sc[0][(a, b)]).re.report();
-                        atom_w[data.solid.function_atom[a]] += w;
-                    }
+        // Per-atom Mulliken-projected PDOS (`[spin * n_atoms * ne]`).
+        let n_atoms = data.solid.numbers.len();
+        let mut pdos = vec![0.0f64; spins * n_atoms * ne];
+        for ch in 0..spins {
+            for k in 0..nk {
+                let s_mat = data.solid.overlap_k(k);
+                let c = &data.coefficients[ch][k];
+                let m = data.solid.m();
+                let row = &gw.qp_eigenvalues[ch * nk + k];
+                let sc = if !data.spinor {
+                    vec![s_mat * c]
                 } else {
-                    for a in 0..m {
-                        let w_up = (c[(a, b)].conj() * sc[0][(a, b)]).re.report();
-                        let w_dn = (c[(m + a, b)].conj() * sc[1][(a, b)]).re.report();
-                        atom_w[data.solid.function_atom[a]] += w_up + w_dn;
+                    let up = DMatrix::from_fn(m, nb, |a, b| c[(a, b)]);
+                    let dn = DMatrix::from_fn(m, nb, |a, b| c[(m + a, b)]);
+                    vec![s_mat * up, s_mat * dn]
+                };
+                for b in 0..nb {
+                    let mut atom_w = vec![0.0f64; n_atoms];
+                    if !data.spinor {
+                        for a in 0..m {
+                            let w = (c[(a, b)].conj() * sc[0][(a, b)]).re.report();
+                            atom_w[data.solid.function_atom[a]] += w;
+                        }
+                    } else {
+                        for a in 0..m {
+                            let w_up = (c[(a, b)].conj() * sc[0][(a, b)]).re.report();
+                            let w_dn = (c[(m + a, b)].conj() * sc[1][(a, b)]).re.report();
+                            atom_w[data.solid.function_atom[a]] += w_up + w_dn;
+                        }
                     }
-                }
-                let e_qp = row[b];
-                for (ei, &e_grid) in energies_ha.iter().enumerate() {
-                    let dx = e_grid - e_qp;
-                    let g = wk * norm * (-dx * dx * inv_2w2).exp();
-                    for at in 0..n_atoms {
-                        pdos[(ch * n_atoms + at) * ne + ei] += g * atom_w[at];
+                    let e_qp = row[b];
+                    for (ei, &e_grid) in energies_ha.iter().enumerate() {
+                        let dx = e_grid - e_qp;
+                        let g = wk * norm * (-dx * dx * inv_2w2).exp();
+                        for at in 0..n_atoms {
+                            pdos[(ch * n_atoms + at) * ne + ei] += g * atom_w[at];
+                        }
                     }
                 }
             }
         }
-    }
 
-    Ok(GwDos {
-        energies_ha: energies_ha.to_vec(),
-        vbm_ha,
-        total_dos,
-        pdos,
-        spins,
-    })
+        Ok(GwDos {
+            energies_ha: energies_ha.to_vec(),
+            vbm_ha,
+            total_dos,
+            pdos,
+            spins,
+        })
     })
 }

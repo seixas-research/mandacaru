@@ -122,8 +122,54 @@ impl Drop for SignalCancelGuard {
     }
 }
 
-/// Run a fallible native closure detached from the GIL with fast `SIGINT` (`Ctrl+C`) cancellation.
+/// Runs a calculation on its context's own pool, so the Rayon regions of the atom-centered
+/// engine obey `parallelization`. A rank of a group keeps the calling thread, which holds the
+/// group's handle.
+pub(crate) fn on_pool<T: Send>(ctx: &Context, f: impl FnOnce() -> T + Send) -> T {
+    if crate::group::size() > 1 {
+        f()
+    } else {
+        ctx.install_pool(f)
+    }
+}
+
+/// `f` as a closure for `py.detach` that runs [`on_pool`].
+pub(crate) fn pooled<'a, T: Send>(
+    ctx: &'a Context,
+    f: impl FnOnce() -> T + Send + 'a,
+) -> impl FnOnce() -> T + Send + 'a {
+    move || on_pool(ctx, f)
+}
+
+/// [`pooled`] when `local`. A run that calls back into Python (`local` false) stays on the
+/// calling thread, which its callbacks belong to; its regions still take the context's pool.
+pub(crate) fn pooled_if<'a, T: Send>(
+    ctx: &'a Context,
+    local: bool,
+    f: impl FnOnce() -> T + Send + 'a,
+) -> impl FnOnce() -> T + Send + 'a {
+    move || {
+        if local {
+            on_pool(ctx, f)
+        } else {
+            f()
+        }
+    }
+}
+
+/// Run a fallible native closure detached from the GIL, [`on_pool`], with fast `SIGINT`
+/// (`Ctrl+C`) cancellation.
 pub(crate) fn detach_cancellable<T, F>(py: Python<'_>, ctx: &Context, f: F) -> PyResult<T>
+where
+    T: Send,
+    F: FnOnce() -> mandacaru_math::Result<T> + Send,
+{
+    detach_cancellable_here(py, ctx, pooled(ctx, f))
+}
+
+/// [`detach_cancellable`] on the calling thread, for a calculation whose Python callbacks belong
+/// to it (the variational searches).
+pub(crate) fn detach_cancellable_here<T, F>(py: Python<'_>, ctx: &Context, f: F) -> PyResult<T>
 where
     T: Send,
     F: FnOnce() -> mandacaru_math::Result<T> + Send,

@@ -523,7 +523,19 @@ pub fn minimize_deferred_from<'p, T: Scalar>(
             }
         }
         let slope = dot(&direction, &gradient);
-        let mut alpha = T::ONE;
+        // The parameters are rotation angles: a trial moves no angle by more than one period.
+        // Near convergence a curvature pair made of roundoff can ask for a step thousands of
+        // periods long, which the exponential action refuses; a step within a period is unchanged.
+        let reach = max_magnitude(&direction);
+        let period = T::constant(std::f64::consts::TAU);
+        let cap = |alpha: T| {
+            if alpha * reach > period {
+                period / reach
+            } else {
+                alpha
+            }
+        };
+        let mut alpha = cap(T::ONE);
         let mut accepted = None;
         let mut lower = T::ZERO;
         let mut upper = None;
@@ -575,9 +587,10 @@ pub fn minimize_deferred_from<'p, T: Scalar>(
                     lower_value = value;
                 }
             }
-            let next_alpha = upper.map_or(alpha * T::constant(2.), |high| {
-                T::constant(0.5) * (lower + high)
-            });
+            let next_alpha = upper.map_or_else(
+                || cap(alpha * T::constant(2.)),
+                |high| T::constant(0.5) * (lower + high),
+            );
             if next_alpha == alpha || !next_alpha.is_finite_value() {
                 break;
             }

@@ -11,35 +11,38 @@ use super::lattice::Cell;
 use super::symmetry::{Operation, SpaceGroup};
 use crate::atom_centered::{angular::Sphere, grid::Level, partition::step, radial::Radial};
 use crate::invalid;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
 use rayon::prelude::*;
 
 /// The distance ratio beyond which an atom cannot lower another's cell function: for `r_c >=
 /// 4.56 r_j` the argument of the step is below its smoothing limit.
 const SKIP: f64 = 4.56;
 
-pub struct Rule {
+pub struct Rule<R = f64> {
     pub center: [f64; 3],
     pub z: u8,
-    pub radial: Radial,
+    pub radial: Radial<R>,
     pub level: Level,
     /// The largest distance of a point of nonzero weight from the center.
     pub reach: f64,
 }
 
-pub struct PeriodicGrid {
+/// The weights, cell functions and radial and angular rules are held in the scalar `R` of the
+/// calculation: they are built in float64 from the geometry and rounded once here. The geometry
+/// (the cell, the atom centers and reaches, the image positions) and the points are float64.
+pub struct PeriodicGrid<R = f64> {
     pub cell: Cell,
-    pub rules: Vec<Rule>,
-    pub sphere: Sphere,
+    pub rules: Vec<Rule<R>>,
+    pub sphere: Sphere<R>,
     /// Every atom of every image within reach: the cell function's competitors.
     pub images: Vec<[f64; 3]>,
     /// The cell atom each image is a copy of.
     pub image_of: Vec<u32>,
     pub points: Vec<[f64; 3]>,
     /// Radial weight times angular weight times cell function.
-    pub weight: Vec<f64>,
+    pub weight: Vec<R>,
     /// The cell function of the owner at the point.
-    pub share: Vec<f64>,
+    pub share: Vec<R>,
     pub owner: Vec<u32>,
     pub node: Vec<u32>,
     pub direction: Vec<u32>,
@@ -223,21 +226,37 @@ fn hexagonal_frame(ops: &[Operation]) -> Option<[[f64; 3]; 3]> {
     Some([e1, e2, e3])
 }
 
-/// The lattice translations around `[0; 3]` that supply competing images for `PeriodicGrid::build`:
-/// isotropic cells keep the `3 * longest + nearest` sphere; anisotropic slabs and chains use a
-/// symmetry-invariant ellipsoid bounded along the short periodic axes and the vacuum normal so
-/// vacuum cells do not generate thousands of distant in-plane images.
-fn image_translations(cell: &Cell, nearest: f64, r_max: f64) -> Vec<super::lattice::Translation> {
-    let pad = if nearest.is_finite() { nearest } else { 0. };
+/// The lattice translations around `[0; 3]` that supply the competing images of `PeriodicGrid::build`:
+/// every image of every atom of the cell within `r_max + SKIP min(h, r_max)` of each atom.
+/// `r_max` is the reach of an atom's rule and `h` bounds the distance of a point to the nearest
+/// atom image ([`covering_radius`]; `r_max` when a direction is not periodic: there a point off
+/// the structure has no image nearer than its own atom). `span` is the largest distance between
+/// two atoms of the cell. Shorter lists make the shares of the partition differ between
+/// symmetry-equivalent directions and between a cell and its supercell; at this reach they agree
+/// with a far longer list to roundoff (cubes of 2.8 to 16 Bohr). An elongated cell with a vacuum
+/// keeps a smaller ellipsoid: the points it cuts short are far out in the vacuum, and the sphere
+/// would list thousands of images of a slab.
+fn image_translations(
+    cell: &Cell,
+    centers: &[[f64; 3]],
+    span: f64,
+    r_max: f64,
+) -> Vec<super::lattice::Translation> {
+    let h = if cell.is_isolated() {
+        r_max
+    } else {
+        covering_radius(cell, centers)
+    };
+    let iso_reach = r_max + SKIP * h.min(r_max) + span;
     let lengths: [f64; 3] = std::array::from_fn(|i| dot3(cell.a[i], cell.a[i]).sqrt());
     let mut order = [0usize, 1, 2];
     order.sort_by(|&i, &j| lengths[i].total_cmp(&lengths[j]));
     let shortest = lengths[order[0]];
     let longest = lengths[order[2]];
-    let iso_reach = 3. * longest + pad;
-    if longest <= 1.5 * shortest {
+    if cell.is_isolated() || longest <= 1.5 * shortest || h <= 0.5 * r_max {
         return cell.translations_around([0.; 3], iso_reach);
     }
+    let pad = span;
     // Identify the unique axis `u` (slab normal for 2D, chain axis for 1D) and the radii parallel
     // and perpendicular to `u`.
     let (u, r_par, r_perp) = if lengths[order[2]] > 1.5 * lengths[order[1]] {
@@ -291,10 +310,86 @@ fn image_translations(cell: &Cell, nearest: f64, r_max: f64) -> Vec<super::latti
     out
 }
 
+/// The atoms at `centers` and every translated copy of them within reach of the cell's atoms (the
+/// competitors of the cell functions), with the cell atom of each, for radial rules reaching as
+/// far as `radials`. Geometry, float64.
+pub(super) fn image_positions(
+    cell: &Cell,
+    centers: &[[f64; 3]],
+    radials: &[Radial],
+) -> (Vec<[f64; 3]>, Vec<u32>) {
+    let r_max = radials
+        .iter()
+        .filter_map(|r| r.r.last().copied())
+        .fold(0., f64::max);
+    let mut span: f64 = 0.;
+    for a in centers {
+        for b in centers {
+            span = span.max(distance(*a, *b));
+        }
+    }
+    let translations = image_translations(cell, centers, span, r_max);
+    let mut images: Vec<[f64; 3]> = centers.to_vec();
+    let mut image_of: Vec<u32> = (0..centers.len() as u32).collect();
+    // images[a] for a < centers.len() are the atoms of the cell itself; the translated copies
+    // of every atom follow (a copy of atom b is not tagged: only positions matter).
+    for (a, c) in centers.iter().enumerate() {
+        for t in &translations {
+            if t.n == [0, 0, 0] {
+                continue;
+            }
+            images.push([c[0] + t.vector[0], c[1] + t.vector[1], c[2] + t.vector[2]]);
+            image_of.push(a as u32);
+        }
+    }
+    (images, image_of)
+}
+
+/// An upper bound of the largest distance of a point of the crystal to its nearest atom: the
+/// largest over a sampling of the cell, plus the distance of any point to its nearest sample.
+/// Only the atom images of the neighboring cells are looked at, which can only raise the bound.
+fn covering_radius(cell: &Cell, centers: &[[f64; 3]]) -> f64 {
+    const SAMPLES: i32 = 8;
+    let at = |f: [f64; 3]| -> [f64; 3] {
+        std::array::from_fn(|k| f[0] * cell.a[0][k] + f[1] * cell.a[1][k] + f[2] * cell.a[2][k])
+    };
+    let images: Vec<[f64; 3]> = centers
+        .iter()
+        .flat_map(|c| {
+            (0..125).map(move |i| {
+                let t = at([i / 25 - 2, i / 5 % 5 - 2, i % 5 - 2].map(f64::from));
+                [c[0] + t[0], c[1] + t[1], c[2] + t[2]]
+            })
+        })
+        .collect();
+    let mut widest: f64 = 0.;
+    for i in 0..SAMPLES * SAMPLES * SAMPLES {
+        let f = [i / (SAMPLES * SAMPLES), i / SAMPLES % SAMPLES, i % SAMPLES];
+        let p = at(f.map(|n| f64::from(n) / f64::from(SAMPLES)));
+        let nearest = images
+            .iter()
+            .map(|c| distance(p, *c))
+            .fold(f64::INFINITY, f64::min);
+        widest = widest.max(nearest);
+    }
+    // Half the longest body diagonal of one sampling step of the cell.
+    let slack = [[1., 1.], [1., -1.], [-1., 1.], [-1., -1.]]
+        .map(|[s, t]| {
+            (0..3)
+                .map(|k| (cell.a[0][k] + s * cell.a[1][k] + t * cell.a[2][k]).powi(2))
+                .sum::<f64>()
+                .sqrt()
+        })
+        .into_iter()
+        .fold(0., f64::max)
+        / f64::from(2 * SAMPLES);
+    widest + slack
+}
+
 /// For each radial node, the `(direction, share, cell function)` of the directions of atom `a`
 /// that carry weight. Uses the exact triangle inequality `dist(center, c) >= (1 + SKIP) * r` per
 /// shell so inner core shells and distant lattice images are skipped without approximation.
-fn rule_blocks(
+pub(super) fn rule_blocks(
     center: [f64; 3],
     radial: &Radial,
     sphere: &Sphere,
@@ -413,7 +508,7 @@ fn rule_blocks(
 
 type Maps<'a> = Option<(&'a SpaceGroup, &'a [Vec<u32>])>;
 
-impl PeriodicGrid {
+impl<R: Real> PeriodicGrid<R> {
     pub fn new(
         cell: &Cell,
         numbers: &[u8],
@@ -421,7 +516,7 @@ impl PeriodicGrid {
         levels: &[Level],
     ) -> Result<Self> {
         let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let sphere = Sphere::new(degree)?;
+        let sphere = Sphere::periodic(degree)?;
         Self::build(cell, numbers, centers, levels, sphere, None)
     }
 
@@ -429,8 +524,10 @@ impl PeriodicGrid {
     /// legacy grid and no tables when the group is the identity alone. `same(i, j)` says whether
     /// two atoms are equivalent (species, charge, basis, grid level, spin start); the group keeps
     /// the k list invariant and maps the angular rule onto itself. For trigonal and hexagonal
-    /// crystals whose 3-fold or 6-fold operations are rejected by the cubic Lebedev rule, a
-    /// `D_6h`-invariant Gauss-Legendre times azimuthal rule of the same degree is chosen instead.
+    /// crystals whose 3-fold or 6-fold operations are rejected by the rule of
+    /// [`Sphere::periodic`], a `D_6h`-invariant Gauss-Legendre times azimuthal rule
+    /// ([`Sphere::periodic_hexagonal`]) is chosen instead. At level 2 the default rule is itself a
+    /// product rule (`D_4h`), so a cubic crystal keeps 16 of its 48 operations there.
     pub fn symmetric(
         cell: &Cell,
         numbers: &[u8],
@@ -442,7 +539,7 @@ impl PeriodicGrid {
         tolerance: f64,
     ) -> Result<(Self, Option<(Symmetric, SpaceGroup)>)> {
         let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let lebedev = Sphere::new(degree)?;
+        let lebedev = Sphere::periodic(degree)?;
         // Detect the full crystal group first to decide whether a hexagonal angular rule is needed.
         let full = SpaceGroup::detect(cell, centers, same, kpoints, tolerance, admit);
         let leb_count = full
@@ -452,7 +549,7 @@ impl PeriodicGrid {
             .count();
         let sphere = if leb_count < full.len() {
             if let Some(frame) = hexagonal_frame(&full.ops) {
-                let hex = Sphere::hexagonal(degree, frame);
+                let hex = Sphere::periodic_hexagonal(degree, frame);
                 let hex_count = full
                     .ops
                     .iter()
@@ -584,33 +681,7 @@ impl PeriodicGrid {
             .iter()
             .map(|level| Radial::new(level.radial, level.scale))
             .collect::<Result<_>>()?;
-        let r_max = radials
-            .iter()
-            .filter_map(|r| r.r.last().copied())
-            .fold(0., f64::max);
-        // The images: every translated atom within reach of the cell's atoms.
-        let mut nearest = f64::INFINITY;
-        for (i, a) in centers.iter().enumerate() {
-            for (j, b) in centers.iter().enumerate() {
-                if i != j {
-                    nearest = nearest.min(distance(*a, *b));
-                }
-            }
-        }
-        let translations = image_translations(cell, nearest, r_max);
-        let mut images: Vec<[f64; 3]> = centers.to_vec();
-        let mut image_of: Vec<u32> = (0..centers.len() as u32).collect();
-        for (a, c) in centers.iter().enumerate() {
-            for t in &translations {
-                if t.n == [0, 0, 0] {
-                    continue;
-                }
-                images.push([c[0] + t.vector[0], c[1] + t.vector[1], c[2] + t.vector[2]]);
-                image_of.push(a as u32);
-            }
-        }
-        // images[a] for a < centers.len() are the atoms of the cell itself; the translated copies
-        // of every atom follow (a copy of atom b is not tagged: only positions matter).
+        let (images, image_of) = image_positions(cell, centers, &radials);
         let mut rules = vec![];
         let mut points = vec![];
         let mut weight = vec![];
@@ -674,8 +745,8 @@ impl PeriodicGrid {
                     center[1] + rr * u[1],
                     center[2] + rr * u[2],
                 ]);
-                weight.push(radial.weight[k] * sphere.weight[d] * p);
-                share.push(p);
+                weight.push(R::constant(radial.weight[k] * sphere.weight[d] * p));
+                share.push(R::constant(p));
                 owner.push(a as u32);
                 node.push(k as u32);
                 direction.push(d as u32);
@@ -685,7 +756,7 @@ impl PeriodicGrid {
             rules.push(Rule {
                 center,
                 z: numbers[a],
-                radial,
+                radial: radial.cast(),
                 level: *level,
                 reach: reach_a,
             });
@@ -693,7 +764,7 @@ impl PeriodicGrid {
         Ok(Self {
             cell: cell.clone(),
             rules,
-            sphere,
+            sphere: sphere.cast(),
             images,
             image_of,
             points,
@@ -710,5 +781,32 @@ impl PeriodicGrid {
     }
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
+    }
+}
+
+impl<R: Real> PeriodicGrid<R> {
+    /// `angular * share / weight` at point `g`. Where the cell function underflows the scalar
+    /// (a weight below the smallest normal number, float32 only in practice) the quotient is
+    /// taken from the rule, `1 / radial weight`, instead of dividing two roundings of zero.
+    pub(super) fn share_over_weight(&self, g: usize, angular: R) -> R {
+        if self.weight[g] >= R::TINY {
+            angular * self.share[g] / self.weight[g]
+        } else {
+            R::ONE / self.radial_weight(g)
+        }
+    }
+
+    /// `scale * weight / share` at point `g`: the weight without the cell function, taken from
+    /// the rule where the cell function underflows the scalar.
+    pub(super) fn weight_over_share(&self, g: usize, scale: R) -> R {
+        if self.share[g] >= R::TINY {
+            scale * self.weight[g] / self.share[g]
+        } else {
+            scale * self.radial_weight(g) * self.sphere.weight[self.direction[g] as usize]
+        }
+    }
+
+    fn radial_weight(&self, g: usize) -> R {
+        self.rules[self.owner[g] as usize].radial.weight[self.node[g] as usize]
     }
 }

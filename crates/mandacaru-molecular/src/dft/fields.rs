@@ -9,6 +9,10 @@ pub(crate) fn orbital_gradients<R: MolecularReal>(
     let m = integrals.m();
     let n = integrals.grid.index.points();
     let ctx = &integrals.context;
+    // The atom-centered engine differentiates its own orbitals: nothing is sampled.
+    if integrals.atomic.is_some() {
+        return RealSamples::zeros(ctx, integrals.precision(), 0);
+    }
     let mut gradients = RealSamples::zeros(ctx, integrals.precision(), product(&[3, m, n])?)?;
     let mut phi = ctx.allocate::<R>(n)?;
     let mut row = ctx.allocate::<R>(n)?;

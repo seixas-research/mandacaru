@@ -1,10 +1,10 @@
 //! The SCF density projected onto the molecule's point group (`ScfOptions::symmetrize`,
-//! `molecular::scf::symmetrize`), on the aligned HAO water: the projection keeps the SCF in C2v
+//! `molecular::scf::symmetrize`), on the aligned water: the projection keeps the SCF in C2v
 //! where the unprojected state breaks both mirrors, leaves a state that is already symmetric
 //! unchanged, records the group it projected onto, and refuses by name a molecule or a route it
 //! cannot serve.
 use crate::point_group_support::{
-    aligned_water, defect, grid_operation, hao_molecule, irreps_of, real, sizes, tilted_water,
+    aligned_water, defect, grid_operation, gto_molecule, irreps_of, real, sizes, tilted_water,
     CENTER, WATER_OPERATIONS,
 };
 
@@ -183,7 +183,7 @@ fn symmetrization_refuses_a_molecule_with_no_point_group_to_project_onto() {
     // of running as a silent no-op.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
-        let base = hao_molecule(
+        let base = gto_molecule(
             &ctx,
             vec![8, 1, 1, 1],
             vec![
@@ -322,7 +322,7 @@ fn symmetrization_leaves_a_symmetric_kohn_sham_state_unchanged() {
     {
         let water = aligned_water(&ctx, 0.20);
         assert_kohn_sham_keeps_group(&water, "lda", [5, 5], &WATER_OPERATIONS, "C2v, order 4");
-        let hydrogen = hao_molecule(
+        let hydrogen = gto_molecule(
             &ctx,
             vec![1, 1],
             vec![
@@ -405,7 +405,7 @@ fn symmetrization_of_a_spin_broken_unrestricted_pair_returns_the_symmetric_state
     // unconstrained state stays reachable with it off.
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
     {
-        let base = hao_molecule(
+        let base = gto_molecule(
             &ctx,
             vec![1, 1],
             vec![

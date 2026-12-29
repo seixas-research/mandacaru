@@ -1,4 +1,6 @@
 //! Execution context and dispatch to Python-independent scientific operations.
+use super::periodic_group::Split;
+use super::periodic_held::Built;
 use super::{
     advanced, array, atom, complex, complex_array, copy, error, models, molecular, periodic,
     persistence, quantum, Array, PyGeometry, PyGrid, PySpatialGrid, Workspace,
@@ -12,8 +14,6 @@ use numpy::{
 use periodic::PyCrystal;
 use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 use std::sync::Arc;
-use super::periodic_held::Built;
-use super::periodic_group::Split;
 type GateRecord = (String, usize, Option<usize>, Option<f64>);
 type GroupedColumns<'py> = (Vec<String>, Vec<Array<'py, f64>>);
 type QwcTerm = (String, f64, f64);
@@ -24,6 +24,13 @@ mod io_ops;
 mod kernel_ops;
 mod periodic_ops;
 pub(crate) use periodic_ops::{medium_setup_from_request, setup_from_request};
+
+/// The amplitudes of a state of either precision.
+#[derive(FromPyObject)]
+pub(crate) enum StateAmplitudes<'py> {
+    Float32(numpy::PyReadonlyArray1<'py, numpy::Complex32>),
+    Float64(numpy::PyReadonlyArray1<'py, mandacaru_math::C64>),
+}
 
 #[pyclass(name = "Context", module = "mandacaru._native", frozen)]
 pub(crate) struct PyContext {
@@ -278,7 +285,7 @@ impl PyContext {
         py.detach(|| mandacaru_quantum::expressibility::kl(&self.inner, &values, bins, dimension))
             .map_err(error)
     }
-    #[pyo3(signature=(geometry,*,basis_spec="{\"name\":\"HAO\"}"))]
+    #[pyo3(signature=(geometry,*,basis_spec))]
     fn basis_size(
         &self,
         py: Python<'_>,
@@ -604,12 +611,13 @@ impl PyContext {
         py.detach(|| mandacaru_quantum::measurement::batch_size(&self.inner, &requests))
             .map_err(error)
     }
-    /// `<psi|P|psi>` of each string on a whole-register state (`measurement::state_expectations`).
+    /// `<psi|P|psi>` of each string on a whole-register state (`measurement::state_expectations`),
+    /// computed in the state's precision.
     fn state_expectations(
         &self,
         py: Python<'_>,
         labels: Vec<String>,
-        state: numpy::PyReadonlyArray1<'_, mandacaru_math::C64>,
+        state: StateAmplitudes<'_>,
     ) -> PyResult<Vec<f64>> {
         self.state_expectations_impl(py, labels, state)
     }
@@ -682,9 +690,9 @@ impl PyContext {
         let _input = self.inner.reserve(snapshot_json.len()).map_err(error)?;
         let owned = snapshot_json.to_owned();
         let inner = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(&self.inner, || {
                 Built::from_loaded(Crystal::from_arrays(&self.inner, &owned, arrays)?)
-            })
+            }))
             .map_err(error)?;
         Ok(PyCrystal { inner, setup: None })
     }
@@ -731,13 +739,13 @@ impl PyContext {
             .into_any());
         }
         let crystal = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(&self.inner, || {
                 Ok::<_, mandacaru_math::Error>(if float32 {
                     Built::Float32(Arc::new(setup_for_build.build_in::<f32>(&self.inner)?))
                 } else {
                     Built::Float64(Arc::new(setup_for_build.build_in::<f64>(&self.inner)?))
                 })
-            })
+            }))
             .map_err(error)?;
         Ok(Py::new(
             py,
@@ -913,7 +921,7 @@ impl PyContext {
             relativistic,
         )
     }
-    #[pyo3(signature=(geometry,coordinates,*,basis_spec="{\"name\":\"HAO\"}"))]
+    #[pyo3(signature=(geometry,coordinates,*,basis_spec))]
     fn sample_basis<'py>(
         &self,
         py: Python<'py>,
@@ -923,7 +931,7 @@ impl PyContext {
     ) -> PyResult<Array<'py, f64>> {
         self.sample_basis_impl(py, geometry, coordinates, basis_spec)
     }
-    #[pyo3(signature=(geometry,*,basis_spec="{\"name\":\"HAO\"}",spacing_bohr=0.37794522492515404,grid=None,kinetic="spectral",cholesky_tolerance=None,precision="float64"))]
+    #[pyo3(signature=(geometry,*,basis_spec,spacing_bohr=0.37794522492515404,grid=None,kinetic="spectral",cholesky_tolerance=None,precision="float64"))]
     #[allow(clippy::too_many_arguments)]
     fn molecular_integrals(
         &self,
@@ -949,7 +957,7 @@ impl PyContext {
     }
     /// The molecule's integrals in float32 (`MolecularIntegralsF32`): the generic driver's
     /// scalar. Not reached from `Mandacaru` until the entry switches to it.
-    #[pyo3(signature=(geometry,*,basis_spec="{\"name\":\"HAO\"}",spacing_bohr=0.37794522492515404,grid=None,kinetic="spectral",cholesky_tolerance=None))]
+    #[pyo3(signature=(geometry,*,basis_spec,spacing_bohr=0.37794522492515404,grid=None,kinetic="spectral",cholesky_tolerance=None))]
     fn molecular_integrals_f32(
         &self,
         py: Python<'_>,

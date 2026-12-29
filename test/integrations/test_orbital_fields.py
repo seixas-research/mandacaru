@@ -27,8 +27,8 @@ def h2():
 @pytest.fixture(scope="module")
 def atoms():
     molecule = h2()
-    calc = Mandacaru(method="dft", atoms=molecule, xc="pbe", grid_spacing=0.5, trace=False,
-                     parallelization={"threads": 1})
+    calc = Mandacaru(method="dft", atoms=molecule, xc="pbe", basis={"name": "NAO-AE", "size": "SZ"},
+                     grid_spacing=0.5, trace=False, parallelization={"threads": 1})
     molecule.get_potential_energy()
     yield molecule
     calc.close()
@@ -52,9 +52,9 @@ def test_the_field_carries_its_units_and_a_kinetic_energy_of_the_size_of_h2(atom
     assert field.units == "Ha/Bohr^3"
     assert calc.volumetric_field("density").units == "e/Bohr^3"
     assert field.n_electrons == pytest.approx(2.0, abs=1e-10)
-    # The converged kinetic energy of H2 is about 1.17 Ha (the virial theorem, T = -E); the minimal
-    # HAO basis on this coarse 0.5 Angstrom grid gives 0.83 (measured). This is only a size check:
-    # the exact comparison with the kinetic matrix is the Rust test's.
+    # The converged kinetic energy of H2 is about 1.17 Ha (the virial theorem, T = -E); a minimal
+    # basis sampled on this coarse 0.5 Angstrom grid gives less. This is only a size check: the
+    # exact comparison with the kinetic matrix is the Rust test's.
     assert 0.5 < field.integral < 1.5
 
 
@@ -75,7 +75,8 @@ def test_options_that_select_orbitals_are_refused_not_ignored(atoms):
 
 def test_a_finer_grid_is_sampled_from_the_same_orbitals(atoms):
     coarse = atoms.calc.get_elf()
-    fine = atoms.calc.get_elf(grid_spacing=0.3)
+    # The default output grid of NAO-AE is 0.2 Angstrom, whatever the constructor was given.
+    fine = atoms.calc.get_elf(grid_spacing=0.12)
     assert fine.size > coarse.size
     assert np.all((fine >= 0) & (fine <= 1))
 
@@ -93,7 +94,7 @@ def test_write_cube_writes_the_elf_and_the_kinetic_energy_density(atoms, tmp_pat
 
 def test_a_correlated_method_raises_naming_the_mean_field_methods():
     molecule = h2()
-    calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, trace=False, atoms=molecule)
+    calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False, atoms=molecule)
     molecule.get_potential_energy()
     with pytest.raises(ValueError, match='method="dft"'):
         calc.get_elf()

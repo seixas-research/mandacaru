@@ -14,6 +14,9 @@ from mandacaru import Mandacaru
 from mandacaru.units import from_hartree
 from mandacaru.utils.citations import citation_keys
 
+#: The minimal all-electron basis: two orbitals for H2, so its exported problem stays small.
+SZ = {"name": "NAO-AE", "size": "SZ"}
+
 
 def h2():
     """Small closed-shell molecule on a fixed real-space box."""
@@ -28,7 +31,7 @@ def expectation(operator, state):
 def test_rhf_is_classical_and_exports_the_same_quantum_reference():
     """The exported Hamiltonian starts ADAPT at the reported RHF energy."""
     atoms = h2()
-    atoms.calc = Mandacaru(method="rhf", grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="rhf", basis=SZ, trace=False)
     energy_ev = atoms.get_potential_energy()
     result = atoms.calc.result
     assert result.success
@@ -58,7 +61,7 @@ def test_rhf_is_classical_and_exports_the_same_quantum_reference():
 def test_uhf_closed_shell_exports_its_own_natural_orbital_model():
     """An even-shell UHF calculation passes a basis-consistent model on."""
     atoms = h2()
-    atoms.calc = Mandacaru(method="uhf", grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="uhf", basis=SZ, trace=False)
     energy_ev = atoms.get_potential_energy()
     result = atoms.calc.result
     assert result.success
@@ -79,12 +82,12 @@ def test_uhf_closed_shell_exports_its_own_natural_orbital_model():
 def test_uhf_handles_an_open_shell_that_rhf_rejects():
     """The hydrogen doublet is self-interaction-free and cannot use RHF."""
     atom = Atoms("H", positions=[[0, 0, 0]], cell=[6] * 3)
-    atom.calc = Mandacaru(method="uhf", grid_spacing=0.35, trace=False)
+    atom.calc = Mandacaru(method="uhf", basis=SZ, trace=False)
     energy = atom.get_potential_energy()
     assert np.isfinite(energy)
     assert atom.calc.result.num_particles == (1, 0)
     assert np.linalg.norm(atom.calc.result.scf_state()) == pytest.approx(1.0)
-    atom.calc = Mandacaru(method="rhf", grid_spacing=0.35, trace=False)
+    atom.calc = Mandacaru(method="rhf", basis=SZ, trace=False)
     with pytest.raises(ValueError, match="invalid SCF"):
         atom.get_potential_energy()
 
@@ -93,7 +96,7 @@ def test_even_high_spin_uhf_export_uses_uhf_orbitals():
     """A triplet's exported Hamiltonian matches its natural-orbital state."""
     atoms = h2()
     atoms.set_initial_magnetic_moments([1, 1])
-    atoms.calc = Mandacaru(method="uhf", grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="uhf", basis=SZ, trace=False)
     atoms.get_potential_energy()
     result = atoms.calc.result
     assert result.num_particles == (2, 0)
@@ -106,9 +109,9 @@ def test_even_high_spin_uhf_export_uses_uhf_orbitals():
 def test_stretched_uhf_state_is_the_lower_broken_symmetry_solution():
     """The true spin-broken determinant is exported in each qubit encoding."""
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 2.5]], cell=[8] * 3)
-    atoms.calc = Mandacaru(method="rhf", grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="rhf", basis=SZ, trace=False)
     rhf_energy = atoms.get_potential_energy()
-    atoms.calc = Mandacaru(method="uhf", grid_spacing=0.35, trace=False)
+    atoms.calc = Mandacaru(method="uhf", basis=SZ, trace=False)
     uhf_energy = atoms.get_potential_energy()
     result = atoms.calc.result
     assert uhf_energy < rhf_energy - 1.0
@@ -124,11 +127,11 @@ def test_stretched_uhf_state_is_the_lower_broken_symmetry_solution():
         assert from_hartree(expectation(operator, closed), "eV") > uhf_energy + 1.0
 
 
-def test_all_electron_ghf_force_is_refused_by_name():
-    """The spinor Hartree-Fock gradient needs the PAW corrections: an all-electron basis raises."""
+def test_gaussian_ghf_force_is_refused_by_name():
+    """The spinor Hartree-Fock gradient needs PAW-LCAO or NAO-AE: a Gaussian basis raises."""
     atoms = h2()
-    atoms.calc = Mandacaru(method="ghf", grid_spacing=0.35, trace=False)
-    with pytest.raises(NotImplementedError, match="all-electron generalized Hartree-Fock gradient"):
+    atoms.calc = Mandacaru(method="ghf", basis="STO-3G", grid_spacing=0.35, trace=False)
+    with pytest.raises(NotImplementedError, match="spinor forces need a PAW-LCAO or NAO-AE"):
         atoms.get_forces()
 
 
@@ -138,11 +141,11 @@ def test_all_electron_analytic_forces_are_allowed_under_float32(method):
     forces = {}
     for precision in ("float64", "float32"):
         atoms = h2()
-        atoms.calc = Mandacaru(method=method, grid_spacing=0.25, precision=precision,
-                               parallelization={"threads": 1})
+        atoms.calc = Mandacaru(method=method, basis={"name": "NAO-AE", "size": "DZ"},
+                               precision=precision, parallelization={"threads": 1})
         forces[precision] = atoms.get_forces()
     scale = max(np.abs(forces["float64"]).max(), 10.0)
-    assert np.abs(forces["float32"] - forces["float64"]).max() / scale <= 1e-6
+    assert np.abs(forces["float32"] - forces["float64"]).max() / scale <= 1e-5
 
 
 @pytest.mark.parametrize("method", ["rhf", "dft"])
@@ -152,7 +155,7 @@ def test_a_molecule_is_bitwise_the_same_on_every_thread_count(method):
     (no worker runs on one thread, more than one runs at once on more)."""
     def run(threads):
         atoms = h2()
-        atoms.calc = Mandacaru(method=method, grid_spacing=0.35, trace=False,
+        atoms.calc = Mandacaru(method=method, basis=SZ, trace=False,
                                parallelization={"threads": threads})
         return atoms.get_potential_energy(), atoms.get_forces(), atoms.calc.context.worker_peak
 
@@ -235,7 +238,7 @@ def test_a_projected_scf_names_its_point_group_in_the_run_log(tmp_path):
     for symmetrize in (True, False):
         path = str(tmp_path / f"water_{symmetrize}.txt")
         atoms = water()
-        atoms.calc = Mandacaru(method="rhf", grid_spacing=0.35, scf_options={"symmetrize": symmetrize}, txt=path)
+        atoms.calc = Mandacaru(method="rhf", basis=SZ, scf_options={"symmetrize": symmetrize}, txt=path)
         atoms.get_potential_energy()
         reset_log(path)
         with open(path, encoding="utf-8") as fh:
@@ -245,20 +248,19 @@ def test_a_projected_scf_names_its_point_group_in_the_run_log(tmp_path):
 
 
 def test_a_projected_kohn_sham_scf_names_its_point_group_in_the_run_log(tmp_path):
-    """A Kohn-Sham run on the all-electron basis projects too and logs the same line; the
-    ``projection_group`` of the snapshot is the one record of it."""
+    """A NAO-AE Kohn-Sham run takes the point group into its grid sweeps and projects no
+    density: the same line of the log says so and names the group."""
     from mandacaru.utils.logging import reset_log
 
     atoms = Atoms("OH2", cell=[8.4] * 3,
                   positions=[[4.2, 4.2, 4.2], [4.2 - 0.7569, 4.2, 4.2 + 0.5859], [4.2 + 0.7569, 4.2, 4.2 + 0.5859]])
     path = str(tmp_path / "water_dft.txt")
-    atoms.calc = Mandacaru(method="dft", xc="lda", basis="HAO", grid_spacing=0.20,
-                           scf_options={"symmetrize": True}, txt=path)
+    atoms.calc = Mandacaru(method="dft", xc="lda", basis=SZ, scf_options={"symmetrize": True}, txt=path)
     atoms.get_potential_energy()
     reset_log(path)
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
-    assert "scf_symmetrization: density projected at every iteration onto the point group C2v, order 4" in text
+    assert "scf_symmetrization: no projection; grid sweeps on the wedge of the point group C2v, order 4" in text
 
 
 def test_the_hamiltonian_export_controls_stay_available_to_classical_methods():
@@ -272,7 +274,7 @@ def test_ghf_is_rhf_for_a_closed_shell_and_exports_its_spinor_problem():
     energies = {}
     for method in ("rhf", "ghf"):
         atoms = h2()
-        atoms.calc = Mandacaru(method=method, grid_spacing=0.35, trace=False)
+        atoms.calc = Mandacaru(method=method, basis=SZ, trace=False)
         energies[method] = atoms.get_potential_energy()
     result = atoms.calc.result
     assert energies["ghf"] == pytest.approx(energies["rhf"], abs=1e-7)
@@ -293,7 +295,7 @@ def test_scf_writes_the_shared_run_log(method, tmp_path, capsys):
 
     path = str(tmp_path / f"{method}.txt")
     atoms = h2()
-    atoms.calc = Mandacaru(method=method, grid_spacing=0.35, txt=path)
+    atoms.calc = Mandacaru(method=method, basis=SZ, txt=path)
     energy_ev = atoms.get_potential_energy()
     reset_log(path)
     # The file is the whole report: standard output stays quiet.

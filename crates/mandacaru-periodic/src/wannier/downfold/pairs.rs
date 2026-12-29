@@ -1060,16 +1060,20 @@ pub(crate) fn onsite_factors<R: PeriodicReal>(
                 _ => -value.im,
             }
         });
-        let eigen = ((&k + k.transpose()) * R::constant(0.5)).symmetric_eigen();
-        let largest = eigen
-            .eigenvalues
+        // The raw projector basis gives entries of 1e5 and more next to the small ones, and the
+        // matrix `[[Re, -Im], [-Im, -Re]]` has its eigenvalues in `+-` pairs: nalgebra's QR
+        // iteration leaves a residual of percent on it (measured, H of `lda-sr`: 1e4 against 3e5),
+        // so the decomposition is checked and redone by Jacobi rotations where it fails.
+        let (eigenvalues, eigenvectors) =
+            mandacaru_math::linalg::checked_symmetric((&k + k.transpose()) * R::constant(0.5))?;
+        let largest = eigenvalues
             .iter()
             .fold(R::ZERO, |a, v| if v.mag() > a { v.mag() } else { a });
         // The eigenvalues' resolution: `1e-14` of the largest at float64, the rounding of the
         // largest at float32.
         let floor = raised_tolerance::<R>(1e-14, 16) * largest;
         let kept: Vec<usize> = (0..2 * d)
-            .filter(|&j| eigen.eigenvalues[j].mag() > floor)
+            .filter(|&j| eigenvalues[j].mag() > floor)
             .collect();
         for t in 0..cell.cells {
             // The projections of every mode on this atom copy, in the basis of the tensor.
@@ -1093,12 +1097,12 @@ pub(crate) fn onsite_factors<R: PeriodicReal>(
                 }
             });
             for &j in &kept {
-                let g = eigen.eigenvectors.column(j).transpose() * &y;
+                let g = eigenvectors.column(j).transpose() * &y;
                 let g = DMatrix::from_fn(n, n, |r, s| {
                     R::constant(0.5) * (g[r * n + s] + g[s * n + r])
                 });
                 factors.push(g);
-                weights.push(eigen.eigenvalues[j]);
+                weights.push(eigenvalues[j]);
             }
         }
     }

@@ -48,7 +48,8 @@
 //! truncating the eigenpairs of a part would give back a leaf with the other transfers. The
 //! masked operator is the translation average (a contraction in the operator norm) of the
 //! truncated one, so the bound above covers it.
-use super::{integrals::Eri, invalid, real::MolecularReal};
+use super::integrals::{packed_len, pair, unpack_pair, Eri, DEFAULT_CHOLESKY_TOLERANCE_HA};
+use super::{invalid, real::MolecularReal};
 use mandacaru_algebra::{Encoding, MomentumBlocks, Operator, Term};
 use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::{product, raised_tolerance, Context, Error, Reservation, Result};
@@ -104,6 +105,26 @@ impl Representation {
             ))),
         }
     }
+}
+
+/// The Cholesky factors of the real two-electron integrals `value(p, r, q, s) = (pr|qs)` of `n`
+/// orbitals: the first factorization of a model that holds its tensor rather than the factors of
+/// molecular integrals (a crystal's).
+pub(crate) fn pair_eri<R: MolecularReal>(
+    ctx: &Context,
+    n: usize,
+    value: impl Fn(usize, usize, usize, usize) -> R,
+) -> Result<Eri<R>> {
+    let pairs = packed_len(n)?;
+    let mut values = ctx.allocate::<R>(packed_len(pairs)?)?;
+    for a in 0..pairs {
+        let (p, r) = unpack_pair(a);
+        for b in 0..=a {
+            let (q, s) = unpack_pair(b);
+            values.as_mut_slice()[pair(a, b)] = value(p, r, q, s);
+        }
+    }
+    Eri::Packed { m: n, values }.cholesky(ctx, DEFAULT_CHOLESKY_TOLERANCE_HA / 10.)
 }
 
 /// The kept eigenvalue and the dropped one of a leaf nearest in magnitude, `(t, s, gap)` with the

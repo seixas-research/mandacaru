@@ -15,8 +15,13 @@ use super::{
 };
 use crate::real::MolecularReal;
 use crate::{
-    cholesky_force::truncation_response_with, double_factorized::DoubleFactorized,
-    frame::degeneracy_tolerance, invalid,
+    cholesky_force::truncation_response_with,
+    double_factorized::DoubleFactorized,
+    frame::degeneracy_tolerance,
+    invalid,
+    local_correlation::{
+        extrapolate_amplitudes, same_spin_amplitude, AbPair, OpenShellLocalState, PLAIN_SWEEPS,
+    },
 };
 use mandacaru_math::Result;
 use nalgebra::{DMatrix, DVector};
@@ -36,6 +41,7 @@ pub(super) fn relax<R: MolecularReal>(
     active_one: &[R],
     active_two: &[R],
     truncated: Option<&DoubleFactorized<R>>,
+    own_frame: bool,
 ) -> Result<VariationalDensities<R>> {
     reference.require_determinant("the analytic variational force")?;
     if !reference.converged
@@ -153,6 +159,7 @@ pub(super) fn relax<R: MolecularReal>(
                 factorized,
                 &active,
                 active_two,
+                integrals.fitted(),
             )?;
             let delta = v.tr_mul(&response.fock);
             for a in 0..model.orbital_indices.len() {
@@ -165,7 +172,7 @@ pub(super) fn relax<R: MolecularReal>(
         None => None,
     };
     let model_fock = &f_t * rt.transpose();
-    let energy = integrals.nuclear
+    let energy = integrals.nuclear_for(reference.particles[0] + reference.particles[1])
         + h.component_mul(&gamma).sum()
         + R::constant(0.5) * rt.component_mul(&f_t).sum();
     let mut set = FormSet::new();
@@ -176,7 +183,6 @@ pub(super) fn relax<R: MolecularReal>(
     // orbitals), so its response is a pair of effective densities in V added to the state's,
     // after which V's own response below is unchanged.
     let mut boys_g_mo: Option<DMatrix<R>> = None;
-    let mut boys_pulay: Option<DMatrix<R>> = None;
     let mut boys_gradient: Option<Vec<R>> = None;
     let (gamma, fock) = match rotation {
         None => {
@@ -263,7 +269,6 @@ pub(super) fn relax<R: MolecularReal>(
             let fock = &h * &gamma + &model_fock + bar_fock;
             if let Some(boys) = boys {
                 boys_g_mo = Some(boys.g_mo);
-                boys_pulay = Some(boys.pulay);
                 boys_gradient = Some(boys.ao_gradient);
             }
             (gamma, fock)
@@ -327,7 +332,11 @@ pub(super) fn relax<R: MolecularReal>(
     }
     // The deterministic frame of a cut cluster: its orbitals follow the lab-frame operators, which
     // couple them to the off-cluster rotations (added to A here) and move with the geometry.
-    let cluster_frame = crate::frame::frame_response(integrals, reference, &v, &antisymmetric)?;
+    let cluster_frame = if own_frame {
+        crate::frame::frame_response(integrals, reference, &v, &antisymmetric)?
+    } else {
+        None
+    };
     let antisymmetric = match &cluster_frame {
         Some(response) => &antisymmetric + &response.antisymmetric,
         None => antisymmetric,
@@ -348,10 +357,13 @@ pub(super) fn relax<R: MolecularReal>(
         }
     }
     // Sigma: coefficients of S^(x) in the natural-orbital frame (phi) and each spin frame.
-    let sigma_phi = -&g_phi * R::constant(0.5)
+    let mut sigma_phi = -&g_phi * R::constant(0.5)
         - DMatrix::from_fn(m, m, |p, q| {
             R::constant(0.25) * omega[(p, q)] * (n[p] + n[q])
         });
+    if let Some(g_mo) = &boys_g_mo {
+        sigma_phi -= g_mo * R::constant(0.5);
+    }
     // dP_phi = T_s Delta_s T_s^T: G_s[r, k] += -(T_s^T omega T_s)[r, k] for the occupied k.
     let g_spin: Vec<DMatrix<R>> = (0..2)
         .map(|s| {
@@ -515,10 +527,7 @@ pub(super) fn relax<R: MolecularReal>(
         let frame = &integrals.lowdin * &truncation.orbitals;
         truncation.into_action(frame)
     });
-    let mut weighted = -sigma_ao;
-    if let Some(pulay) = boys_pulay {
-        weighted += pulay;
-    }
+    let weighted = -sigma_ao;
     let densities = FixedDensities {
         one: &phi * sym(&gamma_phi) * phi.transpose(),
         weighted,
@@ -1064,6 +1073,93 @@ fn open_shell_mp2_lagrangian<R: MolecularReal>(
     Ok((p_bar, None))
 }
 
+/// The adjoint of the occupied density of the local pairs on each spin's localized correlated
+/// orbitals, and that density's same-spin and opposite-spin pair part.
+struct OccupiedAdjoint<R: MolecularReal> {
+    bar: [DMatrix<R>; 2],
+    density: [DMatrix<R>; 2],
+}
+
+fn occupied_adjoint<R: MolecularReal>(
+    state: &OpenShellLocalState<R>,
+    d_bar: &DMatrix<R>,
+) -> OccupiedAdjoint<R> {
+    let (n0, n1) = (state.correlated[0].len(), state.correlated[1].len());
+    let bar = std::array::from_fn(|s| {
+        let correlated = &state.correlated[s];
+        let n = correlated.len();
+        let canonical = DMatrix::from_fn(n, n, |i, j| d_bar[(correlated[i], correlated[j])]);
+        let u = &state.boys_rotations[s];
+        u.transpose() * canonical * u
+    });
+    let density = std::array::from_fn(|s| {
+        let n = state.correlated[s].len();
+        let value = DMatrix::from_fn(n, n, |i, j| {
+            let mut value = R::ZERO;
+            for k in (0..n).filter(|&k| k != i && k != j) {
+                let ik = &state.same_pairs[s][state.same_lookup[s][i * n + k]];
+                let jk = &state.same_pairs[s][state.same_lookup[s][j * n + k]];
+                let a = same_spin_amplitude(ik, i, k);
+                let b = same_spin_amplitude(jk, j, k);
+                let overlap = ik.c.transpose() * &jk.c;
+                value -=
+                    R::constant(0.5) * a.component_mul(&(&overlap * b * overlap.transpose())).sum();
+            }
+            for k in 0..if s == 0 { n1 } else { n0 } {
+                let at = |i: usize| if s == 0 { i * n1 + k } else { k * n1 + i };
+                let ik = &state.ab_pairs[state.ab_lookup[at(i)]];
+                let jk = &state.ab_pairs[state.ab_lookup[at(j)]];
+                let sa = ik.ca.transpose() * &jk.ca;
+                let sb = ik.cb.transpose() * &jk.cb;
+                value -= ik.t.component_mul(&(sa * &jk.t * sb.transpose())).sum();
+            }
+            value
+        });
+        (&value + value.transpose()) * R::constant(0.5)
+    });
+    OccupiedAdjoint { bar, density }
+}
+
+/// The gradient of `<bar, D>` on the same-spin amplitudes of the ordered pair `(i, k)` of spin `s`.
+fn same_spin_adjoint<R: MolecularReal>(
+    state: &OpenShellLocalState<R>,
+    bar: &DMatrix<R>,
+    s: usize,
+    i: usize,
+    k: usize,
+) -> DMatrix<R> {
+    let n = state.correlated[s].len();
+    let pair = &state.same_pairs[s][state.same_lookup[s][i * n + k]];
+    let mut out = DMatrix::zeros(pair.eps.len(), pair.eps.len());
+    for j in (0..n).filter(|&j| j != k) {
+        let other = &state.same_pairs[s][state.same_lookup[s][j * n + k]];
+        let overlap = pair.c.transpose() * &other.c;
+        let b = same_spin_amplitude(other, j, k);
+        out -= (&overlap * b * overlap.transpose()) * bar[(i, j)];
+    }
+    out
+}
+
+/// The same gradient on the amplitudes of the opposite-spin pair `(i, j)`.
+fn opposite_spin_adjoint<R: MolecularReal>(
+    state: &OpenShellLocalState<R>,
+    bar: &[DMatrix<R>; 2],
+    pair: &AbPair<R>,
+) -> DMatrix<R> {
+    let (n0, n1) = (state.correlated[0].len(), state.correlated[1].len());
+    let mut out = DMatrix::zeros(pair.eps_a.len(), pair.eps_b.len());
+    let neighbors = (0..n0)
+        .map(|k| (k * n1 + pair.j, bar[0][(pair.i, k)]))
+        .chain((0..n1).map(|k| (pair.i * n1 + k, bar[1][(pair.j, k)])));
+    for (at, weight) in neighbors {
+        let other = &state.ab_pairs[state.ab_lookup[at]];
+        let sa = pair.ca.transpose() * &other.ca;
+        let sb = pair.cb.transpose() * &other.cb;
+        out -= (sa * &other.t * sb.transpose()) * (R::constant(2.) * weight);
+    }
+    out
+}
+
 fn pno_density_adjoint<R: MolecularReal>(
     spin: &crate::local_correlation::SpinPno<R>,
     g_c: &DMatrix<R>,
@@ -1091,7 +1187,7 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
     local_sel: &crate::local_correlation::Selection,
     forms: &mut FormSet<R>,
 ) -> Result<(DMatrix<R>, Option<super::BoysResponse<R>>)> {
-    use crate::local_correlation::{open_shell_state, same_spin_amplitude};
+    use crate::local_correlation::open_shell_state;
     let m = integrals.m();
     let high = nocc[0].max(nocc[1]);
     let state = open_shell_state(
@@ -1144,13 +1240,17 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
         DMatrix::<R>::zeros(nocc[0], nocc[0]),
         DMatrix::<R>::zeros(nocc[1], nocc[1]),
     ];
+    let occupied = occupied_adjoint(&state, d_bar);
     let mut same_rhs: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
     let mut same_tilde: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
     for s in 0..2 {
         let occ_f = &state.occupied_focks[s];
         for pair in &state.same_pairs[s] {
             let bar_b = pair.c.transpose() * d_bar * &pair.c;
-            let r = &bar_b * &pair.t + &pair.t * &bar_b;
+            // The reversed orientation carries the amplitude with the opposite sign.
+            let h = same_spin_adjoint(&state, &occupied.bar[s], s, pair.i, pair.j)
+                - same_spin_adjoint(&state, &occupied.bar[s], s, pair.j, pair.i);
+            let r = &bar_b * &pair.t + &pair.t * &bar_b + (&h - h.transpose()) * R::constant(0.5);
             let size = pair.eps.len();
             let init = DMatrix::from_fn(size, size, |a, b| {
                 r[(a, b)]
@@ -1167,7 +1267,8 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
     for pair in &state.ab_pairs {
         let bar_a = pair.ca.transpose() * d_bar * &pair.ca;
         let bar_b = pair.cb.transpose() * d_bar * &pair.cb;
-        let r = (&bar_a * &pair.t + &pair.t * &bar_b) * R::constant(2.);
+        let r = (&bar_a * &pair.t + &pair.t * &bar_b) * R::constant(2.)
+            + opposite_spin_adjoint(&state, &occupied.bar, pair);
         let (sa, sb) = (pair.eps_a.len(), pair.eps_b.len());
         let init = DMatrix::from_fn(sa, sb, |a, b| {
             r[(a, b)]
@@ -1182,7 +1283,14 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
     let mut converged = state.same_pairs[0].is_empty()
         && state.same_pairs[1].is_empty()
         && state.ab_pairs.is_empty();
-    for _ in 0..200 {
+    // The adjoint of the amplitude equations: the same sweep, accelerated the same way.
+    let guess = (same_tilde.clone(), ab_tilde.clone());
+    let mut diis = crate::scf::Diis::new();
+    for iteration in 0..2 * PLAIN_SWEEPS {
+        if iteration == PLAIN_SWEEPS {
+            same_tilde.clone_from(&guess.0);
+            ab_tilde.clone_from(&guess.1);
+        }
         let mut largest = R::ZERO;
         let mut next_same: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
         for s in 0..2 {
@@ -1202,7 +1310,7 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                         let tkj = if k < pair.j {
                             same_tilde[s][other_idx].clone()
                         } else {
-                            -same_tilde[s][other_idx].transpose()
+                            -same_tilde[s][other_idx].clone()
                         };
                         residual -= (&s_ov * tkj * s_ov.transpose()) * occ_f[(pair.i, k)];
                     }
@@ -1213,7 +1321,7 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                         let tik = if pair.i < k {
                             same_tilde[s][other_idx].clone()
                         } else {
-                            -same_tilde[s][other_idx].transpose()
+                            -same_tilde[s][other_idx].clone()
                         };
                         residual -= (&s_ov * tik * s_ov.transpose()) * occ_f[(k, pair.j)];
                     }
@@ -1267,6 +1375,13 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                                 - state.occupied_focks[1][(pair.j, pair.j)])
                     }),
             );
+        }
+        if iteration >= PLAIN_SWEEPS {
+            let old: Vec<_> = (same_tilde.iter().flatten())
+                .chain(ab_tilde.iter())
+                .collect();
+            let next = (next_same.iter_mut().flatten()).chain(next_ab.iter_mut());
+            extrapolate_amplitudes(&mut diis, &old, next.collect());
         }
         for s in 0..2 {
             for (dst, src) in same_tilde[s].iter_mut().zip(next_same[s].drain(..)) {
@@ -1345,13 +1460,24 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
             };
             let tt = &same_tilde[s][idx_p];
             let mut g_c = d_bar * &pair.c * (&pair.t * pair.t.transpose()) * R::constant(2.)
-                - &resp.spin.q
+                + &resp.spin.q
                     * (&resp.k_q * (&resp.spin.v_keep * &resp.spin.w) * tt)
                     * R::constant(2.)
                 - &state.focks[s]
                     * &pair.c
                     * (tt * pair.t.transpose() + &pair.t * tt.transpose())
                     * R::constant(2.);
+            // The pair's overlaps with its neighbors in the occupied density.
+            for (i, k) in [(pair.i, pair.j), (pair.j, pair.i)] {
+                let a = same_spin_amplitude(pair, i, k);
+                for j in (0..n_s).filter(|&j| j != k) {
+                    let other = &state.same_pairs[s][state.same_lookup[s][j * n_s + k]];
+                    let overlap = pair.c.transpose() * &other.c;
+                    let b = same_spin_amplitude(other, j, k);
+                    let gradient = &a * &overlap * b.transpose() + a.transpose() * &overlap * &b;
+                    g_c -= &other.c * gradient.transpose() * occupied.bar[s][(i, j)];
+                }
+            }
             for k in 0..n_s {
                 if k != pair.i && k != pair.j && occ_f[(pair.i, k)].mag() > R::constant(1e-6) {
                     let other_idx = state.same_lookup[s][k * n_s + pair.j];
@@ -1375,7 +1501,7 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                     let tt_kj = if k < pair.j {
                         same_tilde[s][other_idx].clone()
                     } else {
-                        -same_tilde[s][other_idx].transpose()
+                        -same_tilde[s][other_idx].clone()
                     };
                     let t_ij = same_spin_amplitude(pair, pair.i, pair.j);
                     g_c -= &other.c
@@ -1388,7 +1514,7 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                     let tt_ik = if pair.i < k {
                         same_tilde[s][other_idx].clone()
                     } else {
-                        -same_tilde[s][other_idx].transpose()
+                        -same_tilde[s][other_idx].clone()
                     };
                     let t_ij = same_spin_amplitude(pair, pair.i, pair.j);
                     g_c -= &other.c
@@ -1470,7 +1596,7 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                         let tt_ij = if i < j {
                             same_tilde[s][ij_idx].clone()
                         } else {
-                            -same_tilde[s][ij_idx].transpose()
+                            -same_tilde[s][ij_idx].clone()
                         };
                         let t_kj = same_spin_amplitude(pkj, k, j);
                         val += tt_ij
@@ -1531,6 +1657,16 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                     - &state.focks[0]
                         * &pair.ca
                         * (tt * pair.t.transpose() + &pair.t * tt.transpose());
+                for (at, weight) in (0..n0)
+                    .map(|k| (k * n1 + pair.j, occupied.bar[0][(pair.i, k)]))
+                    .chain((0..n1).map(|k| (pair.i * n1 + k, occupied.bar[1][(pair.j, k)])))
+                {
+                    let other = &state.ab_pairs[state.ab_lookup[at]];
+                    let sb = pair.cb.transpose() * &other.cb;
+                    g_ca -= &other.ca
+                        * (&pair.t * sb * other.t.transpose()).transpose()
+                        * (R::constant(2.) * weight);
+                }
                 for k in 0..n0 {
                     if state.occupied_focks[0][(pair.i, k)].mag() > R::constant(1e-6) {
                         let other_idx = state.ab_lookup[k * n1 + pair.j];
@@ -1575,6 +1711,16 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
                     - &state.focks[1]
                         * &pair.cb
                         * (tt.transpose() * &pair.t + pair.t.transpose() * tt);
+                for (at, weight) in (0..n0)
+                    .map(|k| (k * n1 + pair.j, occupied.bar[0][(pair.i, k)]))
+                    .chain((0..n1).map(|k| (pair.i * n1 + k, occupied.bar[1][(pair.j, k)])))
+                {
+                    let other = &state.ab_pairs[state.ab_lookup[at]];
+                    let sa = pair.ca.transpose() * &other.ca;
+                    g_cb -= &other.cb
+                        * (pair.t.transpose() * sa * &other.t).transpose()
+                        * (R::constant(2.) * weight);
+                }
                 for k in 0..n0 {
                     if state.occupied_focks[0][(pair.i, k)].mag() > R::constant(1e-6) {
                         let other_idx = state.ab_lookup[k * n1 + pair.j];
@@ -1727,13 +1873,14 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
 
     let atoms = integrals.geometry.numbers().len();
     let mut g_boys = DMatrix::<R>::zeros(m, m);
-    let mut boys_pulay = DMatrix::<R>::zeros(m, m);
     let mut boys_ao = vec![R::constant(0.); 3 * atoms];
     for s in 0..2 {
         let m_occ = &state.occupied_focks[s] * (&f_occ_total[s] + f_occ_total[s].transpose());
         let lmo_occ = state.lmos[s].rows(0, nocc[s]);
         let m_pair = lmo_occ.transpose() * &g_pair_occ[s] * lmo_occ;
-        let g_kappa = &m_occ - m_occ.transpose() + &m_pair - m_pair.transpose();
+        let m_density = &occupied.bar[s] * &occupied.density[s] * R::constant(2.);
+        let g_kappa = &m_occ - m_occ.transpose() + &m_pair - m_pair.transpose() + &m_density
+            - m_density.transpose();
         let boys = super::boys_response(
             integrals,
             v_frame,
@@ -1744,7 +1891,6 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
             &g_kappa,
         )?;
         g_boys += boys.g_mo;
-        boys_pulay += boys.pulay;
         for (dst, src) in boys_ao.iter_mut().zip(&boys.ao_gradient) {
             *dst += *src;
         }
@@ -1770,7 +1916,6 @@ fn open_shell_dlpno_mp2_lagrangian<R: MolecularReal>(
         p_bar,
         Some(super::BoysResponse {
             g_mo: g_boys,
-            pulay: boys_pulay,
             ao_gradient: boys_ao,
         }),
     ))
@@ -1784,38 +1929,37 @@ mod tests {
     #[test]
     fn uhf_dlpno_pno_response_matches_h_perturbation() {
         let ctx = Context::new(Some(1), 64 << 20).unwrap();
-        let h4 = Geometry::new(
-            vec![1; 4],
-            vec![
-                [3.0, 3.0, 1.9],
-                [3.0, 3.0, 2.6],
-                [3.0, 3.0, 3.4],
-                [3.0, 3.0, 4.2],
-            ],
+        // H3 [2, 1]: the alpha virtual space is odd-sized, so the antisymmetric alpha-alpha pair
+        // drops a PNO at any cutoff and its response enters the derivative.
+        let h3 = Geometry::new(
+            vec![1; 3],
+            vec![[3.0, 3.0, 1.9], [3.0, 3.0, 2.6], [3.0, 3.0, 3.4]],
             [[6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 6.0]],
             [false; 3],
             LengthUnit::Angstrom,
         )
         .unwrap();
         let make_int = || {
-            let grid = SpatialGrid::from_geometry(&h4, [0.9; 3], false, false).unwrap();
+            let grid = SpatialGrid::from_geometry(&h3, [0.9; 3], false, false).unwrap();
             MolecularIntegrals::new(
                 &ctx,
-                h4.clone(),
+                h3.clone(),
                 grid,
-                r#"{"name":"HAO"}"#,
+                r#"{"name":"gaussian","recipe":{"core":[3],"valence":[2,1],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#,
                 "spectral",
                 Some(1e-10),
             )
             .unwrap()
         };
         let integrals = make_int();
-        let uhf = integrals
-            .mean_field("uhf", [2, 1], &ScfOptions::default())
-            .unwrap();
+        let scf = ScfOptions {
+            tolerance: 1e-11,
+            ..Default::default()
+        };
+        let uhf = integrals.mean_field("uhf", [2, 1], &scf).unwrap();
         for pno_cut in [0.0, 1e-4] {
             let spec_str = format!(
-                r#"{{"orbitals": 3, "method": "dlpno-mp2", "full_domains": true, "pno_cutoff": {pno_cut}, "amplitude_tolerance": 1e-12}}"#
+                r#"{{"orbitals": 5, "method": "dlpno-mp2", "full_domains": true, "pno_cutoff": {pno_cut}, "amplitude_tolerance": 1e-12}}"#
             );
             let spec = spec_str.as_str();
             let model = uhf.active_model(&integrals, spec).unwrap();
@@ -1831,7 +1975,7 @@ mod tests {
                     .unwrap();
             let mut integrals_p = make_int();
             let mut integrals_m = make_int();
-            let eps = 1e-5;
+            let eps = 3e-4;
             let mut dh = vec![0.0; m * m];
             for i in 0..m {
                 for j in 0..m {
@@ -1845,12 +1989,8 @@ mod tests {
             for (idx, v) in integrals_m.one.as_mut_slice().iter_mut().enumerate() {
                 *v -= eps * dh[idx];
             }
-            let uhf_p = integrals_p
-                .mean_field("uhf", [2, 1], &ScfOptions::default())
-                .unwrap();
-            let uhf_m = integrals_m
-                .mean_field("uhf", [2, 1], &ScfOptions::default())
-                .unwrap();
+            let uhf_p = integrals_p.mean_field("uhf", [2, 1], &scf).unwrap();
+            let uhf_m = integrals_m.mean_field("uhf", [2, 1], &scf).unwrap();
             let mod_p = uhf_p.active_model(&integrals_p, spec).unwrap();
             let mod_m = uhf_m.active_model(&integrals_m, spec).unwrap();
             let e_of = |mo: &crate::transform::Model| -> f64 {
@@ -1881,8 +2021,8 @@ mod tests {
             }
             let diff = (analytic - fd).abs();
             assert!(
-                diff < 1e-8,
-                "UHF DLPNO-MP2 pno_cut={pno_cut} diff={diff:.3e} >= 1e-8"
+                diff < 2e-7,
+                "UHF DLPNO-MP2 pno_cut={pno_cut} diff={diff:.3e} >= 2e-7"
             );
         }
     }

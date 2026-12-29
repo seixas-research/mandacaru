@@ -141,9 +141,9 @@ pub fn exchange_correlation_in<R: Real + xc::Scalar>(
 /// fixed `tau` (the derivative of the energy in the density, through the density and its
 /// gradient only) and `tau_derivative`, `de/dtau` per spin channel at every node. The orbital
 /// equation of a generalized Kohn-Sham atom carries it as `-1/2 div(de/dtau grad phi)`.
-pub struct RadialMetaXc {
-    pub xc: RadialXc,
-    pub tau_derivative: Buffer<f64>,
+pub struct RadialMetaXc<R: Real = f64> {
+    pub xc: RadialXc<R>,
+    pub tau_derivative: Buffer<R>,
 }
 
 /// Radial meta-GGA of the density `rho` and the spin-summed orbital kinetic-energy density `tau`
@@ -157,11 +157,23 @@ pub fn exchange_correlation_meta(
     functional: &str,
     relativistic: bool,
 ) -> Result<RadialMetaXc> {
+    exchange_correlation_meta_in::<f64>(ctx, r, rho, tau, functional, relativistic)
+}
+
+/// [`exchange_correlation_meta`] in the scalar `R`; at `f64` it is that function.
+pub fn exchange_correlation_meta_in<R: Real + xc::Scalar>(
+    ctx: &Context,
+    r: &[R],
+    rho: &[R],
+    tau: &[R],
+    functional: &str,
+    relativistic: bool,
+) -> Result<RadialMetaXc<R>> {
     let kind = xc::semilocal_atomic(functional)?;
     if !kind.meta() {
         return Err(invalid("a radial kinetic-energy density needs a meta-GGA"));
     }
-    if tau.len() != rho.len() || tau.iter().any(|t| !t.is_finite() || *t < 0.) {
+    if tau.len() != rho.len() || tau.iter().any(|t| !t.is_finite_value() || *t < R::ZERO) {
         return Err(invalid(
             "the radial kinetic-energy density must be finite, nonnegative and on the density's grid",
         ));

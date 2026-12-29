@@ -57,7 +57,7 @@ fn signed_paw_corrections_stay_separate_from_positive_coulomb_cholesky() {
         )
         .unwrap();
         let grid = SpatialGrid::from_geometry(&geometry, [1.; 3], false, false).unwrap();
-        let basis = Basis::build(&ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+        let basis = Basis::build(&ctx, &geometry, crate::basis_specs::GTO_MINIMAL).unwrap();
         let samples = basis.sample(&ctx, &grid, Default::default()).unwrap();
         let corrections = MolecularCorrections {
             dft: None,

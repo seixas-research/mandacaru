@@ -21,9 +21,9 @@ use mandacaru_math::Result;
 use nalgebra::{DMatrix, DVector, Matrix3, Matrix6, SymmetricEigen, Vector6};
 
 /// Conversion factor from Hartree/Bohr³ to GPa (~29421.0157 GPa).
-pub const HARTREE_PER_BOHR3_TO_GPA: f64 =
-    HARTREE_TO_EV * ELEMENTARY_CHARGE_COULOMB / (BOHR_TO_METER * BOHR_TO_METER * BOHR_TO_METER)
-        * 1e-9;
+pub const HARTREE_PER_BOHR3_TO_GPA: f64 = HARTREE_TO_EV * ELEMENTARY_CHARGE_COULOMB
+    / (BOHR_TO_METER * BOHR_TO_METER * BOHR_TO_METER)
+    * 1e-9;
 
 /// Voigt pair index mapping: `0=xx, 1=yy, 2=zz, 3=yz, 4=xz, 5=xy`.
 pub const VOIGT_PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (1, 2), (0, 2), (0, 1)];
@@ -94,6 +94,15 @@ pub fn deformation_gradient(v: &[f64; 6], convention: StrainConvention) -> Resul
             // F = (I + 2 eta)^{1/2} via exact 3x3 symmetric eigendecomposition.
             let c_mat = Matrix3::identity() + 2.0 * eta;
             let eig = SymmetricEigen::new(c_mat);
+            let (values, vectors) = mandacaru_math::linalg::verify_symmetric(
+                DMatrix::from_column_slice(3, 3, c_mat.as_slice()),
+                DVector::from_column_slice(eig.eigenvalues.as_slice()),
+                DMatrix::from_column_slice(3, 3, eig.eigenvectors.as_slice()),
+            )?;
+            let eig = SymmetricEigen {
+                eigenvalues: nalgebra::Vector3::from_column_slice(values.as_slice()),
+                eigenvectors: Matrix3::from_column_slice(vectors.as_slice()),
+            };
             if eig.eigenvalues.iter().any(|&l| l <= 0.0) {
                 return Err(invalid(
                     "Lagrangian strain metric I + 2*eta is not positive definite",
@@ -385,6 +394,126 @@ pub fn fit_stiffness_energy_strain(
     Ok((symmetrize_stiffness(&c, rotations), residual))
 }
 
+/// [`fit_stiffness_energy_strain`] for chosen strain directions, which need not determine the
+/// whole tensor: the entries they do not determine are NaN.
+pub fn fit_chosen_energy_strain(
+    curvatures: &[([f64; 6], f64)],
+    rotations: &[Matrix3<f64>],
+) -> Result<(Matrix6<f64>, f64)> {
+    let basis = invariant_stiffness_basis(rotations);
+    let mut a_mat = DMatrix::<f64>::zeros(curvatures.len(), basis.len());
+    let mut b_vec = DVector::<f64>::zeros(curvatures.len());
+    for (idx, (direction, curvature)) in curvatures.iter().enumerate() {
+        let eps = Vector6::from_column_slice(direction);
+        b_vec[idx] = *curvature;
+        for (k, bk) in basis.iter().enumerate() {
+            a_mat[(idx, k)] = eps.dot(&(bk * eps));
+        }
+    }
+    fit_determined(&a_mat, &b_vec, &basis)
+}
+
+/// [`fit_stiffness_stress_strain`] for chosen strain directions: the entries they do not
+/// determine are NaN.
+pub fn fit_chosen_stress_strain(
+    samples: &[([f64; 6], [f64; 6])],
+    rotations: &[Matrix3<f64>],
+) -> Result<(Matrix6<f64>, f64)> {
+    let basis = invariant_stiffness_basis(rotations);
+    let mut a_mat = DMatrix::<f64>::zeros(6 * samples.len(), basis.len());
+    let mut b_vec = DVector::<f64>::zeros(6 * samples.len());
+    for (idx, (strain, stress)) in samples.iter().enumerate() {
+        let eps = Vector6::from_column_slice(strain);
+        for comp in 0..6 {
+            b_vec[idx * 6 + comp] = stress[comp];
+            for (k, bk) in basis.iter().enumerate() {
+                a_mat[(idx * 6 + comp, k)] = (bk * eps)[comp];
+            }
+        }
+    }
+    fit_determined(&a_mat, &b_vec, &basis)
+}
+
+/// The least-squares tensor of `a c = b` over the invariant `basis`, keeping the entries that are
+/// the same for every solution (their coefficients lie in the row space of `a`).
+fn fit_determined(
+    a_mat: &DMatrix<f64>,
+    b_vec: &DVector<f64>,
+    basis: &[Matrix6<f64>],
+) -> Result<(Matrix6<f64>, f64)> {
+    if b_vec.is_empty() {
+        return Err(invalid("the elastic fit requires at least one sample"));
+    }
+    // Zero rows up to the number of unknowns, so that the thin decomposition holds every row
+    // direction of `a`.
+    let rows = a_mat.nrows().max(basis.len());
+    let square = a_mat.clone().resize(rows, basis.len(), 0.);
+    let target = b_vec.clone().resize_vertically(rows, 0.);
+    let svd = square.svd(true, true);
+    let coeffs = svd
+        .solve(&target, 1e-10)
+        .map_err(|e| invalid(format!("elastic linear solve failed: {e}")))?;
+    let v_t = svd
+        .v_t
+        .as_ref()
+        .ok_or_else(|| invalid("elastic linear solve has no right vectors"))?;
+    let residual = (a_mat * &coeffs - b_vec).norm() / (b_vec.len() as f64).sqrt();
+    let mut c = Matrix6::<f64>::zeros();
+    for (k, bk) in basis.iter().enumerate() {
+        c += coeffs[k] * bk;
+    }
+    let mut c = symmetrize_stiffness(&c, &[Matrix3::identity()]);
+    for i in 0..6 {
+        for j in 0..6 {
+            let free = v_t
+                .row_iter()
+                .zip(svd.singular_values.iter())
+                .any(|(v, &s)| {
+                    s <= 1e-10
+                        && basis
+                            .iter()
+                            .enumerate()
+                            .map(|(k, bk)| bk[(i, j)] * v[k])
+                            .sum::<f64>()
+                            .abs()
+                            > 1e-8
+                });
+            if free {
+                c[(i, j)] = f64::NAN;
+            }
+        }
+    }
+    Ok((c, residual))
+}
+
+/// The compliance, moduli and stability of a tensor that is not fully determined: all NaN, no
+/// criteria, and not claimed stable.
+pub fn undetermined_elastic_analysis() -> (Matrix6<f64>, MechanicalModuli, BornStability) {
+    let nan = f64::NAN;
+    let moduli = MechanicalModuli {
+        bulk_voigt: nan,
+        bulk_reuss: nan,
+        bulk_hill: nan,
+        shear_voigt: nan,
+        shear_reuss: nan,
+        shear_hill: nan,
+        young_voigt: nan,
+        young_reuss: nan,
+        young_hill: nan,
+        poisson_voigt: nan,
+        poisson_reuss: nan,
+        poisson_hill: nan,
+        pugh_ratio: nan,
+        universal_anisotropy: nan,
+    };
+    let stability = BornStability {
+        stable: false,
+        eigenvalues: [nan; 6],
+        criteria: vec![],
+    };
+    (Matrix6::from_element(nan), moduli, stability)
+}
+
 /// Named Born mechanical stability criterion `(expression, value_in_input_units, satisfied)`.
 #[derive(Clone, Debug)]
 pub struct StabilityCriterion {
@@ -443,7 +572,12 @@ pub fn analyze_elastic_tensor(
 ) -> Result<(Matrix6<f64>, MechanicalModuli, BornStability)> {
     let sym = 0.5 * (c + c.transpose());
     let eig = SymmetricEigen::new(sym);
-    let mut vals: [f64; 6] = std::array::from_fn(|i| eig.eigenvalues[i]);
+    let (eigenvalues, _) = mandacaru_math::linalg::verify_symmetric(
+        DMatrix::from_column_slice(6, 6, sym.as_slice()),
+        DVector::from_column_slice(eig.eigenvalues.as_slice()),
+        DMatrix::from_column_slice(6, 6, eig.eigenvectors.as_slice()),
+    )?;
+    let mut vals: [f64; 6] = std::array::from_fn(|i| eigenvalues[i]);
     vals.sort_by(|a, b| a.total_cmp(b));
     let stable = vals[0] > 0.0;
 
@@ -468,7 +602,11 @@ pub fn analyze_elastic_tensor(
             push(&mut criteria, "C44 > 0", sym[(3, 3)]);
         }
         CrystalSystem::Hexagonal => {
-            push(&mut criteria, "C11 - |C12| > 0", sym[(0, 0)] - sym[(0, 1)].abs());
+            push(
+                &mut criteria,
+                "C11 - |C12| > 0",
+                sym[(0, 0)] - sym[(0, 1)].abs(),
+            );
             push(
                 &mut criteria,
                 "(C11 + C12)*C33 - 2*C13^2 > 0",
@@ -477,7 +615,11 @@ pub fn analyze_elastic_tensor(
             push(&mut criteria, "C44 > 0", sym[(3, 3)]);
         }
         CrystalSystem::Tetragonal => {
-            push(&mut criteria, "C11 - |C12| > 0", sym[(0, 0)] - sym[(0, 1)].abs());
+            push(
+                &mut criteria,
+                "C11 - |C12| > 0",
+                sym[(0, 0)] - sym[(0, 1)].abs(),
+            );
             push(
                 &mut criteria,
                 "(C11 + C12)*C33 - 2*C13^2 > 0",
@@ -487,7 +629,11 @@ pub fn analyze_elastic_tensor(
             push(&mut criteria, "C66 > 0", sym[(5, 5)]);
         }
         CrystalSystem::Trigonal => {
-            push(&mut criteria, "C11 - |C12| > 0", sym[(0, 0)] - sym[(0, 1)].abs());
+            push(
+                &mut criteria,
+                "C11 - |C12| > 0",
+                sym[(0, 0)] - sym[(0, 1)].abs(),
+            );
             push(
                 &mut criteria,
                 "(C11 + C12)*C33 - 2*C13^2 > 0",
@@ -541,8 +687,16 @@ pub fn analyze_elastic_tensor(
     let s_shear = s[(3, 3)] + s[(4, 4)] + s[(5, 5)];
     let inv_br = s_diag + 2.0 * s_off;
     let inv_gr = (4.0 * s_diag - 4.0 * s_off + 3.0 * s_shear) / 15.0;
-    let bulk_reuss = if inv_br.abs() > 1e-15 { 1.0 / inv_br } else { 0.0 };
-    let shear_reuss = if inv_gr.abs() > 1e-15 { 1.0 / inv_gr } else { 0.0 };
+    let bulk_reuss = if inv_br.abs() > 1e-15 {
+        1.0 / inv_br
+    } else {
+        0.0
+    };
+    let shear_reuss = if inv_gr.abs() > 1e-15 {
+        1.0 / inv_gr
+    } else {
+        0.0
+    };
 
     let bulk_hill = 0.5 * (bulk_voigt + bulk_reuss);
     let shear_hill = 0.5 * (shear_voigt + shear_reuss);
@@ -612,7 +766,11 @@ mod tests {
             }
         }
         let basis = invariant_stiffness_basis(&rots);
-        assert_eq!(basis.len(), 3, "cubic stiffness has 3 independent constants");
+        assert_eq!(
+            basis.len(),
+            3,
+            "cubic stiffness has 3 independent constants"
+        );
         let stress_strains = minimal_stress_strains(&rots);
         assert_eq!(
             stress_strains.len(),

@@ -51,7 +51,7 @@ def build(driver, geometry):
         grid = _native.SpatialGrid.from_geometry(geometry.native(), [spacing, spacing, spacing])
     cutoff, _, capped = resolve_filter(options.get("filter_cutoff"), _native.grid_step_max_norm(grid.step_bohr))
     driver._basis_report = report = dict(confinement={}, polarization={}, diffuse={}, options=options, capped=capped, cutoff=cutoff, species=species)
-    tables_of = basis_tables(driver.context, family, options, species, cutoff, report)
+    tables_of = basis_tables(driver.context, family, options, species, cutoff, report, driver._precision)
     arrays = {}
 
     def hold(value):

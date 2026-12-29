@@ -21,7 +21,7 @@ fn float64_chain(ctx: &Context) -> MolecularIntegrals {
         ctx,
         &primitive,
         [2, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.45 / BOHR,
         None,
     )

@@ -1,7 +1,11 @@
 //! Jellium-convention Ewald sums with analytic forces and strain derivatives.
+//!
+//! The cell, the positions, the lattice vectors and the choice of the two cutoffs are geometry,
+//! formed from the float64 numbers of the request and rounded once into the scalar; the error
+//! functions, exponentials, phases, products and sums are the scalar's.
 use super::invalid;
-use mandacaru_math::{finite, product, Buffer, Context, Reservation, Result, C64};
-use nalgebra::{Matrix3, Vector3};
+use mandacaru_math::{finite, product, smearing::Erfc, Buffer, Context, Reservation, Result};
+use nalgebra::{Complex, ComplexField, Matrix3, Vector3};
 use std::f64::consts::PI;
 struct Vectors {
     values: Vec<Vector3<f64>>,
@@ -38,9 +42,16 @@ fn vectors(ctx: &Context, a: &Matrix3<f64>, cutoff: f64) -> Result<Vectors> {
         _memory: memory,
     })
 }
-pub struct Ewald {
+/// `q e^{i angle}`, the phase taken in the scalar.
+fn polar<R: Erfc>(q: R, angle: R) -> Complex<R> {
+    Complex::new(q * ComplexField::cos(angle), q * ComplexField::sin(angle))
+}
+/// The Ewald system of point charges in the float64 arithmetic of [`EwaldIn`].
+pub type Ewald = EwaldIn<f64>;
+/// The Ewald system of point charges, summed in the scalar `R`.
+pub struct EwaldIn<R> {
     positions: Vec<Vector3<f64>>,
-    charges: Vec<f64>,
+    charges: Vec<R>,
     eta: f64,
     volume: f64,
     real: Vectors,
@@ -50,12 +61,12 @@ pub struct Ewald {
     a: Matrix3<f64>,
     _memory: Reservation,
 }
-pub struct EwaldResult {
-    pub energy: f64,
-    pub forces: Buffer<f64>,
-    pub stress: [f64; 9],
+pub struct EwaldResult<R = f64> {
+    pub energy: R,
+    pub forces: Buffer<R>,
+    pub stress: [R; 9],
 }
-impl Ewald {
+impl<R: Erfc> EwaldIn<R> {
     pub fn new(
         ctx: &Context,
         positions: &[[f64; 3]],
@@ -100,16 +111,20 @@ impl Ewald {
             } else {
                 scale
             };
+        // The tail of each sum in the scalar: a term the scalar cannot hold has vanished.
+        let narrow = R::constant(eta);
         let mut rcut = 1. / eta;
         let mut gcut = 2. * eta;
         for _ in 0..200 {
-            if libm::erfc(eta * rcut) / rcut < tolerance {
+            if (narrow * R::constant(rcut)).erfc().report() / rcut < tolerance {
                 break;
             }
             rcut *= 1.25;
         }
         for _ in 0..200 {
-            if (-gcut * gcut / (4. * eta * eta)).exp() / (gcut * gcut) < tolerance * volume {
+            let g = R::constant(gcut);
+            let gauss = ComplexField::exp(-g * g / (R::constant(4.) * narrow * narrow));
+            if gauss.report() / (gcut * gcut) < tolerance * volume {
                 break;
             }
             gcut *= 1.25;
@@ -124,7 +139,7 @@ impl Ewald {
             .collect();
         Ok(Self {
             positions,
-            charges: charges.to_vec(),
+            charges: charges.iter().map(|&q| R::constant(q)).collect(),
             eta,
             volume,
             real: vectors(ctx, &a, rcut)?,
@@ -135,17 +150,20 @@ impl Ewald {
             _memory: memory,
         })
     }
-    pub fn evaluate(&self, ctx: &Context) -> Result<EwaldResult> {
-        let mut energy = 0.;
-        let mut forces = ctx.allocate::<f64>(3 * self.charges.len())?;
-        let mut stress = Matrix3::<f64>::zeros();
-        let eta = self.eta;
+    pub fn evaluate(&self, ctx: &Context) -> Result<EwaldResult<R>> {
+        let [half, two, four] = [0.5, 2., 4.].map(R::constant);
+        let (pi, root_pi) = (R::constant(PI), R::constant(PI.sqrt()));
+        let mut energy = R::ZERO;
+        let mut forces = ctx.allocate::<R>(3 * self.charges.len())?;
+        let mut stress = [[R::ZERO; 3]; 3];
+        let eta = R::constant(self.eta);
+        let volume = R::constant(self.volume);
         for (i, (ri, &qi)) in self.positions.iter().zip(&self.charges).enumerate() {
             for (j, (rj, &qj)) in self.positions.iter().zip(&self.charges).enumerate() {
                 for shift in &self.real.values {
                     let delta = ri - rj + shift;
-                    let r = delta.norm();
-                    if r <= 1e-12 {
+                    let distance = delta.norm();
+                    if distance <= 1e-12 {
                         if i != j {
                             return Err(invalid(
                                 "Ewald charges must not coincide modulo the lattice",
@@ -153,54 +171,73 @@ impl Ewald {
                         }
                         continue;
                     }
-                    if r >= self.rcut {
+                    if distance >= self.rcut {
                         continue;
                     }
-                    let erfc = libm::erfc(eta * r);
-                    energy += 0.5 * qi * qj * erfc / r;
+                    let r = R::constant(distance);
+                    let delta: [R; 3] = std::array::from_fn(|axis| R::constant(delta[axis]));
+                    let erfc = (eta * r).erfc();
+                    energy += half * qi * qj * erfc / r;
                     let weight = qi
                         * qj
-                        * (erfc / r.powi(3)
-                            + 2. * eta / PI.sqrt() * (-(eta * r).powi(2)).exp() / (r * r));
+                        * (erfc / ComplexField::powi(r, 3)
+                            + two * eta / root_pi
+                                * ComplexField::exp(-ComplexField::powi(eta * r, 2))
+                                / (r * r));
                     for axis in 0..3 {
                         forces.as_mut_slice()[3 * i + axis] += weight * delta[axis];
                     }
-                    stress -= delta * delta.transpose() * (0.5 * weight);
+                    let scaled = half * weight;
+                    for (a, row) in stress.iter_mut().enumerate() {
+                        for (b, value) in row.iter_mut().enumerate() {
+                            *value -= delta[a] * delta[b] * scaled;
+                        }
+                    }
                 }
             }
         }
         for g in &self.reciprocal.values {
-            let g2 = g.norm_squared();
-            if g2 <= 1e-12 || g2 >= self.gcut * self.gcut {
+            let norm = g.norm_squared();
+            if norm <= 1e-12 || norm >= self.gcut * self.gcut {
                 continue;
             }
+            let g2 = R::constant(norm);
             let structure = self
                 .positions
                 .iter()
                 .zip(&self.charges)
-                .map(|(r, q)| C64::from_polar(*q, g.dot(r)))
-                .sum::<C64>();
-            let weight = (-g2 / (4. * eta * eta)).exp() / g2;
-            let term = 2. * PI / self.volume * weight * structure.norm_sqr();
+                .map(|(r, &q)| polar(q, R::constant(g.dot(r))))
+                .fold(Complex::new(R::ZERO, R::ZERO), |a, b| a + b);
+            let weight = ComplexField::exp(-g2 / (four * eta * eta)) / g2;
+            let term = two * pi / volume * weight * structure.norm_sqr();
             energy += term;
-            stress += ((g * g.transpose()) * (2. * (1. / g2 + 1. / (4. * eta * eta)))
-                - Matrix3::identity())
-                * term;
+            let factor = two * (R::ONE / g2 + R::ONE / (four * eta * eta));
+            let g_narrow: [R; 3] = std::array::from_fn(|axis| R::constant(g[axis]));
+            for (a, row) in stress.iter_mut().enumerate() {
+                for (b, value) in row.iter_mut().enumerate() {
+                    let identity = if a == b { R::ONE } else { R::ZERO };
+                    *value += (g_narrow[a] * g_narrow[b] * factor - identity) * term;
+                }
+            }
             for (i, (r, &q)) in self.positions.iter().zip(&self.charges).enumerate() {
-                let f = 4. * PI / self.volume
+                let f = four * pi / volume
                     * q
                     * weight
-                    * (C64::from_polar(1., g.dot(r)) * structure.conj()).im;
+                    * (polar(R::ONE, R::constant(g.dot(r))) * structure.conj()).im;
                 for axis in 0..3 {
-                    forces.as_mut_slice()[3 * i + axis] += f * g[axis];
+                    forces.as_mut_slice()[3 * i + axis] += f * g_narrow[axis];
                 }
             }
         }
-        let background =
-            PI / (2. * eta * eta * self.volume) * self.charges.iter().sum::<f64>().powi(2);
-        energy -= eta / PI.sqrt() * self.charges.iter().map(|q| q * q).sum::<f64>() + background;
-        stress = (stress + Matrix3::identity() * background) / self.volume;
-        let values = std::array::from_fn(|i| stress[(i / 3, i % 3)]);
+        // A float sum starts from negative zero.
+        let total = self.charges.iter().fold(-R::ZERO, |a, &q| a + q);
+        let squares = self.charges.iter().fold(-R::ZERO, |a, &q| a + q * q);
+        let background = pi / (two * eta * eta * volume) * ComplexField::powi(total, 2);
+        energy -= eta / root_pi * squares + background;
+        let values: [R; 9] = std::array::from_fn(|i| {
+            let identity = if i / 3 == i % 3 { R::ONE } else { R::ZERO };
+            (stress[i / 3][i % 3] + identity * background) / volume
+        });
         finite(&[energy], "Ewald energy")?;
         finite(forces.as_slice(), "Ewald forces")?;
         finite(&values, "Ewald stress")?;
@@ -215,50 +252,57 @@ impl Ewald {
         ctx: &Context,
         points: &[[f64; 3]],
         softening: f64,
-    ) -> Result<Buffer<f64>> {
+    ) -> Result<Buffer<R>> {
         if !softening.is_finite() || softening < 0. {
             return Err(invalid("invalid Ewald softening"));
         }
-        let mut out = ctx.allocate::<f64>(points.len())?;
+        let four = R::constant(4.);
+        let pi = R::constant(PI);
+        let eta = R::constant(self.eta);
+        let volume = R::constant(self.volume);
+        let mut out = ctx.allocate::<R>(points.len())?;
         let inverse = self
             .a
             .try_inverse()
             .ok_or_else(|| invalid("singular Ewald cell"))?;
+        // A float sum starts from negative zero.
+        let total = self.charges.iter().fold(-R::ZERO, |a, &q| a + q);
         for (i, point) in points.iter().enumerate() {
             finite(point, "Ewald points")?;
             let f = inverse * Vector3::from(*point);
             let point = self.a * f.map(|v| v - v.floor());
-            let mut value = 0.;
-            for (r, q) in self.positions.iter().zip(&self.charges) {
+            let mut value = R::ZERO;
+            for (r, &q) in self.positions.iter().zip(&self.charges) {
                 for shift in &self.real.values {
-                    let r = (point - r - shift).norm();
-                    if r < self.rcut {
-                        let r = r.max(softening);
-                        if r <= 1e-12 {
+                    let distance = (point - r - shift).norm();
+                    if distance < self.rcut {
+                        let distance = distance.max(softening);
+                        if distance <= 1e-12 {
                             return Err(invalid(
                                 "Ewald potential diverges at a charge; supply positive softening",
                             ));
                         }
-                        value += q * libm::erfc(self.eta * r) / r;
+                        let distance = R::constant(distance);
+                        value += q * (eta * distance).erfc() / distance;
                     }
                 }
             }
             for g in &self.reciprocal.values {
-                let g2 = g.norm_squared();
-                if g2 <= 1e-12 || g2 >= self.gcut * self.gcut {
+                let norm = g.norm_squared();
+                if norm <= 1e-12 || norm >= self.gcut * self.gcut {
                     continue;
                 }
+                let g2 = R::constant(norm);
                 let structure = self
                     .positions
                     .iter()
                     .zip(&self.charges)
-                    .map(|(r, q)| C64::from_polar(*q, -g.dot(r)))
-                    .sum::<C64>();
-                value += 4. * PI / self.volume * (-g2 / (4. * self.eta * self.eta)).exp() / g2
-                    * (C64::from_polar(1., g.dot(&point)) * structure).re;
+                    .map(|(r, &q)| polar(q, R::constant(-g.dot(r))))
+                    .fold(Complex::new(R::ZERO, R::ZERO), |a, b| a + b);
+                value += four * pi / volume * ComplexField::exp(-g2 / (four * eta * eta)) / g2
+                    * (polar(R::ONE, R::constant(g.dot(&point))) * structure).re;
             }
-            out.as_mut_slice()[i] =
-                value - PI * self.charges.iter().sum::<f64>() / (self.eta * self.eta * self.volume);
+            out.as_mut_slice()[i] = value - pi * total / (eta * eta * volume);
         }
         finite(out.as_slice(), "Ewald potential")?;
         Ok(out)

@@ -11,7 +11,8 @@
 //! position integrals of the basis carry the all-electron dipole of every pair density.
 use super::Setup;
 use crate::real::MolecularReal;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
+use mandacaru_models::xc::Scalar as XcScalar;
 use mandacaru_paw::{momentum::one_center_gradient, momentum::SphereWaves};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
@@ -127,13 +128,33 @@ pub struct XcSpheres {
 /// undefined at zero and such a knot carries no response.
 const XC_FLOOR: f64 = 1e-10;
 
+/// `value` rounded once into `R` (named apart from the functionals' scalar trait).
+fn lit<R: Real>(value: f64) -> R {
+    <R as Real>::constant(value)
+}
+
+fn narrow<R: Real>(values: &[f64]) -> Vec<R> {
+    values.iter().map(|&v| lit::<R>(v)).collect()
+}
+
+fn widen<R: Real>(values: &[R]) -> Vec<f64> {
+    values.iter().map(|&v| Real::report(v)).collect()
+}
+
 impl Setup {
     /// The [`XcSpheres`] of the semilocal `functional` (`"lda"` or `"pbe"`): per species, the
     /// point kernel of `functional` at its reference atom's spherical, unpolarized densities
     /// (the all-electron one with its core, the smooth one with the smooth core) on the knots
     /// inside its sphere, the partial waves and the real Gaunt blocks of their products.
     pub fn xc_spheres(&self, functional: &str) -> Result<XcSpheres> {
-        use mandacaru_math::radial::gradient;
+        self.xc_spheres_in::<f64>(functional)
+    }
+
+    /// [`Self::xc_spheres`] formed in the scalar `R`: the setup's tables are rounded once and
+    /// the slopes, the point kernel and the angular integrals are `R`'s; the values are kept as
+    /// the exact float64 widenings.
+    pub(crate) fn xc_spheres_in<R: Real + XcScalar>(&self, functional: &str) -> Result<XcSpheres> {
+        use mandacaru_math::radial::gradient_in;
         use mandacaru_models::Semilocal;
         let kind = mandacaru_models::functional(functional)?.semilocal;
         if mandacaru_models::functional(functional)?
@@ -145,47 +166,50 @@ impl Setup {
             )));
         }
         let is_meta = kind == Semilocal::R2scan;
-        let rule = super::angular_rule(24, 48)?;
+        let rule = mandacaru_paw::pair_tables::angular_rule_in::<R>(24, 48)?;
+        // A zero angular integral comes out as the rounding of the scalar.
+        let negligible = mandacaru_math::raised_tolerance::<R>(1e-12, 64);
         let mut spheres = Vec::with_capacity(self.species.len());
         for (species, terms) in self.species.iter().zip(&self.species_terms) {
             let reference = &species.xc_reference;
             let n = reference.inside;
             let knots = &species.ionic.knots.as_slice()[..n];
-            let r = knots.to_vec();
-            let mut weights = vec![0.; n];
+            let r = narrow::<R>(knots);
+            let mut weights = vec![R::ZERO; n];
             for k in 0..n.saturating_sub(1) {
-                let half = 0.5 * (r[k + 1] - r[k]);
+                let half = lit::<R>(0.5) * (r[k + 1] - r[k]);
                 weights[k] += half * r[k] * r[k];
                 weights[k + 1] += half * r[k + 1] * r[k + 1];
             }
             let density = [
-                reference.all_electron[..n].to_vec(),
-                reference.smooth[..n].to_vec(),
+                narrow::<R>(&reference.all_electron[..n]),
+                narrow::<R>(&reference.smooth[..n]),
             ];
-            let slope = [gradient(&r, &density[0])?, gradient(&r, &density[1])?];
+            let slope = [gradient_in(&r, &density[0])?, gradient_in(&r, &density[1])?];
             let layout = &terms.projectors;
             let harmonics = layout.iter().map(|p| (p.l, p.m)).collect::<Vec<_>>();
-            let wave = |side: usize, a: usize| -> Vec<f64> {
+            let wave = |side: usize, a: usize| -> Vec<R> {
                 let channel = &species.channels[layout[a].channel];
                 let waves = if side == 0 { &channel.ae } else { &channel.ps };
-                waves[layout[a].radial][..n].to_vec()
+                narrow::<R>(&waves[layout[a].radial][..n])
             };
-            let waves: [Vec<Vec<f64>>; 2] =
+            let waves: [Vec<Vec<R>>; 2] =
                 std::array::from_fn(|side| (0..layout.len()).map(|a| wave(side, a)).collect());
             let wave_slopes = [
                 waves[0]
                     .iter()
-                    .map(|w| gradient(&r, w))
+                    .map(|w| gradient_in(&r, w))
                     .collect::<Result<Vec<_>>>()?,
                 waves[1]
                     .iter()
-                    .map(|w| gradient(&r, w))
+                    .map(|w| gradient_in(&r, w))
                     .collect::<Result<Vec<_>>>()?,
             ];
             let linearized = DMatrix::from_fn(layout.len(), layout.len(), |a, b| {
                 let (pa, pb) = (&layout[a], &layout[b]);
                 if pa.channel == pb.channel && pa.m == pb.m {
-                    species.channels[pa.channel].xc[(pa.radial, pb.radial)]
+                    let stored = species.channels[pa.channel].xc[(pa.radial, pb.radial)];
+                    Real::report(lit::<R>(stored))
                 } else {
                     0.
                 }
@@ -195,16 +219,18 @@ impl Setup {
             for side in 0..2 {
                 for k in 0..n {
                     let rho = density[side][k];
-                    if rho < XC_FLOOR {
+                    if rho < lit::<R>(XC_FLOOR) {
                         continue;
                     }
-                    let contraction = 0.25 * slope[side][k] * slope[side][k];
+                    let contraction = lit::<R>(0.25) * slope[side][k] * slope[side][k];
+                    let half = lit::<R>(0.5) * rho;
                     if is_meta {
-                        let tau_s = 0.5 * slope[side][k] * slope[side][k] / (8. * rho);
-                        let (_, g, h) = mandacaru_models::xc::point_hessian_meta_relativistic(
+                        let tau_s =
+                            lit::<R>(0.5) * slope[side][k] * slope[side][k] / (lit::<R>(8.) * rho);
+                        let (_, g, h) = mandacaru_models::xc::point_hessian_meta_as(
                             [
-                                0.5 * rho,
-                                0.5 * rho,
+                                half,
+                                half,
                                 contraction,
                                 contraction,
                                 contraction,
@@ -213,17 +239,19 @@ impl Setup {
                             ],
                             species.relativistic_exchange,
                         )?;
-                        first[side][k] = g;
-                        second[side][k] = h;
+                        first[side][k] = g.map(Real::report);
+                        second[side][k] = h.map(|row| row.map(Real::report));
                     } else {
-                        let (_, g, h) = mandacaru_models::xc::point_hessian(
+                        let (_, g, h) = mandacaru_models::xc::point_hessian_as(
                             kind,
-                            [0.5 * rho, 0.5 * rho, contraction, contraction, contraction],
+                            [half, half, contraction, contraction, contraction],
                             species.relativistic_exchange,
                         )?;
-                        first[side][k][..5].copy_from_slice(&g);
                         for i in 0..5 {
-                            second[side][k][i][..5].copy_from_slice(&h[i]);
+                            first[side][k][i] = Real::report(g[i]);
+                            for j in 0..5 {
+                                second[side][k][i][j] = Real::report(h[i][j]);
+                            }
                         }
                     }
                 }
@@ -234,26 +262,26 @@ impl Setup {
                 for big_m in -(big_l as i32)..=big_l as i32 {
                     let g = DMatrix::from_fn(layout.len(), layout.len(), |a, b| {
                         rule.iter()
-                            .map(|(u, w)| {
-                                w * super::harmonic(harmonics[a].0, harmonics[a].1, *u)
-                                    * super::harmonic(harmonics[b].0, harmonics[b].1, *u)
-                                    * super::harmonic(big_l, big_m, *u)
+                            .map(|&(u, w)| {
+                                w * super::harmonic(harmonics[a].0, harmonics[a].1, u)
+                                    * super::harmonic(harmonics[b].0, harmonics[b].1, u)
+                                    * super::harmonic(big_l, big_m, u)
                             })
-                            .sum()
+                            .fold(-R::ZERO, |total, v| total + v)
                     });
-                    if g.amax() > 1e-12 {
-                        gaunts.push((big_l, big_m, g));
+                    if g.iter().any(|v| v.mag() > negligible) {
+                        gaunts.push((big_l, big_m, g.map(Real::report)));
                     }
                 }
             }
             spheres.push(XcSphere {
-                r,
-                weights,
-                density,
-                slope,
+                r: widen(&r),
+                weights: widen(&weights),
+                density: density.map(|d| widen(&d)),
+                slope: slope.map(|d| widen(&d)),
                 harmonics,
-                waves,
-                wave_slopes,
+                waves: waves.map(|side| side.iter().map(|w| widen(w)).collect()),
+                wave_slopes: wave_slopes.map(|side| side.iter().map(|w| widen(w)).collect()),
                 linearized,
                 relativistic: species.relativistic_exchange,
                 is_meta,
@@ -313,12 +341,12 @@ impl XcSpheres {
         // The least squared radius an angular term divides by: the smallest positive normal number
         // of the scalar (float64: that of float64), raised so that its inverse times the largest
         // angular momentum factor stays representable.
-        let radius_floor = f64::MIN_POSITIVE.max(R::TINY.report() * 1e3);
+        let radius_floor = R::constant(f64::MIN_POSITIVE.max(R::TINY.report() * 1e3));
         let mut total = R::ZERO;
         for (side, sign) in [(0, 1.), (1, -1.)] {
             let (waves, slopes) = (&sphere.waves[side], &sphere.wave_slopes[side]);
             for (big_l, _, g) in &sphere.gaunts {
-                let lambda = (big_l * (big_l + 1)) as f64;
+                let lambda = R::constant((big_l * (big_l + 1)) as f64);
                 let coefficient = |d: &DMatrix<R>| -> (Vec<R>, Vec<R>, Vec<R>) {
                     let mut value = vec![R::ZERO; n];
                     let mut slope = vec![R::ZERO; n];
@@ -329,29 +357,29 @@ impl XcSpheres {
                     };
                     for a in 0..p {
                         let la = sphere.harmonics[a].0;
-                        let la_ang = (la * (la + 1)) as f64;
+                        let la_ang = R::constant((la * (la + 1)) as f64);
                         for b in 0..p {
                             let c = d[(a, b)] * R::constant(g[(a, b)]);
                             if c == R::ZERO {
                                 continue;
                             }
                             let lb = sphere.harmonics[b].0;
-                            let ang_half = 0.5 * (la_ang + (lb * (lb + 1)) as f64 - lambda);
+                            let ang_half = R::constant(0.5)
+                                * (la_ang + R::constant((lb * (lb + 1)) as f64) - lambda);
                             for k in 0..n {
-                                value[k] += c * R::constant(waves[a][k]) * R::constant(waves[b][k]);
-                                slope[k] += c * R::constant(
-                                    slopes[a][k] * waves[b][k] + waves[a][k] * slopes[b][k],
-                                );
+                                let (wa, wb) = (R::constant(waves[a][k]), R::constant(waves[b][k]));
+                                let (sa, sb) =
+                                    (R::constant(slopes[a][k]), R::constant(slopes[b][k]));
+                                value[k] += c * wa * wb;
+                                slope[k] += c * (sa * wb + wa * sb);
                                 if sphere.is_meta {
-                                    let r_k = sphere.r[k];
-                                    let angular = if r_k > 0. {
-                                        ang_half * waves[a][k] * waves[b][k] / (r_k * r_k)
+                                    let r_k = R::constant(sphere.r[k]);
+                                    let angular = if r_k > R::ZERO {
+                                        ang_half * wa * wb / (r_k * r_k)
                                     } else {
-                                        0.
+                                        R::ZERO
                                     };
-                                    tau[k] += R::constant(0.5)
-                                        * c
-                                        * R::constant(slopes[a][k] * slopes[b][k] + angular);
+                                    tau[k] += R::constant(0.5) * c * (sa * sb + angular);
                                 }
                             }
                         }
@@ -379,8 +407,14 @@ impl XcSpheres {
                                 .sum::<R>()
                         })
                         .sum();
-                    let angular =
-                        R::constant(lambda / (sphere.r[k] * sphere.r[k]).max(radius_floor));
+                    let r_k = R::constant(sphere.r[k]);
+                    let r_squared = r_k * r_k;
+                    let angular = lambda
+                        / if r_squared > radius_floor {
+                            r_squared
+                        } else {
+                            radius_floor
+                        };
                     let gradient = R::constant(2.)
                         * (R::constant(f[2]) * (da[k] * da[k] + angular * a[k] * a[k])
                             + R::constant(f[3]) * (da[k] * db[k] + angular * a[k] * b[k])

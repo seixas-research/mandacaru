@@ -17,7 +17,12 @@
 //! a root is `(X, Y)` with `X^+ X - Y^+ Y = 1`, found from the Hermitian problem
 //! `L^+ Sigma L u = w u` of the Cholesky factor `M = L L^+` of `[[A, B], [B*, A*]]`. The optical
 //! matrix elements are the momentum ones of the grid, `p_ia = <i| -i grad |a>`.
+mod folded;
+pub mod gradient;
+mod ibz;
+mod irreps;
 mod spinor;
+mod spinor_excited;
 
 use super::{
     bloch::Cx,
@@ -101,6 +106,16 @@ struct Element {
     channel: usize,
 }
 
+/// The matrices and solutions of a response on the whole mesh, for the excited-state gradient.
+struct Kept<R: MolecularReal> {
+    elements: Vec<Element>,
+    a: Matrix<R>,
+    b: Matrix<R>,
+    energies: Vec<R>,
+    x: Matrix<R>,
+    y: Matrix<R>,
+}
+
 /// The pair-density components of the transitions at the points: `[g * nu + e]`, re and im.
 struct Pairs<R> {
     /// density, then (gradient functionals) its three derivatives, then (meta-GGA) the kinetic pair
@@ -118,6 +133,48 @@ struct PointKernel<R: GridReal> {
     first: Vec<R>,
     slopes: Vec<Vec<R>>,
     live: Vec<bool>,
+}
+
+/// The rVV10 pair term of the adiabatic kernel: the linearized pair sum about the ground total
+/// density and the gradient of that density.
+struct PairResponse<R: MolecularReal> {
+    kernel: super::nonlocal::Kernel<R>,
+    slope: [Vec<R>; 3],
+}
+
+impl<R: MolecularReal> PairResponse<R> {
+    fn new(solid: &Solid<R>, b: f64, reach: f64, rho: &[R], slope: [Vec<R>; 3]) -> Self {
+        let sigma: Vec<R> = (0..rho.len())
+            .map(|g| (0..3).map(|a| slope[a][g] * slope[a][g]).sum::<R>())
+            .collect();
+        let kernel = super::nonlocal::Kernel::new(
+            &solid.grid.points,
+            &solid.weight,
+            (rho, &sigma),
+            (b, R::WEIGHT_CUTOFF),
+            (&solid.grid.cell, reach),
+        );
+        Self { kernel, slope }
+    }
+
+    /// The change of the potential and of the gradient flux (per unit weight) for the change
+    /// `dn` of the total density and `dg` of its gradient.
+    fn apply(&self, dn: &[R], dg: &[Vec<R>; 3]) -> (Vec<R>, [Vec<R>; 3]) {
+        let two = R::constant(2.);
+        let n = dn.len();
+        let d_sigma: Vec<R> = (0..n)
+            .map(|g| two * (0..3).map(|a| self.slope[a][g] * dg[a][g]).sum::<R>())
+            .collect();
+        let (d_v, d_s) = self.kernel.apply(dn, &d_sigma);
+        let flux = std::array::from_fn(|a| {
+            (0..n)
+                .map(|g| {
+                    two * (d_s[g] * self.slope[a][g] + self.kernel.sigma_potential[g] * dg[a][g])
+                })
+                .collect()
+        });
+        (d_v, flux)
+    }
 }
 
 fn packed(nv: usize, i: usize, j: usize) -> usize {
@@ -301,12 +358,19 @@ impl<R: MolecularReal> Solid<R> {
         functional: &str,
         request: &Request,
     ) -> Result<Response> {
+        self.response_keeping(state, functional, request, None)
+    }
+
+    /// [`Self::response`], keeping the matrices and amplitudes in `keep` (a solid without a
+    /// space group: every transition is a row).
+    fn response_keeping(
+        &self,
+        state: &State<R>,
+        functional: &str,
+        request: &Request,
+        keep: Option<&mut Option<Kept<R>>>,
+    ) -> Result<Response> {
         let definition = mandacaru_models::functional(functional)?;
-        if definition.nonlocal_b.is_some() && request.kernel == Kernel::Adiabatic {
-            return Err(invalid(
-                "the response of a NAO-AE crystal does not carry the rVV10 nonlocal correlation kernel yet: use kernel='hartree' or a semilocal or hybrid functional",
-            ));
-        }
         let channels = state.channels;
         let nk = self.kpoints.len();
         let n = self.grid.len();
@@ -319,9 +383,11 @@ impl<R: MolecularReal> Solid<R> {
         let hartree_on = request.kernel != Kernel::Independent;
         let semilocal_on = adiabatic;
         let exchange_on = adiabatic && exact > 0.;
-        if exchange_on && (nk != 1 || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12)) {
+        // A lone point (Gamma, or the zone-boundary point a shifted mesh folds onto) has periodic
+        // pair densities: the pairs of one k-point are the whole exchange.
+        if exchange_on && !self.exact_on_mesh() && nk != 1 {
             return Err(invalid(
-                "the exact-exchange response of a crystal is built for the Gamma point: fold the mesh into a supercell",
+                "the exact-exchange response of a crystal is built for one k-point: fold the mesh into a supercell",
             ));
         }
         if exchange_on && self.fit_active() {
@@ -343,19 +409,30 @@ impl<R: MolecularReal> Solid<R> {
                     ));
                 }
             }
-            if o >= m || (o == 0 && channels == 1) {
-                return Err(invalid(
-                    "the crystal has no occupied or no empty bands to excite between",
-                ));
-            }
             occupied.push(o);
         }
+        // A metal fills the points of a mesh unequally: the crystal as a whole needs both.
+        if occupied.iter().all(|&o| o >= m) || (channels == 1 && occupied.iter().all(|&o| o == 0)) {
+            return Err(invalid(
+                "the crystal has no occupied or no empty bands to excite between",
+            ));
+        }
         let total = request.mesh_points.max(1) as f64;
+        // A solid built on its space group holds the irreducible points: the transitions of the
+        // others are their images (`ibz`).
+        let unfold = if self.sym.is_some() {
+            Some(ibz::Unfold::new(self, request.mesh_points).ok_or_else(|| {
+                invalid("the k mesh of the response is not the image of the irreducible points")
+            })?)
+        } else {
+            None
+        };
         let mut elements: Vec<Element> = vec![];
         for channel in 0..channels {
             for b in channel * nk..(channel + 1) * nk {
                 let k = b % nk;
-                let doubled = (self.kpoints[k].weight * total - 2.).abs() < 1e-6;
+                let doubled =
+                    unfold.is_none() && (self.kpoints[k].weight * total - 2.).abs() < 1e-6;
                 let o = occupied[b];
                 let top = if request.bands == 0 {
                     m
@@ -497,6 +574,64 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
+        let layout = ibz::Layout::Collinear {
+            gradient: gradient_on,
+            meta: meta_on,
+        };
+        if let (Some(unfold), true) = (&unfold, need_ground) {
+            for c in 0..channels {
+                let mut fields = vec![std::mem::take(&mut rho_c[c])];
+                if gradient_on {
+                    fields.extend(grho_c[c].iter_mut().map(std::mem::take));
+                }
+                if meta_on {
+                    fields.push(std::mem::take(&mut tau_c[c]));
+                }
+                unfold.symmetrize(layout, &mut fields);
+                let mut fields = fields.into_iter();
+                rho_c[c] = fields.next().unwrap_or_default();
+                if gradient_on {
+                    for a in 0..3 {
+                        grho_c[c][a] = fields.next().unwrap_or_default();
+                    }
+                }
+                if meta_on {
+                    tau_c[c] = fields.next().unwrap_or_default();
+                }
+            }
+        }
+        // The full transition space over the mesh and the rows formed on it.
+        let folded: Option<(ibz::Unfold<R>, ibz::Space<R>, Vec<ibz::Channel<R>>)> = match unfold {
+            Some(unfold) => {
+                let blocks: Vec<ibz::Channel<R>> = (0..channels)
+                    .map(|c| {
+                        let mut span = vec![];
+                        let mut at = elements.iter().position(|e| e.channel == c).unwrap_or(0);
+                        let window: Vec<(usize, usize)> = (0..nk)
+                            .map(|k| {
+                                let o = occupied[c * nk + k];
+                                let top = if request.bands == 0 {
+                                    m
+                                } else {
+                                    (o + request.bands).min(m)
+                                };
+                                span.push(at..at + o * (top - o));
+                                at += o * (top - o);
+                                (o, top)
+                            })
+                            .collect();
+                        ibz::Channel {
+                            span,
+                            window,
+                            coefficients: &state.coefficients[c * nk..(c + 1) * nk],
+                        }
+                    })
+                    .collect();
+                let space = ibz::Space::new(&unfold, &blocks)?;
+                Some((unfold, space, blocks))
+            }
+            None => None,
+        };
         let spin_density = |c: usize, g: usize| -> (R, [R; 3], R) {
             if restricted {
                 (
@@ -528,6 +663,26 @@ impl<R: MolecularReal> Solid<R> {
         } else {
             None
         };
+        let pair_response = match definition.nonlocal_b {
+            Some(b) if semilocal_on => {
+                let spins: Vec<(R, [R; 3])> = (0..n)
+                    .map(|g| {
+                        let (up, down) = (spin_density(0, g), spin_density(1, g));
+                        (up.0 + down.0, std::array::from_fn(|a| up.1[a] + down.1[a]))
+                    })
+                    .collect();
+                let rho: Vec<R> = spins.iter().map(|s| s.0).collect();
+                let slope = std::array::from_fn(|a| spins.iter().map(|s| s.1[a]).collect());
+                Some(PairResponse::new(
+                    self,
+                    b,
+                    state.nonlocal_reach,
+                    &rho,
+                    slope,
+                ))
+            }
+            _ => None,
+        };
         // The spin pattern of a transition's change of the two spin densities.
         let pattern = |channel: usize| -> [R; 2] {
             if restricted {
@@ -546,10 +701,22 @@ impl<R: MolecularReal> Solid<R> {
                 state.eigenvalues[o][el.a] - state.eigenvalues[o][el.i]
             })
             .collect();
-        let mut a_matrix = Matrix::<R>::zeros(nu, nu);
-        let mut b_matrix = Matrix::<R>::zeros(nu, nu);
-        for e in 0..nu {
-            a_matrix[(e, e)] = Complex::new(kinetic[e], R::ZERO);
+        let (n_rows, n_full) = folded
+            .as_ref()
+            .map_or((nu, nu), |f| (f.1.rows.len(), f.1.full.len()));
+        let mut a_matrix = Matrix::<R>::zeros(n_rows, n_full);
+        let mut b_matrix = Matrix::<R>::zeros(n_rows, n_full);
+        match &folded {
+            Some((_, space, _)) => {
+                for (row, &f) in space.rows.iter().enumerate() {
+                    a_matrix[(row, f)] = Complex::new(kinetic[space.full[f].2], R::ZERO);
+                }
+            }
+            None => {
+                for e in 0..nu {
+                    a_matrix[(e, e)] = Complex::new(kinetic[e], R::ZERO);
+                }
+            }
         }
         let scale = R::constant(1. / total);
         // Rows of each spin channel (the test side of the kernel).
@@ -573,49 +740,94 @@ impl<R: MolecularReal> Solid<R> {
         };
         if hartree_on || semilocal_on {
             // The test planes per channel and component.
-            let tests: Vec<Vec<(DMatrix<R>, DMatrix<R>)>> = (0..channels)
-                .map(|c| {
-                    (0..ncomp)
-                        .map(|k| planes_of(k, row_range[c].clone()))
-                        .collect()
-                })
-                .collect();
+            let tests: Vec<Vec<(DMatrix<R>, DMatrix<R>)>> = match &folded {
+                Some((unfold, space, _)) => {
+                    space.tests(unfold, layout, (&pairs.re, &pairs.im), nu, n)
+                }
+                None => (0..channels)
+                    .map(|c| {
+                        (0..ncomp)
+                            .map(|k| planes_of(k, row_range[c].clone()))
+                            .collect()
+                    })
+                    .collect(),
+            };
             let chunk = ((256usize << 20)
                 / (n * std::mem::size_of::<R>() * 2 * (ncomp + 1) * channels).max(1))
             .clamp(1, 64);
-            for conj in [false, true] {
-                if conj && request.tda {
-                    continue;
+            let mut c0 = 0;
+            while c0 < nu {
+                let c1 = (c0 + chunk).min(nu);
+                let cols = c1 - c0;
+                // The Hartree potential of each column's total density change. The conjugate
+                // pass negates the imaginary rows and the kernel is real and linear, so it
+                // takes the same potentials with that sign.
+                let mut rows: Vec<(usize, bool, R)> = vec![];
+                let mut potentials = DMatrix::<R>::zeros(0, 0);
+                if hartree_on {
+                    // The columns' densities go through the lattice map together, one row
+                    // each and one more for an imaginary part that is not negligible: what
+                    // depends on the geometry alone is then formed once for all of them.
+                    for e in c0..c1 {
+                        let pat = pattern(elements[e].channel);
+                        let total_pat = pat[0] + pat[1];
+                        if total_pat == R::ZERO {
+                            continue;
+                        }
+                        rows.push((e, false, total_pat));
+                        let small = R::constant(1e-9);
+                        if (0..n).any(|g| (total_pat * pairs.im[0][e + g * nu]).mag() > small) {
+                            rows.push((e, true, total_pat));
+                        }
+                    }
+                    if !rows.is_empty() {
+                        let densities = DMatrix::<R>::from_fn(rows.len(), n, |row, g| {
+                            let (e, imaginary, factor) = rows[row];
+                            let plane = if imaginary { &pairs.im } else { &pairs.re };
+                            factor * plane[0][e + g * nu]
+                        });
+                        potentials =
+                            match self.es.mean_potential_exact(&self.grid, &densities, None)? {
+                                Some(v) => v,
+                                // The cached tables of the images: one density at a time.
+                                None => {
+                                    let mut v = DMatrix::<R>::zeros(rows.len(), n);
+                                    for p in 0..rows.len() {
+                                        let x: Vec<R> = densities.row(p).iter().copied().collect();
+                                        let one = Self::mean_potential(&self.es, &self.grid, &x)?;
+                                        for (g, value) in one.into_iter().enumerate() {
+                                            v[(p, g)] = value;
+                                        }
+                                    }
+                                    v
+                                }
+                            };
+                    }
                 }
-                let mut c0 = 0;
-                while c0 < nu {
-                    let c1 = (c0 + chunk).min(nu);
-                    let cols = c1 - c0;
+                for conj in [false, true] {
+                    if conj && request.tda {
+                        continue;
+                    }
                     // Responses [channel][component] real/imag flat `[g * cols + e]`.
                     let mut resp_re: Vec<Vec<Vec<R>>> =
                         vec![vec![vec![R::ZERO; cols * n]; ncomp]; channels];
                     let mut resp_im = resp_re.clone();
-                    // Hartree: the potential of each column's total density change.
-                    if hartree_on {
-                        for e in c0..c1 {
-                            let pat = pattern(elements[e].channel);
-                            let total_pat = pat[0] + pat[1];
-                            if total_pat == R::ZERO {
-                                continue;
-                            }
-                            let sign = if conj { -R::ONE } else { R::ONE };
-                            let re: Vec<R> = (0..n)
-                                .map(|g| total_pat * pairs.re[0][e + g * nu])
-                                .collect();
-                            let im: Vec<R> = (0..n)
-                                .map(|g| total_pat * sign * pairs.im[0][e + g * nu])
-                                .collect();
-                            let (vr, vi) = Self::pair_potential(&self.es, &self.grid, &re, &im)?;
-                            for ch in 0..channels {
-                                for g in 0..n {
-                                    resp_re[ch][0][g * cols + (e - c0)] += vr[g];
-                                    resp_im[ch][0][g * cols + (e - c0)] += vi[g];
-                                }
+                    for (row, &(e, imaginary, _)) in rows.iter().enumerate() {
+                        if !imaginary {
+                            self.es
+                                .exchange_points
+                                .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let target = if imaginary {
+                            &mut resp_im
+                        } else {
+                            &mut resp_re
+                        };
+                        let negate = imaginary && conj;
+                        for plane in target.iter_mut() {
+                            for g in 0..n {
+                                let v = potentials[(row, g)];
+                                plane[0][g * cols + (e - c0)] += if negate { -v } else { v };
                             }
                         }
                     }
@@ -673,7 +885,57 @@ impl<R: MolecularReal> Solid<R> {
                             }
                         }
                     }
+                    // The rVV10 pair term sees the change of the total density alone.
+                    if let Some(pair) = &pair_response {
+                        for e in c0..c1 {
+                            let pat = pattern(elements[e].channel);
+                            let total_pat = pat[0] + pat[1];
+                            if total_pat == R::ZERO {
+                                continue;
+                            }
+                            for part in 0..2 {
+                                let (src, sign) = if part == 0 {
+                                    (&pairs.re, total_pat)
+                                } else {
+                                    (&pairs.im, if conj { -total_pat } else { total_pat })
+                                };
+                                let column = |comp: usize| -> Vec<R> {
+                                    (0..n).map(|g| sign * src[comp][e + g * nu]).collect()
+                                };
+                                let dg = std::array::from_fn(|a| column(1 + a));
+                                let (dv, flux) = pair.apply(&column(0), &dg);
+                                let target = if part == 0 {
+                                    &mut resp_re
+                                } else {
+                                    &mut resp_im
+                                };
+                                for out in target.iter_mut() {
+                                    for g in 0..n {
+                                        out[0][g * cols + (e - c0)] += dv[g];
+                                        for a in 0..3 {
+                                            out[1 + a][g * cols + (e - c0)] += flux[a][g];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Contract with the test planes of each channel's rows.
+                    if let Some((unfold, space, blocks)) = &folded {
+                        let target = if conj { &mut b_matrix } else { &mut a_matrix };
+                        space.contract(
+                            unfold,
+                            layout,
+                            blocks,
+                            (c0, c1),
+                            (&resp_re, &resp_im),
+                            &tests,
+                            weight,
+                            scale,
+                            target,
+                        );
+                        continue;
+                    }
                     for ch in 0..channels {
                         let rows = row_range[ch].clone();
                         if rows.is_empty() {
@@ -699,54 +961,223 @@ impl<R: MolecularReal> Solid<R> {
                             }
                         }
                     }
-                    c0 = c1;
                 }
+                c0 = c1;
             }
         }
         if adiabatic {
             // The `+U` shells: the constant linear map of the occupation change of each shell.
-            let transitions: Vec<_> = elements
-                .iter()
-                .map(|e| (e.block, e.i, e.a, e.flip, e.channel))
-                .collect();
-            if let Some((a_add, b_add)) = self.hubbard_pair_kernel(
-                state,
-                transitions.as_slice(),
-                request.triplet,
-                request.tda,
-                scale,
-            )? {
-                a_matrix += a_add;
-                b_matrix += b_add;
+            match &folded {
+                Some((unfold, space, _)) if self.has_hubbard() => {
+                    // The images of the solved blocks at every point of the mesh.
+                    let np = unfold.points.len();
+                    let shells = self
+                        .lift_shells
+                        .as_ref()
+                        .ok_or_else(|| invalid("the +U shells cannot be turned by the group"))?;
+                    let images: Vec<(usize, Matrix<R>)> = (0..channels)
+                        .flat_map(|c| unfold.points.iter().map(move |p| (c, p)))
+                        .map(|(c, p)| {
+                            let turn = self.orbital_lift(shells, p.source, p.op);
+                            (c * nk + p.source, turn)
+                        })
+                        .collect();
+                    let transitions: Vec<_> = space
+                        .full
+                        .iter()
+                        .map(|&(c, p, e)| {
+                            let el = &elements[e];
+                            (c * np + p, el.i, el.a, unfold.points[p].reverse, c)
+                        })
+                        .collect();
+                    if let Some((a_add, b_add)) = self.hubbard_pair_kernel_images(
+                        state,
+                        Some(&images),
+                        &transitions,
+                        request.triplet,
+                        request.tda,
+                        scale,
+                    )? {
+                        for (row, &f) in space.rows.iter().enumerate() {
+                            for col in 0..n_full {
+                                a_matrix[(row, col)] += a_add[(f, col)];
+                                b_matrix[(row, col)] += b_add[(f, col)];
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let transitions: Vec<_> = elements
+                        .iter()
+                        .map(|e| (e.block, e.i, e.a, e.flip, e.channel))
+                        .collect();
+                    if let Some((a_add, b_add)) = self.hubbard_pair_kernel(
+                        state,
+                        transitions.as_slice(),
+                        request.triplet,
+                        request.tda,
+                        scale,
+                    )? {
+                        a_matrix += a_add;
+                        b_matrix += b_add;
+                    }
+                }
             }
         }
-        if exchange_on {
-            self.exchange_response(
-                state,
-                &elements,
-                &occupied,
+        if exchange_on && self.exact_on_mesh() {
+            let (terms, rows): (Vec<_>, Vec<_>) = match &folded {
+                Some((unfold, space, _)) => (
+                    space
+                        .full
+                        .iter()
+                        .map(|&(c, p, e)| {
+                            let (point, el) = (unfold.points[p], &elements[e]);
+                            super::exact_k::Term {
+                                block: c * nk + point.source,
+                                op: point.op,
+                                anti: point.reverse,
+                                i: el.i,
+                                a: el.a,
+                                channel: c,
+                            }
+                        })
+                        .collect(),
+                    space.rows.clone(),
+                ),
+                None => (
+                    elements
+                        .iter()
+                        .map(|el| super::exact_k::Term {
+                            block: el.block,
+                            op: 0,
+                            anti: el.flip,
+                            i: el.i,
+                            a: el.a,
+                            channel: el.channel,
+                        })
+                        .collect(),
+                    (0..elements.len()).collect(),
+                ),
+            };
+            self.exchange_response_mesh(
+                &state.coefficients,
+                &terms,
+                &rows,
                 (exact, omega),
-                &mut a_matrix,
-                &mut b_matrix,
+                request.mesh_points.max(1),
                 request.tda,
+                (&mut a_matrix, &mut b_matrix),
             )?;
+        } else if exchange_on {
+            match &folded {
+                Some((_, space, _)) => {
+                    // The Gamma point: the full space is the irreducible one.
+                    let mut a_add = Matrix::<R>::zeros(nu, nu);
+                    let mut b_add = Matrix::<R>::zeros(nu, nu);
+                    self.exchange_response(
+                        state,
+                        &elements,
+                        &occupied,
+                        (exact, omega),
+                        &mut a_add,
+                        &mut b_add,
+                        request.tda,
+                    )?;
+                    for (row, &f) in space.rows.iter().enumerate() {
+                        for col in 0..n_full {
+                            a_matrix[(row, col)] += a_add[(f, col)];
+                            b_matrix[(row, col)] += b_add[(f, col)];
+                        }
+                    }
+                }
+                None => self.exchange_response(
+                    state,
+                    &elements,
+                    &occupied,
+                    (exact, omega),
+                    &mut a_matrix,
+                    &mut b_matrix,
+                    request.tda,
+                )?,
+            }
         }
-        // The distance of the raw A from its Hermitian part is the quadrature noise of the kernel.
-        let largest = |m: &Matrix<R>| m.iter().fold(R::ZERO, |a, z| a.larger(z.re.hyp(z.im)));
-        let size = largest(&a_matrix);
-        let skew = largest(&(&a_matrix - a_matrix.adjoint()));
-        let hermiticity = if size > R::ZERO {
-            (skew / size).report()
-        } else {
-            0.
-        };
-        let a_matrix = hermitize(&a_matrix);
-        let b_matrix = (&b_matrix + b_matrix.transpose()).map(|z| z * Complex::new(half, R::ZERO));
         let onset = kinetic
             .iter()
             .fold(kinetic[0], |a, v| if *v < a { *v } else { a })
             .report();
-        let (energies, x_vec, y_vec) = solve(&a_matrix, &b_matrix, request.tda)?;
+        let (energies, x_vec, y_vec, hermiticity) = match &folded {
+            Some((unfold, space, _)) => {
+                let solved = space.solve(&a_matrix, &b_matrix, request.tda, solve)?;
+                if let Some(keep) = keep {
+                    // The images of the transitions at every point of the mesh (`block` counts
+                    // the points of the unfolding), for `Solid::response_on_group`.
+                    let (a, b) = space.assemble(&a_matrix, &b_matrix);
+                    let images = space.full.iter().map(|&(c, p, e)| Element {
+                        block: c * unfold.points.len() + p,
+                        flip: false,
+                        channel: c,
+                        ..elements[e]
+                    });
+                    *keep = Some(Kept {
+                        elements: images.collect(),
+                        a,
+                        b,
+                        energies: solved.0.clone(),
+                        x: solved.1.clone(),
+                        y: solved.2.clone(),
+                    });
+                }
+                solved
+            }
+            None => {
+                // The distance of the raw A from its Hermitian part is the quadrature noise of the
+                // kernel.
+                let largest =
+                    |m: &Matrix<R>| m.iter().fold(R::ZERO, |a, z| a.larger(z.re.hyp(z.im)));
+                let size = largest(&a_matrix);
+                let skew = largest(&(&a_matrix - a_matrix.adjoint()));
+                let hermiticity = if size > R::ZERO {
+                    (skew / size).report()
+                } else {
+                    0.
+                };
+                let a_matrix = hermitize(&a_matrix);
+                let b_matrix =
+                    (&b_matrix + b_matrix.transpose()).map(|z| z * Complex::new(half, R::ZERO));
+                let (energies, x_vec, y_vec) = solve(&a_matrix, &b_matrix, request.tda)?;
+                if let Some(keep) = keep {
+                    *keep = Some(Kept {
+                        elements: elements.iter().map(|e| Element { ..*e }).collect(),
+                        a: a_matrix,
+                        b: b_matrix,
+                        energies: energies.clone(),
+                        x: x_vec.clone(),
+                        y: y_vec.clone(),
+                    });
+                }
+                (energies, x_vec, y_vec, hermiticity)
+            }
+        };
+        // The transitions of the whole mesh and their momentum elements.
+        let (elements, momentum) = match &folded {
+            Some((unfold, space, _)) => space
+                .full
+                .iter()
+                .map(|&(c, p, e)| {
+                    let el = &elements[e];
+                    let element = Element {
+                        block: c * nk + unfold.points[p].source,
+                        i: el.i,
+                        a: el.a,
+                        flip: false,
+                        channel: c,
+                    };
+                    (element, unfold.momentum(p, momentum[e]))
+                })
+                .unzip(),
+            None => (elements, momentum),
+        };
+        let nu = elements.len();
         let n_roots = energies.len();
         // The transition moments and the participation.
         let singlet_factor = if restricted {
@@ -883,10 +1314,11 @@ impl<R: MolecularReal> Solid<R> {
                 Complex::new(re, im)
             };
             // A: -c (ab | ji): for each occupied pair (j, i) the virtual-virtual elements.
+            // The potentials of the occupied `i` of one `j` go through the lattice map together.
             for j in 0..o {
-                for i in 0..o {
-                    let (re, im) = pair(j, i);
-                    let (vr, vi) = Self::pair_potential(es, &self.grid, &re, &im)?;
+                let pairs: Vec<(Vec<R>, Vec<R>)> = (0..o).map(|i| pair(j, i)).collect();
+                let potentials = Self::pair_potentials_at(es, &self.grid, None, &pairs)?;
+                for (i, (vr, vi)) in potentials.into_iter().enumerate() {
                     for a in o..m {
                         let Some(row) = index(i, a) else { continue };
                         for b in o..m {
@@ -907,9 +1339,9 @@ impl<R: MolecularReal> Solid<R> {
             if !tda {
                 // B: -c (aj | bi): for each (b, i) the potential of conj(psi_b) psi_i.
                 for b in o..m {
-                    for i in 0..o {
-                        let (re, im) = pair(b, i);
-                        let (vr, vi) = Self::pair_potential(es, &self.grid, &re, &im)?;
+                    let pairs: Vec<(Vec<R>, Vec<R>)> = (0..o).map(|i| pair(b, i)).collect();
+                    let potentials = Self::pair_potentials_at(es, &self.grid, None, &pairs)?;
+                    for (i, (vr, vi)) in potentials.into_iter().enumerate() {
                         for a in o..m {
                             let Some(row) = index(i, a) else { continue };
                             for j in 0..o {
@@ -926,6 +1358,27 @@ impl<R: MolecularReal> Solid<R> {
     }
 }
 
+/// The diagonal of `A` in ascending order with its places when `A` is real diagonal and `B` is
+/// zero, else `None`.
+fn diagonal_roots<R: MolecularReal>(a: &Matrix<R>, b: &Matrix<R>) -> Option<Vec<(R, usize)>> {
+    let zero = |z: &Complex<R>| z.re == R::ZERO && z.im == R::ZERO;
+    let nu = a.nrows();
+    if !b.iter().all(zero) {
+        return None;
+    }
+    for j in 0..nu {
+        for i in 0..nu {
+            let z = &a[(i, j)];
+            if (i != j && !zero(z)) || (i == j && z.im != R::ZERO) {
+                return None;
+            }
+        }
+    }
+    let mut roots: Vec<(R, usize)> = (0..nu).map(|i| (a[(i, i)].re, i)).collect();
+    roots.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    Some(roots)
+}
+
 /// The positive roots and amplitudes of the Hermitian `A` (and `B`).
 #[allow(clippy::type_complexity)]
 fn solve<R: MolecularReal>(
@@ -934,6 +1387,28 @@ fn solve<R: MolecularReal>(
     tda: bool,
 ) -> Result<(Vec<R>, Matrix<R>, Matrix<R>)> {
     let nu = a.nrows();
+    // Independent transitions (`A` diagonal, `B` zero) are their own roots: no eigensolve, which
+    // on the thousands of transitions of a k mesh dominated a dielectric tensor.
+    if let Some(roots) = diagonal_roots(a, b) {
+        let mut energies = vec![];
+        let mut x = Matrix::<R>::zeros(nu, nu);
+        for (r, &(d, i)) in roots
+            .iter()
+            .filter(|(d, _)| tda || *d > R::ZERO)
+            .enumerate()
+        {
+            // The Casida form returns `sqrt(d)^2` and an amplitude of `sqrt(d) / sqrt(that)`.
+            let (energy, amplitude) = if tda {
+                (d, R::ONE)
+            } else {
+                let s = d.root();
+                (s * s, s * (R::ONE / (s * s).root()))
+            };
+            x[(i, r)] = Complex::new(amplitude, R::ZERO);
+            energies.push(energy);
+        }
+        return Ok((energies, x, Matrix::<R>::zeros(nu, nu)));
+    }
     if tda {
         let (values, vectors) = eigen(a.clone())?;
         return Ok((values, vectors, Matrix::<R>::zeros(nu, nu)));

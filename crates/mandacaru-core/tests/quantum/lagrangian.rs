@@ -26,7 +26,7 @@ fn h2(context: &Context) -> QuantumProblem {
         context,
         geometry,
         grid,
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::NAO_SZ,
         "spectral",
         Some(1e-12),
     )
@@ -162,7 +162,7 @@ fn the_exact_z_vector_matches_the_differenced_hessian_and_its_tangent_gives_z_do
     assert_eq!(context.memory_used(), 0);
 }
 
-/// The register-free H2 (0.74 Angstrom, HAO, 4 qubits, singles and doubles pool), built from its
+/// The register-free H2 (0.74 Angstrom, NAO-AE SZ, 4 qubits, singles and doubles pool), built from its
 /// integrals.
 fn h2_register_free(context: &Context) -> QuantumProblem {
     let geometry = Geometry::new(
@@ -179,7 +179,7 @@ fn h2_register_free(context: &Context) -> QuantumProblem {
         context,
         geometry,
         grid,
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::NAO_SZ,
         "spectral",
         None,
     )

@@ -2,9 +2,10 @@
 //! * Ground-state forces (RKS, UKS, spinor KS) vs central FD of Mermin free energy `F = E - T S`;
 //! * Real-time propagation conserving norm and energy;
 //! * Active-space energy selection vs MP2 refusal;
-//! * Linear-response excitations (RKS TDA/Casida, UKS, spinor KS).
-use crate::paw_molecular_support;
-use mandacaru_math::{Context, Error};
+//! * Linear-response excitations (RKS TDA/Casida, UKS, spinor KS);
+//! * Time-dependent Hartree-Fock of the ensemble route at integer occupations (grid basis).
+use crate::{basis_specs, paw_molecular_support};
+use mandacaru_math::{Context, Error, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_models::realtime::{Gauge, Kernel, Kick, Request as RtRequest};
 use mandacaru_molecular::{
     double_factorized::Representation,
@@ -223,4 +224,61 @@ fn ensemble_linear_response_runs_across_references() {
         .unwrap();
     let sp_ex = excitations(&base, &spinor, &ExRequest::new(1)).unwrap();
     assert!(sp_ex.energies[0] > 0.);
+}
+
+/// An occupation of 0.999999 sends a reference down the ensemble route while its density (and
+/// so the response) stays the integer one: Hartree-Fock on a grid basis must then give the
+/// ordinary TD-HF roots, with the Coulomb term counted once.
+#[test]
+fn ensemble_hartree_fock_at_integer_occupations_is_ordinary_td_hf() {
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]],
+        [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        [false; 3],
+        LengthUnit::Angstrom,
+    )
+    .unwrap();
+    let grid =
+        SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
+    let base = MolecularIntegrals::new(
+        &ctx,
+        geometry,
+        grid,
+        basis_specs::GTO_MINIMAL,
+        "spectral",
+        None,
+    )
+    .unwrap();
+    let mut state = base.mean_field("rhf", [1, 1], &options()).unwrap();
+    assert!(state.converged && !state.is_ensemble());
+    let ev = 27.211386245988;
+    let mut ordinary = vec![];
+    for spin in [Spin::Singlet, Spin::Triplet] {
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let mut request = ExRequest::new(1);
+            request.spin = Some(spin);
+            request.approximation = approximation;
+            request.tolerance = 1e-9;
+            let energy = excitations(&base, &state, &request).unwrap().energies[0];
+            ordinary.push((request, energy));
+        }
+    }
+    state.occupations[0][0] = 0.999999;
+    assert!(state.is_ensemble());
+    let mut worst: f64 = 0.;
+    for (request, energy) in ordinary {
+        let ensemble = excitations(&base, &state, &request).unwrap().energies[0];
+        let difference = (ensemble - energy) * ev;
+        println!(
+            "{:?} {:?}: ordinary {:.8} eV, ensemble {:.8} eV, difference {difference:+.3e} eV",
+            request.spin,
+            request.approximation,
+            energy * ev,
+            ensemble * ev
+        );
+        worst = worst.max(difference.abs());
+    }
+    assert!(worst < 1e-8, "{worst:e} eV");
 }

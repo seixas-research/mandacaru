@@ -1390,17 +1390,10 @@ fn the_one_center_terms_of_a_species_are_formed_in_the_calculations_scalar() {
                 (&a.overlap, &b.overlap),
                 (&a.reference, &b.reference),
             ] {
-                // The reference matrix is the file's values rounded once; where that rounding
-                // leaves an eigenvalue below zero (a zero occupation) the negative eigenvalues
-                // are set to zero (`positive_in`), so its entries are then no longer float32
-                // numbers but the matrix is positive to the float64 refusal bound.
-                let positive = nalgebra::SymmetricEigen::new(q.clone())
-                    .eigenvalues
-                    .iter()
-                    .all(|o| *o >= -1e-10);
-                let held =
-                    q.iter().all(|x| rounds(*x)) || (std::ptr::eq(q, &b.reference) && positive);
-                assert!(held, "{set}/{symbol} raw={raw}");
+                // Float32 numbers throughout, the reference too: where its rounding leaves an
+                // eigenvalue below zero (a zero occupation) `positive_in` clips and rebuilds it
+                // in float32.
+                assert!(q.iter().all(|x| rounds(*x)), "{set}/{symbol} raw={raw}");
                 if std::ptr::eq(q, &b.reference) {
                     let lowest = |m: &DMatrix<f64>| {
                         nalgebra::SymmetricEigen::new(m.clone())

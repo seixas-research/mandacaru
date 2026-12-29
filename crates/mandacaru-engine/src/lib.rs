@@ -5,7 +5,7 @@
 
 pub mod bibliography;
 pub mod embedding;
-pub mod finite_size;
+pub mod finite_size_state;
 pub mod format;
 pub mod methods;
 pub mod plane_waves;

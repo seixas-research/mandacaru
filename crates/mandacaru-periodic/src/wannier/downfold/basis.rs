@@ -1054,6 +1054,58 @@ where
     Ok((metric, charge, samples))
 }
 
+/// The values of the frame's derivative functions on the supercell grid (C order of
+/// [`Cell::total`]), one buffer per function.
+pub type MotionValues<R> = [Buffer<Complex<R>>];
+
+/// Visit `d phi_a / d tau_axis` of every function of `frame` for the collective motion of each
+/// primitive atom (the grid fixed): `visit(atom, axis, values)`, one motion held at a time.
+pub fn for_each_motion<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    size: [usize; 3],
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    engine: &SupercellEngine<R>,
+    visit: &mut dyn FnMut(usize, usize, &MotionValues<R>) -> Result<()>,
+) -> Result<()>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
+    let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
+    for atom in 0..moving.setup.sites().atoms.len() {
+        for axis in 0..3 {
+            let values = moving.motion(atom, axis)?.values(0..frame.ncols())?;
+            visit(atom, axis, &values)?;
+        }
+    }
+    Ok(())
+}
+
+/// Visit the strain tangents `d phi_a / d eps_ab` of every function of `frame` (the grid nodes
+/// moving with the strain): `visit(a, b, values)`, one tangent held at a time.
+pub fn for_each_strain_motion<R: PeriodicReal>(
+    crystal: &Crystal<R>,
+    size: [usize; 3],
+    points: &[KPoint<R>],
+    harmonics: &DMatrix<Complex<R>>,
+    frame: &DMatrix<R>,
+    engine: &SupercellEngine<R>,
+    visit: &mut dyn FnMut(usize, usize, &MotionValues<R>) -> Result<()>,
+) -> Result<()>
+where
+    Complex<R>: mandacaru_math::archive::Scalar,
+{
+    let moving = Moving::new(crystal, size, points, harmonics, frame, engine)?;
+    for a in 0..3 {
+        for b in 0..3 {
+            let values = moving.strain_motion(a, b)?.values(0..frame.ncols())?;
+            visit(a, b, &values)?;
+        }
+    }
+    Ok(())
+}
+
 /// The smooth parts of the functions of `frame` on the supercell of `size` (rows as in
 /// [`basis_two_body`]).
 pub fn basis_samples<R: PeriodicReal>(

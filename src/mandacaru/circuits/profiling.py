@@ -137,14 +137,12 @@ def profile_ansatz(n_qubits: int, occupied: tuple[int, ...],
                               num_operators=len(operators),
                               num_1q_gates=counts["num_1q_gates"],
                               total_gates=counts["total_gates"])
-    try:
-        import qiskit  # noqa: F401
-    except Exception:
-        return CircuitMetrics(None, None, len(operators))
-
     ops_key = tuple(_terms_key(op.generator) for op in operators)
-    cx, depth, u_gates, total = _profile_qiskit_cached(
-        int(n_qubits), tuple(int(q) for q in occupied), ops_key)
+    try:
+        cx, depth, u_gates, total = _profile_qiskit_cached(
+            int(n_qubits), tuple(int(q) for q in occupied), ops_key)
+    except ImportError:
+        return CircuitMetrics(None, None, len(operators))
     return CircuitMetrics(cnot_count=cx,
                           depth=depth,
                           num_operators=len(operators),

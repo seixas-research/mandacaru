@@ -6,8 +6,7 @@ read. The families are:
 
 | `basis=` | Family |
 | --- | --- |
-| `"HAO"` | one analytic hydrogenic orbital per occupied subshell, the cheapest basis |
-| `"NAO-AE"` | all-electron numerical atomic orbitals in sizes SZ to QZ2P ([NAO-AE](nao_ae.md)) |
+| `"NAO-AE"` | all-electron numerical atomic orbitals in sizes SZ to QZ2P ([NAO-AE](nao_ae.md)); the default |
 | `"STO-3G"`, `"cc-pVDZ"`, `"def2-SVP"`, … | named Gaussian families, generated natively (below) |
 | `"PAW-LCAO"` | valence-only PAW basis ([PAW-LCAO bases](pseudopotentials.md)) |
 
@@ -136,38 +135,6 @@ sizes, and not as a drop-in for a literature number quoted in that basis. Shells
 are spherical (5 `d`, 7 `f`), so `6-31G*` carbon has 14 functions, not the 15 of
 a Cartesian-`d` program. A named recipe takes no extra options.
 
-(basis-hao-virtual)=
-## Virtual levels for the HAO basis
-
-`HAO` has one analytic hydrogenic orbital per **occupied** subshell, carrying the
-atom's bare nuclear charge (H → 1s; Li → 1s, 2s; C → 1s, 2s, 2p). A correlated
-method then has almost nothing to correlate *into*: H₂ is 2 spatial orbitals,
-4 qubits and a single double excitation. `virtual_orbitals` adds the $k$ lowest
-**unoccupied** subshells of each atom, in aufbau order and with the same bare
-charge; it is the only option `HAO` accepts:
-
-```python
-Mandacaru(method="adapt-vqe", basis={"name": "HAO", "virtual_orbitals": 1},
-          grid_spacing=0.30)
-```
-
-A partially filled subshell counts as occupied, so carbon's first virtual level
-is `3s`. A level is a whole subshell, because half a shell would break the
-atom's spherical symmetry and make the energy depend on the orientation in the
-box, so one virtual `p` level adds three functions. On hydrogen:
-
-| `virtual_orbitals` | levels added | functions per H | H₂ qubits |
-|---|---|---|---|
-| `0` | – | 1 | 4 |
-| `1` | 2s | 2 | 8 |
-| `2` | 2s, 2p | 5 | 20 |
-| `3` | 2s, 2p, 3s | 6 | 24 |
-
-A smaller basis is a strict subset of the larger, so the correlated energy can
-only fall. A virtual hydrogenic orbital is **diffuse**: H `2s` has
-$\langle r\rangle = 6\,a_0$, so the cell must contain its tail or the grid clips
-it.
-
 (basis-per-element)=
 ## A different basis on different elements
 
@@ -181,7 +148,7 @@ state-vector budget:
 ```python
 basis = {"O": {"name": "NAO-AE", "size": "DZP"},
          "H": {"name": "NAO-AE", "size": "DZP"},
-         "*": "HAO"}                              # every other element
+         "*": {"name": "NAO-AE", "size": "SZ"}}   # every other element
 Mandacaru(method="adapt-vqe", basis=basis)
 ```
 

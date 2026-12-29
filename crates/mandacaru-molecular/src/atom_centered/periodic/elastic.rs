@@ -18,13 +18,12 @@ use crate::{invalid, real::MolecularReal};
 use mandacaru_math::{Context, Result};
 use mandacaru_periodic::elastic::{
     analyze_elastic_tensor, apply_deformation, conjugate_voigt_stress, deformation_gradient,
-    fit_stiffness_energy_strain, fit_stiffness_stress_strain, minimal_energy_strains,
-    minimal_stress_strains, stress_to_voigt, BornStability, MechanicalModuli, StrainConvention,
+    fit_chosen_energy_strain, fit_chosen_stress_strain, fit_stiffness_energy_strain,
+    fit_stiffness_stress_strain, minimal_energy_strains, minimal_stress_strains, stress_to_voigt,
+    undetermined_elastic_analysis, BornStability, MechanicalModuli, StrainConvention,
     HARTREE_PER_BOHR3_TO_GPA,
 };
-use mandacaru_periodic::space_group::{
-    self, CrystalSystem, Magnetism, Structure, Tolerances,
-};
+use mandacaru_periodic::space_group::{self, CrystalSystem, Magnetism, Structure, Tolerances};
 use nalgebra::{Matrix3, Matrix6};
 
 /// Fitting formulation for elastic constants.
@@ -60,6 +59,11 @@ pub struct ElasticRequest {
     pub force_tolerance: f64,
     /// Maximum internal ionic relaxation steps per strained cell.
     pub max_relax_steps: usize,
+    /// The Voigt strain directions to deform along; `None` takes the set that determines the
+    /// whole tensor. With chosen directions the entries they do not determine are NaN (as are the
+    /// compliance, moduli and stability then), and each deformed cell keeps the space group its
+    /// strain preserves (when the problem uses symmetry) instead of none.
+    pub directions: Option<Vec<[f64; 6]>>,
 }
 
 impl Default for ElasticRequest {
@@ -72,6 +76,7 @@ impl Default for ElasticRequest {
             relax_ions: false,
             force_tolerance: 1e-4,
             max_relax_steps: 30,
+            directions: None,
         }
     }
 }
@@ -115,6 +120,17 @@ pub struct ElasticResult {
     pub convention: &'static str,
     /// Whether internal atomic coordinates were relaxed at each strained cell.
     pub relaxed_ions: bool,
+    /// The clamped-ion tensor in GPa of a relaxed-ion run, fitted to the values each relaxation
+    /// starts from; `None` when the ions were not relaxed (`stiffness_gpa` is then clamped-ion).
+    pub clamped_stiffness_gpa: Option<[[f64; 6]; 6]>,
+}
+
+/// A strained cell after its ionic relaxation, and the clamped-ion values it started from.
+struct Relaxed {
+    energy: f64,
+    stress: Option<[[f64; 3]; 3]>,
+    clamped_energy: f64,
+    clamped_stress: Option<[[f64; 3]; 3]>,
 }
 
 fn crystal_system_name(cs: CrystalSystem) -> &'static str {
@@ -137,15 +153,14 @@ fn max_force_norm(forces: &[[f64; 3]]) -> f64 {
 }
 
 /// Fixed-cell internal atomic coordinate relaxation using damped BFGS / steepest-descent with
-/// backtracking line search on analytical `NAO-AE` forces. Returns the relaxed `(energy, stress)`
-/// and relaxed positions.
+/// backtracking line search on analytical `NAO-AE` forces.
 fn relax_internal_positions<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
     f_tol: f64,
     max_steps: usize,
     need_stress: bool,
-) -> Result<(f64, Option<[[f64; 3]; 3]>, Vec<[f64; 3]>)> {
+) -> Result<Relaxed> {
     let natoms = problem.positions.len();
     let n = 3 * natoms;
     let mut current = problem.clone();
@@ -157,15 +172,23 @@ fn relax_internal_positions<R: MolecularReal>(
         return Err(invalid("SCF did not converge at strained cell"));
     }
     let (mut forces, mut stress) = analytic.ok_or_else(|| invalid("missing analytical forces"))?;
+    let (clamped_energy, clamped_stress) = (out.energy, stress);
     if max_force_norm(&forces) <= f_tol || natoms <= 1 || max_steps == 0 {
-        return Ok((out.energy, stress, current.positions));
+        return Ok(Relaxed {
+            energy: out.energy,
+            stress,
+            clamped_energy,
+            clamped_stress,
+        });
     }
 
     // Standard BFGS inverse Hessian H (3N x 3N), initialized to `alpha0 * I`.
     let mut h_inv = nalgebra::DMatrix::<f64>::identity(n, n) * 1.5;
     let max_step_bohr = 0.15;
 
-    for _step in 0..max_steps {
+    for step in 0..max_steps {
+        // No step follows the last one: its trial needs the energy alone.
+        let last = step + 1 == max_steps;
         let mut g = nalgebra::DVector::<f64>::zeros(n);
         for a in 0..natoms {
             for k in 0..3 {
@@ -210,9 +233,13 @@ fn relax_internal_positions<R: MolecularReal>(
                     trial.positions[a][k] += alpha * p[3 * a + k];
                 }
             }
-            let (t_out, t_an) = solve_with_forces::<R>(ctx, &trial, true, false)?;
+            let (t_out, t_an) = solve_with_forces::<R>(ctx, &trial, !last, false)?;
             if t_out.converged && t_out.energy <= out.energy + 1e-9 {
-                let (t_forces, _) = t_an.ok_or_else(|| invalid("missing analytical forces"))?;
+                let t_forces = if last {
+                    forces.clone()
+                } else {
+                    t_an.ok_or_else(|| invalid("missing analytical forces"))?.0
+                };
                 accepted = Some((trial, t_out, t_forces, alpha));
                 break;
             }
@@ -255,7 +282,12 @@ fn relax_internal_positions<R: MolecularReal>(
         out = final_out;
         stress = final_stress;
     }
-    Ok((out.energy, stress, current.positions))
+    Ok(Relaxed {
+        energy: out.energy,
+        stress,
+        clamped_energy,
+        clamped_stress,
+    })
 }
 
 /// Compute the symmetric $6\times 6$ elastic stiffness tensor $C_{ij}$, derived Voigt/Reuss/Hill
@@ -265,6 +297,7 @@ pub fn elastic_constants<R: MolecularReal>(
     problem: &Problem,
     request: &ElasticRequest,
 ) -> Result<ElasticResult> {
+    problem.require_periodic("elastic constants")?;
     if request.strains.is_empty()
         || request
             .strains
@@ -279,6 +312,21 @@ pub fn elastic_constants<R: MolecularReal>(
     if natoms == 0 {
         return Err(invalid("crystal has no atoms"));
     }
+
+    let chosen = request.directions.as_deref();
+    if chosen.is_some_and(|list| {
+        list.is_empty()
+            || list
+                .iter()
+                .any(|d| d.iter().any(|v| !v.is_finite()) || d.iter().all(|v| *v == 0.))
+    }) {
+        return Err(invalid(
+            "chosen strain directions must be non-empty, finite and nonzero",
+        ));
+    }
+    // The deformed cells of the full set are solved without symmetry; those of chosen directions
+    // keep what the problem asks for, and the group is detected on each strained cell.
+    let deformed_symmetry = chosen.is_some() && problem.options.symmetry;
 
     // Detect crystal space group & point group via the canonical `space_group::detect`.
     let labels: Vec<u32> = problem.numbers.iter().map(|&z| u32::from(z)).collect();
@@ -314,10 +362,13 @@ pub fn elastic_constants<R: MolecularReal>(
     let eq_energy = eq_out.energy;
 
     let mut deformed_runs = 0usize;
+    let mut clamped_au: Option<Matrix6<f64>> = None;
     let (strain_directions, c_au, residual_au) = match request.method {
         ElasticMethod::StressStrain => {
-            let dirs = minimal_stress_strains(&cart_rotations);
+            let dirs =
+                chosen.map_or_else(|| minimal_stress_strains(&cart_rotations), <[_]>::to_vec);
             let mut samples: Vec<([f64; 6], [f64; 6])> = Vec::new();
+            let mut clamped_samples: Vec<([f64; 6], [f64; 6])> = Vec::new();
             for &dir in &dirs {
                 for &amp in &request.strains {
                     let sp_vec: [f64; 6] = std::array::from_fn(|i| amp * dir[i]);
@@ -328,27 +379,30 @@ pub fn elastic_constants<R: MolecularReal>(
                     let mut prob_p = problem.clone();
                     (prob_p.cell, prob_p.positions) =
                         apply_deformation(&problem.cell, &problem.positions, &fp);
-                    prob_p.options.symmetry = false;
+                    prob_p.options.symmetry = deformed_symmetry;
                     prob_p.options.save_state = None;
                     prob_p.options.load_state = None;
 
                     let mut prob_m = problem.clone();
                     (prob_m.cell, prob_m.positions) =
                         apply_deformation(&problem.cell, &problem.positions, &fm);
-                    prob_m.options.symmetry = false;
+                    prob_m.options.symmetry = deformed_symmetry;
                     prob_m.options.save_state = None;
                     prob_m.options.load_state = None;
 
+                    let (mut clamped_p, mut clamped_m) = (None, None);
                     let sig_p_3x3 = if request.relax_ions {
-                        relax_internal_positions::<R>(
+                        let relaxed = relax_internal_positions::<R>(
                             ctx,
                             &prob_p,
                             request.force_tolerance,
                             request.max_relax_steps,
                             true,
-                        )?
-                        .1
-                        .ok_or_else(|| invalid("missing relaxed stress"))?
+                        )?;
+                        clamped_p = relaxed.clamped_stress;
+                        relaxed
+                            .stress
+                            .ok_or_else(|| invalid("missing relaxed stress"))?
                     } else {
                         let (out_p, an_p) = solve_with_forces::<R>(ctx, &prob_p, false, true)?;
                         if !out_p.converged {
@@ -359,15 +413,17 @@ pub fn elastic_constants<R: MolecularReal>(
                     };
 
                     let sig_m_3x3 = if request.relax_ions {
-                        relax_internal_positions::<R>(
+                        let relaxed = relax_internal_positions::<R>(
                             ctx,
                             &prob_m,
                             request.force_tolerance,
                             request.max_relax_steps,
                             true,
-                        )?
-                        .1
-                        .ok_or_else(|| invalid("missing relaxed stress"))?
+                        )?;
+                        clamped_m = relaxed.clamped_stress;
+                        relaxed
+                            .stress
+                            .ok_or_else(|| invalid("missing relaxed stress"))?
                     } else {
                         let (out_m, an_m) = solve_with_forces::<R>(ctx, &prob_m, false, true)?;
                         if !out_m.converged {
@@ -384,14 +440,30 @@ pub fn elastic_constants<R: MolecularReal>(
                     let half_diff: [f64; 6] =
                         std::array::from_fn(|i| 0.5 * (sp_voigt[i] - sm_voigt[i]));
                     samples.push((sp_vec, half_diff));
+                    if let (Some(plus), Some(minus)) = (clamped_p, clamped_m) {
+                        let plus = conjugate_voigt_stress(&plus, &fp, request.convention)?;
+                        let minus = conjugate_voigt_stress(&minus, &fm, request.convention)?;
+                        clamped_samples
+                            .push((sp_vec, std::array::from_fn(|i| 0.5 * (plus[i] - minus[i]))));
+                    }
                 }
             }
-            let (c, res) = fit_stiffness_stress_strain(&samples, &cart_rotations)?;
+            let fit = if chosen.is_some() {
+                fit_chosen_stress_strain
+            } else {
+                fit_stiffness_stress_strain
+            };
+            let (c, res) = fit(&samples, &cart_rotations)?;
+            if request.relax_ions {
+                clamped_au = Some(fit(&clamped_samples, &cart_rotations)?.0);
+            }
             (dirs, c, res)
         }
         ElasticMethod::EnergyStrain => {
-            let dirs = minimal_energy_strains(&cart_rotations);
+            let dirs =
+                chosen.map_or_else(|| minimal_energy_strains(&cart_rotations), <[_]>::to_vec);
             let mut curvatures: Vec<([f64; 6], f64)> = Vec::new();
+            let mut clamped_curvatures: Vec<([f64; 6], f64)> = Vec::new();
             for &dir in &dirs {
                 for &amp in &request.strains {
                     let sp_vec: [f64; 6] = std::array::from_fn(|i| amp * dir[i]);
@@ -402,26 +474,28 @@ pub fn elastic_constants<R: MolecularReal>(
                     let mut prob_p = problem.clone();
                     (prob_p.cell, prob_p.positions) =
                         apply_deformation(&problem.cell, &problem.positions, &fp);
-                    prob_p.options.symmetry = false;
+                    prob_p.options.symmetry = deformed_symmetry;
                     prob_p.options.save_state = None;
                     prob_p.options.load_state = None;
 
                     let mut prob_m = problem.clone();
                     (prob_m.cell, prob_m.positions) =
                         apply_deformation(&problem.cell, &problem.positions, &fm);
-                    prob_m.options.symmetry = false;
+                    prob_m.options.symmetry = deformed_symmetry;
                     prob_m.options.save_state = None;
                     prob_m.options.load_state = None;
 
+                    let mut clamped_sum = 0.0;
                     let e_p = if request.relax_ions {
-                        relax_internal_positions::<R>(
+                        let relaxed = relax_internal_positions::<R>(
                             ctx,
                             &prob_p,
                             request.force_tolerance,
                             request.max_relax_steps,
                             false,
-                        )?
-                        .0
+                        )?;
+                        clamped_sum += relaxed.clamped_energy;
+                        relaxed.energy
                     } else {
                         let (out_p, _) = solve_with_forces::<R>(ctx, &prob_p, false, false)?;
                         if !out_p.converged {
@@ -430,14 +504,15 @@ pub fn elastic_constants<R: MolecularReal>(
                         out_p.energy
                     };
                     let e_m = if request.relax_ions {
-                        relax_internal_positions::<R>(
+                        let relaxed = relax_internal_positions::<R>(
                             ctx,
                             &prob_m,
                             request.force_tolerance,
                             request.max_relax_steps,
                             false,
-                        )?
-                        .0
+                        )?;
+                        clamped_sum += relaxed.clamped_energy;
+                        relaxed.energy
                     } else {
                         let (out_m, _) = solve_with_forces::<R>(ctx, &prob_m, false, false)?;
                         if !out_m.converged {
@@ -450,16 +525,32 @@ pub fn elastic_constants<R: MolecularReal>(
                     // (E(+h) + E(-h) - 2 E(0)) / (V_0 h^2) = dir^T C dir (linear stress term cancels).
                     let curv = (e_p + e_m - 2.0 * eq_energy) / (volume * amp * amp);
                     curvatures.push((dir, curv));
+                    if request.relax_ions {
+                        let curv = (clamped_sum - 2.0 * eq_energy) / (volume * amp * amp);
+                        clamped_curvatures.push((dir, curv));
+                    }
                 }
             }
-            let (c, res) = fit_stiffness_energy_strain(&curvatures, &cart_rotations)?;
+            let fit = if chosen.is_some() {
+                fit_chosen_energy_strain
+            } else {
+                fit_stiffness_energy_strain
+            };
+            let (c, res) = fit(&curvatures, &cart_rotations)?;
+            if request.relax_ions {
+                clamped_au = Some(fit(&clamped_curvatures, &cart_rotations)?.0);
+            }
             (dirs, c, res)
         }
     };
 
     let identity = detection.identify(&structure)?;
     let c_gpa: Matrix6<f64> = c_au * HARTREE_PER_BOHR3_TO_GPA;
-    let (s_inv_gpa, moduli_gpa, stability) = analyze_elastic_tensor(&c_gpa, crystal_system)?;
+    let (s_inv_gpa, moduli_gpa, stability) = if c_gpa.iter().all(|v| v.is_finite()) {
+        analyze_elastic_tensor(&c_gpa, crystal_system)?
+    } else {
+        undetermined_elastic_analysis()
+    };
 
     Ok(ElasticResult {
         stiffness_au: std::array::from_fn(|i| std::array::from_fn(|j| c_au[(i, j)])),
@@ -482,5 +573,8 @@ pub fn elastic_constants<R: MolecularReal>(
         method: request.method.as_str(),
         convention: request.convention.as_str(),
         relaxed_ions: request.relax_ions,
+        clamped_stiffness_gpa: clamped_au.map(|c| {
+            std::array::from_fn(|i| std::array::from_fn(|j| c[(i, j)] * HARTREE_PER_BOHR3_TO_GPA))
+        }),
     })
 }

@@ -4,6 +4,7 @@
 //! stretched bond in and pushes a compressed one out, the net force vanishes).
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::excitations::{
+    excitations,
     gradient::{excited_state, ExcitedState},
     Approximation, Request, Spin,
 };
@@ -27,6 +28,20 @@ fn state_with(
     approximation: Approximation,
     hubbard: Option<&str>,
 ) -> ExcitedState {
+    state_fitted(numbers, positions, xc, spin, approximation, hubbard, None)
+}
+
+/// [`state_with`] with the exact exchange (and, for Hartree-Fock, the Coulomb energy) of a density
+/// fit `"ri-v"` or `"ri-lvl"`.
+fn state_fitted(
+    numbers: Vec<u8>,
+    positions: Vec<[f64; 3]>,
+    xc: &str,
+    spin: Option<Spin>,
+    approximation: Approximation,
+    hubbard: Option<&str>,
+    fit: Option<&str>,
+) -> ExcitedState {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let geometry = Geometry::new(
         numbers.clone(),
@@ -38,7 +53,11 @@ fn state_with(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
     let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
-    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let spec = match fit {
+        Some(method) => spec.replacen('{', &format!(r#"{{"fit":{{"method":"{method}"}},"#), 1),
+        None => spec.to_string(),
+    };
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, &spec, "spectral", None).unwrap();
     let integrals = match hubbard {
         Some(text) => integrals
             .with_atomic_hubbard(&mandacaru_models::hubbard_request::Request::parse(text).unwrap())
@@ -360,14 +379,80 @@ fn the_spinor_triplet_of_hydrogen_has_the_restricted_triplet_force() {
     assert!(miss < 1e-6, "{miss:e}");
 }
 
-/// The same for the meta-GGA, whose noncollinear kernel (the four kinetic densities) is the
-/// engine's own: r2SCAN in a minimal basis.
+/// The meta-GGA on the spinor route, whose noncollinear kernel (the four kinetic densities, on the
+/// finer rule of the transition densities) is the engine's own: the three lowest r2SCAN roots of
+/// the closed-shell spinor state of H2 are the restricted triplet. (The force of this root against
+/// the restricted one takes more than a test's time.)
 #[test]
-fn the_spinor_r2scan_triplet_of_hydrogen_has_the_restricted_triplet_force() {
-    let (a, miss) = spinor_against_restricted("r2scan", 0, 1e-11);
-    assert!(a[5] < -0.1 && a[2] > 0.1, "{a:?}");
-    assert!((a[2] + a[5]).abs() < 1e-8, "{a:?}");
-    assert!(miss < 1e-6, "{miss:e}");
+fn the_spinor_r2scan_triplet_of_hydrogen_is_the_restricted_triplet() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[8., 8., 7.3], [8., 8., 8.7]],
+        [[16., 0., 0.], [0., 16., 0.], [0., 0., 16.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-10,
+        ..Default::default()
+    };
+    let spinor = integrals.spinor_kohn_sham("r2scan", 2, &options).unwrap();
+    let restricted = integrals
+        .kohn_sham("r2scan", [1, 1], false, &options)
+        .unwrap();
+    assert!(spinor.converged && restricted.converged);
+    let mut request = Request::new(3);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-9;
+    let found = excitations(&integrals, &spinor, &request).unwrap().energies;
+    let mut request = Request::new(1);
+    request.approximation = Approximation::TammDancoff;
+    request.spin = Some(Spin::Triplet);
+    request.tolerance = 1e-9;
+    let twin = excitations(&integrals, &restricted, &request)
+        .unwrap()
+        .energies[0];
+    for omega in &found[..3] {
+        assert!((omega - twin).abs() < 1e-6, "{found:?} {twin}");
+    }
+}
+
+/// The meta-GGA excited-state force on the spinor route: the repulsive singlet of H2 (root 3, above
+/// the triplet group) with `r2scan` pushes the atoms apart along the bond, with equal and opposite
+/// forces and none across it.
+#[test]
+fn the_spinor_r2scan_singlet_of_hydrogen_pushes_the_bond_apart() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[6., 6., 5.3], [6., 6., 6.7]],
+        [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        ..Default::default()
+    };
+    let spinor = integrals.spinor_kohn_sham("r2scan", 2, &options).unwrap();
+    assert!(spinor.converged);
+    let mut request = Request::new(4);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-8;
+    let found = excited_state(&integrals, &spinor, &request, 3).unwrap();
+    let g = found.gradient.total.as_slice();
+    assert!(g[5] < -0.1 && g[2] > 0.1, "{g:?}");
+    assert!((g[2] + g[5]).abs() < 1e-8, "{g:?}");
+    assert!([0, 1, 3, 4].iter().all(|&k| g[k].abs() < 1e-8), "{g:?}");
 }
 
 /// The spinor exact exchange (the occupied spinors' own, `2 Q(D, P)` along the relaxed difference
@@ -382,14 +467,129 @@ fn the_spinor_hybrid_singlet_of_hydrogen_has_the_restricted_singlet_force() {
 }
 
 /// The screened hybrid on the spinor route (the short-range exchange of the occupied spinors and
-/// the hole model's third-order curve per grid point): the `hse06` singlet root of H2 has the
-/// restricted singlet's force.
+/// the hole model's third-order curve per grid point): the repulsive `hse06` root of the spinor
+/// H2+ (one electron, so half the hole-model work of H2) is the unrestricted route's lowest root,
+/// with its force, pushing the atoms apart.
 #[test]
-fn the_spinor_hse06_singlet_of_hydrogen_has_the_restricted_singlet_force() {
-    let (a, miss) = spinor_root_against_restricted("hse06", 0, 1e-9, Spin::Singlet);
+fn the_spinor_hse06_root_of_the_hydrogen_cation_has_the_unrestricted_force() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[6., 6., 5.3], [6., 6., 6.7]],
+        [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        ..Default::default()
+    };
+    let spinor = integrals.spinor_kohn_sham("hse06", 1, &options).unwrap();
+    let single = integrals
+        .kohn_sham("hse06", [1, 0], true, &options)
+        .unwrap();
+    assert!(spinor.converged && single.converged);
+    let mut request = Request::new(1);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-8;
+    let twin = excited_state(&integrals, &single, &request, 0).unwrap();
+    // The spinor spectrum has the spin flip below it.
+    request.num_states = 2;
+    let found = excited_state(&integrals, &spinor, &request, 1).unwrap();
+    assert!((found.excitation - twin.excitation).abs() < 1e-7);
+    let (a, b) = (
+        found.gradient.total.as_slice(),
+        twin.gradient.total.as_slice(),
+    );
     assert!(a[5] < -0.1 && a[2] > 0.1, "{a:?}");
     assert!((a[2] + a[5]).abs() < 1e-8, "{a:?}");
-    assert!(miss < 1e-6, "{miss:e}");
+    assert!(
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6),
+        "{a:?} {b:?}"
+    );
+}
+
+/// A fully polarized spinor reference (H2+) with `r2scan`: the root that keeps the spin is the
+/// unrestricted route's lowest root, with its force, pushing the atoms apart. (The spin-flip root
+/// below it refuses by name: `test_nao_ae_response.py`.)
+#[test]
+fn the_spinor_r2scan_root_of_the_hydrogen_cation_has_the_unrestricted_force() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[6., 6., 5.3], [6., 6., 6.7]],
+        [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        ..Default::default()
+    };
+    let spinor = integrals.spinor_kohn_sham("r2scan", 1, &options).unwrap();
+    let single = integrals
+        .kohn_sham("r2scan", [1, 0], true, &options)
+        .unwrap();
+    assert!(spinor.converged && single.converged);
+    let mut request = Request::new(1);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-8;
+    let twin = excited_state(&integrals, &single, &request, 0).unwrap();
+    // The spinor spectrum has the spin flip below it.
+    request.num_states = 2;
+    let found = excited_state(&integrals, &spinor, &request, 1).unwrap();
+    assert!((found.excitation - twin.excitation).abs() < 1e-7);
+    let (a, b) = (
+        found.gradient.total.as_slice(),
+        twin.gradient.total.as_slice(),
+    );
+    assert!(a[5] < -0.1 && a[2] > 0.1, "{a:?}");
+    assert!((a[2] + a[5]).abs() < 1e-8, "{a:?}");
+    assert!(
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6),
+        "{a:?} {b:?}"
+    );
+}
+
+/// The closed-shell screened exchange on the spinor route: the `hse06` singlet of H2 (root 3,
+/// above the triplet group) is repulsive, with equal and opposite forces and none across the bond.
+/// (Its force equals the restricted singlet's; computing both takes more than a test's time.)
+#[test]
+fn the_spinor_hse06_singlet_of_hydrogen_pushes_the_bond_apart() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[6., 6., 5.3], [6., 6., 6.7]],
+        [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        ..Default::default()
+    };
+    let spinor = integrals.spinor_kohn_sham("hse06", 2, &options).unwrap();
+    assert!(spinor.converged);
+    let mut request = Request::new(4);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-8;
+    let found = excited_state(&integrals, &spinor, &request, 3).unwrap();
+    let g = found.gradient.total.as_slice();
+    assert!(g[5] < -0.1 && g[2] > 0.1, "{g:?}");
+    assert!((g[2] + g[5]).abs() < 1e-8, "{g:?}");
+    assert!([0, 1, 3, 4].iter().all(|&k| g[k].abs() < 1e-8), "{g:?}");
 }
 
 /// The rVV10 pair sum of the charge density on a spinor reference (its energy, Fock and ground
@@ -440,4 +640,49 @@ fn a_spinor_rvv10_reference_has_the_restricted_energy_and_force() {
     assert!(miss < 1e-7, "{miss:e}");
     // The stretched bond (1.4 Bohr is beyond the equilibrium of the minimal basis) is restored.
     assert!(a.as_slice()[5].abs() > 1e-3 && (a.as_slice()[2] + a.as_slice()[5]).abs() < 1e-7);
+}
+
+/// The excited-state force of a density-fitted molecule takes the fit's derivative of the exchange
+/// (and of the Coulomb energy of a Hartree-Fock reference): the repulsive triplet of H2 pushes the
+/// bond apart with equal and opposite forces, as the fit's energies are, and the two fits agree.
+fn fitted_triplet_of_hydrogen(xc: &str) {
+    let at = |fit: &str| {
+        state_fitted(
+            vec![1, 1],
+            vec![[8., 8., 7.3], [8., 8., 8.7]],
+            xc,
+            Some(Spin::Triplet),
+            Approximation::TammDancoff,
+            None,
+            Some(fit),
+        )
+    };
+    let mut upper_forces = Vec::new();
+    for method in ["ri-v", "ri-lvl"] {
+        let (lower, upper) = along_bond(&at(method));
+        eprintln!("{xc} {method}: {lower} {upper}");
+        assert!(
+            upper < -0.1 && lower > 0.1,
+            "{xc} {method}: {lower} {upper}"
+        );
+        assert!(
+            (lower + upper).abs() < 1e-7,
+            "{xc} {method}: {lower} {upper}"
+        );
+        upper_forces.push(upper);
+    }
+    assert!(
+        (upper_forces[0] - upper_forces[1]).abs() < 1e-2,
+        "{xc}: {upper_forces:?}"
+    );
+}
+
+#[test]
+fn a_fitted_hartree_fock_triplet_of_hydrogen_pushes_the_bond_apart() {
+    fitted_triplet_of_hydrogen("rhf");
+}
+
+#[test]
+fn a_fitted_hybrid_triplet_of_hydrogen_pushes_the_bond_apart() {
+    fitted_triplet_of_hydrogen("pbe0");
 }

@@ -230,7 +230,7 @@ fn landscape(requests: &[Request]) -> Response {
     )
 }
 
-/// The qubit-Hamiltonian document of H2 (0.74 Angstrom, HAO, jordan_wigner), built from its
+/// The qubit-Hamiltonian document of H2 (0.74 Angstrom, NAO-AE SZ, jordan_wigner), built from its
 /// integrals.
 fn h2_document(ctx: &Context) -> Document {
     let geometry = Geometry::new(
@@ -243,9 +243,15 @@ fn h2_document(ctx: &Context) -> Document {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let reference = integrals
         .mean_field("rhf", [1, 1], &Default::default())
         .unwrap();

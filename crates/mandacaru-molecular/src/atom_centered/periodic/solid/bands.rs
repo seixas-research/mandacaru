@@ -24,6 +24,18 @@ impl<R: MolecularReal> Solid<R> {
     /// channel and k-point of this solid, built non-self-consistently from the converged point
     /// fields of `state`.
     pub fn bloch_states(&self, state: &State<R>) -> Result<Vec<Vec<(Vec<f64>, Matrix<R>)>>> {
+        let widen = |(values, vectors): (Vec<R>, Matrix<R>)| {
+            (values.iter().map(|v| v.report()).collect(), vectors)
+        };
+        Ok(self
+            .bloch_levels(state)?
+            .into_iter()
+            .map(|channel| channel.into_iter().map(widen).collect())
+            .collect())
+    }
+
+    /// [`Self::bloch_states`] with the eigenvalues in the run's scalar.
+    pub fn bloch_levels(&self, state: &State<R>) -> Result<Vec<Vec<(Vec<R>, Matrix<R>)>>> {
         if state.exchange_fraction > 0. {
             return Err(invalid(
                 "the bands along a path need the point fields of the state: a hybrid functional's exact exchange has no such field",
@@ -107,10 +119,7 @@ impl<R: MolecularReal> Solid<R> {
                 let transformed: Matrix<R> = hermitian(&(x.adjoint() * hermitian(f) * &x));
                 let (values, vectors) = eigen(transformed)?;
                 let ao_vectors = &x * vectors;
-                channel.push((
-                    values.iter().map(|v| v.report()).collect::<Vec<f64>>(),
-                    ao_vectors,
-                ));
+                channel.push((values, ao_vectors));
             }
             out.push(channel);
         }

@@ -133,7 +133,7 @@ impl Hybrid {
                     "{file} is not the dataset file the snapshot was built from (content SHA-256 differs)"
                 )));
             }
-            let tables = SpeciesTables::from_record(ctx, &record, basis)?;
+            let tables = SpeciesTables::from_record_in::<R>(ctx, &record, basis)?;
             let view = tables.view();
             let projectors = layout(&view);
             species.push(Species::new(

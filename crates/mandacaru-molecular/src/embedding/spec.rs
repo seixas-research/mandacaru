@@ -19,7 +19,7 @@ use super::{Embedding, EmbeddingOptions, Reference};
 use crate::real::MolecularReal;
 use crate::transform::Model;
 use crate::{invalid, MeanField, MolecularIntegrals, ScfOptions};
-use mandacaru_math::{product, Result, C64};
+use mandacaru_math::{product, Result};
 use mandacaru_models::spin::SpinRep;
 use serde_json::{json, Value};
 
@@ -430,22 +430,21 @@ impl EmbeddingSpec {
 }
 
 /// What the pipeline hands to the quantum solver and the run log.
-pub struct EmbeddedProblem {
-    pub model: Model<f64>,
+pub struct EmbeddedProblem<R: MolecularReal = f64> {
+    pub model: Model<R>,
     /// The same Hamiltonian with the determinant of each other configuration of a near-degenerate
     /// shell as its reference ([`Embedding::swaps`]); empty unless the open shell has one. The
     /// diagnostics' `candidates` list the primary model first, then these in order.
-    pub alternatives: Vec<Model<f64>>,
+    pub alternatives: Vec<Model<R>>,
     pub diagnostics: Value,
     /// The total energy (Hartree) the embedded Kohn-Sham problem of A gives: the DFT-in-DFT
     /// energy, equal to the whole system's.
-    pub dft_in_dft_energy: f64,
+    pub dft_in_dft_energy: R,
 }
 
 impl<R: MolecularReal> EmbeddedHamiltonian<R> {
-    /// The model in float64 numbers: a float32 calculation hands its Hamiltonian, computed in
-    /// float32, to the solvers in the form they take (each entry widened once, exactly).
-    pub fn widened_model(&self, ctx: &mandacaru_math::Context) -> Result<Model<f64>> {
+    /// The model with the dense two-body tensor the solvers take, in the scalar of the molecule.
+    pub fn dense_model(&self, ctx: &mandacaru_math::Context) -> Result<Model<R>> {
         let source = &self.model;
         let n = if source.spinor {
             2 * source.m
@@ -453,14 +452,11 @@ impl<R: MolecularReal> EmbeddedHamiltonian<R> {
             source.m
         };
         let two = source.dense_two(ctx, "the embedded Hamiltonian")?;
-        let widen = |c: &num_complex::Complex<R>| C64::new(c.re.widen(), c.im.widen());
-        let mut one = ctx.allocate::<C64>(product(&[n, n])?)?;
-        for (to, from) in one.as_mut_slice().iter_mut().zip(source.one.as_slice()) {
-            *to = widen(from);
-        }
-        let mut dense = ctx.allocate::<C64>(product(&[n, n, n, n])?)?;
+        let mut one = ctx.allocate::<num_complex::Complex<R>>(product(&[n, n])?)?;
+        one.as_mut_slice().copy_from_slice(source.one.as_slice());
+        let mut dense = ctx.allocate::<num_complex::Complex<R>>(product(&[n, n, n, n])?)?;
         for (to, from) in dense.as_mut_slice().iter_mut().zip(two.iter()) {
-            *to = widen(from);
+            *to = *from;
         }
         Model::new(
             ctx,
@@ -468,7 +464,7 @@ impl<R: MolecularReal> EmbeddedHamiltonian<R> {
             source.particles,
             one,
             dense,
-            source.constant.widen(),
+            source.constant,
             source.spinor,
         )
     }
@@ -592,7 +588,7 @@ where
         state: &MeanField<R>,
         spec: &EmbeddingSpec,
         scf: &ScfOptions,
-    ) -> Result<EmbeddedProblem> {
+    ) -> Result<EmbeddedProblem<R>> {
         if state.functional.as_deref() != Some(spec.xc.as_str()) {
             return Err(invalid(format!(
                 "the embedding names the functional {:?} but the reference was solved with {:?}",
@@ -613,10 +609,11 @@ where
             ));
         }
         let hamiltonian = embedding.hamiltonian(self, &embedded, &spec.active)?;
-        let model = hamiltonian.widened_model(&self.context)?;
-        let dft_in_dft_energy = embedding.dft_in_dft_energy(self, &embedded).widen();
+        let model = hamiltonian.dense_model(&self.context)?;
+        let dft_in_dft_energy = embedding.dft_in_dft_energy(self, &embedded);
         let mut diagnostics = embedding.diagnostics(&hamiltonian, embedded.converged);
-        diagnostics["dft_in_dft_energy"] = json!(dft_in_dft_energy);
+        // A JSON number is float64: the report is the outside interface.
+        diagnostics["dft_in_dft_energy"] = json!(dft_in_dft_energy.widen());
         diagnostics["population"] = json!(spec.options.population.name());
         if let Some(record) = partition_diagnostics {
             diagnostics["mlwf"] = record;
@@ -636,7 +633,7 @@ where
                 },
                 "reference": other.report.reference_energy.widen(),
             }));
-            alternatives.push(other.widened_model(&self.context)?);
+            alternatives.push(other.dense_model(&self.context)?);
         }
         diagnostics["candidates"] = json!(candidates);
         Ok(EmbeddedProblem {

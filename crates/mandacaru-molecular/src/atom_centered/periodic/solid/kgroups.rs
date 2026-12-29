@@ -132,7 +132,7 @@ impl<R: MolecularReal> Solid<R> {
                     let b = ch * nk + k;
                     let (c, occ) = (&coefficients[b], &occupations[b]);
                     let mut p = Matrix::<R>::zeros(m, m);
-                    for i in Self::used_bands(occ) {
+                    for i in self.used_bands(occ) {
                         p += c.column(i) * c.column(i).adjoint() * Complex::new(occ[i], R::ZERO);
                     }
                     let limit = R::constant(1e-9).larger(R::constant(1e3) * R::EPS) * biggest(&p);
@@ -167,7 +167,7 @@ impl<R: MolecularReal> Solid<R> {
                 let kg = kg.as_ref()?;
                 let (c, occ) = (&coefficients[k], &occupations[k]);
                 let mut p = Matrix::<R>::zeros(m2, m2);
-                for i in Self::used_bands(occ) {
+                for i in self.used_bands(occ) {
                     p += c.column(i) * c.column(i).adjoint() * Complex::new(occ[i], R::ZERO);
                 }
                 let limit = R::constant(1e-9).larger(R::constant(1e3) * R::EPS) * biggest(&p);

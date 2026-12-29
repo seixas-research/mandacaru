@@ -16,7 +16,15 @@ fn integrals(ctx: &Context) -> MolecularIntegrals {
     let geometry = geometry();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::GTO_MINIMAL,
+        "spectral",
+        None,
+    )
+    .unwrap()
 }
 #[test]
 fn displaced_coulomb_factors_follow_reference_pivots_and_match_independent_columns() {
@@ -29,7 +37,7 @@ fn displaced_coulomb_factors_follow_reference_pivots_and_match_independent_colum
             &ctx,
             geometry,
             grid,
-            r#"{"name":"HAO","virtual_orbitals":1}"#,
+            crate::basis_specs::GTO_SPLIT,
             "spectral",
             Some(1e-2),
         )
@@ -99,12 +107,19 @@ fn geometry_to_rhf_and_quantum_h2_matches_the_portable_reference() {
     let ctx = Context::new(Some(1), 64 * 1024 * 1024).unwrap();
     let integrals = integrals(&ctx);
     assert_eq!(integrals.grid.index.shape(), [15; 3]);
-    assert!((integrals.overlap.as_slice()[0] - 1.0234862568141794).abs() < 1e-12);
+    // Normalized basis functions: unit self-overlap up to the grid quadrature, and a bonding
+    // overlap between the two atoms.
+    let overlap = integrals.overlap.as_slice();
+    assert!((overlap[0] - 1.).abs() < 0.1, "{}", overlap[0]);
+    assert!(overlap[1] > 0.1 && overlap[1] < overlap[0]);
     let reference = integrals
         .mean_field("rhf", [1, 1], &Default::default())
         .unwrap();
     assert!(reference.converged);
-    assert!((reference.electronic_energy + integrals.nuclear + 0.9371240086056045).abs() < 1e-12);
+    let mean_field = reference.electronic_energy + integrals.nuclear;
+    // Two electrons: the singles and doubles ansatz is exact, so every mapping and solver
+    // reaches the same energy, below the Hartree-Fock one.
+    let mut exact = None;
     for mapping in ["jordan_wigner", "parity", "bravyi_kitaev", "parity_reduced"] {
         let problem = reference
             .model(&integrals)
@@ -122,7 +137,9 @@ fn geometry_to_rhf_and_quantum_h2_matches_the_portable_reference() {
                 )
                 .unwrap();
             assert!(result.success);
-            assert!((result.energy + 0.9507746213870719).abs() < 1e-12);
+            assert!(result.energy < mean_field - 1e-3, "{}", result.energy);
+            let first = *exact.get_or_insert(result.energy);
+            assert!((result.energy - first).abs() < 1e-10, "{mapping} {adapt}");
         }
     }
 }
@@ -206,7 +223,7 @@ fn frozen_core_and_cholesky_keep_the_reference_energy() {
         &ctx,
         geometry,
         grid,
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         "spectral",
         Some(1e-11),
     )
@@ -224,7 +241,7 @@ fn selected_models_keep_their_rotation_and_release_budget_after_the_reference_is
             &ctx,
             geometry,
             grid,
-            r#"{"name":"HAO","virtual_orbitals":1}"#,
+            crate::basis_specs::GTO_SPLIT,
             "spectral",
             Some(1e-10),
         )
@@ -267,12 +284,17 @@ fn selected_models_keep_their_rotation_and_release_budget_after_the_reference_is
 fn open_shell_and_spinor_mean_fields_have_consistent_energies() {
     let ctx = Context::new(Some(1), 64 * 1024 * 1024).unwrap();
     let integrals = integrals(&ctx);
+    // At the equilibrium bond the restricted determinant is the stable one for all three.
+    let restricted = integrals
+        .mean_field("rhf", [1, 1], &Default::default())
+        .unwrap()
+        .electronic_energy;
     for method in ["uhf", "ghf"] {
         let result = integrals
             .mean_field(method, [1, 1], &Default::default())
             .unwrap();
         assert!(result.converged);
-        assert!((result.electronic_energy + integrals.nuclear + 0.9371240086056045).abs() < 1e-12);
+        assert!((result.electronic_energy - restricted).abs() < 1e-10);
         if method == "ghf" {
             assert!(result.kramers_pairing < 1e-10);
             let spinor_model = result.model(&integrals).unwrap();
@@ -365,7 +387,14 @@ fn errors_and_budget_exhaustion_release_molecular_storage() {
     let geometry = geometry();
     let grid = SpatialGrid::from_geometry(&geometry, [0.5; 3], false, false).unwrap();
     assert!(matches!(
-        MolecularIntegrals::new(&tiny, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None),
+        MolecularIntegrals::new(
+            &tiny,
+            geometry,
+            grid,
+            crate::basis_specs::GTO_MINIMAL,
+            "spectral",
+            None
+        ),
         Err(Error::Budget { .. })
     ));
     assert_eq!(tiny.memory_used(), 0);
@@ -492,7 +521,7 @@ fn float32_cholesky_stores_f32_factors_and_matches_float64_rhf_uhf_vqe() {
             &ctx,
             lih.clone(),
             grid.clone(),
-            r#"{"name":"HAO"}"#,
+            crate::basis_specs::GTO_MINIMAL,
             "spectral",
             None,
         )

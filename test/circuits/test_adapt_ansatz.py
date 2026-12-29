@@ -28,7 +28,7 @@ class TestSparsePool:
 
     def _energy(self, atoms, sparse):
         atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic",
-                               crystal_orbitals="real-space", basis="HAO", grid_spacing=0.5, sparse=sparse, trace=False,
+                               crystal_orbitals="real-space", basis="STO-3G", grid_spacing=0.5, sparse=sparse, trace=False,
                                max_iterations=6, convergence={"gradient": 1e-4})
         return atoms.get_total_energy()
 

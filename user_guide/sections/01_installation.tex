@@ -1,0 +1,79 @@
+\chapter{Installation}
+\label{ch:installation}
+
+\section{Requirements}
+
+\begin{itemize}
+  \item Python 3.14 or later.
+  \item A Rust toolchain, 1.85 or later, with \opt{cargo} on the \opt{PATH}. The
+    install compiles the native extension.
+  \item The PAW-LCAO datasets, only for calculations with a PAW-LCAO or
+    plane-wave basis.
+\end{itemize}
+
+\section{Install from source}
+
+Use a dedicated conda environment named \opt{mandacaru}:
+
+\begin{shell}
+conda create -n mandacaru python=3.14
+conda activate mandacaru
+git clone https://github.com/seixas-research/mandacaru.git
+cd mandacaru
+pip install -e '.[dev]'
+\end{shell}
+
+The \opt{dev} extra adds the documentation tools and \opt{pytest-cov}. A release
+is also published on PyPI (\opt{pip install mandacaru}); where no wheel matches
+your platform, pip builds from the source distribution and needs the same Rust
+toolchain.
+
+\begin{mdwarn}
+Python does not see a change under \file{crates/} until the extension is
+rebuilt. Run \opt{pip install -e '.[dev]'} again after editing Rust code.
+\end{mdwarn}
+
+\section{Checking the install}
+
+\begin{shell}
+mandacaru --version
+python -c "from mandacaru import Mandacaru; print(Mandacaru(method='rhf').method)"
+\end{shell}
+
+The install pulls in NumPy, SciPy, ASE, Matplotlib, Qiskit, Qiskit Aer, Qiskit
+IBM Runtime, the Amazon Braket SDK, Cirq and pytest.
+
+\section{The PAW-LCAO datasets}
+\label{sec:paw}
+
+No pseudopotential data ships with the package. The datasets live in the
+\opt{mandacaru-paw} repository. Clone it and record where it is:
+
+\begin{shell}
+mandacaru-paw --set /path/to/mandacaru-paw   # writes MANDACARU_PAW_PATH to your shell profile
+mandacaru-paw --status                       # one row per dataset set that is reachable
+\end{shell}
+
+Open a new terminal (or \opt{source} the profile) afterwards. A shell that does
+not read your profile, such as a script runner, needs
+\opt{MANDACARU\_PAW\_PATH} on its command line. A calculation that needs an
+unset library raises \opt{LibraryPathError}, naming the command that fixes it.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Folder & Read by default for \\
+\midrule
+\opt{lda-sr/} & everything else (scalar-relativistic LDA, the default set) \\
+\opt{pbe-sr/} & \opt{method="dft"} with \opt{pbe}, \opt{hse06} or \opt{r2scan} \\
+\opt{lda-fr/} & only when named: \opt{paw\_dataset="lda-fr"} (spin-orbit) \\
+\opt{pbe-fr/} & only when named: \opt{paw\_dataset="pbe-fr"} (spin-orbit) \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{mdnote}
+The \opt{NAO-AE} basis (the default) and the named Gaussian bases read no data.
+Every run shown in this guide uses \opt{NAO-AE} or a Gaussian recipe, so none of
+them needs the datasets.
+\end{mdnote}

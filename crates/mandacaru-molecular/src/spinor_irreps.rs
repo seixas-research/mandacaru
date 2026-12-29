@@ -208,8 +208,9 @@ pub(crate) struct DoubleGenerators<R: MolecularReal> {
     pub subgroup: String,
     /// Whether a lift squares to the turn by `2 pi` (its characters are `+-i`), per generator.
     pub double_valued: Vec<bool>,
-    /// The names of the irreps by the signs of the generators, bit `j` set for `-1` (`+-i` is the
-    /// sign of the imaginary part for a double-valued generator).
+    /// The names of the single-group irreps of a transition (a product of two spinors, of
+    /// characters `+-1`) by the signs of the generators, bit `j` set for `-1`
+    /// ([`excitation_name`]).
     pub irrep_names: Vec<String>,
     pub lifts: Vec<DMatrix<Complex<R>>>,
 }
@@ -230,7 +231,7 @@ pub(crate) fn double_generators<R: MolecularReal>(
     };
     let lifts = generator_lifts(integrals, &group, &subgroup)?;
     let irrep_names = (0..1usize << subgroup.generators.len())
-        .map(|bits| irrep_name(&subgroup.kinds, bits))
+        .map(|bits| excitation_name(&subgroup.kinds, bits))
         .collect();
     Ok(Ok(DoubleGenerators {
         subgroup: format!("{} double group", subgroup.name),
@@ -240,7 +241,23 @@ pub(crate) fn double_generators<R: MolecularReal>(
     }))
 }
 
-/// The name of the irrep of the signature `bits` (bit `j` set: generator `j` has the sign `-1`).
+/// The single-group (vector) irrep of the signature `bits` of an excitation (bit `j` set:
+/// generator `j` has the character `-1`): `C2` has `A`, `B`; `Cs` `A'`, `A''`; `Ci` `Ag`, `Au`;
+/// `C2h` `Ag`, `Bg`, `Au`, `Bu`.
+fn excitation_name(kinds: &[Kind], bits: usize) -> String {
+    let odd = |j: usize| bits >> j & 1 == 1;
+    let parity = |j: usize| if odd(j) { "u" } else { "g" };
+    let axis = if odd(0) { "B" } else { "A" };
+    match kinds {
+        [Kind::Inversion] => format!("A{}", parity(0)),
+        [_, Kind::Inversion] => format!("{axis}{}", parity(1)),
+        [Kind::Mirror] => (if odd(0) { "A''" } else { "A'" }).to_string(),
+        _ => axis.to_string(),
+    }
+}
+
+/// The name of the spinor irrep of the signature `bits` (bit `j` set: generator `j` has the sign
+/// `-1`, of its imaginary part for a double-valued generator).
 fn irrep_name(kinds: &[Kind], bits: usize) -> String {
     let parity = |j: usize| bits >> j & 1 == 1;
     match kinds {

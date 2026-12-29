@@ -30,6 +30,7 @@ import pytest
 
 from mandacaru import Mandacaru, _native
 from mandacaru.core.mapping import Fermion
+from mandacaru.specifications import basis_specification
 
 ORBITALS = 25
 EXPONENTIAL = 2 ** 25
@@ -260,6 +261,42 @@ def test_the_native_problem_of_fifty_qubits_builds_register_free(sector):
         problem.dimension
 
 
+def test_a_local_shot_batch_runs_every_circuit_whole_and_holds_no_state(monkeypatch):
+    """Circuits that share the start of their ansatz (leaf bases, shifted angles) are still each
+    submitted whole: no state is read from the simulator, held by Mandacaru or loaded back."""
+    pytest.importorskip("qiskit_aer")
+    from qiskit import QuantumCircuit
+    from qiskit.quantum_info import Statevector
+
+    from mandacaru.backends.providers import build_provider
+    from mandacaru.core import PauliSum
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("a shot run touched a state vector")
+
+    for name in ("save_statevector", "set_statevector"):
+        monkeypatch.setattr(QuantumCircuit, name, refuse)
+    monkeypatch.setattr(Statevector, "__init__", refuse)
+    provider = build_provider("qiskit", shots=64, seed=1)
+    generators = [PauliSum({"XYII": 0.5j, "YXII": -0.5j}, num_qubits=4),
+                  PauliSum({"IIXY": 0.5j, "IIYX": -0.5j}, num_qubits=4),
+                  PauliSum({"IXYI": 0.5j}, num_qubits=4)]
+    requests = [(generators, [0.3, 0.2, angle], ["ZIII", "XXII"]) for angle in (0.1, 0.4)]
+    submitted = []
+    original = provider._run_batches
+
+    def spy(batches, collect, handles=None):
+        submitted.extend(pub[0] for pubs, _bases in batches for pub in pubs)
+        return original(batches, collect, handles)
+
+    provider._run_batches = spy
+    outputs = provider.expectation_batch(4, [0, 2], requests)
+    assert len(outputs) == 2 and len(submitted) == 2
+    for circuit in submitted:
+        assert not {item.operation.name for item in circuit.data} & {
+            "save_statevector", "set_statevector"}
+
+
 def mps_calculation(particles, *, backend_options, **options):
     return Mandacaru(
         method="adapt-vqe", pool="fermionic", hamiltonian=hamiltonian(), n_spatial_orbitals=ORBITALS,
@@ -323,7 +360,7 @@ def test_a_fifty_qubit_crystal_shot_run_keeps_polynomial_memory(no_exponential_n
         ctx = _native.Context(threads=1)
         ints = _native.supercell_integrals(
             ctx, geom, [13, 1, 1],
-            basis_spec=json.dumps({"name": "HAO", "virtual_orbitals": 0}),
+            basis_spec=json.dumps(basis_specification("STO-3G")),
             spacing_bohr=0.45 / 0.529177210903,
         )
         rhf = ints.mean_field("rhf", [13, 13])

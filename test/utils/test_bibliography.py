@@ -408,12 +408,7 @@ class TestTheSelector:
         bib.resolve(sorted(wanted))
         assert wanted <= set(citation_keys(basis="planewave"))
         assert not {"Kresse1999", "Teter1989", "Olsen1990"} & set(
-            citation_keys(basis="HAO", built_basis=False))
-
-    def test_hao_needs_no_basis_paper(self):
-        # Bare hydrogenic orbitals generated here; nothing external to cite.
-        assert citation_keys(basis="HAO", built_basis=False) == \
-            citation_keys(built_basis=False)
+            citation_keys(basis="STO-3G", built_basis=False))
 
     def test_qiskit_is_cited_only_when_circuits_go_through_it(self):
         assert "Qiskit2024" not in citation_keys(backend_provider="qiskit")

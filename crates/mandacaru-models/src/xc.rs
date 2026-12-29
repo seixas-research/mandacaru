@@ -24,8 +24,9 @@ pub(crate) use ad::{Jet, Taylor2};
 pub use hybrid::{
     exchange_hole_batch, exchange_hole_curve, exchange_hole_hessian_batch,
     exchange_hole_hessian_replaced_batch, exchange_hole_replaced_batch,
-    exchange_hole_replaced_curve, exchange_hole_replaced_curve_in, hole_kink_gradient,
-    hybrid_batch, hybrid_batch_as, point_batch, point_batch_as,
+    exchange_hole_replaced_curve, exchange_hole_replaced_curve_hessian_in,
+    exchange_hole_replaced_curve_in, hole_kink_gradient, hybrid_batch, hybrid_batch_as,
+    point_batch, point_batch_as,
 };
 use hybrid::{
     hole_kink_gradient_as, hse_partials, hybrid_eval, hybrid_eval_scaled, hybrid_partials,
@@ -274,17 +275,25 @@ pub(super) fn semilocal_with_corr_scale<S: Scalar, const N: usize>(
     let rho = up + dn;
     if rho.re() > 1e-12 {
         let eps2 = 1e-4;
-        let z = if kind == Semilocal::RegPbe {
-            (up - dn) / rho
+        // `z` with its spin-scaling arguments `1 +- z`. float32 cannot carry `1 - z` as a
+        // difference near full polarization (its minority slope there was 6e-4 Ha off
+        // float64's), so `spin_split` forms both from the densities.
+        let gap = <f64 as Scalar>::POLARIZATION_GAP;
+        let [z, opz, omz] = if kind == Semilocal::RegPbe {
+            let z = (up - dn) / rho;
+            [z, 1. + z, 1. - z]
+        } else if S::POLARIZATION_GAP > gap {
+            spin_split(up, dn, rho)
         } else {
-            (1. - S::POLARIZATION_GAP) * ((up - dn) / rho)
+            let z = (1. - S::POLARIZATION_GAP) * ((up - dn) / rho);
+            [z, 1. + z, 1. - z]
         };
         let fz = if kind == Semilocal::RegPbe {
-            let p = ((1. + z) * (1. + z) + eps2).pow(2. / 3.);
-            let m = ((1. - z) * (1. - z) + eps2).pow(2. / 3.);
+            let p = (opz * opz + eps2).pow(2. / 3.);
+            let m = (omz * omz + eps2).pow(2. / 3.);
             (p + m - 2.) / (2f64.powf(4. / 3.) - 2.)
         } else {
-            ((1. + z).pow(4. / 3.) + (1. - z).pow(4. / 3.) - 2.) / (2f64.powf(4. / 3.) - 2.)
+            (opz.pow(4. / 3.) + omz.pow(4. / 3.) - 2.) / (2f64.powf(4. / 3.) - 2.)
         };
         let rs = (3. / (4. * PI) / rho).pow(1. / 3.);
         if kind == Semilocal::B3lyp {
@@ -316,11 +325,11 @@ pub(super) fn semilocal_with_corr_scale<S: Scalar, const N: usize>(
                     | Semilocal::Pbe0Dh
             ) {
                 let phi = if kind == Semilocal::RegPbe {
-                    let p = ((1. + z) * (1. + z) + eps2).pow(1. / 3.);
-                    let m = ((1. - z) * (1. - z) + eps2).pow(1. / 3.);
+                    let p = (opz * opz + eps2).pow(1. / 3.);
+                    let m = (omz * omz + eps2).pow(1. / 3.);
                     0.5 * (p + m)
                 } else {
-                    0.5 * ((1. + z).pow(2. / 3.) + (1. - z).pow(2. / 3.))
+                    0.5 * (opz.pow(2. / 3.) + omz.pow(2. / 3.))
                 };
                 let kf = (3. * PI * PI * rho).pow(1. / 3.);
                 let t2 = (suu + 2. * sud + sdd) / (4. * phi * phi * (4. / PI * kf) * rho * rho);
@@ -562,8 +571,16 @@ pub(crate) fn curve_hessian<T: Scalar>(
 /// `(e_x, v_x, e_c, v_c)`, the Slater exchange and Perdew-Zunger correlation energies per
 /// electron and potentials (Hartree). The same `pz` as the grid kernels, differentiated once.
 pub fn lda_terms(rho: f64) -> (f64, f64, f64, f64) {
-    let rho = rho.max(1e-30);
-    let density = Jet::<f64, 1>::variable(rho, 0);
+    lda_terms_in(rho.max(1e-30))
+}
+/// [`lda_terms`] in the arithmetic of `S` (float64 or float32).
+pub fn lda_terms_in<S: Scalar>(rho: S) -> (S, S, S, S) {
+    let rho = if rho.re() < 1e-30 {
+        S::constant(1e-30)
+    } else {
+        rho
+    };
+    let density = Jet::<S, 1>::variable(rho, 0);
     let exchange = -0.75 * (3. / PI).cbrt() * density.pow(4. / 3.);
     let rs = (3. / (4. * PI) / density).pow(1. / 3.);
     let correlation = density * pz(rs, false);
@@ -688,14 +705,18 @@ fn meta<S: Scalar>(variables: [Jet<S>; 7], relativistic: bool) -> Result<Jet<S>>
     Ok(f + r2_correlation(total, spin_split(up, dn, total), sigma, tu + td))
 }
 
-/// The polarization `z = (1 - gap) (up - dn) / total` of r2SCAN's correlation with `1 + z` and
-/// `1 - z`, its spin-scaling arguments. In float64 they are `1 +- z` at its gap of 1e-12. In
+/// The polarization `z = (1 - gap) (up - dn) / total` of a spin-polarized correlation with `1 + z`
+/// and `1 - z`, its spin-scaling arguments. In float64 they are `1 +- z` at its gap of 1e-12. In
 /// float32 that gap is the float64 one too, which `1 - z` cannot carry as a difference (`1 - 1e-12`
 /// rounds to one; the arithmetic's own gap was 1.2e-7, and the minority slope of a fully polarized
 /// point, `phi' ~ (1 - z)^(-1/3)`, came out 50 times smaller than float64's), so the two are formed
 /// without the cancellation: `1 -+ z = (2 dn + gap (up - dn)) / total` and
 /// `(2 up - gap (up - dn)) / total`, the same functions of the densities.
-fn spin_split<S: Scalar>(up: Jet<S>, dn: Jet<S>, total: Jet<S>) -> [Jet<S>; 3] {
+fn spin_split<S: Scalar, const N: usize>(
+    up: Jet<S, N>,
+    dn: Jet<S, N>,
+    total: Jet<S, N>,
+) -> [Jet<S, N>; 3] {
     const GAP: f64 = <f64 as Scalar>::POLARIZATION_GAP;
     if S::POLARIZATION_GAP > GAP {
         let d = up - dn;
@@ -726,7 +747,7 @@ pub fn point_hessian_meta_relativistic(
 
 /// [`point_hessian_meta_relativistic`] in the arithmetic of `S` (the point, the value and the
 /// partials are numbers of `S`; the floors and the branches are those of `S`).
-pub(crate) fn point_hessian_meta_as<S: Scalar>(
+pub fn point_hessian_meta_as<S: Scalar>(
     values: [S; 7],
     relativistic: bool,
 ) -> Result<(S, [S; 7], [[S; 7]; 7])> {

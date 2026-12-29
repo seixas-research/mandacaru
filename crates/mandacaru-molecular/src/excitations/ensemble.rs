@@ -11,10 +11,15 @@ use super::{
     meta,
     response::stationary_eigenstates_complex,
     response::stationary_eigenstates_real,
-    spinor::Spinors,
-    Channel, ExcitationSymmetry, Excitations, Operator, Request, Spin, Transition,
+    spinor::{
+        blocks::{Blocked, Turnable},
+        Spinors,
+    },
+    Approximation, Blocking, Channel, ExcitationSymmetry, Excitations, Operator, Request, Spin,
+    Transition, IRREP_PURITY, MIXED,
 };
 use crate::real::MolecularReal;
+use crate::spinor_irreps::double_generators;
 use crate::{
     dft,
     integrals::Eri,
@@ -87,6 +92,8 @@ struct EnsembleCollinear<'a, R: MolecularReal = f64> {
     xc: Option<SemilocalKernel<R>>,
     nonlocal: Option<nonlocal::Reference>,
     meta_kernel: Option<mandacaru_models::xc_kernel::MetaKernel<R>>,
+    /// The kernel of an all-electron reference on the engine's points; no field is sampled.
+    engine: Option<super::engine_kernel::EngineKernel<R>>,
     eri: Option<std::sync::Arc<Eri<R>>>,
     factor_coulomb: bool,
     exchange: R,
@@ -191,6 +198,7 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
         }
 
         let mut xc = None;
+        let mut engine = None;
         let mut nonlocal = None;
         let mut meta_kernel = None;
         let mut eri = None;
@@ -198,15 +206,26 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
         let mut exchange = R::ZERO;
         let mut polarization = None;
         let singlet = spin == Spin::Singlet;
-        let poisson = request.coupling != Coupling::Independent && (singlet || unrestricted);
+        // The grid Hartree kernel belongs to a functional: Hartree-Fock takes the Coulomb term
+        // (the one-center corrections included) from its four-index integrals.
+        let poisson = functional.is_some()
+            && request.coupling != Coupling::Independent
+            && (singlet || unrestricted);
 
         if request.coupling != Coupling::Independent {
             match (functional.as_deref(), fields) {
                 (Some(name), Some(fields)) => {
                     let def = mandacaru_models::functional(name)?;
                     let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+                    engine = super::engine_kernel::EngineKernel::new(
+                        integrals,
+                        name,
+                        &reference.densities,
+                        request.coupling == Coupling::Adiabatic,
+                    )?;
+                    let on_grid = engine.is_none();
                     if request.coupling == Coupling::Adiabatic {
-                        if def.requires_tau {
+                        if on_grid && def.requires_tau {
                             meta_kernel = Some(meta::ground_kernel(
                                 integrals,
                                 &reference.densities,
@@ -216,14 +235,14 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
                                 ch.gradients =
                                     Some(meta::gradient_samples(integrals, &ch.orbitals)?);
                             }
-                        } else {
+                        } else if on_grid {
                             xc = Some(semilocal_kernel(
                                 integrals,
                                 name,
                                 fields.valence.as_slice(),
                             )?);
                         }
-                        if let Some(b) = def.nonlocal_b {
+                        if let (Some(b), true) = (def.nonlocal_b, on_grid) {
                             if singlet || unrestricted {
                                 nonlocal = Some(super::lane::nonlocal_reference(
                                     integrals,
@@ -310,6 +329,7 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
             xc,
             nonlocal,
             meta_kernel,
+            engine,
             eri,
             factor_coulomb,
             exchange,
@@ -393,7 +413,22 @@ impl<'a, R: MolecularReal> EnsembleCollinear<'a, R> {
                 .map(|s| self.ao_density_change(col.as_slice(), s, false))
                 .collect();
             let mut f1 = vec![DMatrix::<R>::zeros(m, m); self.channels.len()];
-            if self.poisson || self.xc.is_some() || self.meta_kernel.is_some() {
+            if let Some(engine) = &self.engine {
+                let sign = match self.spin {
+                    Spin::Triplet => -R::ONE,
+                    _ => R::ONE,
+                };
+                for (dst, src) in f1.iter_mut().zip(engine.fock_change(
+                    self.integrals,
+                    &dd,
+                    sign,
+                    self.poisson,
+                )?) {
+                    *dst += src;
+                }
+            } else if self.integrals.atomic.is_none()
+                && (self.poisson || self.xc.is_some() || self.meta_kernel.is_some())
+            {
                 let grid_f1 =
                     self.lanes
                         .columns(self.integrals, self.poisson, &kernels, 1, |lane, _| {
@@ -737,11 +772,18 @@ struct EnsembleSpinor<'a, R: MolecularReal = f64> {
     coupling: Coupling,
     orbitals: DMatrix<Complex<R>>,
     energies: Vec<R>,
+    occupations: Vec<R>,
     pairs: Vec<Pair<R>>,
     delta: Vec<R>,
     ao_samples: Buffer<R>,
     kernel: Option<NoncollinearKernel<R>>,
     meta_kernel: Option<(SpinorMetaKernel<R>, Buffer<R>, Buffer<R>)>,
+    engine_kernel: Option<crate::atom_centered::kernel::SpinorXcKernel<R>>,
+    engine_meta: Option<crate::atom_centered::spinor_meta::SpinorMetaXc<R>>,
+    engine_nonlocal: Option<(
+        f64,
+        crate::atom_centered::nonlocal_kernel::NonlocalResponse<R>,
+    )>,
     eri: Option<std::sync::Arc<Eri<R>>>,
     exchange: R,
     factor_coulomb: bool,
@@ -785,6 +827,9 @@ impl<'a, R: MolecularReal> EnsembleSpinor<'a, R> {
 
         let mut kernel = None;
         let mut meta_kernel = None;
+        let mut engine_kernel = None;
+        let mut engine_meta = None;
+        let mut engine_nonlocal = None;
         let mut eri = None;
         let mut exchange = R::ZERO;
         let mut factor_coulomb = false;
@@ -803,61 +848,83 @@ impl<'a, R: MolecularReal> EnsembleSpinor<'a, R> {
                         c.fill(R::ZERO);
                     }
                 }
-                let mut fields = ctx.allocate::<R>(product(&[4, n])?)?;
-                for (a, matrix) in channels.iter().enumerate() {
-                    fill_grid_density(
-                        ao_samples.as_slice(),
-                        n,
-                        m,
-                        matrix,
-                        &mut fields.as_mut_slice()[a * n..(a + 1) * n],
-                    );
-                }
-                let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
-                if let Some(paw) = paw {
-                    for k in 0..n {
-                        fields.as_mut_slice()[k] += R::constant(paw.core.as_slice()[k]);
-                    }
-                }
-                let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
-                    && def.semilocal.relativistic_exchange();
-                if request.coupling == Coupling::Adiabatic {
-                    if def.requires_tau {
-                        let gradients = dft::orbital_gradients(integrals)?;
-                        let (tau, slopes) =
-                            spinor_dft::meta_channels(integrals, &channels, &gradients, true)?;
-                        let built = SpinorMetaKernel::new_relativistic(
-                            ctx,
-                            &integrals.grid,
-                            fields.as_slice(),
-                            tau.as_slice(),
-                            slopes.as_slice(),
+                if let Some(engine) = integrals.atomic.as_deref() {
+                    if request.coupling == Coupling::Adiabatic {
+                        let l = &integrals.lowdin;
+                        let ao: Vec<DMatrix<R>> =
+                            channels.iter().map(|c| l * c * l.transpose()).collect();
+                        if def.requires_tau {
+                            engine_meta = Some(engine.spinor_meta_kernel(&ao)?);
+                        } else {
+                            engine_kernel = Some(engine.spinor_xc_kernel(name, &ao)?);
+                        }
+                        engine_nonlocal = super::spinor::engine_nonlocal_response(
+                            integrals,
                             def.nonlocal_b,
-                            relativistic,
+                            &ao[0],
                         )?;
-                        let evaluated = mandacaru_models::noncollinear_xc::evaluate_meta_on(
-                            ctx,
-                            &integrals.grid,
-                            &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
-                            (fields.as_slice(), tau.as_slice(), Some(slopes.as_slice())),
-                            name,
-                            (relativistic, false),
-                        )?;
-                        let grad_samples =
-                            meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
-                        meta_kernel = Some((built, grad_samples, evaluated.kinetic));
-                    } else {
-                        kernel = Some(NoncollinearKernel::new(
-                            ctx,
-                            &integrals.grid,
-                            fields.as_slice(),
-                            name,
-                            relativistic,
-                        )?);
+                        if let Some(scr) = integrals.screening(name)? {
+                            eri = Some(scr.eri.clone());
+                            exchange = R::constant(scr.fraction);
+                        }
                     }
-                    if let Some(scr) = integrals.screening(name)? {
-                        eri = Some(scr.eri.clone());
-                        exchange = R::constant(scr.fraction);
+                } else {
+                    let mut fields = ctx.allocate::<R>(product(&[4, n])?)?;
+                    for (a, matrix) in channels.iter().enumerate() {
+                        fill_grid_density(
+                            ao_samples.as_slice(),
+                            n,
+                            m,
+                            matrix,
+                            &mut fields.as_mut_slice()[a * n..(a + 1) * n],
+                        );
+                    }
+                    let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+                    if let Some(paw) = paw {
+                        for k in 0..n {
+                            fields.as_mut_slice()[k] += R::constant(paw.core.as_slice()[k]);
+                        }
+                    }
+                    let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
+                        && def.semilocal.relativistic_exchange();
+                    if request.coupling == Coupling::Adiabatic {
+                        if def.requires_tau {
+                            let gradients = dft::orbital_gradients(integrals)?;
+                            let (tau, slopes) =
+                                spinor_dft::meta_channels(integrals, &channels, &gradients, true)?;
+                            let built = SpinorMetaKernel::new_relativistic(
+                                ctx,
+                                &integrals.grid,
+                                fields.as_slice(),
+                                tau.as_slice(),
+                                slopes.as_slice(),
+                                def.nonlocal_b,
+                                relativistic,
+                            )?;
+                            let evaluated = mandacaru_models::noncollinear_xc::evaluate_meta_on(
+                                ctx,
+                                &integrals.grid,
+                                &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
+                                (fields.as_slice(), tau.as_slice(), Some(slopes.as_slice())),
+                                name,
+                                (relativistic, false),
+                            )?;
+                            let grad_samples =
+                                meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
+                            meta_kernel = Some((built, grad_samples, evaluated.kinetic));
+                        } else {
+                            kernel = Some(NoncollinearKernel::new(
+                                ctx,
+                                &integrals.grid,
+                                fields.as_slice(),
+                                name,
+                                relativistic,
+                            )?);
+                        }
+                        if let Some(scr) = integrals.screening(name)? {
+                            eri = Some(scr.eri.clone());
+                            exchange = R::constant(scr.fraction);
+                        }
                     }
                 }
             } else {
@@ -890,11 +957,15 @@ impl<'a, R: MolecularReal> EnsembleSpinor<'a, R> {
             coupling: request.coupling,
             orbitals,
             energies,
+            occupations: occs,
             pairs,
             delta,
             ao_samples,
             kernel,
             meta_kernel,
+            engine_kernel,
+            engine_meta,
+            engine_nonlocal,
             eri,
             exchange,
             factor_coulomb,
@@ -932,8 +1003,22 @@ impl<'a, R: MolecularReal> EnsembleSpinor<'a, R> {
             let dd = self.spinor_density_change(block.column(c).as_slice(), false);
             let mut f1 = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
 
-            // Hartree + XC on grid
-            if self.eri.is_none() || self.kernel.is_some() || self.meta_kernel.is_some() {
+            // Hartree + XC on grid, or on the engine's points of an all-electron reference.
+            let has_kernel = self.kernel.is_some()
+                || self.meta_kernel.is_some()
+                || self.engine_kernel.is_some()
+                || self.engine_meta.is_some();
+            if self.integrals.atomic.is_some() {
+                if self.eri.is_none() || has_kernel {
+                    f1 = super::spinor::engine_change(
+                        self.integrals,
+                        self.engine_kernel.as_ref(),
+                        self.engine_meta.as_ref(),
+                        self.engine_nonlocal.as_ref().map(|n| &n.1),
+                        &dd,
+                    )?;
+                }
+            } else if self.eri.is_none() || has_kernel {
                 let mut dn = ctx.allocate::<R>(4 * n)?;
                 for a in 0..4 {
                     let comp = noncollinear::component(&dd, m, a).map(|z| z.re);
@@ -1088,6 +1173,82 @@ impl<R: MolecularReal> Operator<R> for EnsembleSpinor<'_, R> {
     }
 }
 
+/// The pairs' complex amplitudes `K` sit in a matrix over all the spinors, so a turn of the
+/// spinors within a level of one occupation turns them among themselves.
+impl<R: MolecularReal> Turnable<R> for EnsembleSpinor<'_, R> {
+    fn complex_len(&self) -> usize {
+        self.pairs.len()
+    }
+    fn part_on(&self, block: &DMatrix<R>, plus: bool, minus: bool) -> Result<DMatrix<R>> {
+        match (plus, minus) {
+            (true, false) => self.sum(block),
+            (false, true) => self.difference(block),
+            _ => self.resonant(block),
+        }
+    }
+    fn rotate(
+        &self,
+        column: &[R],
+        left: &DMatrix<Complex<R>>,
+        right: &DMatrix<Complex<R>>,
+    ) -> Vec<R> {
+        let half = self.pairs.len();
+        let n = self.orbitals.ncols();
+        let mut k = DMatrix::zeros(n, n);
+        for (idx, p) in self.pairs.iter().enumerate() {
+            k[(p.i, p.a)] = Complex::new(column[idx], column[half + idx]);
+        }
+        let turned = left * k * right;
+        let mut out = vec![R::ZERO; 2 * half];
+        for (idx, p) in self.pairs.iter().enumerate() {
+            out[idx] = turned[(p.i, p.a)].re;
+            out[half + idx] = turned[(p.i, p.a)].im;
+        }
+        out
+    }
+}
+
+/// The double-group labels of the roots, or the reason there are none: a root's amplitudes in the
+/// turned spinors lie in one irrep.
+fn labels<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    blocked: &Blocked<'_, R, EnsembleSpinor<'_, R>>,
+    plus: &DMatrix<R>,
+    taken: &[usize],
+) -> Result<ExcitationSymmetry> {
+    let generators = match double_generators(integrals)? {
+        Ok(generators) => generators,
+        Err(reason) => return Ok(ExcitationSymmetry::unavailable(reason)),
+    };
+    let turned = blocked.adapted(plus);
+    let (mut names, mut impurity) = (vec![], vec![]);
+    let mut transitions: Vec<(String, usize)> = vec![];
+    for &column in taken {
+        let (bits, weight) = blocked.irrep_of(&turned, column);
+        let rest = (R::ONE - weight).report().max(0.);
+        let name = if rest <= IRREP_PURITY {
+            generators.irrep_names[bits].clone()
+        } else {
+            MIXED.to_string()
+        };
+        match transitions.iter_mut().find(|(held, _)| *held == name) {
+            Some((_, count)) => *count += 1,
+            None => transitions.push((name.clone(), 1)),
+        }
+        names.push(name);
+        impurity.push(rest);
+    }
+    Ok(ExcitationSymmetry {
+        subgroup: generators.subgroup,
+        transitions,
+        labels: names,
+        impurity,
+        blocked: true,
+        reason: None,
+        leakage: Some(blocked.leakage.report()),
+    })
+}
+
 fn spinor_ensemble_excitations<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     reference: &MeanField<R>,
@@ -1106,7 +1267,43 @@ fn spinor_ensemble_excitations<R: MolecularReal>(
     }
     let mut doubled = request.clone();
     doubled.num_states = (2 * request.num_states).min(op.dimension());
-    let (solved, count) = super::roots(&op, &doubled)?;
+    // The operator applied by double-group irrep where the molecule allows it.
+    let parts: &[(bool, bool)] = match request.approximation {
+        Approximation::TammDancoff => &[(true, true)],
+        Approximation::Casida => &[(true, false), (false, true)],
+    };
+    let (blocked, not_blocked) = match request.irrep_blocks {
+        Blocking::Auto => {
+            let pairs: Vec<(usize, usize)> = op.pairs.iter().map(|p| (p.i, p.a)).collect();
+            let reference = (&op.orbitals, &op.energies[..], &op.occupations[..]);
+            match Blocked::over_orbitals(integrals, &op, reference, &pairs, parts)? {
+                Ok(blocked) => (Some(blocked), None),
+                Err(reason) => (None, Some(reason)),
+            }
+        }
+        Blocking::Off => (None, Some("irrep blocking is off".to_string())),
+    };
+    // A search that fails inside the blocks solves the operator whole, with the reason.
+    let (mut solved, count, blocked, not_blocked) = match blocked {
+        Some(b) => match super::roots(&b, &doubled) {
+            Ok((solved, count)) => (solved, count, Some(b), not_blocked),
+            Err(error) => {
+                let (solved, count) = super::roots(&op, &doubled)?;
+                let why = format!("the search by irrep failed ({error})");
+                (solved, count, None, Some(why))
+            }
+        },
+        None => {
+            let (solved, count) = super::roots(&op, &doubled)?;
+            (solved, count, None, not_blocked)
+        }
+    };
+    if let Some(blocked) = &blocked {
+        solved.plus = blocked.canonical(&solved.plus);
+        solved.minus = blocked.canonical(&solved.minus);
+    }
+    // The solved column of each state.
+    let mut taken = vec![];
 
     let m = integrals.m();
     let r = position_integrals(integrals, [0.; 3])?;
@@ -1165,6 +1362,7 @@ fn spinor_ensemble_excitations<R: MolecularReal>(
         }
         let mu_re = mu.map(|z| z.re.hyp(z.im));
         let vel_re = vel.map(|z| z.re.hyp(z.im));
+        taken.push(idx);
         energies.push(omega);
         oscillator_strengths
             .push(R::constant(2. / 3.) * omega * mu.iter().map(|z| z.norm_sqr()).sum::<R>());
@@ -1192,6 +1390,12 @@ fn spinor_ensemble_excitations<R: MolecularReal>(
         &[integrals.lowdin.map(|x| Complex::new(x, R::ZERO))],
         m,
     );
+    let symmetry = match &blocked {
+        Some(blocked) => labels(integrals, blocked, &solved.plus, &taken)?,
+        None => ExcitationSymmetry::unavailable(
+            not_blocked.unwrap_or_else(|| "fractional-occupation ensemble".into()),
+        ),
+    };
 
     Ok(Excitations {
         approximation: request.approximation,
@@ -1224,7 +1428,7 @@ fn spinor_ensemble_excitations<R: MolecularReal>(
         applications: solved.applications,
         products: solved.products,
         work: solved.work,
-        symmetry: ExcitationSymmetry::unavailable("fractional-occupation ensemble"),
+        symmetry,
         spinor: Some(Spinors {
             transition_dipoles: spinor_dipoles,
             transition_velocities: spinor_velocities,

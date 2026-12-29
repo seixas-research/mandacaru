@@ -11,21 +11,45 @@ pub trait Erfc: Real {
     /// The error function, in the precision of the scalar (not `1 - erfc`, which loses the
     /// small arguments at float32).
     fn erf(self) -> Self;
+    /// The Bessel function `J0`, in the precision of the scalar.
+    fn bessel_j0(self) -> Self;
+    /// The Bessel function `J1`, in the precision of the scalar.
+    fn bessel_j1(self) -> Self;
+    /// A whole value (of `floor` or `ceil`) as an integer, without a wider float.
+    fn integer(self) -> i64;
 }
 impl Erfc for f64 {
+    fn integer(self) -> i64 {
+        self as i64
+    }
     fn erfc(self) -> Self {
         libm::erfc(self)
     }
     fn erf(self) -> Self {
         libm::erf(self)
     }
+    fn bessel_j0(self) -> Self {
+        libm::j0(self)
+    }
+    fn bessel_j1(self) -> Self {
+        libm::j1(self)
+    }
 }
 impl Erfc for f32 {
+    fn integer(self) -> i64 {
+        self as i64
+    }
     fn erfc(self) -> Self {
         libm::erfcf(self)
     }
     fn erf(self) -> Self {
         libm::erff(self)
+    }
+    fn bessel_j0(self) -> Self {
+        libm::j0f(self)
+    }
+    fn bessel_j1(self) -> Self {
+        libm::j1f(self)
     }
 }
 

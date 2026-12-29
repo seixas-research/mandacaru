@@ -22,6 +22,8 @@ struct Function {
     u: Buffer<f64>,
     energy: f64,
     minimal: bool,
+    /// The outermost occupied shell of its angular momentum in the reference atom.
+    valence: bool,
     /// The wall of the function (Bohr): `(end, width)`. Diffuse functions have their own.
     wall: Option<(f64, f64)>,
 }
@@ -129,6 +131,7 @@ fn hydrogenic(
         u,
         energy,
         minimal: false,
+        valence: false,
         wall: None,
     })
 }
@@ -403,8 +406,23 @@ pub fn build_species(
     for i in 0..points {
         potential.as_mut_slice()[i] = atom.effective.as_slice()[i] + confinement.as_slice()[i];
     }
+    // The reference atom of a lanthanide or an actinide fills `f` by the aufbau rule and leaves
+    // the `d` shell of the solid (5d, 6d) empty: the basis gets that shell as a bound state of
+    // the confined potential, and it, not the filled inner `d` shell, is the `d` shell of `+U`.
+    let virtual_d = match z {
+        57..=71 => Some(5),
+        89..=103 => Some(6),
+        _ => None,
+    }
+    .filter(|&n| !atom.occupations.iter().any(|s| s.0 == n && s.1 == 2));
     let mut functions = vec![];
-    for (i, &(n, l, _)) in atom.occupations.iter().enumerate() {
+    for (i, &(n, l, q)) in atom.occupations.iter().enumerate() {
+        let valence = q > 0.
+            && !(l == 2 && virtual_d.is_some())
+            && !atom
+                .occupations
+                .iter()
+                .any(|s| s.1 == l && s.0 > n && s.2 > 0.);
         // The scalar-relativistic shells are the atom's own (its radial equation carries the mass
         // and Darwin terms); the others are bound states of the confined effective potential.
         let (u, energy) = if relativity == Treatment::None {
@@ -420,6 +438,7 @@ pub fn build_species(
             u,
             energy,
             minimal: true,
+            valence,
             wall: None,
         });
     }
@@ -452,6 +471,17 @@ pub fn build_species(
                 norm2
             )));
         }
+    }
+    if let Some(n) = virtual_d {
+        let (u, energy) = radial_state(ctx, r, potential.as_slice(), 2, n, onset + width)?;
+        functions.push(Function {
+            l: 2,
+            u,
+            energy,
+            minimal: true,
+            valence: true,
+            wall: None,
+        });
     }
     let outer = atom
         .occupations
@@ -672,10 +702,13 @@ pub fn build_species(
             let at_nucleus = 4. * v[1] - 6. * v[2] + 4. * v[3] - v[4];
             values.as_mut_slice()[0] = at_nucleus;
         }
-        tables.push((
-            f.l,
-            Arc::new(Table::with_radius(ctx, h, values, f.energy, f.l, f_end)?),
-        ));
+        let table = Table::with_radius(ctx, h, values, f.energy, f.l, f_end)?;
+        let table = if f.valence {
+            table.into_valence()
+        } else {
+            table
+        };
+        tables.push((f.l, Arc::new(table)));
     }
     let potential = (relativity != Treatment::None).then(|| {
         let values: Vec<f64> = (0..keep)
@@ -712,7 +745,7 @@ mod tests {
             with_reference_functional(&each, "pbe")["elements"]["H"]["reference_functional"],
             "pbe"
         );
-        let other = json!({"name": "HAO"});
+        let other = json!({"name": "gaussian"});
         assert_eq!(with_reference_functional(&other, "pbe"), other);
     }
 
@@ -723,7 +756,12 @@ mod tests {
         assert!(!wedge_requested("dft", &spec, None, false));
         assert!(wedge_requested("dft", &spec, Some(true), false));
         assert!(!wedge_requested("rhf", &spec, None, true));
-        assert!(!wedge_requested("dft", &json!({"name": "HAO"}), None, true));
+        assert!(!wedge_requested(
+            "dft",
+            &json!({"name": "gaussian"}),
+            None,
+            true
+        ));
         let out = molecular_spec(&spec, Some("{}"), true);
         assert_eq!(out["oriented_grid"], true);
         assert_eq!(out["hubbard"], "{}");

@@ -6,7 +6,7 @@ atoms = Atoms("O2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 1.208]],
               magmoms=[1.0, 1.0])
 atoms.center(vacuum=3.4)
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis="HAO",
+                       basis={"name": "NAO-AE", "size": "SZ"},
                        grid_spacing=0.25,
                        pool="fermionic",
                        active_space={"frozen": [0, 1, 2, 3, 4]},

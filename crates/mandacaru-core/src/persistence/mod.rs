@@ -383,8 +383,13 @@ impl Document {
                 }
             }
             if !p["hamiltonian"].is_null() {
-                let h = Self::embedded::<f64>(ctx, &p["hamiltonian"], n)?;
-                if !h.is_hermitian() {
+                // A Hamiltonian written by a float32 run is Hermitian to float32 roundoff.
+                let hermitian = if p["metadata"]["precision"] == "float32" {
+                    Self::embedded::<f32>(ctx, &p["hamiltonian"], n)?.is_hermitian()
+                } else {
+                    Self::embedded::<f64>(ctx, &p["hamiltonian"], n)?.is_hermitian()
+                };
+                if !hermitian {
                     return Err(invalid("checkpoint Hamiltonian must be Hermitian"));
                 }
             }
@@ -1017,6 +1022,9 @@ pub fn checkpoint<T: Scalar>(
     }
     if problem.symmetry_sector.is_some() {
         metadata["sector"] = sector_record(problem);
+    }
+    if std::mem::size_of::<T>() == std::mem::size_of::<f32>() {
+        metadata["precision"] = json!("float32");
     }
     let payload = json!({"format":CHECKPOINT,"version":3,"energy_unit":"Ha","n_qubits":n,"mapping":problem.encoding.mapping,"num_particles":problem.encoding.particles,"n_spatial_orbitals":problem.encoding.modes/2,"reference_qubits":(0..n).filter(|q| reference & (1<<(n-1-q))!=0).collect::<Vec<_>>(),"preparation":if problem.hva.is_some() || product_form {"product"} else {"sum"},"method":method,"energy":energy.report(),"operators":operators,"hamiltonian":pauli_payload(&problem.hamiltonian),"status":status,"metadata":metadata});
     Document::parse(ctx, &payload.to_string(), CHECKPOINT)

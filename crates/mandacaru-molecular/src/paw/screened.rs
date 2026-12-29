@@ -163,6 +163,61 @@ impl SpinTerms {
         Ok((energy, fock))
     }
 
+    /// The kernels of the spheres' non-collinear remainder at the Pauli components `pauli` of the
+    /// orthonormal frame, for [`VectorSphereKernels::apply`].
+    pub fn vector_polarization_kernel<R: MolecularReal>(
+        &self,
+        ctx: &Context,
+        pauli: &[DMatrix<R>; 4],
+    ) -> Result<VectorSphereKernels<R>> {
+        let kernels = self
+            .spheres
+            .iter()
+            .map(|(species, c)| {
+                let c = Self::frame::<R>(c);
+                let projected: [DMatrix<R>; 4] =
+                    std::array::from_fn(|a| c.transpose() * &pauli[a] * &c);
+                R::polarization_vector_kernel(&self.atoms[*species].polarization, ctx, &projected)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(VectorSphereKernels {
+            spin: VectorFrames {
+                atoms: self.atoms.clone(),
+                spheres: self.spheres.clone(),
+            },
+            kernels,
+        })
+    }
+
+    /// Half the second change of [`Self::vector_polarization`]'s channel matrices along `change`
+    /// from `pauli` (orthonormal frame): the `t^2` coefficient of the matrices at
+    /// `pauli + t change` (before the hybrid's `-fraction`).
+    pub fn vector_polarization_second_change<R: MolecularReal>(
+        &self,
+        ctx: &Context,
+        pauli: &[DMatrix<R>; 4],
+        change: &[DMatrix<R>; 4],
+    ) -> Result<[DMatrix<R>; 4]> {
+        let m = pauli[0].nrows();
+        let mut fock: [DMatrix<R>; 4] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+        for (species, c) in &self.spheres {
+            let c = Self::frame::<R>(c);
+            let project = |d: &[DMatrix<R>; 4]| -> [DMatrix<R>; 4] {
+                std::array::from_fn(|a| c.transpose() * &d[a] * &c)
+            };
+            let second = R::polarization_vector_second_change(
+                &self.atoms[*species].polarization,
+                ctx,
+                &project(pauli),
+                &project(change),
+            )?;
+            for (f, o) in fock.iter_mut().zip(&second) {
+                *f += &c * o * c.transpose();
+            }
+        }
+        Ok(fock)
+    }
+
     /// The spheres' short-range semilocal exchange (all-electron minus smooth,
     /// spherically averaged) at the spin densities `up` and `down`, summed over
     /// the atoms: `(exact, frozen)`, where `exact` evaluates the functional on the
@@ -488,6 +543,42 @@ impl<R: MolecularReal> SphereKernels<R> {
             )?;
             fock[0] += &c * a * c.transpose();
             fock[1] += &c * b * c.transpose();
+        }
+        Ok(fock)
+    }
+}
+
+/// The species tables and frames a sphere kernel reads.
+struct VectorFrames {
+    atoms: Arc<Vec<ScreenedAtom>>,
+    spheres: Vec<(usize, DMatrix<f64>)>,
+}
+
+/// The spheres' non-collinear kernels at one ground state
+/// ([`SpinTerms::vector_polarization_kernel`]).
+pub struct VectorSphereKernels<R: MolecularReal = f64> {
+    spin: VectorFrames,
+    kernels: Vec<mandacaru_paw::screened_polarization::vector::VectorKernel<R>>,
+}
+impl<R: MolecularReal> VectorSphereKernels<R> {
+    /// The first-order change of [`SpinTerms::vector_polarization`]'s channel matrices along the
+    /// Pauli component changes `change` (orthonormal frame, before the hybrid's `-fraction`).
+    pub fn apply(&self, ctx: &Context, change: &[DMatrix<R>; 4]) -> Result<[DMatrix<R>; 4]> {
+        let m = change[0].nrows();
+        let mut fock: [DMatrix<R>; 4] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+        for ((species, c), kernel) in self.spin.spheres.iter().zip(&self.kernels) {
+            let c = c.map(R::constant);
+            let projected: [DMatrix<R>; 4] =
+                std::array::from_fn(|a| c.transpose() * &change[a] * &c);
+            let first = R::polarization_vector_linear_response(
+                &self.spin.atoms[*species].polarization,
+                ctx,
+                kernel,
+                &projected,
+            )?;
+            for (f, o) in fock.iter_mut().zip(&first) {
+                *f += &c * o * c.transpose();
+            }
         }
         Ok(fock)
     }

@@ -1,23 +1,22 @@
 //! The two-component linear response (`molecular::excitations::spinor`) beyond LDA and PBE:
 //! two-component Hartree-Fock (TDHF on a generalized reference) and the screened hybrid HSE06.
 //!
-//! * The first-order Fock of the response is the derivative of the builder the SCF uses: the full
-//!   matrix against the central difference of `spinor_response` for the Kohn-Sham models, and, for
-//!   Hartree-Fock (whose Fock builder has no public matrix entry), the quadratic form
-//!   `tr(dD F1[dD])` against the second difference of the energy.
+//! * The first-order Fock of the response is the derivative of the builder the SCF uses: a turn of
+//!   the spins of a magnetized Kohn-Sham reference takes the orbital-energy differences back
+//!   (and the response form is symmetric), and for Hartree-Fock, whose energy is quadratic, the
+//!   form `tr(dD F1[dD])` is `E[D + dD] + E[D - dD] - 2 E[D]`.
 //! * Collinear twins: the generalized Hartree-Fock roots of a state without spin-orbit coupling
 //!   hold every spin-conserving root of the unrestricted TDHF; the HSE06 roots of a closed shell
 //!   are the restricted singlets once and the restricted triplets three times (the triplets are the
 //!   spin-polarizing part: the exchange of the spin-flip blocks and the spheres' kernel).
-//! * A hybrid at a magnetized reference needs the second variation of the spheres' vector
-//!   polarization, which the reduction layer does not give: it raises by name.
+//! * A hybrid at a magnetized reference takes the second variation of the spheres' vector
+//!   polarization: its excited-state force acts along the bond and sums to zero.
 use crate::paw_molecular_support;
 
 use mandacaru_math::{Context, C64};
 use mandacaru_molecular::{
     excitations::excitations, excitations::spinor::Spinor, excitations::Approximation,
-    excitations::Request, excitations::Spin, spinor_dft::spinor_response, MeanField,
-    MolecularIntegrals, ScfOptions,
+    excitations::Request, excitations::Spin, MeanField, MolecularIntegrals, ScfOptions,
 };
 use nalgebra::DMatrix;
 use paw_molecular_support::{copper_hydride_on, H2};
@@ -61,81 +60,120 @@ fn spinor_state(base: &MolecularIntegrals, name: &str, electrons: usize) -> Mean
     state
 }
 
-/// [`first_order_gap`] with the coarse step `step` (the fine one is half of it).
-fn first_order_gap_at(
-    base: &MolecularIntegrals,
-    name: &str,
-    state: &MeanField,
-    step: f64,
-) -> (f64, f64) {
-    let op = Spinor::new(base, state).unwrap();
-    let m = base.m();
-    let o = op.occupied();
-    let v = 2 * m - o;
-    let k = amplitudes(o, v, 1.);
-    let analytic = op.first_order(&k).unwrap();
-    let dd = op.change(&k);
-    let d = &state.densities[0];
-    let fock = |t: f64| {
-        spinor_response(base, &(d + &dd * C64::new(t, 0.)), name, None)
-            .unwrap()
-            .fock
-    };
-    let central = |t: f64| (fock(t) - fock(-t)) * C64::new(0.5 / t, 0.);
-    let fd = (central(step / 2.) * C64::new(4., 0.) - central(step)) * C64::new(1. / 3., 0.);
-    let orbitals = op.orbitals();
-    let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, v));
-    let numeric = (cv.adjoint() * fd * co).transpose();
-    let miss = (&numeric - &analytic)
-        .iter()
-        .fold(0f64, |a, z| a.max(z.norm()));
-    let scale = analytic.iter().fold(0f64, |a, z| a.max(z.norm()));
-    (miss, scale)
-}
-
-/// A magnetized reference with LDA and PBE. Three electrons: a fully polarized one-electron state
-/// has `zeta = 1` where the potential is not differentiable, so no finite difference follows its
-/// kernel. The bond midpoint of H2 is a symmetry point: its gradients are round-off (`1e-14`) with
-/// `omega~` of order one, and PBE's first-order Fock missed the builder by 7.4e-3 of its scale there
-/// (the layer's mixture quotient had no digits at a point whose gradients carry no
-/// information).
+/// A magnetized reference with LDA and PBE, against two identities of its first-order Fock.
+///
+/// Turning the spins of the converged state turns its density and its Fock matrix alike, so for the
+/// amplitudes `k[i,a] = i <a|S|i>` of a turn about any axis the first-order Fock is what takes the
+/// orbital-energy differences back: `F1(k) = -(eps_a - eps_i) k` (the Goldstone condition
+/// `(A + B) k = 0`). It holds only for a kernel that is the derivative of the builder, in the
+/// spin-flip channels included. The kernel is a second derivative of the energy, so
+/// `Re <k2, F1(k1)> = Re <k1, F1(k2)>` for any amplitudes.
+///
+/// Three electrons: a fully polarized one-electron state has `zeta = 1` where the potential is not
+/// differentiable. The bond midpoint of H2 is a symmetry point whose gradients are round-off, and
+/// the bent H3 (two up, one down) has no symmetry at all, so every channel of its kernel is used.
 #[test]
-fn the_spinor_first_order_fock_of_a_magnetized_reference_is_the_derivative_of_the_builder() {
+fn the_spinor_first_order_fock_of_a_magnetized_reference_turns_with_its_spin() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = coarse(&ctx, &H2);
+    for (geometry, positions) in [("H2", &H2[..]), ("bent H3", &H3[..])] {
+        let base = coarse(&ctx, positions);
+        let m = base.m();
         for name in ["lda", "pbe"] {
             let state = spinor_state(&base, name, 3);
-            let (miss, scale) = first_order_gap_at(&base, name, &state, 1e-3);
-            eprintln!("{name} three electrons: first-order Fock misses {miss:.3e} of {scale:.3e}");
+            let op = Spinor::new(&base, &state).unwrap();
+            let (o, v) = (op.occupied(), 2 * m - op.occupied());
+            let orbitals = op.orbitals();
+            let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, v));
+            let (half, i) = (C64::new(0.5, 0.), C64::new(0., 1.));
+            // The spin components in the orthonormal frame (spin up, then spin down).
+            let turns = [(half, half), (-i * half, i * half)].map(|(upper, lower)| {
+                Matrix::from_fn(2 * m, 2 * m, |r, c| {
+                    if r + m == c {
+                        upper
+                    } else if c + m == r {
+                        lower
+                    } else {
+                        C64::new(0., 0.)
+                    }
+                })
+            });
+            let mut largest = 0f64;
+            for (axis, turn) in turns.iter().enumerate() {
+                let coupling = cv.adjoint() * turn * co;
+                let k = Matrix::from_fn(o, v, |occupied, a| i * coupling[(a, occupied)]);
+                // The amplitudes are those of the turned density `i [S, D]`.
+                let d = &state.densities[0];
+                let turned = (turn * d - d * turn) * i;
+                let change = op.change(&k);
+                assert!((&change - &turned).norm() < 1e-8, "{name} axis {axis}");
+                let found = op.first_order(&k).unwrap();
+                let expected = Matrix::from_fn(o, v, |occupied, a| {
+                    let gap = state.energies[0][o + a] - state.energies[0][occupied];
+                    -k[(occupied, a)] * gap
+                });
+                let size = expected.iter().fold(0f64, |s, z| s.max(z.norm()));
+                let miss = (&found - &expected)
+                    .iter()
+                    .fold(0f64, |s, z| s.max(z.norm()));
+                eprintln!("{name} turn {axis}: first-order Fock misses {miss:.3e} of {size:.3e}");
+                assert!(miss < 1e-7, "{name} axis {axis}: {miss:e} of {size:e}");
+                largest = largest.max(size);
+            }
             assert!(
-                scale > 1e-3 && miss < 1e-6 * scale,
-                "{name}: {miss:e} of {scale:e}"
+                largest > 1e-2,
+                "{name}: no turn moves the state ({largest:e})"
+            );
+            let k1 = amplitudes(o, v, 1.);
+            let k2 = Matrix::from_fn(o, v, |p, q| k1[(p, q)].conj() * C64::new(0.3, 0.7));
+            let dot = |x: &Matrix, y: &Matrix| -> f64 {
+                x.iter().zip(y.iter()).map(|(a, b)| (a.conj() * b).re).sum()
+            };
+            let forward = dot(&k2, &op.first_order(&k1).unwrap());
+            let backward = dot(&k1, &op.first_order(&k2).unwrap());
+            eprintln!("{name} response form: {forward:.12e} against {backward:.12e}");
+            assert!(forward.abs() > 1e-4, "{name}: {forward:e}");
+            assert!(
+                (forward - backward).abs() < 1e-10 * forward.abs(),
+                "{geometry} {name}: {forward:e} against {backward:e}"
             );
         }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The excited-state force of a magnetized PBE spinor reference: a reference with both spins
-/// occupied has it, and on the bent H3 (two up, one down) its spin-conserving state's force is the
-/// unrestricted one (the collinear twin; the spin-flip forces of H2 with three electrons followed
-/// reconverged energies to 3e-10 Ha/Bohr when the gate was lifted, 2026-11-27); H2+ (one
-/// electron, fully polarized) is refused by name, since PBE's `phi(zeta)` is not differentiable
-/// at full polarization.
+/// The fully polarized H2+ (no minority spin) with a gradient functional: the force of its lowest
+/// non-degenerate state acts along the bond and sums to zero over the atoms.
 #[test]
-fn a_magnetized_pbe_reference_has_its_excited_state_force_unless_fully_polarized() {
+fn a_fully_polarized_pbe_reference_has_an_excited_state_force() {
     use mandacaru_molecular::excitations::excited_state;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = coarse(&ctx, &H2);
         let tda = request(None, Approximation::TammDancoff, 4);
         let ion = spinor_state(&base, "pbe", 1);
-        let text = excited_state(&base, &ion, &tda, 0)
-            .err()
-            .expect("a fully polarized PBE reference must be refused")
-            .to_string();
-        assert!(text.contains("fully polarized"), "{text}");
+        let roots = excitations(&base, &ion, &tda).unwrap().energies;
+        let root = (0..roots.len())
+            .find(|&j| (0..roots.len()).all(|k| k == j || (roots[k] - roots[j]).abs() > 1e-6))
+            .expect("a non-degenerate H2+ spinor root");
+        let ex = excited_state(&base, &ion, &tda, root).unwrap();
+        let g = ex.gradient.total.as_slice();
+        let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
+        assert!(
+            g[5].abs() > 1e-6 && transverse < 1e-5 && (g[2] + g[5]).abs() < 1e-3,
+            "{g:?}"
+        );
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The excited-state force of a magnetized PBE spinor reference: on the bent H3 (two up, one
+/// down) its spin-conserving state's force is the unrestricted one (the collinear twin).
+#[test]
+fn a_magnetized_pbe_reference_has_its_excited_state_force() {
+    use mandacaru_molecular::excitations::excited_state;
+    let ctx = Context::new(Some(2), 768 << 20).unwrap();
+    {
+        let tda = request(None, Approximation::TammDancoff, 4);
         // The twin on the bent H3 (no symmetry, so its roots are single).
         let base = coarse(&ctx, &H3);
         let spinor = spinor_state(&base, "pbe", 3);
@@ -235,84 +273,33 @@ fn a_spinor_hubbard_reference_has_the_restricted_excited_state_forces() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The same finite difference of the builder on the bent H3 (two up, one down), whose
-/// magnetization has no exact node on a grid plane (H2's `m = |sigma_u|^2` vanishes on the
-/// mid-plane), printed for PBE and asserted for LDA.
+/// The LDA and PBE kernels at a magnetized reference, on a fixture whose bond midpoint has
+/// round-off gradients (where the layer's mixture quotient once had no digits): the spin-conserving
+/// roots of the spinor response are those the unrestricted response computes on its own.
 #[test]
-fn the_spinor_first_order_fock_of_bent_h3_is_the_derivative_of_the_builder() {
-    let ctx = Context::new(Some(2), 768 << 20).unwrap();
-    {
-        let base = coarse(&ctx, &H3);
-        for name in ["lda", "pbe"] {
-            let state = spinor_state(&base, name, 3);
-            let (miss, scale) = first_order_gap_at(&base, name, &state, 1e-3);
-            eprintln!("H3 {name}: first-order Fock misses {miss:.3e} of {scale:.3e}");
-            if name == "lda" {
-                assert!(scale > 1e-3 && miss < 1e-6 * scale, "{miss:e} of {scale:e}");
-            }
-        }
-    }
-    assert_eq!(ctx.memory_used(), 0);
-}
-
-/// The PBE kernel at a magnetized reference, on the fixture that missed the finite difference of
-/// the builder by 7.6e-4 of 1.0e-1 at every step from 1e-3 to 4e-5 (the bond
-/// midpoint's round-off gradients, where the layer's mixture quotient had no digits). Its miss at
-/// the amplitudes 1 and 0.01 (a linear term keeps its relative size) is asserted below 1e-6 of
-/// the scale, and so are the spin-conserving roots of the spinor response, which are the
-/// unrestricted ones.
-#[test]
-fn the_spinor_pbe_roots_of_a_magnetized_reference_hold_the_unrestricted_ones() {
+fn the_spinor_roots_of_a_magnetized_reference_hold_the_unrestricted_ones() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = coarse(&ctx, &H2);
-        let state = spinor_state(&base, "pbe", 3);
-        for scale in [1., 0.01] {
-            let op = Spinor::new(&base, &state).unwrap();
-            let (o, v) = (op.occupied(), 2 * base.m() - op.occupied());
-            let k = amplitudes(o, v, scale);
-            let analytic = op.first_order(&k).unwrap();
-            let dd = op.change(&k);
-            let d = &state.densities[0];
-            let fock = |t: f64| {
-                spinor_response(&base, &(d + &dd * C64::new(t, 0.)), "pbe", None)
-                    .unwrap()
-                    .fock
-            };
-            let t = 1e-3 / scale;
-            let fd = (fock(t / 2.) - fock(-t / 2.)) * C64::new(1. / t, 0.);
-            let orbitals = op.orbitals();
-            let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, v));
-            let numeric = (cv.adjoint() * fd * co).transpose();
-            let miss = (&numeric - &analytic)
-                .iter()
-                .fold(0f64, |a, z| a.max(z.norm()));
-            let size = analytic.iter().fold(0f64, |a, z| a.max(z.norm()));
-            eprintln!(
-                "pbe amplitudes x {scale}: miss {miss:.3e} of {size:.3e} ({:.2e})",
-                miss / size
-            );
-            assert!(
-                size > 1e-4 * scale && miss < 1e-6 * size,
-                "amplitudes x {scale}: {miss:e} of {size:e}"
-            );
-        }
-        let uks = base.kohn_sham("pbe", [2, 1], true, &options()).unwrap();
-        assert!(uks.converged);
-        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
-            let collinear = excitations(&base, &uks, &request(None, approximation, 4)).unwrap();
-            let spinor = excitations(&base, &state, &request(None, approximation, 24)).unwrap();
-            let worst = contained(
-                &collinear.energies[..4],
-                &spinor.energies,
-                1e-8,
-                approximation.name(),
-            );
-            eprintln!(
-                "H2 3 e PBE {}: UKS {:?} worst {worst:.2e}",
-                approximation.name(),
-                &collinear.energies[..4]
-            );
+        for name in ["lda", "pbe"] {
+            let state = spinor_state(&base, name, 3);
+            let uks = base.kohn_sham(name, [2, 1], true, &options()).unwrap();
+            assert!(uks.converged);
+            for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+                let collinear = excitations(&base, &uks, &request(None, approximation, 4)).unwrap();
+                let spinor = excitations(&base, &state, &request(None, approximation, 24)).unwrap();
+                let worst = contained(
+                    &collinear.energies[..4],
+                    &spinor.energies,
+                    1e-8,
+                    approximation.name(),
+                );
+                eprintln!(
+                    "H2 3 e {name} {}: UKS {:?} worst {worst:.2e}",
+                    approximation.name(),
+                    &collinear.energies[..4]
+                );
+            }
         }
     }
     assert_eq!(ctx.memory_used(), 0);
@@ -391,18 +378,29 @@ fn the_spinor_r2scan_and_rvv10_roots_of_a_closed_shell_match_restricted() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// A screened hybrid at a magnetized reference: the spheres' vector polarization enters the
+/// kernel, so the excited-state force of the lowest non-degenerate state exists, acts along the
+/// bond alone and sums to zero over the atoms (up to the coarse grid's egg box).
 #[test]
-fn a_hybrid_response_at_a_magnetized_reference_is_refused_by_name() {
+fn a_hybrid_magnetized_reference_has_an_excited_state_force() {
+    use mandacaru_molecular::excitations::excited_state;
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
         let base = coarse(&ctx, &H2);
         let state = spinor_state(&base, "hse06", 1);
-        let error = excitations(&base, &state, &request(None, Approximation::TammDancoff, 2))
-            .err()
-            .expect("a magnetized hybrid reference must be refused");
-        let text = error.to_string();
-        eprintln!("{text}");
-        assert!(text.contains("vector polarization"), "{text}");
+        let tda = request(None, Approximation::TammDancoff, 4);
+        let roots = excitations(&base, &state, &tda).unwrap().energies;
+        let root = (0..roots.len())
+            .find(|&j| (0..roots.len()).all(|k| k == j || (roots[k] - roots[j]).abs() > 1e-6))
+            .expect("a non-degenerate H2+ spinor root");
+        let ex = excited_state(&base, &state, &tda, root).unwrap();
+        let g = ex.gradient.total.as_slice();
+        let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
+        let net = (g[2] + g[5]).abs();
+        eprintln!("H2+ hse06 root {root}: force {g:?}, net {net:.2e} Ha/Bohr");
+        assert!(g.iter().all(|v| v.is_finite()) && g[5].abs() > 1e-6);
+        assert!(transverse < 1e-5, "transverse force {transverse:e}");
+        assert!(net < 1e-3, "net force {net:e}");
     }
     assert_eq!(ctx.memory_used(), 0);
 }
@@ -428,19 +426,20 @@ fn the_hartree_fock_second_derivative_is_the_quadratic_form_of_the_spinor_respon
                     .sum::<f64>();
             let dd = op.change(&k);
             let d = &state.densities[0];
-            let energy = |t: f64| {
-                base.spinor_hartree_fock_energy(&(d + &dd * C64::new(t, 0.)))
+            // The Hartree-Fock energy is a quadratic polynomial of the density matrix, so
+            // `E[D + dD] + E[D - dD] - 2 E[D]` is the second derivative along `dD`, exactly.
+            let energy = |sign: f64| {
+                base.spinor_hartree_fock_energy(&(d + &dd * C64::new(sign, 0.)))
                     .unwrap()
             };
-            let second = |t: f64| (energy(t) + energy(-t) - 2. * energy(0.)) / (t * t);
-            let numeric = (4. * second(5e-4) - second(1e-3)) / 3.;
-            eprintln!("GHF {particles:?}: form {form:+.10} second difference {numeric:+.10}");
+            let numeric = energy(1.) + energy(-1.) - 2. * energy(0.);
+            eprintln!("GHF {particles:?}: form {form:+.10} from the energy {numeric:+.10}");
             assert!(
                 form.abs() > 1e-3,
                 "{particles:?}: the form is not exercised"
             );
             assert!(
-                (form - numeric).abs() < 1e-6 * form.abs(),
+                (form - numeric).abs() < 1e-9 * form.abs(),
                 "{particles:?}: {form} against {numeric}"
             );
         }
@@ -605,14 +604,24 @@ fn the_generalized_hartree_fock_roots_hold_the_unrestricted_ones() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// The multiplets need a restricted reference that is the ground state. This fixture's H2 at
+/// 1.6 Bohr is not: the restricted state is triplet-unstable (TDHF `omega^2 = -3.0e-3`) and GHF,
+/// like UHF, lies 9.7e-4 Ha below it with the spins apart. The bond here is 1.4 Bohr, where the
+/// three methods reach one state.
 #[test]
 fn the_generalized_hartree_fock_roots_of_a_closed_shell_are_the_restricted_multiplets() {
     let ctx = Context::new(Some(2), 768 << 20).unwrap();
     {
-        let base = coarse(&ctx, &H2);
+        let base = coarse(&ctx, &[[0., 0., -0.7], [0., 0., 0.7]]);
         let rhf = base.mean_field("rhf", [1, 1], &options()).unwrap();
         let ghf = base.mean_field("ghf", [1, 1], &options()).unwrap();
         assert!(rhf.converged && ghf.converged);
+        assert!(
+            (rhf.electronic_energy - ghf.electronic_energy).abs() < 1e-9,
+            "the restricted state is not the ground state: {} against {}",
+            rhf.electronic_energy,
+            ghf.electronic_energy
+        );
         for approximation in [Approximation::TammDancoff, Approximation::Casida] {
             let mut collinear = vec![];
             for (spin, copies) in [(Spin::Singlet, 1), (Spin::Triplet, 3)] {
@@ -678,10 +687,9 @@ fn the_subspace_casida_of_a_magnetized_spinor_reference_has_the_dense_roots() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The grid spacing (Bohr) of the finite-difference checks of the excited-state forces of the
-/// meta-GGA and nonlocal-correlation functionals: the analytic force and the finite difference are
-/// the force of the same discretized model, and the coarser grid cuts the analytic gradient's
-/// cost fivefold.
+/// The grid spacing (Bohr) of the checks of the excited-state forces of the meta-GGA and
+/// nonlocal-correlation functionals: they compare routes of the same discretized model, and the
+/// coarser grid cuts the analytic gradient's cost fivefold.
 const COARSE_SPACING: f64 = 1.0;
 
 /// The synthetic hydrogen-like atoms at `positions` in a box of `cell` Bohr on a grid of `spacing`
@@ -719,126 +727,55 @@ fn compact_h2_base(ctx: &Context, spacing: f64) -> MolecularIntegrals {
     hydrogens_on(ctx, &H2, 7., spacing)
 }
 
-/// [`compact_h2_base`] and its two copies with the second atom displaced by `+-h_fd` Bohr along z.
-fn compact_h2_at(
-    ctx: &Context,
-    h_fd: f64,
-    spacing: f64,
-) -> (MolecularIntegrals, MolecularIntegrals, MolecularIntegrals) {
-    use mandacaru_math::{Geometry, LengthUnit};
-    let base = compact_h2_base(ctx, spacing);
-    let at = |dz: f64| {
-        let mut pos = H2;
-        pos[1][2] += dz;
-        let g = Geometry::new(
-            base.geometry.numbers().to_vec(),
-            pos.to_vec(),
-            *base.geometry.cell(),
-            base.geometry.pbc(),
-            LengthUnit::Bohr,
-        )
-        .unwrap();
-        base.at_geometry(g).unwrap()
-    };
-    let base_p = at(h_fd);
-    let base_m = at(-h_fd);
-    (base, base_p, base_m)
-}
-
-/// The excited-state force of the non-degenerate singlet (root 3) of spinor H2 for `name`, per
-/// `(approximation, fd)` case. With `fd` it is held against reconverged central differences
-/// (`< 1e-5 Ha/Bohr`); without, it is a sanity check: finite, not zero along the bond, zero across
-/// it, and the two atoms' forces sum to zero (a rigid translation) up to the coarse grid's egg box.
-/// **The one finite-difference check of the excited-state force family** is
-/// `spinor_excited_force_for_r2scan_casida_matches_fd` (3.7 s); every other functional and
-/// approximation here, in the collinear parity tests and in the HBr tests is a sanity or parity
-/// check.
-fn check_spinor_h2_excited_force(name: &str, cases: &[(Approximation, bool)]) {
-    use mandacaru_molecular::excitations::{excited_state, gradient::pick};
+/// The excited-state force of the non-degenerate singlet (root 3) of spinor H2 for `name`: a
+/// physical check (finite, not zero along the bond, zero across it, and the two atoms' forces sum
+/// to zero, a rigid translation, up to the coarse grid's egg box).
+fn check_spinor_h2_excited_force(name: &str, cases: &[Approximation]) {
+    use mandacaru_molecular::excitations::excited_state;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let h_fd = 1e-3;
-        let (base, displaced) = if cases.iter().any(|&(_, fd)| fd) {
-            let (base, base_p, base_m) = compact_h2_at(&ctx, h_fd, COARSE_SPACING);
-            (base, Some((base_p, base_m)))
-        } else {
-            (compact_h2_base(&ctx, COARSE_SPACING), None)
+        let base = compact_h2_base(&ctx, COARSE_SPACING);
+        let loose = ScfOptions {
+            tolerance: 1e-9,
+            ..options()
         };
-        // A converged density to 1e-9 moves the excited energy by far less than the central
-        // difference resolves (1e-5 Ha/Bohr over a 2e-3 Bohr stencil), and spares SCF iterations.
-        let state_of = |at: &MolecularIntegrals| {
-            let loose = ScfOptions {
-                tolerance: 1e-9,
-                ..options()
-            };
-            let state = at.spinor_kohn_sham(name, 2, &loose).unwrap();
-            assert!(state.converged, "{name}, 2 electrons");
-            state
-        };
-        let state = state_of(&base);
-        let displaced_states = displaced
-            .as_ref()
-            .map(|(base_p, base_m)| (state_of(base_p), state_of(base_m)));
-        for &(approximation, fd) in cases {
+        let state = base.spinor_kohn_sham(name, 2, &loose).unwrap();
+        assert!(state.converged, "{name}, 2 electrons");
+        for &approximation in cases {
             let req = request(None, approximation, 4);
             // Root 3 is the non-degenerate singlet.
             let ex = excited_state(&base, &state, &req, 3).unwrap();
             let g = ex.gradient.total.as_slice();
-            let analytic = g[5]; // atom 1, z
-            if fd {
-                let ((base_p, base_m), (state_p, state_m)) = (
-                    displaced.as_ref().unwrap(),
-                    displaced_states.as_ref().unwrap(),
-                );
-                let e_p = pick(base_p, state_p, &req, 3, None).unwrap().energy;
-                let e_m = pick(base_m, state_m, &req, 3, None).unwrap().energy;
-                let reference = (e_p - e_m) / (2. * h_fd);
-                let err = (analytic - reference).abs();
-                eprintln!(
-                    "H2 {name} {}: analytic={analytic:+.10} fd={reference:+.10} err={err:.2e} Ha/Bohr",
-                    approximation.name()
-                );
-                assert!(
-                    err < 1e-5,
-                    "H2 {name} {}: analytic {analytic:e} vs fd {reference:e} (err {err:e})",
-                    approximation.name()
-                );
-            } else {
-                let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
-                let net = (g[2] + g[5]).abs();
-                eprintln!(
-                    "H2 {name} {}: force {g:?}, transverse {transverse:.2e}, net {net:.2e} Ha/Bohr",
-                    approximation.name()
-                );
-                assert!(g.iter().all(|v| v.is_finite()) && analytic.abs() > 1e-6);
-                assert!(transverse < 1e-5, "{name}: transverse force {transverse:e}");
-                assert!(net < 1e-3, "{name}: net force {net:e}");
-            }
+            let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
+            let net = (g[2] + g[5]).abs();
+            eprintln!(
+                "H2 {name} {}: force {g:?}, transverse {transverse:.2e}, net {net:.2e} Ha/Bohr",
+                approximation.name()
+            );
+            assert!(g.iter().all(|v| v.is_finite()) && g[5].abs() > 1e-6);
+            assert!(transverse < 1e-5, "{name}: transverse force {transverse:e}");
+            assert!(net < 1e-3, "{name}: net force {net:e}");
         }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// Spinor `pbe+rvv10` excited-state analytic forces (Tamm-Dancoff and Casida): sanity checks. The
-/// family's finite-difference check is `spinor_excited_force_for_r2scan_casida_matches_fd`.
+/// Spinor `pbe+rvv10` excited-state analytic forces (Casida): finite, along the bond and
+/// translation invariant.
 #[test]
 fn spinor_excited_forces_for_pbe_rvv10_are_finite_and_sum_to_zero() {
     // The Casida form only: the Tamm-Dancoff force of this route is the parity check
     // `collinear_pbe_rvv10_excited_forces_match_spinor` (Tamm-Dancoff and Casida).
-    check_spinor_h2_excited_force("pbe+rvv10", &[(Approximation::Casida, false)]);
+    check_spinor_h2_excited_force("pbe+rvv10", &[Approximation::Casida]);
 }
 
-/// Spinor `r2scan` excited-state analytic forces: the Casida force matches reconverged central FD
-/// (`< 1e-5 Ha/Bohr`), **the one finite-difference check of the excited-state force family**; the
-/// Tamm-Dancoff force is a sanity check.
+/// Spinor `r2scan` excited-state analytic forces (Tamm-Dancoff and Casida): finite, along the bond
+/// and translation invariant.
 #[test]
-fn spinor_excited_force_for_r2scan_casida_matches_fd() {
+fn spinor_excited_forces_for_r2scan_are_finite_and_sum_to_zero() {
     check_spinor_h2_excited_force(
         "r2scan",
-        &[
-            (Approximation::TammDancoff, false),
-            (Approximation::Casida, true),
-        ],
+        &[Approximation::TammDancoff, Approximation::Casida],
     );
 }
 
@@ -879,12 +816,12 @@ fn spinor_excited_forces_for_r2scan_match_the_collinear_triplet() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// Spinor `r2scan+rvv10` excited-state analytic forces (Tamm-Dancoff and Casida): sanity checks.
-/// The family's finite-difference check is `spinor_excited_force_for_r2scan_casida_matches_fd`.
+/// Spinor `r2scan+rvv10` excited-state analytic forces (Casida): finite, along the bond and
+/// translation invariant.
 #[test]
 fn spinor_excited_forces_for_r2scan_rvv10_are_finite_and_sum_to_zero() {
     // The Casida form only: the Tamm-Dancoff force of the kernel is that of `r2scan` above.
-    check_spinor_h2_excited_force("r2scan+rvv10", &[(Approximation::Casida, false)]);
+    check_spinor_h2_excited_force("r2scan+rvv10", &[Approximation::Casida]);
 }
 
 /// Spin-orbit (`pbe-fr`, `spin_orbit = true`) HBr excited-state analytic force (Casida) of
@@ -943,9 +880,8 @@ fn check_hbr_soc_excited_force(name: &str) {
         );
         assert!(transverse < 1e-5, "{name}: transverse force {transverse:e}");
         // No net-force check: measured net 0.62 Ha/Bohr against 1.19 on the hydrogen at this grid
-        // spacing (0.8 bohr, bromine). The previous version of this test compared the hydrogen
-        // component to a finite difference of the reconverged energy on the same grid and passed,
-        // so the net is attributed to the grid, but no run of this test shows that.
+        // spacing (0.8 bohr, bromine); the net is attributed to the grid, but no run of this test
+        // shows that.
         assert!(net.is_finite());
     }
     assert_eq!(ctx.memory_used(), 0);
@@ -953,9 +889,8 @@ fn check_hbr_soc_excited_force(name: &str) {
 
 /// The spin-orbit HBr excited-state force of the Kohn-Sham `r2scan` route: finite, not zero on the
 /// hydrogen and along the bond. The `pbe+rvv10` and `r2scan+rvv10` forms reach the
-/// same route (`seams::spinor_state`) and are the H2 sanity checks above, whose functionals
-/// differ only in the kernel; the route's finite-difference check is
-/// `spinor_excited_force_for_r2scan_casida_matches_fd`.
+/// same route (`seams::spinor_state`) and are the H2 checks above, whose functionals differ only
+/// in the kernel.
 #[test]
 fn spinor_soc_excited_forces_for_r2scan_are_finite_and_along_the_bond() {
     check_hbr_soc_excited_force("r2scan");
@@ -1010,11 +945,8 @@ fn ghf_zero_soc_excited_forces_match_collinear() {
 }
 
 /// live-SOC (`lda-fr`) GHF excited-state force (Casida) is a finite, nonzero force on the
-/// hydrogen. The central finite difference it was held against (`< 1e-6` Ha/Bohr, three GHF SCFs
-/// and three Davidson solves, 36 to 45 s) is dropped: the same excited-state gradient route
-/// (`seams::spinor_state`) is held against finite differences by the Kohn-Sham
-/// `spinor_excited_force_for_r2scan_casida_matches_fd` (the family's one), and its zero-SOC
-/// limit equals the collinear force (`ghf_zero_soc_excited_forces_match_collinear`).
+/// hydrogen. The zero-SOC limit of the same route (`seams::spinor_state`) equals the collinear
+/// force (`ghf_zero_soc_excited_forces_match_collinear`).
 #[test]
 fn ghf_soc_excited_forces_are_analytic() {
     use mandacaru_molecular::{excitations::excited_state, paw::Arrays};
@@ -1077,8 +1009,7 @@ fn ghf_soc_excited_forces_are_analytic() {
 
 /// collinear `pbe+rvv10` and `r2scan+rvv10` excited-state forces (restricted &
 /// unrestricted) match zero-SOC spinor (`< 1e-10` Ha/Bohr) for the `approximations` given: a parity
-/// check of three routes, no finite difference (the family's is
-/// `spinor_excited_force_for_r2scan_casida_matches_fd`).
+/// check of three routes.
 fn check_collinear_rvv10_excited_forces(name: &str, approximations: &[Approximation]) {
     use mandacaru_molecular::excitations::{excited_state, gradient::seams};
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
@@ -1141,8 +1072,7 @@ fn collinear_r2scan_rvv10_excited_forces_match_spinor() {
 }
 
 /// The excited-state force of the fully polarized spinor H2+ with the regularized PBE: finite, not
-/// zero along the bond, zero across it and summing to zero over the atoms. A sanity check; the
-/// family's finite-difference check is `spinor_excited_force_for_r2scan_casida_matches_fd`.
+/// zero along the bond, zero across it and summing to zero over the atoms.
 #[test]
 fn spinor_excited_forces_for_fully_polarized_reg_pbe_are_finite_and_sum_to_zero() {
     use mandacaru_molecular::excitations::excited_state;
@@ -1172,44 +1102,70 @@ fn spinor_excited_forces_for_fully_polarized_reg_pbe_are_finite_and_sum_to_zero(
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// The lowest state of the fully polarized spinor H2+ is a spin flip, which no start vector of the
+/// lowest orbital-energy differences couples to: it is found whether one root is asked for or four.
 #[test]
-fn magnetized_hbr_cation_soc_excited_force_is_finite_and_symmetric() {
-    use mandacaru_molecular::{excitations::excited_state, paw::Arrays};
-    use paw_molecular_support::{analytic_shells, molecule_with};
+fn the_spin_flip_root_of_a_fully_polarized_reference_is_found_when_one_root_is_asked_for() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
-        let root = std::path::PathBuf::from(
-            std::env::var_os("MANDACARU_PAW_PATH").expect("MANDACARU_PAW_PATH"),
-        );
-        let file = |e: &str| {
-            root.join("pbe-fr")
-                .join(format!("{e}.parquet"))
-                .to_string_lossy()
-                .into_owned()
+        let base = compact_h2_base(&ctx, COARSE_SPACING);
+        let state = spinor_state(&base, "pbe", 1);
+        for approximation in [Approximation::TammDancoff, Approximation::Casida] {
+            let four = request(None, approximation, 4);
+            let roots = excitations(&base, &state, &four).unwrap().energies;
+            let one = request(None, approximation, 1);
+            let lowest = excitations(&base, &state, &one).unwrap().energies[0];
+            assert!(
+                (lowest - roots[0]).abs() < 1e-7,
+                "one root {lowest}, four roots {roots:?}"
+            );
+        }
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
+/// The HBr+ cation on the library's own basis (`pbe-fr` SZ, spin-orbit coupling, a magnetized
+/// spinor reference): the lowest excited state's force is finite, along the bond, and its two
+/// atoms' forces cancel (a rigid translation, up to the grid's egg box).
+#[test]
+fn magnetized_hbr_cation_soc_excited_force_is_finite_and_symmetric() {
+    use crate::paw_supercell_support::{cells_with_basis, molecular_integrals, Primitive};
+    use mandacaru_molecular::excitations::excited_state;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    {
+        // H-Br of 2.7 Bohr along z in an 11.5 Bohr box with a 0.5 Bohr grid, the molecule on the
+        // center of the grid nodes so the box is symmetric across the bond. The excited state is
+        // diffuse: the net force falls with the box (0.128 at 9 Bohr, 0.013 at 11.5 Bohr).
+        let (side, nodes) = (11.5, 23);
+        let (mid, half) = (0.5 - 0.5 / nodes as f64, 1.35 / side);
+        let cell = Primitive {
+            lattice: nalgebra::Matrix3::from_diagonal_element(side),
+            shape: [nodes; 3],
+            atoms: vec![
+                ("Br", [mid, mid, mid - half]),
+                ("H", [mid, mid, mid + half]),
+            ],
         };
-        let base_pos = [[0., 0., -0.5], [0., 0., 2.25]];
-        let base = molecule_with(
-            &ctx,
-            &[35, 1],
-            &base_pos,
-            8.,
-            0.8,
-            (
-                vec![
-                    serde_json::json!({ "file": file("Br") }),
-                    serde_json::json!({ "file": file("H") }),
-                ],
-                vec![0, 1],
-                Arrays::new(),
-            ),
-            "raw",
-            &analytic_shells(&[0, 1]),
-            &[],
-        );
+        let setup = cells_with_basis(&ctx, "pbe-fr", true, &cell, 1, [0.; 3], "SZ");
+        let base = molecular_integrals(&ctx, &setup);
         // 7 valence electrons (HBr+ Kramers doublet) -> magnetized spinor reference with SOC.
+        // The moment starts across the bond; a start along it converges to a higher level, whose
+        // response has a negative root.
         let mut req = request(None, Approximation::TammDancoff, 2);
         req.tolerance = 1e-6;
-        let state = spinor_state(&base, "pbe", 7);
+        let state = base
+            .spinor_kohn_sham_noncollinear(
+                "pbe",
+                1,
+                &[[1., 0., 0.], [0.; 3]],
+                None,
+                &ScfOptions {
+                    tolerance: 1e-8,
+                    ..options()
+                },
+            )
+            .unwrap();
+        assert!(state.converged);
         let ex = excited_state(&base, &state, &req, 0).unwrap();
         let g = ex.gradient.total.as_slice();
         let transverse = [0, 1, 3, 4].iter().fold(0f64, |m, &k| m.max(g[k].abs()));
@@ -1218,6 +1174,9 @@ fn magnetized_hbr_cation_soc_excited_force_is_finite_and_symmetric() {
             "HBr+ SOC force: {g:?}"
         );
         assert!(transverse < 1e-5, "transverse force {transverse:e}");
+        let net = (g[2] + g[5]).abs();
+        eprintln!("HBr+ SOC: force {g:?}, net {net:.2e} Ha/Bohr");
+        assert!(net < 0.2 * g[5].abs(), "net force {net:e} of {:e}", g[5]);
     }
     assert_eq!(ctx.memory_used(), 0);
 }

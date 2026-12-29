@@ -100,13 +100,17 @@ fn follow(narrow: &Wannier<f32>, wide: &Wannier, asks: &[(&str, Request)], bound
     let mut failed = Vec::new();
     for (name, ask) in asks {
         let (n, w) = (
-            narrow.downfold(ask).unwrap().reported().problem,
+            narrow.downfold(ask).unwrap().problem,
             wide.downfold(ask).unwrap().problem,
         );
-        let mut blocks = vec![(&w.wannier.two_body[0], &n.wannier.two_body[0], "two-body")];
+        let widen = |z: &num_complex::Complex<f32>| {
+            mandacaru_math::C64::new(f64::from(z.re), f64::from(z.im))
+        };
+        let two = n.wannier.two_body[0].iter().map(widen).collect::<Vec<_>>();
+        let mut blocks = vec![(&w.wannier.two_body[0], &two, "two-body")];
         let (one, low) = (
             w.wannier.one_body[0].iter().copied().collect::<Vec<_>>(),
-            n.wannier.one_body[0].iter().copied().collect::<Vec<_>>(),
+            n.wannier.one_body[0].iter().map(widen).collect::<Vec<_>>(),
         );
         blocks.push((&one, &low, "one-body"));
         for (a, b, what) in blocks {
@@ -118,6 +122,7 @@ fn follow(narrow: &Wannier<f32>, wide: &Wannier, asks: &[(&str, Request)], bound
         }
         if let (Some(a), Some(b)) = (w.dielectric_head, n.dielectric_head) {
             println!("float32 downfold {name}: head {b:.6} against {a:.6}");
+            let b = f64::from(b);
             if (a - b).abs() >= head {
                 failed.push(format!("{name} head {b} against {a}"));
             }

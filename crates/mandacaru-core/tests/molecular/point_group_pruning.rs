@@ -1,5 +1,5 @@
 //! The point characters of an active model prune its ADAPT pool (`ModelProblem::problem_with`). On
-//! the resolved aligned HAO water the pruned count is the one the orbital signatures give, every
+//! the resolved aligned water the pruned count is the one the orbital signatures give, every
 //! pruned operator has a zero gradient at the reference, and one ADAPT step is the same on both
 //! pools; orbitals without a signature prune nothing and the problem records which; a method that
 //! keeps the whole pool records why, carries no characters, and leaves a molecule's characters off
@@ -33,7 +33,7 @@ fn label_orbitals(label: &str, active: usize) -> Vec<usize> {
 
 #[test]
 fn the_point_group_prunes_the_water_pool_to_the_operators_that_can_lower_the_energy() {
-    // On the aligned HAO water of the resolved 0.20 Angstrom grid (frozen oxygen 1s, six
+    // On the aligned water of the resolved 0.20 Angstrom grid (frozen oxygen 1s, six
     // active orbitals A1 B1 B2 A1 B1 A1, 4 + 4 electrons, the fermionic pool with singles).
     // (a) the pruned count, from the signatures of the orbitals and not from the characters the
     // pool filter used; (b) the exact gradient of every pruned operator at the reference is zero;
@@ -316,21 +316,32 @@ fn excited_state_runs_keep_the_whole_pool_and_a_molecules_characters_stay_off_th
         assert!(learned.point_symmetry.is_none());
 
         // (2) The molecular problem carries its characters, tagged as a molecule's, and its
-        // graph leaves the four annotation columns at zero.
+        // graph annotates the four columns with them, exactly as it does a crystal's.
         let molecular = ground.point_symmetry.as_ref().expect("the pruned problem");
         assert_eq!(molecular.kind, PointGroupKind::Molecule);
         let graph = BipartiteGraph::from_problem(&ground).unwrap();
         assert_eq!(graph.qubit.ncols(), 8);
-        assert!(graph.qubit.columns(4, 4).iter().all(|&x| x == 0.));
-        // The same characters as a crystal's annotate it (the control of the assertion above).
+        assert!(graph.qubit.column(7).iter().all(|&x| x == 1.));
+        assert!(graph.qubit.columns(4, 3).iter().any(|&x| x != 0.));
+        let orbitals = molecular.n_orbitals();
+        for i in 0..graph.qubit.nrows() {
+            for axis in 0..molecular.characters.len().min(3) {
+                assert_eq!(
+                    graph.qubit[(i, 4 + axis)],
+                    molecular.characters[axis][i % orbitals].re
+                );
+            }
+        }
+        // A problem without characters (the excited one) leaves the columns at zero.
+        let bare = BipartiteGraph::from_problem(&excited).unwrap();
+        assert!(bare.qubit.columns(4, 4).iter().all(|&x| x == 0.));
         let crystal =
             CrystalPointSymmetry::new(molecular.labels.clone(), molecular.characters.clone())
                 .unwrap();
         assert_eq!(crystal.kind, PointGroupKind::Crystal);
         let annotated =
             BipartiteGraph::from_problem(&excited.with_point_symmetry(&crystal).unwrap()).unwrap();
-        assert!(annotated.qubit.column(7).iter().all(|&x| x == 1.));
-        assert!(annotated.qubit.columns(4, 3).iter().any(|&x| x != 0.));
+        assert_eq!(annotated.qubit.columns(4, 4), graph.qubit.columns(4, 4));
     }
     assert_eq!(ctx.memory_used(), 0);
 }

@@ -105,3 +105,22 @@ def test_hexagonal_monolayer_preserves_p6m2_symmetry_and_writes_incremental_log(
         assert block in text, f"missing {block} in output.txt"
     assert "symmetry_operations: 12" in text
     assert "nk_ibz: 3" in text
+
+
+def test_multigrid_vcycle_default_on_l2_crystal(tmp_path):
+    # Periodic L2 default ("auto" -> vcycle, CUDA-compatible) matches explicit "off"
+    h2 = Atoms("H2", positions=[[0, 0, 0], [0.76, 0, 0]], cell=[3.2] * 3, pbc=True)
+    # The point group of the cell reduces the level-2 grid sweeps.
+    options = {"method": "dft", "xc": "lda", "basis": {"name": "NAO-AE", "size": "SZ", "integration_level": 2},
+               "kpts": {"size": (1, 1, 1), "gamma": True}}
+    p_auto = Mandacaru(**options, txt=str(tmp_path / "h2_l2_auto.txt"))
+    p_off = Mandacaru(**options, periodic_scf_options={"multigrid_scf": "off"}, txt=str(tmp_path / "h2_l2_off.txt"))
+    try:
+        h2.calc = p_auto
+        ep_auto = h2.get_potential_energy()
+        h2.calc = p_off
+        ep_off = h2.get_potential_energy()
+        assert abs(ep_auto - ep_off) < 1e-6
+    finally:
+        p_auto.close()
+        p_off.close()

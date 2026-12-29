@@ -81,6 +81,34 @@ fn sturm_count(n: usize, d: &[f64], e2: &[f64], x: f64, pivmin: f64) -> i32 {
     count
 }
 
+/// Shifts counted side by side by [`sturm_counts`]: the seven nodes of three bisection levels and
+/// one spare that fills the last vector register.
+const STURM_LANES: usize = 8;
+
+/// [`sturm_count`] at several shifts in one pass, each lane the same operations in the same order.
+fn sturm_counts(
+    n: usize,
+    d: &[f64],
+    e2: &[f64],
+    x: &[f64; STURM_LANES],
+    pivmin: f64,
+) -> [i64; STURM_LANES] {
+    let pivot = |q: f64| if q.abs() < pivmin { -pivmin } else { q };
+    let mut q = [0.0f64; STURM_LANES];
+    let mut count = [0i64; STURM_LANES];
+    for j in 0..STURM_LANES {
+        q[j] = pivot(d[0] - x[j]);
+        count[j] = i64::from(q[j] < 0.0);
+    }
+    for (&diagonal, &square) in d[1..n].iter().zip(&e2[..n - 1]) {
+        for j in 0..STURM_LANES {
+            q[j] = pivot(diagonal - x[j] - square / q[j]);
+            count[j] += i64::from(q[j] < 0.0);
+        }
+    }
+    count
+}
+
 fn shifted_solve(
     n: usize,
     d: &[f64],
@@ -300,18 +328,41 @@ pub unsafe fn mandacaru_tridiagonal_eigenpair(
         }
     }
 
-    for _it in 0..256 {
-        let mid = 0.5 * (lo + hi);
-        if mid <= lo || mid >= hi {
-            break;
+    // Bisection, three steps per pass over the matrix: the midpoints of the next three levels of
+    // the bisection tree are counted side by side (their divisions overlap in the pipeline) and
+    // the walk then takes the branches a one-step-at-a-time bisection takes, on the same bits.
+    let mut step = 0;
+    'bisect: while step < 256 {
+        // Heap order: node `i` has the children `2i + 1` (lower half) and `2i + 2`.
+        let mut ends = [(lo, hi); STURM_LANES];
+        let mut points = [0.0f64; STURM_LANES];
+        for node in 0..STURM_LANES - 1 {
+            let (a, b) = ends[node];
+            let m = 0.5 * (a + b);
+            points[node] = m;
+            if 2 * node + 2 < STURM_LANES - 1 {
+                ends[2 * node + 1] = (a, m);
+                ends[2 * node + 2] = (m, b);
+            }
         }
-        if sturm_count(n_u, d, &e2, mid, pivmin) > k {
-            hi = mid;
-        } else {
-            lo = mid;
-        }
-        if hi - lo <= 1e-6 * (1.0f64).max(mid.abs()) {
-            break;
+        let counts = sturm_counts(n_u, d, &e2, &points, pivmin);
+        let mut node = 0;
+        while node < STURM_LANES - 1 && step < 256 {
+            step += 1;
+            let mid = 0.5 * (lo + hi);
+            if mid <= lo || mid >= hi {
+                break 'bisect;
+            }
+            if counts[node] > i64::from(k) {
+                hi = mid;
+                node = 2 * node + 1;
+            } else {
+                lo = mid;
+                node = 2 * node + 2;
+            }
+            if hi - lo <= 1e-6 * (1.0f64).max(mid.abs()) {
+                break 'bisect;
+            }
         }
     }
 

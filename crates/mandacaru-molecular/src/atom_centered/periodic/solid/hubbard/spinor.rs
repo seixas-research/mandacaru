@@ -11,7 +11,7 @@ use num_complex::Complex;
 
 /// The four spin blocks `[uu, ud, du, dd]` (`n^{ss'}_{ab} = <a s|rho|b s'>`, `p x p`) of each
 /// shell of a spinor state.
-pub(in super::super) type SpinorOccupations<R> = Vec<[Matrix<R>; 4]>;
+pub(in crate::atom_centered::periodic) type SpinorOccupations<R> = Vec<[Matrix<R>; 4]>;
 
 /// The SU(2) matrix of the proper part `det(S) S` of an operation (an inversion does not act on
 /// the spin): `U sigma_i U^dagger = sum_j P_ji sigma_j`.
@@ -112,13 +112,15 @@ impl<R: MolecularReal> Solid<R> {
     /// k-point, one electron per band): `n^{ss'} = sum_k w_k Q^T S^(1/2) D^{ss'} S^(1/2) Q`,
     /// completed over the operations of the group (the orbital harmonics by the Wigner matrix,
     /// the spin by the SU(2) matrix of the rotation, an operation with time reversal by
-    /// `sigma_y n^* sigma_y`) and, when the k-points are stars of the group with time reversal
-    /// (a state without start moments), averaged with the time-reversed image.
-    pub(in super::super) fn hubbard_spinor_occupations(
+    /// `sigma_y n^* sigma_y`) and, for a state without start moments (`magnetic` false), with a
+    /// group or without, averaged with the time-reversed image (the merged k mesh lists only one
+    /// of `k` and `-k`).
+    pub(in crate::atom_centered::periodic) fn hubbard_spinor_occupations(
         &self,
         coefficients: &[Matrix<R>],
         occupations: &[Vec<R>],
         exact: f64,
+        magnetic: bool,
     ) -> SpinorOccupations<R> {
         let Some(h) = self.crystal_hubbard() else {
             return vec![];
@@ -157,7 +159,7 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
-        let time_reversal = self.sym.is_some() && !self.axial;
+        let time_reversal = !magnetic;
         if let Some(sym) = self.active_symmetry(exact) {
             let inverse = Complex::new(R::constant(1. / sym.len() as f64), R::ZERO);
             let mut out: SpinorOccupations<R> = n
@@ -227,7 +229,7 @@ impl<R: MolecularReal> Solid<R> {
     /// occupations. `shifts` (one per shell, or empty) is the uniform shift `alpha` of the linear
     /// response: it adds `alpha tr n` (both spins) to the energy and `alpha` to the diagonal of
     /// the spin-diagonal blocks of the potential.
-    pub(in super::super) fn hubbard_spinor_potentials(
+    pub(in crate::atom_centered::periodic) fn hubbard_spinor_potentials(
         &self,
         n: &SpinorOccupations<R>,
         shifts: &[R],
@@ -285,7 +287,7 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// The Fock addition of k-point `k`: `(S^(1/2) x 1) Q V Q^T (S^(1/2) x 1)` (`2m x 2m`).
-    pub(in super::super) fn hubbard_spinor_fock(
+    pub(in crate::atom_centered::periodic) fn hubbard_spinor_fock(
         &self,
         k: usize,
         v: &SpinorOccupations<R>,
@@ -313,12 +315,13 @@ impl<R: MolecularReal> Solid<R> {
         coefficients: &[Matrix<R>],
         occupations: &[Vec<R>],
         exact: f64,
+        magnetic: bool,
     ) -> Result<Option<Vec<Matrix<R>>>> {
-        let Some(h) = self.crystal_hubbard() else {
+        if self.crystal_hubbard().is_none() {
             return Ok(None);
-        };
+        }
         let m = self.m();
-        let n = self.hubbard_spinor_occupations(coefficients, occupations, exact);
+        let n = self.hubbard_spinor_occupations(coefficients, occupations, exact, magnetic);
         let (_, v) = self.hubbard_spinor_potentials(&n, &[])?;
         let potential = self.hubbard_spinor_embedding(&v);
         let mut out = Vec::with_capacity(coefficients.len());
@@ -331,27 +334,47 @@ impl<R: MolecularReal> Solid<R> {
                 cu[(a, i)] * Complex::new(occupations[k][used[i]], R::ZERO)
             });
             let d = scaled * cu.adjoint();
-            let mut z = Matrix::<R>::zeros(m, m);
-            for s in 0..2 {
-                // X_ss = sum_u D_su S^(1/2) V_us.
-                let mut x = Matrix::<R>::zeros(m, m);
-                for u in 0..2 {
-                    let d_su = d.view((s * m, u * m), (m, m)).into_owned();
-                    let v_us = potential.view((u * m, s * m), (m, m)).into_owned();
-                    x += d_su * &h.root[k] * v_us;
-                }
-                let sym = &x + x.adjoint();
-                let rotated = h.vectors[k].adjoint() * sym * &h.vectors[k];
-                let divided = DMatrix::from_fn(m, m, |a, b| {
-                    rotated[(a, b)]
-                        * Complex::new(R::ONE / (h.roots[k][a] + h.roots[k][b]), R::ZERO)
-                });
-                z += &h.vectors[k] * divided * h.vectors[k].adjoint();
-            }
+            let z = self.overlap_response_of(k, &d, &potential);
             let wk = Complex::new(R::constant(self.kpoints[k].weight), R::ZERO);
             out.push(z.map(|e| e * wk));
         }
         Ok(Some(out))
+    }
+
+    /// The derivative with respect to the overlap of `tr[V n]` at k-point `k`, `n` the shell
+    /// occupations of the `2m x 2m` density matrix `density`, at fixed `V` and `density`: the `Z`
+    /// of [`Self::hubbard_spinor_response`] without the k weight.
+    pub(in crate::atom_centered::periodic) fn hubbard_spinor_overlap_response(
+        &self,
+        k: usize,
+        density: &Matrix<R>,
+        v: &SpinorOccupations<R>,
+    ) -> Matrix<R> {
+        self.overlap_response_of(k, density, &self.hubbard_spinor_embedding(v))
+    }
+
+    fn overlap_response_of(&self, k: usize, d: &Matrix<R>, potential: &Matrix<R>) -> Matrix<R> {
+        let m = self.m();
+        let mut z = Matrix::<R>::zeros(m, m);
+        let Some(h) = self.crystal_hubbard() else {
+            return z;
+        };
+        for s in 0..2 {
+            // X_ss = sum_u D_su S^(1/2) V_us.
+            let mut x = Matrix::<R>::zeros(m, m);
+            for u in 0..2 {
+                let d_su = d.view((s * m, u * m), (m, m)).into_owned();
+                let v_us = potential.view((u * m, s * m), (m, m)).into_owned();
+                x += d_su * &h.root[k] * v_us;
+            }
+            let sym = &x + x.adjoint();
+            let rotated = h.vectors[k].adjoint() * sym * &h.vectors[k];
+            let divided = DMatrix::from_fn(m, m, |a, b| {
+                rotated[(a, b)] * Complex::new(R::ONE / (h.roots[k][a] + h.roots[k][b]), R::ZERO)
+            });
+            z += &h.vectors[k] * divided * h.vectors[k].adjoint();
+        }
+        z
     }
 
     /// The projector of the shells `shells` in the band basis of k-point `k` of a spinor state:

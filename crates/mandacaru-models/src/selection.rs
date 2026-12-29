@@ -116,14 +116,18 @@ pub fn relaxed_configuration(
             return Ok(aufbau);
         }
     }
+    // The rearrangements are independent atoms: solved side by side, compared in their order.
+    let rearranged = &candidates[1..];
+    let energies = ctx.map_independent(rearranged.len(), |i| {
+        Ok(solved(&rearranged[i])?
+            .filter(|trial| trial.converged && bound_valence(trial))
+            .map(|trial| trial.energy))
+    })?;
     let mut best: Option<(&Configuration, f64)> = None;
-    for candidate in &candidates[1..] {
-        if let Some(trial) = solved(candidate)? {
-            if trial.converged
-                && bound_valence(&trial)
-                && best.is_none_or(|(_, energy)| trial.energy < energy)
-            {
-                best = Some((candidate, trial.energy));
+    for (candidate, trial) in rearranged.iter().zip(energies) {
+        if let Some(trial) = trial {
+            if best.is_none_or(|(_, energy)| trial < energy) {
+                best = Some((candidate, trial));
             }
         }
     }

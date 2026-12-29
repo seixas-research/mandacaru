@@ -32,7 +32,7 @@ fn chain(ctx: &Context, atoms: usize) -> MolecularIntegrals {
         ctx,
         geometry,
         grid,
-        r#"{"name":"HAO","virtual_orbitals":1}"#,
+        crate::basis_specs::NAO_DZ,
         "spectral",
         None,
     )

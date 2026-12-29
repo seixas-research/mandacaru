@@ -207,57 +207,6 @@ class SpectroscopyResult:
             dtype=float,
         )
 
-    def export_normal_mode(
-        self,
-        path,
-        mode_index: int,
-        *,
-        style: str = "trajectory",
-        amplitude: float = 0.2,
-        n_frames: int = 24,
-        supercell=(1, 1, 1),
-        phase: float = 0.0,
-        vector_scale: str = "displacement",
-        atoms=None,
-    ):
-        """Export a chosen normal mode as an animation trajectory or fixed geometry with vectors."""
-        from ..units import to_bohr
-
-        if atoms is not None:
-            nums = [int(z) for z in atoms.numbers]
-            pos_bohr = np.asarray(to_bohr(atoms.positions), dtype=float).tolist()
-            cell_bohr = np.asarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist()
-            periodic = bool(any(atoms.pbc))
-        elif self.numbers is not None and self.positions_bohr is not None:
-            nums = [int(z) for z in self.numbers.tolist()]
-            pos_bohr = self.positions_bohr.tolist()
-            cell_bohr = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]] if self.cell_bohr is None else self.cell_bohr.tolist()
-            periodic = self.periodic
-        else:
-            raise ValueError("pass atoms=... or obtain SpectroscopyResult from a calculator to export normal modes")
-        freqs = np.asarray(self.modes["frequencies_cm1"], dtype=float)
-        evecs = np.asarray(self.modes["eigenvectors"], dtype=float)
-        idx = int(mode_index)
-        return _export_normal_mode_common(
-            path=path,
-            periodic=periodic,
-            cell_bohr=cell_bohr,
-            numbers=nums,
-            positions_bohr=pos_bohr,
-            masses_amu=None if self.masses_amu is None else self.masses_amu.tolist(),
-            q_frac=[0.0, 0.0, 0.0],
-            mode_index=idx,
-            frequency_cm1=float(freqs[idx]),
-            evec_re=evecs[:, idx].tolist(),
-            evec_im=None,
-            style=style,
-            amplitude=amplitude,
-            n_frames=n_frames,
-            supercell=supercell,
-            phase=phase,
-            vector_scale=vector_scale,
-        )
-
 
 @dataclass(frozen=True)
 class LdosResult:
@@ -418,8 +367,12 @@ def _export_normal_mode_common(
     supercell,
     phase: float,
     vector_scale: str,
+    precision: str = "float64",
 ):
-    """Thin I/O wrapper converting Rust-generated normal-mode frames or vectors to ASE/XSF files."""
+    """Thin I/O wrapper converting Rust-generated normal-mode frames or vectors to ASE/XSF files.
+
+    ASE ``Atoms`` stores positions, cell and velocities in ``float64``.
+    """
     from ase import Atoms
     from ase.io import write as ase_write
 
@@ -444,6 +397,7 @@ def _export_normal_mode_common(
             n_frames=int(n_frames),
             supercell=sc,
             initial_phase_rad=float(phase),
+            precision=precision,
         )
         if ext == ".axsf":
             out_path.write_text(str(raw["axsf"]), encoding="utf-8")
@@ -480,6 +434,7 @@ def _export_normal_mode_common(
             supercell=sc,
             phase_rad=float(phase),
             vector_scale=str(vector_scale),
+            precision=precision,
         )
         if ext == ".xsf":
             out_path.write_text(str(raw["xsf"]), encoding="utf-8")
@@ -529,12 +484,13 @@ class VdosResult:
         return cls(
             method=str(raw["method"]),
             q_mesh=(qm[0], qm[1], qm[2]),
-            frequencies_cm1=np.asarray(raw["frequencies_cm1"], dtype=float),
-            frequencies_thz=np.asarray(raw["frequencies_thz"], dtype=float),
-            frequencies_mev=np.asarray(raw["frequencies_mev"], dtype=float),
-            total_dos=np.asarray(raw["total_dos"], dtype=float),
-            integrated_dos=np.asarray(raw["integrated_dos"], dtype=float),
-            projected_dos=np.asarray(raw["projected_dos"], dtype=float),
+            # The native arrays keep the precision of the run.
+            frequencies_cm1=np.asarray(raw["frequencies_cm1"]),
+            frequencies_thz=np.asarray(raw["frequencies_thz"]),
+            frequencies_mev=np.asarray(raw["frequencies_mev"]),
+            total_dos=np.asarray(raw["total_dos"]),
+            integrated_dos=np.asarray(raw["integrated_dos"]),
+            projected_dos=np.asarray(raw["projected_dos"]),
             debye_temperature_k=float(raw["debye_temperature_k"]),
             max_frequency_cm1=float(raw["max_frequency_cm1"]),
             omega2_cm1=float(raw["omega2_cm1"]),
@@ -575,13 +531,13 @@ class DfptPhononResult:
             cell_bohr=np.asarray(raw["cell_bohr"], dtype=float),
             numbers=np.asarray(list(raw["numbers"]), dtype=int),
             positions_bohr=np.asarray(raw["positions_bohr"], dtype=float),
-            masses_amu=np.asarray(raw["masses_amu"], dtype=float),
+            masses_amu=np.asarray(raw["masses_amu"]),
             q_mesh=(qm[0], qm[1], qm[2]),
             fermi_ha=float(raw["fermi_ha"]),
             q_points=[dict(q) for q in raw["q_points"]],
             dispersion_q_points=np.asarray(raw["dispersion_q_points"], dtype=float),
-            dispersion_cm1=np.asarray(raw["dispersion_cm1"], dtype=float),
-            dispersion_thz=np.asarray(raw["dispersion_thz"], dtype=float),
+            dispersion_cm1=np.asarray(raw["dispersion_cm1"]),
+            dispersion_thz=np.asarray(raw["dispersion_thz"]),
             force_constants=dict(raw["force_constants"]),
             vdos=None if raw.get("vdos") is None else VdosResult.from_native(raw["vdos"]),
         )
@@ -597,8 +553,8 @@ class DfptPhononResult:
         method="gaussian",
         width_cm1=10.0,
         n_points=400,
-        f_min_cm1=0.0,
-        f_max_cm1=0.0,
+        f_min_cm1=None,
+        f_max_cm1=None,
         temperatures_k=(100.0, 300.0),
     ) -> VdosResult:
         """Re-evaluate VDOS and harmonic thermodynamics on a new q-mesh from the DFPT IFCs."""
@@ -608,8 +564,8 @@ class DfptPhononResult:
             method=str(method),
             width_cm1=float(width_cm1),
             n_points=int(n_points),
-            f_min_cm1=float(f_min_cm1),
-            f_max_cm1=float(f_max_cm1),
+            f_min_cm1=float("nan" if f_min_cm1 is None else f_min_cm1),
+            f_max_cm1=float("nan" if f_max_cm1 is None else f_max_cm1),
             temperatures_k=[float(t) for t in temperatures_k],
         )
         return VdosResult.from_native(raw)
@@ -630,9 +586,9 @@ class DfptPhononResult:
         """Export any DFPT phonon mode at ``q_point`` as an animation trajectory or static velocity arrows."""
         modes = self.modes_at(q_point)
         idx = int(mode_index)
-        freqs = np.asarray(modes["frequencies_cm1"], dtype=float)
-        evecs_re = np.asarray(modes["eigenvectors_re"], dtype=float)
-        evecs_im = np.asarray(modes["eigenvectors_im"], dtype=float)
+        freqs = np.asarray(modes["frequencies_cm1"])
+        evecs_re = np.asarray(modes["eigenvectors_re"])
+        evecs_im = np.asarray(modes["eigenvectors_im"])
         return _export_normal_mode_common(
             path=path,
             periodic=True,
@@ -651,6 +607,7 @@ class DfptPhononResult:
             supercell=supercell,
             phase=phase,
             vector_scale=vector_scale,
+            precision=evecs_re.dtype.name,
         )
 
 

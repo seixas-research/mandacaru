@@ -763,19 +763,22 @@ fn contract_exchange<R: MolecularReal>(
     Ok(())
 }
 
-/// Gradient of the ion-ion repulsion of the valence charges: the geometry's, in float64 (the
-/// term loop rounds it into the scalar of the calculation with the other pieces).
+/// Gradient of the ion-ion repulsion of the valence charges, formed in the scalar `R` from the
+/// positions and charges, each rounded once.
 fn nuclear_gradient<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     corrections: &super::integrals::MolecularCorrections,
-) -> Vec<f64> {
+) -> Vec<R> {
     let positions = integrals.geometry.positions();
-    let mut out = vec![0.; 3 * positions.len()];
+    let mut out = vec![R::ZERO; 3 * positions.len()];
     for a in 0..positions.len() {
         for b in 0..a {
-            let delta: [f64; 3] = std::array::from_fn(|i| positions[a][i] - positions[b][i]);
-            let r = delta.iter().map(|v| v * v).sum::<f64>().sqrt();
-            let factor = corrections.charges[a] * corrections.charges[b] / (r * r * r);
+            let delta: [R; 3] = std::array::from_fn(|i| {
+                R::constant(positions[a][i]) - R::constant(positions[b][i])
+            });
+            let r = delta.iter().fold(-R::ZERO, |sum, &v| sum + v * v).root();
+            let factor = R::constant(corrections.charges[a]) * R::constant(corrections.charges[b])
+                / (r * r * r);
             for axis in 0..3 {
                 out[3 * a + axis] -= factor * delta[axis];
                 out[3 * b + axis] += factor * delta[axis];

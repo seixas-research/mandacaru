@@ -62,6 +62,21 @@ impl<R: Real> Default for Series<R> {
     }
 }
 
+/// The sum of a long series of terms (a quadrature over the points of a grid): the iterator's own
+/// sum at float64, bit for bit, and a [`Series`] where [`Real::COMPENSATED_SERIES`] holds. A
+/// plain float32 sum over 1e5 points of a heavy atom's density is off by 1e-3 electrons and its
+/// Hartree energy by 0.06 Ha.
+pub fn long_sum<R: Real + std::iter::Sum>(terms: impl Iterator<Item = R>) -> R {
+    if !R::COMPENSATED_SERIES {
+        return terms.sum();
+    }
+    let mut series = Series::new();
+    for term in terms {
+        series.add(term);
+    }
+    series.value()
+}
+
 /// A bounded sum of outer products of streamed quadrature samples, in the precision `T`. Matrix
 /// products retain signed weights and do not change the integration rule.
 ///

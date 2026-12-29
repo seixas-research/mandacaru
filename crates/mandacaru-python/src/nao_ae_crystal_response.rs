@@ -198,10 +198,14 @@ fn nao_ae_crystal_excitations<'py>(
     };
     let (output, response): (_, Response) = match precision {
         "float64" => py
-            .detach(|| excitations::<f64>(ctx, &problem, &request))
+            .detach(crate::cancel::pooled(ctx, || {
+                excitations::<f64>(ctx, &problem, &request)
+            }))
             .map_err(error)?,
         "float32" => py
-            .detach(|| excitations::<f32>(ctx, &problem, &request))
+            .detach(crate::cancel::pooled(ctx, || {
+                excitations::<f32>(ctx, &problem, &request)
+            }))
             .map_err(error)?,
         other => {
             return Err(PyValueError::new_err(format!(
@@ -583,10 +587,14 @@ fn nao_ae_crystal_real_time<'py>(
     };
     let (_, run) = match precision {
         "float64" => py
-            .detach(|| real_time::<f64>(ctx, &problem, &request))
+            .detach(crate::cancel::pooled(ctx, || {
+                real_time::<f64>(ctx, &problem, &request)
+            }))
             .map_err(error)?,
         "float32" => py
-            .detach(|| real_time::<f32>(ctx, &problem, &request))
+            .detach(crate::cancel::pooled(ctx, || {
+                real_time::<f32>(ctx, &problem, &request)
+            }))
             .map_err(error)?,
         other => {
             return Err(PyValueError::new_err(format!(

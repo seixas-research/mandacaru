@@ -287,7 +287,7 @@ pub fn periodic_collinear_ldos_at<R: MolecularReal>(
                             if d2 > radius[o] * radius[o] {
                                 continue;
                             }
-                            let v = orbital.evaluate_with_in(q.map(R::constant), &mut memo);
+                            let v = orbital.evaluate_from_in(q, &mut memo);
                             for (k, kpt) in solid.kpoints.iter().enumerate() {
                                 let angle = 2.0
                                     * PI
@@ -440,7 +440,7 @@ pub fn periodic_spinor_ldos_at<R: MolecularReal>(
                         if d2 > radius[o] * radius[o] {
                             continue;
                         }
-                        let v = orbital.evaluate_with_in(q.map(R::constant), &mut memo);
+                        let v = orbital.evaluate_from_in(q, &mut memo);
                         for (k, kpt) in solid.kpoints.iter().enumerate() {
                             let angle = 2.0
                                 * PI

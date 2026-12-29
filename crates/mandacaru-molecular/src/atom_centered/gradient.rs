@@ -9,7 +9,7 @@ use super::engine::{column_scaled, Engine};
 use super::partition::{pair_distances, weight_derivatives};
 use crate::invalid;
 use mandacaru_basis::{zora_kernel_slope, Basis};
-use mandacaru_math::{gemm::real_product, Result};
+use mandacaru_math::{gemm::real_product, projection::Series, Result};
 use mandacaru_models::grid_xc::{chunked_sum, GridReal};
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -37,7 +37,7 @@ pub(super) fn xc_fields<R: GridReal>(
     let n = weight.len();
     let spins = rho.len();
     let spin = |s: usize| if spins == 1 { 0 } else { s };
-    let mut energy = R::ZERO;
+    let mut energy = Series::<R>::new();
     let mut scalar = vec![vec![R::ZERO; n]; 2];
     let mut vector: Vec<[Vec<R>; 3]> = (0..2)
         .map(|_| std::array::from_fn(|_| vec![R::ZERO; n]))
@@ -66,7 +66,7 @@ pub(super) fn xc_fields<R: GridReal>(
             (tau[0][g], tau[spin(1)][g])
         };
         let (e, p) = R::point(kind, [up, dn, uu, ud, dd, tu, td], false)?;
-        energy += e * weight[g];
+        energy.add(e * weight[g]);
         density[g] = e;
         scalar[0][g] = p[0];
         scalar[1][g] = p[1];
@@ -80,7 +80,7 @@ pub(super) fn xc_fields<R: GridReal>(
             }
         }
     }
-    Ok((energy, scalar, vector, slope, density))
+    Ok((energy.value(), scalar, vector, slope, density))
 }
 
 /// The slot of the symmetric second derivative `(i, j)` among six.
@@ -471,6 +471,19 @@ fn gradient_of_terms<R: GridReal>(
                 ),
             },
         };
+    // A point moves with its owner atom, so the terms of the owner's own nucleus, functions,
+    // kernel and field cancel exactly between the two derivative accumulators. float32 drops them:
+    // each is huge near a heavy nucleus and their rounding would be the force. float64 keeps both
+    // sums.
+    let cancel_own = std::mem::size_of::<R>() == 4;
+    let owner_of = |g: usize| -> usize {
+        engine
+            .grid
+            .atoms
+            .iter()
+            .position(|a| g >= a.first && g < a.first + a.radial.len() * a.angular)
+            .unwrap_or(0)
+    };
     // Hellmann-Feynman: the density against the derivative of -Z/|r - R| with respect to R.
     let mut hellmann_feynman = vec![R::ZERO; 3 * atoms];
     for (b, (center, &z)) in engine
@@ -483,6 +496,9 @@ fn gradient_of_terms<R: GridReal>(
     {
         for k in 0..3 {
             hellmann_feynman[3 * b + k] = chunked_sum((0..n).map(|g| {
+                if cancel_own && owner_of(g) == b {
+                    return R::ZERO;
+                }
                 let p = engine.grid.points[g];
                 let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
                 let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
@@ -499,18 +515,13 @@ fn gradient_of_terms<R: GridReal>(
     };
     let c_total = real_product(&total, phi_sweep);
     // The orbital-motion terms by blocks of points.
-    let mut moving = vec![[R::ZERO; 3]; m];
-    let mut overlap = vec![[R::ZERO; 3]; m];
-    let mut grid_term = vec![R::ZERO; 3 * atoms];
+    // Sums over every point of the grid: compensated in float32 ([`Series`]), where the plain
+    // running sum left the forces 2e-4 Ha/Bohr apart next to a heavy atom; the plain `+=` in
+    // float64.
+    let mut moving = vec![[Series::<R>::new(); 3]; m];
+    let mut overlap = vec![[Series::<R>::new(); 3]; m];
+    let mut grid_term = vec![Series::<R>::new(); 3 * atoms];
     let distances = pair_distances(&engine.grid.centers);
-    let owner_of = |g: usize| -> usize {
-        engine
-            .grid
-            .atoms
-            .iter()
-            .position(|a| g >= a.first && g < a.first + a.radial.len() * a.angular)
-            .unwrap_or(0)
-    };
     let half = R::constant(0.5);
     let mut first = 0;
     while first < np {
@@ -569,6 +580,8 @@ fn gradient_of_terms<R: GridReal>(
             let vec_s = &vector[s];
             for g in 0..count {
                 let point = points[first + g];
+                let owner = owner_of(point);
+                let own = |atom: usize| cancel_own && atom == owner;
                 let u = external[point] + hartree[point] + scalar[s][point];
                 let w = sweep(point) * multiplicity;
                 let v: [R; 3] = if vec_s[0].is_empty() {
@@ -601,7 +614,12 @@ fn gradient_of_terms<R: GridReal>(
                     let vn = external[point];
                     let point_xyz = engine.grid.points[point];
                     let mut gvn = [0.; 3];
-                    for (center, &z) in engine.grid.centers.iter().zip(&engine.charges) {
+                    for (b, (center, &z)) in
+                        engine.grid.centers.iter().zip(&engine.charges).enumerate()
+                    {
+                        if own(b) {
+                            continue;
+                        }
                         let dv: [f64; 3] = std::array::from_fn(|k| point_xyz[k] - center[k]);
                         let r3 = dv.iter().map(|x| x * x).sum::<f64>().powf(1.5);
                         for k in 0..3 {
@@ -616,22 +634,38 @@ fn gradient_of_terms<R: GridReal>(
                     f_value[g] += multiplicity * (kg * tau_s + vn * rho_s);
                     kinetic_sum[g] += multiplicity * tau_s;
                     for k in 0..3 {
-                        let mut t = gtau[k] * (kg + vt)
-                            + (vn + scalar[s][point]) * grho[k]
-                            + rho_s * kinetic * R::constant(gvn[k]);
-                        for i in 0..3 {
-                            t += v[i] * hrho[k][i];
+                        // float32 takes the orbitals' part from the other atoms' functions, in
+                        // the loop below.
+                        let mut t = if cancel_own {
+                            rho_s * kinetic * R::constant(gvn[k])
+                        } else {
+                            gtau[k] * (kg + vt)
+                                + (vn + scalar[s][point]) * grho[k]
+                                + rho_s * kinetic * R::constant(gvn[k])
+                        };
+                        if !cancel_own {
+                            for i in 0..3 {
+                                t += v[i] * hrho[k][i];
+                            }
                         }
                         if relativistic {
                             // The point moves through the kernel: grad k = k^2/(2c^2) sum_b grad V_b.
                             let slope_k = zora_kernel_slope(kg.report());
-                            let sum: f64 = atom_slopes[g].iter().map(|d| d[k]).sum();
+                            let sum: f64 = atom_slopes[g]
+                                .iter()
+                                .enumerate()
+                                .filter(|(b, _)| !own(*b))
+                                .map(|(_, d)| d[k])
+                                .sum();
                             t += tau_s * R::constant(slope_k * sum);
                         }
                         f_grad[g][k] += multiplicity * t;
                     }
                 }
                 for a in 0..m {
+                    if own(basis.orbitals[a].atom) {
+                        continue;
+                    }
                     let ca = c[(a, g)];
                     let cda = [cd[0][(a, g)], cd[1][(a, g)], cd[2][(a, g)]];
                     let first_part = u * ca + v[0] * cda[0] + v[1] * cda[1] + v[2] * cda[2];
@@ -641,7 +675,10 @@ fn gradient_of_terms<R: GridReal>(
                             sum += hessian[slot(k, i)][(a, g)]
                                 * (v[i] * ca + half * (kg + vt) * cda[i]);
                         }
-                        moving[a][k] += w * sum;
+                        moving[a][k].add(w * sum);
+                        if cancel_own {
+                            f_grad[g][k] += multiplicity * R::constant(2.) * sum;
+                        }
                     }
                 }
             }
@@ -649,15 +686,19 @@ fn gradient_of_terms<R: GridReal>(
         for g in 0..count {
             let w = sweep(points[first + g]);
             let (mut rho_w, mut grad_w) = (R::ZERO, [R::ZERO; 3]);
+            let owner = owner_of(points[first + g]);
+            let own = |atom: usize| cancel_own && atom == owner;
             for a in 0..m {
                 rho_w += phi[(a, g)] * w_phi[(a, g)];
+                if own(basis.orbitals[a].atom) {
+                    continue;
+                }
                 for k in 0..3 {
-                    overlap[a][k] += w * dphi[k][(a, g)] * w_phi[(a, g)];
+                    overlap[a][k].add(w * dphi[k][(a, g)] * w_phi[(a, g)]);
                     grad_w[k] += R::constant(2.) * dphi[k][(a, g)] * w_phi[(a, g)];
                 }
             }
             let p = points[first + g];
-            let owner = owner_of(p);
             let cell = engine.grid.cell[p];
             f_value[g] += eps[p] - rho_w + rho_total[p] * hartree[p];
             let mut grad_rho = [R::ZERO; 3];
@@ -669,12 +710,22 @@ fn gradient_of_terms<R: GridReal>(
             }
             for k in 0..3 {
                 let mut field = R::ZERO;
-                for atom_field in &fields {
-                    field += atom_field[p][k];
-                }
-                f_grad[g][k] += hartree[p] * grad_rho[k] + R::constant(0.5) * rho_total[p] * field;
                 for (b, atom_field) in fields.iter().enumerate() {
-                    grid_term[3 * b + k] -= R::constant(0.5) * w * rho_total[p] * atom_field[p][k];
+                    if !own(b) {
+                        field += atom_field[p][k];
+                    }
+                }
+                // (The Hartree potential's part of the orbitals is in the float32 loop above.)
+                f_grad[g][k] += if cancel_own {
+                    R::constant(0.5) * rho_total[p] * field
+                } else {
+                    hartree[p] * grad_rho[k] + R::constant(0.5) * rho_total[p] * field
+                };
+                for (b, atom_field) in fields.iter().enumerate() {
+                    if !own(b) {
+                        grid_term[3 * b + k]
+                            .add(-(R::constant(0.5) * w * rho_total[p] * atom_field[p][k]));
+                    }
                 }
             }
             for k in 0..3 {
@@ -683,9 +734,10 @@ fn gradient_of_terms<R: GridReal>(
             if relativistic {
                 // The kernel follows each atom: dk/dR_b = -k^2/(2c^2) grad V_b.
                 let slope_k = zora_kernel_slope(engine.kernel[p].report());
-                for (b, d) in atom_slopes[g].iter().enumerate() {
+                for (b, d) in atom_slopes[g].iter().enumerate().filter(|(b, _)| !own(*b)) {
                     for k in 0..3 {
-                        grid_term[3 * b + k] -= w * kinetic_sum[g] * R::constant(slope_k * d[k]);
+                        grid_term[3 * b + k]
+                            .add(-(w * kinetic_sum[g] * R::constant(slope_k * d[k])));
                     }
                 }
             }
@@ -700,12 +752,12 @@ fn gradient_of_terms<R: GridReal>(
                 );
                 for (b, d) in dw.iter().enumerate() {
                     for k in 0..3 {
-                        grid_term[3 * b + k] += w0 * R::constant(d[k]) * f_value[g];
+                        grid_term[3 * b + k].add(w0 * R::constant(d[k]) * f_value[g]);
                     }
                 }
             }
             for k in 0..3 {
-                grid_term[3 * owner + k] += w * f_grad[g][k];
+                grid_term[3 * owner + k].add(w * f_grad[g][k]);
             }
         }
         first += count;
@@ -713,9 +765,11 @@ fn gradient_of_terms<R: GridReal>(
     let mut pulay = vec![R::ZERO; 3 * atoms];
     for (a, orbital) in basis.orbitals.iter().enumerate() {
         for k in 0..3 {
-            pulay[3 * orbital.atom + k] += R::constant(2.) * (overlap[a][k] - moving[a][k]);
+            pulay[3 * orbital.atom + k] +=
+                R::constant(2.) * (overlap[a][k].value() - moving[a][k].value());
         }
     }
+    let mut grid_term: Vec<R> = grid_term.iter().map(Series::value).collect();
     if let Some(wedge) = wedge {
         engine.average_over_group(wedge, &mut pulay);
         engine.average_over_group(wedge, &mut grid_term);

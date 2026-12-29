@@ -30,8 +30,8 @@ zero_sloc = 2959
 "analysis/correlation.py" = { sloc = 25 }
 "analysis/excitations.py" = { cmp = 2, sloc = 113 }
 "analysis/expressibility.py" = { sloc = 15 }
-"analysis/fields.py" = { sloc = 91 }
-"analysis/properties.py" = { sloc = 615 }
+"analysis/fields.py" = { sloc = 90 }
+"analysis/properties.py" = { sloc = 573 }
 "analysis/kspace.py" = { cmp = 1, tern = 1, sloc = 67 }
 "analysis/nlo.py" = { sloc = 6 }
 "analysis/proposals.py" = { bi = 1, arith = 1, arithmax = 1, cmp = 2, tern = 1, sloc = 73 }
@@ -53,17 +53,15 @@ zero_sloc = 2959
 "basis/filtering.py" = { cmp = 3, nloops = 1, sloc = 108, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 106, category = "hand-off" }
-"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 2, sloc = 1017 }
-"circuits/profiling.py" = { imp = 5, sloc = 87 }
+"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 1, sloc = 1002 }
+"circuits/profiling.py" = { imp = 4, sloc = 86 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 123 }
-"core/__init__.py" = { bi = 1, sloc = 41 }
+"core/__init__.py" = { bi = 1, sloc = 38 }
 "core/atomic.py" = { sloc = 21 }
-"core/ccmh.py" = { cmp = 2, sloc = 109 }
 "core/checkpoint.py" = { bi = 1, cmp = 2, sloc = 244 }
 "core/dipole.py" = { addsub = 1, cmp = 5, sloc = 52 }
-"core/kzk.py" = { sloc = 76 }
+"core/finite_size.py" = { sloc = 77 }
 "core/mapping.py" = { bi = 2, imp = 1, arith = 1, arithmax = 1, addsub = 3, cmp = 3, nloops = 2, sloc = 251 }
-"core/mpc.py" = { sloc = 187 }
 "core/serialization.py" = { bi = 2, addsub = 3, cmp = 2, tern = 2, sloc = 192 }
 "farm.py" = { bi = 1, aloops = 1, arith = 3, arithmax = 2, addsub = 4, cmp = 2, nloops = 1, sloc = 246 }
 "farm_scan.py" = { sloc = 83 }
@@ -78,7 +76,7 @@ zero_sloc = 2959
 "integrations/basis_report.py" = { bi = 7, sloc = 160 }
 "integrations/berry.py" = { addsub = 1, cmp = 8, nloops = 1, sloc = 208 }
 "integrations/properties_ext.py" = { sloc = 597 }
-"integrations/bloch.py" = { cmp = 4, sloc = 176 }
+"integrations/bloch.py" = { cmp = 4, sloc = 174 }
 "integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 247 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
 "integrations/embedding.py" = { sloc = 39 }
@@ -88,19 +86,19 @@ zero_sloc = 2959
 "integrations/kspace.py" = { cmp = 2, nloops = 1, sloc = 86 }
 "integrations/measurement_scheme.py" = { sloc = 36 }
 "integrations/nao_ae_bands.py" = { sloc = 16 }
-"integrations/nao_ae_crystal.py" = { sloc = 121 }
+"integrations/nao_ae_crystal.py" = { sloc = 117 }
 "integrations/nao_ae_field.py" = { sloc = 21 }
-"integrations/nao_ae_forces.py" = { sloc = 31 }
+"integrations/nao_ae_forces.py" = { sloc = 28 }
 "integrations/nao_ae_spectrum.py" = { sloc = 15 }
 "integrations/nlo.py" = { sloc = 72 }
 "integrations/orbital_fields.py" = { sloc = 42 }
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
 "integrations/paw_molecular.py" = { sloc = 76, category = "hand-off" }
 "integrations/plane_wave_analysis.py" = { sloc = 97 }
-"integrations/plane_waves.py" = { sloc = 146 }
+"integrations/plane_waves.py" = { sloc = 144 }
 "integrations/quasiparticle.py" = { sloc = 54 }
 "integrations/real_time.py" = { addsub = 1, sloc = 57 }
-"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 351 }
+"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 346 }
 "integrations/search.py" = { bi = 1, arith = 2, arithmax = 2, cmp = 6, nloops = 1, sloc = 136 }
 "integrations/setup_block.py" = { bi = 2, addsub = 1, sloc = 92 }
 "integrations/tapering.py" = { sloc = 13 }
@@ -133,12 +131,12 @@ zero_sloc = 2959
 "pseudopotentials/record.py" = { addsub = 1, nloops = 1, sloc = 199, category = "hand-off" }
 "resources.py" = { bi = 2, cmp = 3, nloops = 1, sloc = 118 }
 "results.py" = { cmp = 6, tern = 1, nloops = 1, sloc = 587 }
-"specifications.py" = { sloc = 73 }
+"specifications.py" = { sloc = 65 }
 "spinor_pool.py" = { sloc = 6 }
 "structure.py" = { cmp = 2, sloc = 103 }
 "units.py" = { cmp = 1, tern = 1, sloc = 47 }
 "utils/__init__.py" = { bi = 1, sloc = 35 }
-"utils/banner.py" = { addsub = 2, tern = 1, nloops = 2, sloc = 71 }
+"utils/banner.py" = { addsub = 2, tern = 1, nloops = 2, sloc = 70 }
 "utils/bibliography.py" = { bi = 2, addsub = 5, nloops = 1, sloc = 65 }
 "utils/bxsf.py" = { sloc = 17 }
 "utils/citations.py" = { addsub = 6, nloops = 2, sloc = 276 }

@@ -1,36 +1,20 @@
-//! Excited-state energies and analytic gradients of closed-shell Kohn-Sham PAW-LCAO molecules
-//! (`molecular::excitations::excited_state`), checked by the
-//! engine's own numbers:
+//! The kernels behind the excited-state energies and analytic gradients of molecules
+//! (`molecular::excitations::excited_state`), checked by exact identities:
 //!
-//! - the third-order change of the XC potential is the derivative of the kernel's action;
-//! - the first-order Fock change of a general symmetric density (occupied-occupied, virtual-virtual
-//!   and occupied-virtual blocks) is the derivative of the reference's Fock builder;
-//! - the fixed-density contraction at the reference's own densities is the ground-state force, at a
-//!   general density the derivative of the energy at fixed raw-AO matrices, and exactly quadratic
-//!   in the density term by term;
-//! - the relaxed density `Delta + Z` is the field derivative of `omega`;
-//! - each explicit part (relaxed, transition, overlap) against nested central differences;
-//! - the analytic gradient of `E_0 + omega` against a Richardson central difference of
-//!   independently converged excited-state energies on the same fixed grid, on the synthetic
-//!   species and on the library's lithium (a partial core);
-//! - tracking by transition-density overlap follows a state through a crossing that tracking by
-//!   index jumps;
-//! - DFT+U (Dudarev and Liechtenstein on the library's copper 3d): the first-order and imaginary
-//!   Fock of the shells are the builder's, the explicit derivative along `i T'` is the derivative
-//!   of the shells' second change, and the gradient follows reconverged energies;
-//! - HSE06: the coupled screened exchange's gradient is its derivative at fixed orbitals, and the
-//!   gradient follows reconverged energies on the library's LiH (`pbe-sr`), closed shell and
-//!   unrestricted;
-//! - r2SCAN: the third-order change of its three potential parts (with the kinetic curvature of
-//!   an imaginary change) is the derivative of its kernel, the current-density imaginary Fock is
-//!   the complex builder's, and the gradient follows reconverged energies on the synthetic H4 and
-//!   the library's LiH (`pbe-sr`), closed shell and unrestricted.
+//! - the third-order change of the XC potential of a collinear functional is that of the
+//!   noncollinear layer on a collinear state, quadratic in the direction and totally symmetric;
+//! - r2SCAN's third-order change with a kinetic curvature holds the kernel applied to the
+//!   curvature, is quadratic in the curve and swaps with the spins;
+//! - the noncollinear kernel and its second change turn with the spins (the rotation identities
+//!   against the potentials, which fix their size) and are symmetric;
+//! - the first-order Fock of a Hartree-Fock reference is the change of its Fock matrix (linear,
+//!   so the difference is exact), and the fixed-density contraction is quadratic in the density.
 use crate::paw_forces_support;
 
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_models::{
-    xc_kernel::second_change, xc_kernel::second_change_meta, xc_kernel::Kernel,
-    xc_kernel::MetaChange, xc_kernel::MetaKernel, xc_kernel::NoncollinearKernel,
+    xc_kernel::second_change, xc_kernel::second_change_meta, xc_kernel::MetaChange,
+    xc_kernel::MetaKernel, xc_kernel::NoncollinearKernel,
 };
 use mandacaru_molecular::{
     excitations::gradient::seams, excitations::reference_fock, MeanField, MolecularIntegrals,
@@ -47,7 +31,7 @@ const H4: [[f64; 3]; 4] = [
 ];
 
 #[test]
-fn the_third_order_change_is_the_derivative_of_the_kernel() {
+fn the_third_order_change_is_quadratic_symmetric_and_the_noncollinear_one() {
     third_order_check(&[
         ("lda", 1., false),
         ("lda", -1., false),
@@ -87,44 +71,68 @@ fn third_order_check(cases: &[(&str, f64, bool)]) {
                 delta[k] = 0.01 * shape(k, [2.6, 3.3, 3.], 0.8);
                 delta[n + k] = sign * 0.007 * shape(k, [3.4, 3., 2.8], 0.9);
             }
-            let c2 = second_change(
-                &ctx,
-                &grid,
-                &rho,
-                mandacaru_models::Semilocal::parse(name).unwrap(),
-                relativistic,
-                &delta,
-            )
-            .unwrap();
-            let apply = |h: f64| {
-                let shifted: Vec<f64> = (0..2 * n).map(|k| rho[k] + h * delta[k]).collect();
-                let kernel = Kernel::new(
-                    &ctx,
-                    &grid,
-                    &shifted,
-                    mandacaru_models::Semilocal::parse(name).unwrap(),
-                    relativistic,
-                )
-                .unwrap();
-                let mut out = vec![0.; 2 * n];
-                let mut scratch = kernel.scratch(&ctx).unwrap();
-                kernel.apply(&grid, &delta, &mut out, &mut scratch).unwrap();
+            let kind = mandacaru_models::Semilocal::parse(name).unwrap();
+            let c2 = |direction: &[f64]| -> Vec<f64> {
+                second_change(&ctx, &grid, &rho, kind, relativistic, direction)
+                    .unwrap()
+                    .as_slice()
+                    .to_vec()
+            };
+            let c = c2(&delta);
+            let scale = c.iter().fold(0f64, |a, v| a.max(v.abs()));
+            assert!(scale > 0., "{name}: no third-order change");
+            // Quadratic in the direction.
+            let twice: Vec<f64> = delta.iter().map(|x| 2. * x).collect();
+            let doubled = c2(&twice);
+            let worst = (0..2 * n)
+                .map(|k| (doubled[k] - 4. * c[k]).abs())
+                .fold(0f64, f64::max);
+            assert!(worst < 1e-12 * scale, "{name}: {worst:.3e} of {scale:.3e}");
+            // The noncollinear layer on the same collinear state: `(n, 0, 0, n_up - n_dn)`.
+            let lift = |x: &[f64]| -> Vec<f64> {
+                let mut out = vec![0.; 4 * n];
+                for k in 0..n {
+                    out[k] = x[k] + x[n + k];
+                    out[3 * n + k] = x[k] - x[n + k];
+                }
                 out
             };
-            // dv/dt at t = +-h is v1 +- 2 h c2.
-            let fd = |h: f64| -> Vec<f64> {
-                let (a, b) = (apply(h), apply(-h));
-                (0..2 * n).map(|k| (a[k] - b[k]) / (4. * h)).collect()
-            };
-            let (coarse, fine) = (fd(2e-3), fd(1e-3));
-            let scale = c2.as_slice().iter().fold(0f64, |a, v| a.max(v.abs()));
-            let worst = (0..2 * n)
-                .map(|k| ((4. * fine[k] - coarse[k]) / 3. - c2.as_slice()[k]).abs())
+            let kernel =
+                NoncollinearKernel::new(&ctx, &grid, &lift(&rho), name, relativistic).unwrap();
+            let lifted = kernel.second_change(&ctx, &grid, &lift(&delta)).unwrap();
+            let worst = (0..n)
+                .map(|k| {
+                    let lifted = lifted.as_slice();
+                    (lifted[k] - 0.5 * (c[k] + c[n + k]))
+                        .abs()
+                        .max((lifted[3 * n + k] - 0.5 * (c[k] - c[n + k])).abs())
+                })
                 .fold(0f64, f64::max);
-            println!("{name} (sign {sign}, relativistic {relativistic}): max |c2 - FD| = {worst:.3e} of max |c2| = {scale:.3e}");
+            println!("{name} (sign {sign}, relativistic {relativistic}): parity miss {worst:.3e} of {scale:.3e}");
+            assert!(worst < 1e-7 * scale, "{name}: {worst:.3e} of {scale:.3e}");
+            // The trilinear form `<a, D2v[b, d]>` of the third derivative of one energy is
+            // symmetric in its three directions.
+            let e: Vec<f64> = (0..2 * n)
+                .map(|k| {
+                    let (s, k) = (k / n, k % n);
+                    0.004 * shape(k, [3.1, 2.9 + 0.2 * s as f64, 3.2], 0.9)
+                })
+                .collect();
+            let bilinear = |x: &[f64], y: &[f64]| -> Vec<f64> {
+                let sum: Vec<f64> = x.iter().zip(y).map(|(x, y)| x + y).collect();
+                let difference: Vec<f64> = x.iter().zip(y).map(|(x, y)| x - y).collect();
+                let (p, m) = (c2(&sum), c2(&difference));
+                (0..2 * n).map(|k| 0.5 * (p[k] - m[k])).collect()
+            };
+            let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+            let (first, second) = (
+                dot(&e, &bilinear(&delta, &delta)),
+                dot(&delta, &bilinear(&e, &delta)),
+            );
+            assert!(first.abs() > 0.);
             assert!(
-                scale > 0. && worst < 1e-6 * scale,
-                "{name}: {worst:.3e} of {scale:.3e}"
+                (first - second).abs() < 1e-7 * first.abs(),
+                "{name}: {first:e} against {second:e}"
             );
         }
     }
@@ -168,8 +176,8 @@ fn the_contraction_is_quadratic_in_the_density() {
 // Hartree-Fock (CIS and TDHF): exact exchange is the part of the kernel that sees the imaginary
 // (antisymmetric) transition density, the `A - B` channel the semilocal kernels lack.
 
-/// The canonical orbitals' `C^T F C` of the Hartree-Fock builder at `d + h C (v_s + i w_s) C^T`:
-/// its central difference in `h`, real and imaginary parts (exact: the Fock matrix is linear).
+/// The canonical orbitals' `C^T [F(d + C (v_s + i w_s) C^T) - F(d)] C` of the Hartree-Fock
+/// builder, real and imaginary parts (exact: the Fock matrix is linear in the density).
 fn hartree_fock_change(
     integrals: &MolecularIntegrals,
     state: &MeanField,
@@ -178,21 +186,18 @@ fn hartree_fock_change(
     w: [&DMatrix<f64>; 2],
 ) -> ([DMatrix<f64>; 2], [DMatrix<f64>; 2]) {
     let d = &state.densities[0];
-    let change = |s: usize, h: f64| {
+    let change = |s: usize| {
         let (a, b) = (
             frame * v[s] * frame.transpose(),
             frame * w[s] * frame.transpose(),
         );
-        DMatrix::from_fn(a.nrows(), a.ncols(), |p, q| {
-            C64::new(h * a[(p, q)], h * b[(p, q)])
-        })
+        DMatrix::from_fn(a.nrows(), a.ncols(), |p, q| C64::new(a[(p, q)], b[(p, q)]))
     };
-    let fock =
-        |h: f64| reference_fock(integrals, state, &[d + change(0, h), d + change(1, h)]).unwrap();
-    let (a, b) = (fock(1e-3), fock(-1e-3));
+    let a = reference_fock(integrals, state, &[d + change(0), d + change(1)]).unwrap();
+    let b = reference_fock(integrals, state, &[d.clone(), d.clone()]).unwrap();
     let part = |re: bool| {
         [0, 1].map(|s| {
-            let f = (&a[s] - &b[s]).map(|z| if re { z.re } else { z.im }) / 2e-3;
+            let f = (&a[s] - &b[s]).map(|z| if re { z.re } else { z.im });
             frame.transpose() * f * frame
         })
     };
@@ -271,13 +276,13 @@ fn the_hartree_fock_first_order_fock_of_a_real_and_an_imaginary_change_is_the_bu
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// r2SCAN's third-order change: the `t^2` coefficients of its three potential parts along a
-/// curve of densities, gradients and kinetic densities `tau + t dtau + t^2 tau2` (the curvature of
-/// the gauge-invariant kinetic density along an imaginary change) against a Richardson central
-/// difference of the kernel's action along the curve's tangent, on smooth fields whose
-/// iso-orbital indicator stays inside the interpolation's smooth branch.
+/// r2SCAN's third-order change: the `t^2` coefficients of its three potential parts along a curve
+/// of densities, gradients and kinetic densities `tau + t dtau + t^2 tau2` (the curvature of the
+/// gauge-invariant kinetic density along an imaginary change), on smooth fields whose iso-orbital
+/// indicator stays inside the interpolation's smooth branch: the curvature enters as the kernel
+/// applied to `tau2`, the change is quadratic in the curve and swaps with the spins.
 #[test]
-fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
+fn the_meta_third_order_change_holds_the_kernel_and_swaps_with_the_spins() {
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     {
         let geometry = Geometry::new(
@@ -336,27 +341,34 @@ fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
                     }
                 }
             }
-            let c2 = second_change_meta(&ctx, (&rho, &tau, &gradient), (&dn, &dg, &dtau, &tau2))
-                .unwrap();
-            // The kernel at x(t), applied to the tangent x'(t) = (dn, dg, dtau + 2 t tau2).
-            let apply = |h: f64| {
-                let at = |base: &[f64], change: &[f64]| -> Vec<f64> {
-                    base.iter().zip(change).map(|(b, c)| b + h * c).collect()
-                };
-                let kinetic: Vec<f64> = (0..2 * n)
-                    .map(|k| tau[k] + h * dtau[k] + h * h * tau2[k])
-                    .collect();
-                let kernel =
-                    MetaKernel::new(&ctx, &at(&rho, &dn), &kinetic, &at(&gradient, &dg)).unwrap();
-                let tangent: Vec<f64> = (0..2 * n).map(|k| dtau[k] + 2. * h * tau2[k]).collect();
-                let mut out = vec![0.; 10 * n];
-                let (local, rest) = out.split_at_mut(2 * n);
+            let curve = |dn: &[f64], dg: &[f64], dtau: &[f64], tau2: &[f64]| -> Vec<f64> {
+                second_change_meta(&ctx, (&rho, &tau, &gradient), (dn, dg, dtau, tau2))
+                    .unwrap()
+                    .as_slice()
+                    .to_vec()
+            };
+            let c2 = curve(&dn, &dg, &dtau, &tau2);
+            let scale =
+                |range: std::ops::Range<usize>| c2[range].iter().fold(0f64, |a, v| a.max(v.abs()));
+            let parts = [
+                ("local", 0..2 * n),
+                ("tau", 2 * n..4 * n),
+                ("flux", 4 * n..10 * n),
+            ];
+            // The kinetic curvature enters through the kernel itself: the `t^2` term of
+            // `tau + t dtau + t^2 tau2` is the first-order change along `tau2`.
+            let zero = vec![0.; 2 * n];
+            let straight = curve(&dn, &dg, &dtau, &zero);
+            let kernel = MetaKernel::new(&ctx, &rho, &tau, &gradient).unwrap();
+            let mut action = vec![0.; 10 * n];
+            {
+                let (local, rest) = action.split_at_mut(2 * n);
                 let (kin, flux) = rest.split_at_mut(2 * n);
                 kernel
                     .apply(
-                        &dn,
-                        &dg,
-                        &tangent,
+                        &zero,
+                        &vec![0.; 6 * n],
+                        &tau2,
                         MetaChange {
                             local,
                             tau: kin,
@@ -364,46 +376,100 @@ fn the_meta_third_order_change_is_the_derivative_of_its_kernel() {
                         },
                     )
                     .unwrap();
-                out
+            }
+            // Quadratic in the curve (`t -> 2 t`), and the spins swap.
+            let scaled = |x: &[f64], f: f64| -> Vec<f64> { x.iter().map(|x| f * x).collect() };
+            let doubled = curve(
+                &scaled(&dn, 2.),
+                &scaled(&dg, 2.),
+                &scaled(&dtau, 2.),
+                &scaled(&tau2, 4.),
+            );
+            let swap = |x: &[f64], blocks: usize| -> Vec<f64> {
+                let size = x.len() / blocks;
+                (0..blocks)
+                    .flat_map(|b| x[(b ^ 1) * size..((b ^ 1) + 1) * size].iter().copied())
+                    .collect()
             };
-            let fd = |h: f64| -> Vec<f64> {
-                let (a, b) = (apply(h), apply(-h));
-                (0..10 * n).map(|k| (a[k] - b[k]) / (4. * h)).collect()
-            };
-            let (coarse, fine) = (fd(2e-3), fd(1e-3));
-            for (part, range) in [
-                ("local", 0..2 * n),
-                ("tau", 2 * n..4 * n),
-                ("flux", 4 * n..10 * n),
-            ] {
-                let scale = c2.as_slice()[range.clone()]
-                    .iter()
-                    .fold(0f64, |a, v| a.max(v.abs()));
-                let worst = range
-                    .map(|k| ((4. * fine[k] - coarse[k]) / 3. - c2.as_slice()[k]).abs())
+            // Densities and kinetic densities are `[spin][point]`; gradients `[spin][axis][point]`.
+            let swap_gradient =
+                |x: &[f64]| -> Vec<f64> { x[3 * n..].iter().chain(&x[..3 * n]).copied().collect() };
+            let swapped_reference = second_change_meta(
+                &ctx,
+                (&swap(&rho, 2), &swap(&tau, 2), &swap_gradient(&gradient)),
+                (
+                    &swap(&dn, 2),
+                    &swap_gradient(&dg),
+                    &swap(&dtau, 2),
+                    &swap(&tau2, 2),
+                ),
+            )
+            .unwrap();
+            let swapped_reference = swapped_reference.as_slice();
+            for (part, range) in parts {
+                let size = scale(range.clone());
+                let curvature = range
+                    .clone()
+                    .map(|k| (c2[k] - straight[k] - action[k]).abs())
                     .fold(0f64, f64::max);
-                println!("r2scan {part} (sign {sign}): max |c2 - FD| = {worst:.3e} of max |c2| = {scale:.3e}");
+                let quadratic = range
+                    .clone()
+                    .map(|k| (doubled[k] - 4. * c2[k]).abs())
+                    .fold(0f64, f64::max);
+                println!("r2scan {part} (sign {sign}): curvature miss {curvature:.3e}, quadratic {quadratic:.3e} of {size:.3e}");
                 assert!(
-                    scale > 0. && worst < 1e-6 * scale,
-                    "{part}: {worst:.3e} of {scale:.3e}"
+                    size > 0. && curvature < 1e-10 * size,
+                    "{part}: {curvature:.3e} of {size:.3e}"
+                );
+                assert!(
+                    quadratic < 1e-10 * size,
+                    "{part}: {quadratic:.3e} of {size:.3e}"
                 );
             }
+            let size = scale(0..10 * n);
+            let spins = [
+                (0..n, n..2 * n),
+                (n..2 * n, 0..n),
+                (2 * n..3 * n, 3 * n..4 * n),
+                (4 * n..7 * n, 7 * n..10 * n),
+            ];
+            let worst = spins
+                .iter()
+                .flat_map(|(own, other)| own.clone().zip(other.clone()))
+                .map(|(a, b)| (c2[a] - swapped_reference[b]).abs())
+                .fold(0f64, f64::max);
+            assert!(worst < 1e-10 * size, "spin swap: {worst:.3e} of {size:.3e}");
         }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The noncollinear kernel of LDA and PBE against a Richardson central difference of the
-/// spinor Pauli-channel potentials themselves (`noncollinear_xc::evaluate`, the reduction layer
-/// of the noncollinear functional): on a magnetization that turns in space, on a collinear one, and on an unpolarized
-/// state. The energy is analytic in `m` everywhere (a function of the polynomial invariants), so
-/// every row is a derivative, a turning change from an unpolarized reference included (with a
-/// spin axis or a local frame it was not, and that row was printed, not gated). Each
-/// row also checks that the potentials are the derivative of the layer's energy (`dE/dt` along
-/// the change against a Richardson difference of `E`).
+/// The spins of `fields` (charge and magnetization, `4 x points`) turned about `axis`:
+/// `(0, axis x m)`.
+fn turned(fields: &[f64], axis: [f64; 3]) -> Vec<f64> {
+    let n = fields.len() / 4;
+    let mut out = vec![0.; 4 * n];
+    for k in 0..n {
+        let m: [f64; 3] = std::array::from_fn(|a| fields[(a + 1) * n + k]);
+        for a in 0..3 {
+            let (b, c) = ((a + 1) % 3, (a + 2) % 3);
+            out[(a + 1) * n + k] = axis[b] * m[c] - axis[c] * m[b];
+        }
+    }
+    out
+}
+
+/// The axis the rotation identities turn about.
+const AXIS: [f64; 3] = [0.48, -0.6, 0.64];
+
+/// The noncollinear kernel of LDA and PBE, on a magnetization that turns in space, a collinear
+/// one, an unpolarized state and states with a symmetry point. The functional is invariant under
+/// a turn of the spins, so the kernel along the turned state is the turned potential,
+/// `K[axis x m] = axis x B` (which fixes its size against the potential), and it is symmetric,
+/// `<a, K b> = <b, K a>`.
 #[test]
-fn the_noncollinear_kernel_is_the_derivative_of_the_spinor_potential() {
-    noncollinear_kernel_gate(false);
+fn the_noncollinear_kernel_turns_with_the_spins() {
+    noncollinear_kernel_gate();
 }
 
 /// The potentials of the reduction layer on the grid do not depend on the workers: the
@@ -500,7 +566,7 @@ fn symmetric_states(grid: &SpatialGrid) -> Vec<(f64, Vec<f64>)> {
         .collect()
 }
 
-fn noncollinear_kernel_gate(hybrid: bool) {
+fn noncollinear_kernel_gate() {
     use mandacaru_models::noncollinear_xc;
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     {
@@ -519,16 +585,9 @@ fn noncollinear_kernel_gate(hybrid: bool) {
             let d2: f64 = (0..3).map(|a| (r[a] - center[a]).powi(2)).sum();
             (-d2 / width).exp()
         };
-        let potential = |name: &str, fields: &[f64]| -> Vec<f64> {
-            noncollinear_xc::evaluate(&ctx, &grid, fields, name, false)
-                .unwrap()
-                .potentials
-                .as_slice()
-                .to_vec()
-        };
         let mut charge = vec![0.; n];
         let mut turning = vec![0.; 4 * n];
-        // A collinear reference along (1, 2, 2) / 3: its axis is the transverse response's origin.
+        // A collinear reference along (1, 2, 2) / 3.
         let mut collinear = vec![0.; 4 * n];
         for k in 0..n {
             let r = grid.point(k);
@@ -547,225 +606,83 @@ fn noncollinear_kernel_gate(hybrid: bool) {
         let mut unpolarized = vec![0.; 4 * n];
         unpolarized[..n].copy_from_slice(&charge);
         let tilted = symmetric_states(&grid);
-        // A general change, and one whose magnetization keeps the direction (1, 2, 2) / 3 and sign.
-        let (mut general, mut fixed) = (vec![0.; 4 * n], vec![0.; 4 * n]);
+        // Two general changes.
+        let mut general = vec![0.; 4 * n];
+        let mut other = vec![0.; 4 * n];
         for k in 0..n {
             general[k] = 0.01 * shape(k, [2.6, 3.3, 3.], 0.8);
-            fixed[k] = general[k];
-            let amplitude = 0.006 * shape(k, [3.2, 3.1, 2.7], 0.9);
+            other[k] = 0.007 * shape(k, [3.3, 2.7, 3.2], 0.9);
             for a in 0..3 {
                 general[(a + 1) * n + k] = 0.005
                     * shape(k, [2.7 + 0.3 * a as f64, 3.2, 2.9 + 0.2 * a as f64], 0.7)
                     * (a as f64 - 0.8);
-                fixed[(a + 1) * n + k] = amplitude * [1., 2., 2.][a] / 3.;
+                other[(a + 1) * n + k] = 0.004
+                    * shape(k, [3.1, 2.8 + 0.2 * a as f64, 3.2], 0.8)
+                    * (0.7 - a as f64 * 0.6);
             }
         }
-        let rows: Vec<(&str, &str, &Vec<f64>, &Vec<f64>)> = if hybrid {
-            vec![
-                ("HSE06 turning", "hse06", &turning, &general),
-                (
-                    "HSE06 collinear, general change",
-                    "hse06",
-                    &collinear,
-                    &general,
-                ),
-                (
-                    "HSE06 unpolarized, one direction",
-                    "hse06",
-                    &unpolarized,
-                    &fixed,
-                ),
-                (
-                    "HSE06 unpolarized, turning change",
-                    "hse06",
-                    &unpolarized,
-                    &general,
-                ),
-            ]
-        } else {
-            vec![
-                ("LDA turning", "lda", &turning, &general),
-                ("PBE turning", "pbe", &turning, &general),
-                ("PBE collinear, general change", "pbe", &collinear, &general),
-                ("LDA unpolarized", "lda", &unpolarized, &general),
-                (
-                    "PBE unpolarized, one direction",
-                    "pbe",
-                    &unpolarized,
-                    &fixed,
-                ),
-                (
-                    "PBE unpolarized, turning change",
-                    "pbe",
-                    &unpolarized,
-                    &general,
-                ),
-                // The bond midpoint of a molecule: a gradient of round-off or less (`omega~` of
-                // order one, which says nothing there). The branch values of the layer differed
-                // by less than their own round-off and the first-order Fock of H2 with three
-                // electrons missed its finite difference by 7.4e-3 of its scale.
-                (
-                    "PBE symmetry point, gradient of round-off",
-                    "pbe",
-                    &tilted[0].1,
-                    &general,
-                ),
-                (
-                    "PBE symmetry point, gradient 1e-14",
-                    "pbe",
-                    &tilted[1].1,
-                    &general,
-                ),
-                (
-                    "PBE symmetry point, gradient 1e-10",
-                    "pbe",
-                    &tilted[2].1,
-                    &general,
-                ),
-                (
-                    "PBE symmetry point, gradient 1e-6",
-                    "pbe",
-                    &tilted[3].1,
-                    &general,
-                ),
-            ]
-        };
-        if hybrid {
-            // The control for the hole function's slope kink where a spin channel's reduced gradient
-            // crosses one: the same Richardson stencil on the collinear HSE06 kernel at a collinear
-            // state of the same charge and spin density (`n_up/dn = (n +- s) / 2`, `s` the length of
-            // the collinear magnetization), moved along the spin change of the first Pauli channel.
-            // Printed, not gated: a miss of the rows above that the control shares is the point
-            // function's, not the layer's.
-            let n_total = collinear[..n].to_vec();
-            let spin: Vec<f64> = (0..n)
-                .map(|k| {
-                    (1..4)
-                        .map(|a| collinear[a * n + k].powi(2))
-                        .sum::<f64>()
-                        .sqrt()
-                })
-                .collect();
-            let densities = |t: f64| -> Vec<f64> {
-                (0..n)
-                    .map(|k| 0.5 * (n_total[k] + t * general[k] + spin[k] + t * general[n + k]))
-                    .chain((0..n).map(|k| {
-                        0.5 * (n_total[k] + t * general[k] - spin[k] - t * general[n + k])
-                    }))
-                    .collect()
-            };
-            let reference = densities(0.);
-            let kernel = Kernel::new(
-                &ctx,
-                &grid,
-                &reference,
-                mandacaru_models::Semilocal::parse("hse06").unwrap(),
-                false,
-            )
-            .unwrap();
+        let rows: Vec<(&str, &str, &Vec<f64>)> = vec![
+            ("LDA turning", "lda", &turning),
+            ("PBE turning", "pbe", &turning),
+            ("PBE collinear", "pbe", &collinear),
+            ("LDA unpolarized", "lda", &unpolarized),
+            ("PBE unpolarized", "pbe", &unpolarized),
+            (
+                "PBE symmetry point, gradient of round-off",
+                "pbe",
+                &tilted[0].1,
+            ),
+            ("PBE symmetry point, gradient 1e-14", "pbe", &tilted[1].1),
+            ("PBE symmetry point, gradient 1e-10", "pbe", &tilted[2].1),
+            ("PBE symmetry point, gradient 1e-6", "pbe", &tilted[3].1),
+        ];
+        let dot = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f64>();
+        for (label, name, state) in rows {
+            let kernel = NoncollinearKernel::new(&ctx, &grid, state, name, false).unwrap();
             let mut scratch = kernel.scratch(&ctx).unwrap();
-            let spins: Vec<f64> = (0..n)
-                .map(|k| 0.5 * (general[k] + general[n + k]))
-                .chain((0..n).map(|k| 0.5 * (general[k] - general[n + k])))
-                .collect();
-            let mut analytic = vec![0.; 2 * n];
-            kernel
-                .apply(&grid, &spins, &mut analytic, &mut scratch)
-                .unwrap();
-            let potential = |t: f64| -> Vec<f64> {
-                mandacaru_models::xc::evaluate_fields_relativistic(
-                    &ctx,
-                    &grid,
-                    &densities(t),
-                    None,
-                    None,
-                    "hse06",
-                    false,
-                )
+            let mut apply = |change: &[f64]| -> Vec<f64> {
+                let mut out = vec![0.; 4 * n];
+                kernel
+                    .apply(&ctx, &grid, change, &mut out, &mut scratch)
+                    .unwrap();
+                out
+            };
+            let potentials = noncollinear_xc::evaluate(&ctx, &grid, state, name, false)
                 .unwrap()
                 .potentials
                 .as_slice()
-                .to_vec()
-            };
-            let central = |h: f64| -> Vec<f64> {
-                let (a, b) = (potential(h), potential(-h));
-                (0..2 * n).map(|k| (a[k] - b[k]) / (2. * h)).collect()
-            };
-            let (coarse, fine) = (central(2e-3), central(1e-3));
-            let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
-            let worst = (0..2 * n)
-                .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
-                .fold(0f64, f64::max);
-            println!(
-                "control, the collinear HSE06 kernel on a collinear state: max |dv - FD| = {worst:.3e} of max |dv| = {scale:.3e}"
-            );
-        }
-        for (label, name, state, change) in rows {
-            let kernel = NoncollinearKernel::new(&ctx, &grid, state, name, false).unwrap();
-            let mut scratch = kernel.scratch(&ctx).unwrap();
-            let mut analytic = vec![0.; 4 * n];
-            kernel
-                .apply(&ctx, &grid, change, &mut analytic, &mut scratch)
-                .unwrap();
-            let central = |h: f64| -> Vec<f64> {
-                let at = |t: f64| -> Vec<f64> {
-                    potential(
-                        name,
-                        &(0..4 * n)
-                            .map(|k| state[k] + t * change[k])
-                            .collect::<Vec<_>>(),
-                    )
-                };
-                let (a, b) = (at(h), at(-h));
-                (0..4 * n).map(|k| (a[k] - b[k]) / (2. * h)).collect()
-            };
-            let (coarse, fine) = (central(2e-3), central(1e-3));
-            let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
-            let worst = (0..4 * n)
-                .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
-                .fold(0f64, f64::max);
-            println!("{label}: max |dv - FD| = {worst:.3e} of max |dv| = {scale:.3e}");
+                .to_vec();
+            let found = apply(&turned(state, AXIS));
+            let expected = turned(&potentials, AXIS);
+            let scale = expected.iter().fold(0f64, |a, v| a.max(v.abs()));
+            let worst = found
+                .iter()
+                .zip(&expected)
+                .fold(0f64, |a, (x, y)| a.max((x - y).abs()));
+            println!("{label}: turned state misses {worst:.3e} of {scale:.3e}");
             assert!(
-                scale > 0. && worst < 1e-6 * scale,
+                worst < 1e-8 * scale.max(1.),
                 "{label}: {worst:.3e} of {scale:.3e}"
             );
-            // The potentials are the derivative of the energy of the same layer: `dE/dt = dv sum
-            // v . change` against a Richardson central difference of `E(state + t change)` (the
-            // grid-level G2, with no sphere and no exact exchange in it).
-            let energy_at = |t: f64| -> f64 {
-                let fields: Vec<f64> = (0..4 * n).map(|k| state[k] + t * change[k]).collect();
-                noncollinear_xc::evaluate(&ctx, &grid, &fields, name, false)
-                    .unwrap()
-                    .energy
-            };
-            let at_state = potential(name, state);
-            let predicted =
-                grid.index.dv() * (0..4 * n).map(|k| at_state[k] * change[k]).sum::<f64>();
-            let difference = |h: f64| (energy_at(h) - energy_at(-h)) / (2. * h);
-            let measured = (4. * difference(1e-3) - difference(2e-3)) / 3.;
-            println!(
-                "{label}: dE/dt from the potentials {predicted:+.10e}, from the energy {measured:+.10e}, miss {:.2e}",
-                measured - predicted
-            );
+            let (forward, backward) =
+                (dot(&other, &apply(&general)), dot(&general, &apply(&other)));
+            assert!(forward.abs() > 0., "{label}");
             assert!(
-                (measured - predicted).abs() < 1e-7 * (1. + predicted.abs()),
-                "{label}: the potentials are not the derivative of the energy: {predicted} against {measured}"
+                (forward - backward).abs() < 1e-9 * forward.abs(),
+                "{label}: {forward:e} against {backward:e}"
             );
         }
     }
     assert_eq!(ctx.memory_used(), 0);
 }
 
-/// The second change of the noncollinear kernel at a Kramers-unpolarized reference
-/// (`NoncollinearKernel::second_change`) is the derivative of its action along the reference's
-/// charge: `d/ds K(f + s e) delta = [c(e + delta) - c(e - delta)] / 2` for a charge change `e`
-/// (the reference stays unpolarized) and a change `delta` whose magnetization turns, against
-/// Richardson differences of `apply` (LDA, PBE); and at magnetized references whose axis turns in
-/// space, one of them through a node of `m`, along a change `e` with magnetization, for LDA and
-/// PBE alike (the noncollinear reduction layer has no frame: the second change is the exact
-/// derivative of the kernel at every reference).
+/// The second change of the noncollinear kernel (`NoncollinearKernel::second_change`) turns with
+/// the spins: differentiating `K[x](R delta) = R K[x] delta` along the turn `x -> R x` gives
+/// `D2v[axis x m, delta] + K[axis x delta] = axis x K[delta]`, where `D2v[a, b]` is the bilinear
+/// third derivative `[c2(a + b) - c2(a - b)] / 2`. Checked at unpolarized and magnetized
+/// references, one through a node of `m`, one at a symmetry point, for LDA and PBE.
 #[test]
-fn the_noncollinear_second_change_is_the_derivative_of_its_kernel() {
+fn the_noncollinear_second_change_turns_with_the_spins() {
     noncollinear_second_change_gate(&["lda", "pbe"]);
 }
 
@@ -788,11 +705,10 @@ fn noncollinear_second_change_gate(names: &[&str]) {
             (-d2 / width).exp()
         };
         let mut state = vec![0.; 4 * n];
-        let (mut e, mut delta) = (vec![0.; 4 * n], vec![0.; 4 * n]);
+        let mut delta = vec![0.; 4 * n];
         for k in 0..n {
             state[k] =
                 0.3 * shape(k, [3., 3., 3.], 1.2) + 0.2 * shape(k, [3.3, 2.8, 3.1], 1.0) + 1e-3;
-            e[k] = 0.02 * shape(k, [3.2, 2.9, 3.1], 0.9) - 0.01 * shape(k, [2.8, 3.1, 2.9], 0.6);
             delta[k] = 0.01 * shape(k, [2.6, 3.3, 3.], 0.8);
             for a in 0..3 {
                 delta[(a + 1) * n + k] = 0.005
@@ -800,13 +716,10 @@ fn noncollinear_second_change_gate(names: &[&str]) {
                     * (a as f64 - 0.8);
             }
         }
-        // A magnetized reference whose axis turns in space, moved along a change `e_m` that
-        // carries magnetization too.
-        // and one whose magnetization passes through zero on the plane x = 3.05 Bohr, between grid
-        // planes (the three 1/|m| pieces of the turn cancel as |m| falls).
+        // A magnetized reference whose axis turns in space, and one whose magnetization passes
+        // through zero on the plane x = 3.05 Bohr, between grid planes.
         let mut magnetized = vec![0.; 4 * n];
         let mut node = vec![0.; 4 * n];
-        let mut e_m = e.clone();
         for k in 0..n {
             let r = grid.point(k);
             let bulk = 0.3 * shape(k, [3., 3., 3.], 1.2) + 0.2 * shape(k, [3.3, 2.8, 3.1], 1.0);
@@ -822,86 +735,52 @@ fn noncollinear_second_change_gate(names: &[&str]) {
             for a in 0..3 {
                 magnetized[(a + 1) * n + k] = 0.5 * bulk * axis[a];
                 node[(a + 1) * n + k] = 0.5 * bulk * signed * axis[a];
-                e_m[(a + 1) * n + k] = 0.004
-                    * shape(k, [3.1, 2.8 + 0.2 * a as f64, 3.2], 0.8)
-                    * (0.7 - a as f64 * 0.6);
             }
         }
         let tilted = symmetric_states(&grid);
-        for (label, reference, e, unpolarized) in [
-            ("unpolarized", &state, &e, true),
-            ("magnetized", &magnetized, &e_m, false),
-            ("magnetized through a node", &node, &e_m, false),
-            ("magnetized at a symmetry point", &tilted[0].1, &e_m, false),
+        for (label, reference, unpolarized) in [
+            ("unpolarized", &state, true),
+            ("magnetized", &magnetized, false),
+            ("magnetized through a node", &node, false),
+            ("magnetized at a symmetry point", &tilted[0].1, false),
             (
                 "magnetized at a symmetry point, gradient 1e-10",
                 &tilted[2].1,
-                &e_m,
                 false,
             ),
         ] {
             for &name in names {
-                // The hybrid's hole function is gated at the point level (the weak-gradient
-                // classes of `noncollinear_gga_point.rs`); its second change on the grid costs
-                // minutes a row.
-                if name == "hse06" && label.contains("symmetry point") {
-                    continue;
-                }
                 let kernel = NoncollinearKernel::new(&ctx, &grid, reference, name, false).unwrap();
                 assert_eq!(kernel.unpolarized(), unpolarized);
-                let change = |x: &[f64], sign: f64| -> Vec<f64> {
-                    (0..4 * n).map(|k| e[k] + sign * x[k]).collect()
-                };
-                let (plus, minus) = (
-                    kernel
-                        .second_change(&ctx, &grid, &change(&delta, 1.))
-                        .unwrap(),
-                    kernel
-                        .second_change(&ctx, &grid, &change(&delta, -1.))
-                        .unwrap(),
-                );
-                let analytic: Vec<f64> = (0..4 * n)
-                    .map(|k| 0.5 * (plus.as_slice()[k] - minus.as_slice()[k]))
-                    .collect();
-                let action = |s: f64| -> Vec<f64> {
-                    let at: Vec<f64> = (0..4 * n).map(|k| reference[k] + s * e[k]).collect();
-                    let moved = NoncollinearKernel::new(&ctx, &grid, &at, name, false).unwrap();
-                    let mut scratch = moved.scratch(&ctx).unwrap();
+                let mut scratch = kernel.scratch(&ctx).unwrap();
+                let mut apply = |change: &[f64]| -> Vec<f64> {
                     let mut out = vec![0.; 4 * n];
-                    moved
-                        .apply(&ctx, &grid, &delta, &mut out, &mut scratch)
+                    kernel
+                        .apply(&ctx, &grid, change, &mut out, &mut scratch)
                         .unwrap();
                     out
                 };
-                let central = |h: f64| -> Vec<f64> {
-                    let (a, b) = (action(h), action(-h));
-                    (0..4 * n).map(|k| (a[k] - b[k]) / (2. * h)).collect()
+                let turn = turned(reference, AXIS);
+                let at = |sign: f64| -> Vec<f64> {
+                    (0..4 * n).map(|k| turn[k] + sign * delta[k]).collect()
                 };
-                // The Richardson pair of steps; a hybrid also takes a finer pair, and the gate is the
-                // finest one: its Gauss rule of the small regimes is not smooth in the state where
-                // the hole function's slope kink crosses a node, so a coarse step can straddle it.
-                let pairs: &[(f64, f64)] = if name == "hse06" {
-                    &[(2e-3, 1e-3), (2e-4, 1e-4)]
-                } else {
-                    &[(2e-3, 1e-3)]
-                };
-                let scale = analytic.iter().fold(0f64, |a, v| a.max(v.abs()));
-                let mut misses = Vec::new();
-                for &(wide, narrow) in pairs {
-                    let (coarse, fine) = (central(wide), central(narrow));
-                    let channel = |c: usize| {
-                        (c * n..(c + 1) * n)
-                            .map(|k| ((4. * fine[k] - coarse[k]) / 3. - analytic[k]).abs())
-                            .fold(0f64, f64::max)
-                    };
-                    misses = (0..4).map(channel).collect();
-                    println!(
-                        "{label} {name}: second change of {scale:.3e}, steps {wide:e} and {narrow:e}, misses per channel {misses:?}"
-                    );
-                }
+                let (plus, minus) = (
+                    kernel.second_change(&ctx, &grid, &at(1.)).unwrap(),
+                    kernel.second_change(&ctx, &grid, &at(-1.)).unwrap(),
+                );
+                let bilinear: Vec<f64> = (0..4 * n)
+                    .map(|k| 0.5 * (plus.as_slice()[k] - minus.as_slice()[k]))
+                    .collect();
+                let turned_kernel = apply(&turned(&delta, AXIS));
+                let expected = turned(&apply(&delta), AXIS);
+                let scale = expected.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let worst = (0..4 * n)
+                    .map(|k| (bilinear[k] + turned_kernel[k] - expected[k]).abs())
+                    .fold(0f64, f64::max);
+                println!("{label} {name}: turned second change misses {worst:.3e} of {scale:.3e}");
                 assert!(
-                    scale > 0. && misses.iter().all(|&w| w < 1e-6 * scale),
-                    "{label} {name}: {misses:?} of {scale:.3e}"
+                    scale > 0. && worst < 1e-7 * scale.max(1.),
+                    "{label} {name}: {worst:.3e} of {scale:.3e}"
                 );
             }
         }

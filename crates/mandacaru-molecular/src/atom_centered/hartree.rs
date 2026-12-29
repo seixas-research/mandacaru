@@ -27,9 +27,20 @@ pub(super) fn radial_poisson<R: Real>(
     rho: &[R],
     out: &mut [R],
 ) {
-    let n = r.len();
-    let step = R::constant(radial.step / 24.);
     let drdt: Vec<R> = radial.drdt.iter().map(|&v| R::constant(v)).collect();
+    let step = R::constant(radial.step / 24.);
+    radial_poisson_in((step, &drdt), r, l, rho, out);
+}
+
+/// [`radial_poisson`] of a rule already in `R`: `step` is the rule's step over 24.
+pub(super) fn radial_poisson_in<R: Real>(
+    (step, drdt): (R, &[R]),
+    r: &[R],
+    l: usize,
+    rho: &[R],
+    out: &mut [R],
+) {
+    let n = r.len();
     // The four nodes of segment `i` and their weights.
     let nodes = |i: usize| -> ([usize; 4], [f64; 4]) {
         if i == 0 {

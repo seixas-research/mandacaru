@@ -28,8 +28,8 @@ from mandacaru.utils.logging import parse_output
 
 H4 = dict(symbols="H4", positions=[[3, 3, 2.2 + 0.9 * i] for i in range(4)],
           cell=[6.0, 6.0, 7.5], pbc=False)
-OPTIONS = dict(method="adapt-vqe", basis={"name": "HAO", "virtual_orbitals": 1},
-               grid_spacing=0.4, active_space={"orbitals": 4}, pool="fermionic",
+OPTIONS = dict(method="adapt-vqe", basis={"name": "NAO-AE", "size": "DZ"},
+               active_space={"orbitals": 4}, pool="fermionic",
                max_iterations=4, trace=False)
 
 
@@ -136,7 +136,7 @@ class TestTheForceOfAFactorizedModel:
     on a closed-shell and an unrestricted Hartree-Fock reference, and on the subspace and device
     routes (``tests/double_factorized_routes.rs``). A PAW-LCAO supercell has the dense force at
     truncation ``0`` and raises by name for a model that drops pairs. A basis with no variational
-    force at all (HAO) raises for another reason, so the tests run on PAW-LCAO."""
+    force at all raises for another reason, so the tests run on PAW-LCAO."""
 
     @staticmethod
     def h2(**two_body):
@@ -262,7 +262,8 @@ class TestTheForceOfAFactorizedModel:
         forces = atoms.get_forces()
         assert np.isfinite(forces).all()
         assert np.abs(forces.sum(axis=0)).max() < 1e-4
-        atoms = self.supercell(representation="double-factorized", truncation=0.05)
+        atoms = self.supercell(representation="double-factorized", truncation=2.0)  # eV: splits a pair
+        assert atoms.calc.result.hamiltonian.two_body_report["truncation_gap"] < 1e-9
         with pytest.raises(NotImplementedError, match="kept and the dropped eigenvalue"):
             atoms.get_forces()
         assert "forces" not in atoms.calc.results

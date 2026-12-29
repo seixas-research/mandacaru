@@ -17,12 +17,43 @@ use super::{
 };
 use crate::atom_centered::engine::column_scaled;
 use crate::atom_centered::ri::inverse_root_above;
+use crate::atom_centered::ri_gradient::compensated_residual;
 use crate::{invalid, real::MolecularReal};
 use mandacaru_math::{gemm::real_product, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
 type Matrix<R> = DMatrix<Complex<R>>;
+
+/// The points of one run of the float32 [`point_sum`].
+const POINT_RUN: usize = 128;
+
+/// `a b^T` of two `m x n` matrices of values at the `n` points. The localized fit is not
+/// variational, so the rounding of its three-center integrals enters the energy at first order: in
+/// float32 the points are summed in runs of [`POINT_RUN`], joined by two-sums whose lost parts are
+/// kept apart and added at the end.
+fn point_sum<R: MolecularReal>(a: &DMatrix<R>, b: &DMatrix<R>) -> DMatrix<R> {
+    if std::mem::size_of::<R>() != 4 {
+        return real_product(a, &b.transpose());
+    }
+    let n = a.ncols();
+    let mut sum = DMatrix::<R>::zeros(a.nrows(), b.nrows());
+    let mut lost = sum.clone();
+    for first in (0..n).step_by(POINT_RUN) {
+        let length = POINT_RUN.min(n - first);
+        let part = real_product(
+            &a.columns(first, length).into_owned(),
+            &b.columns(first, length).transpose(),
+        );
+        for ((s, l), &p) in sum.iter_mut().zip(lost.iter_mut()).zip(part.iter()) {
+            let total = *s + p;
+            let back = total - *s;
+            *l += (*s - (total - back)) + (p - back);
+            *s = total;
+        }
+    }
+    sum + lost
+}
 
 /// The auxiliary functions of the atom pair `(A, B)` and the inverse of their Coulomb metric.
 pub(super) struct LocalBlock<R> {
@@ -68,9 +99,9 @@ pub(super) fn local_blocks<R: MolecularReal>(
 }
 
 impl<R: MolecularReal> Solid<R> {
-    /// Whether the fit of this solid is the localized one.
+    /// Whether the fit of this solid is the localized one of one k-point.
     pub(super) fn fit_is_local(&self) -> bool {
-        self.fit.as_ref().is_some_and(|f| f.local) && self.kpoints.len() == 1
+        self.fit.as_ref().is_some_and(|f| f.local) && !self.fit_on_mesh()
     }
 
     /// The basis functions of every atom.
@@ -85,11 +116,18 @@ impl<R: MolecularReal> Solid<R> {
     /// The matrices `out^P` (`m x m`) of the local solve of `mats^P`: for every pair of functions
     /// on the atoms `A` and `B`, the vector over the auxiliary functions of `A` and `B` is
     /// multiplied by the inverse metric of that set; entries outside the set are zero.
-    fn local_solve(&self, tables: &Tables<R>, mats: &[DMatrix<R>]) -> Result<Vec<DMatrix<R>>> {
+    pub(super) fn local_solve(
+        &self,
+        tables: &Tables<R>,
+        mats: &[DMatrix<R>],
+    ) -> Result<Vec<DMatrix<R>>> {
         let m = self.m();
         let atoms = self.grid.rules.len();
         let by_atom = self.functions_by_atom();
         let mut out = vec![DMatrix::<R>::zeros(m, m); mats.len()];
+        // float32: the product with the inverse of a block metric loses the small fit
+        // coefficients, so it is corrected twice on an error-free residual (as on a molecule).
+        let metric = (std::mem::size_of::<R>() == 4).then(|| self.fit_metric(tables));
         for a in 0..atoms {
             for b in a..atoms {
                 let Some(block) = &tables.local[a * atoms + b] else {
@@ -105,7 +143,16 @@ impl<R: MolecularReal> Solid<R> {
                 let gathered = DMatrix::from_fn(block.idx.len(), pairs.len(), |k, c| {
                     mats[block.idx[k]][pairs[c]]
                 });
-                let solved = real_product(&block.inverse, &gathered);
+                let mut solved = real_product(&block.inverse, &gathered);
+                if let Some(metric) = &metric {
+                    let n = block.idx.len();
+                    let local = DMatrix::from_fn(n, n, |i, j| metric[(block.idx[i], block.idx[j])]);
+                    let target = gathered.transpose();
+                    for _ in 0..2 {
+                        let residual = compensated_residual(&target, &solved.transpose(), &local);
+                        solved += real_product(&block.inverse, &residual.transpose());
+                    }
+                }
                 for (k, &p) in block.idx.iter().enumerate() {
                     for (c, &(mu, nu)) in pairs.iter().enumerate() {
                         out[p][(mu, nu)] = solved[(k, c)];
@@ -119,7 +166,10 @@ impl<R: MolecularReal> Solid<R> {
 
     /// The three-center integrals `T^P_{mu nu} = int w Phi_P chi_mu chi_nu` and the local fit
     /// coefficients `C^P_{mu nu}`.
-    fn local_integrals(&self, tables: &Tables<R>) -> Result<(Vec<DMatrix<R>>, Vec<DMatrix<R>>)> {
+    pub(super) fn local_integrals(
+        &self,
+        tables: &Tables<R>,
+    ) -> Result<(Vec<DMatrix<R>>, Vec<DMatrix<R>>)> {
         let bloch0 = self.bloch_k(0);
         if bloch0.value.im.is_some() {
             return Err(invalid(
@@ -131,7 +181,7 @@ impl<R: MolecularReal> Solid<R> {
         let t: Vec<DMatrix<R>> = (0..naux)
             .map(|p| {
                 let w: Vec<R> = tables.phi_w.row(p).iter().copied().collect();
-                real_product(&column_scaled(chi, &w), &chi.transpose())
+                point_sum(&column_scaled(chi, &w), chi)
             })
             .collect();
         let c = self.local_solve(tables, &t)?;
@@ -186,7 +236,10 @@ impl<R: MolecularReal> Solid<R> {
         degeneracy: f64,
     ) -> Result<(Vec<Matrix<R>>, R)> {
         let tables = self.fit_tables(omega)?;
-        let (t, c) = self.local_integrals(&tables)?;
+        let (mut t, c) = self.local_integrals(&tables)?;
+        if self.fit_coulomb {
+            t = self.fitted_local_partner(&tables, &c);
+        }
         let vm = if omega > 0. {
             0.
         } else {
@@ -196,7 +249,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut matrices = vec![];
         let mut energy = R::ZERO;
         for (b, cb) in coefficients.iter().enumerate() {
-            let used = Self::used_bands(&occupations[b]);
+            let used = self.used_bands(&occupations[b]);
             let d = Self::local_density(cb, &occupations[b], &used, R::constant(degeneracy));
             let mut op = self.fit_local_block((&t, &c), &d, frac);
             // The potential of an isolated hole: `v_M S D S` (a constant per unit overlap).
@@ -229,7 +282,7 @@ impl<R: MolecularReal> Solid<R> {
             .enumerate()
             .map(|(b, cb)| {
                 let occ_all = &state.occupations[b];
-                let used = Self::used_bands(occ_all);
+                let used = self.used_bands(occ_all);
                 let cu = DMatrix::from_fn(cb.nrows(), used.len(), |a, i| cb[(a, used[i])]);
                 LocalInput {
                     densities: vec![Self::local_density(cb, occ_all, &used, degeneracy)],
@@ -364,7 +417,10 @@ impl<R: MolecularReal> Solid<R> {
         (fraction, omega): (f64, f64),
     ) -> Result<(Vec<Matrix<R>>, R)> {
         let tables = self.fit_tables(omega)?;
-        let (t, c) = self.local_integrals(&tables)?;
+        let (mut t, c) = self.local_integrals(&tables)?;
+        if self.fit_coulomb {
+            t = self.fitted_local_partner(&tables, &c);
+        }
         let vm = if omega > 0. {
             0.
         } else {
@@ -375,7 +431,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut matrices = vec![];
         let mut energy = R::ZERO;
         for (b, cb) in coefficients.iter().enumerate() {
-            let used = Self::used_bands(&occupations[b]);
+            let used = self.used_bands(&occupations[b]);
             let d = Self::local_density(cb, &occupations[b], &used, R::ONE);
             let mut op = Matrix::<R>::zeros(2 * m, 2 * m);
             for (s, sp) in SPIN_BLOCKS {
@@ -416,7 +472,7 @@ impl<R: MolecularReal> Solid<R> {
             .iter()
             .enumerate()
             .map(|(b, c)| {
-                let used = Self::used_bands(&occupations[b]);
+                let used = self.used_bands(&occupations[b]);
                 let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
                 let part = |s: usize| {
                     let half = DMatrix::from_fn(m, used.len(), |a, i| cu[(s * m + a, i)]);

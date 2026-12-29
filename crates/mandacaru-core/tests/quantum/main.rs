@@ -1,3 +1,5 @@
+#[path = "../common/basis_specs.rs"]
+mod basis_specs;
 mod product_ansatz_support;
 mod search_support;
 mod shared_state_support;
@@ -10,6 +12,7 @@ mod born_charges;
 mod configuration;
 mod davidson;
 mod deflation;
+mod device_float32;
 mod dynamics;
 mod energy_error;
 mod execution;
@@ -44,6 +47,7 @@ mod sector;
 mod shared_state_actions;
 mod shared_state_bits;
 mod shared_state_failure;
+mod shared_state_float32;
 mod shared_state_memory;
 mod shared_state_refusals;
 mod shared_state_traffic;

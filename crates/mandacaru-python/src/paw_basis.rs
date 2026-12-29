@@ -3,6 +3,7 @@
 //! The crystal setup calls the same recipe in Rust; a molecule hands its dataset record and its
 //! recipe over here and receives the radial shells and what the recipe resolved (for the run log).
 use super::{array, error, paw_record, PyContext};
+use mandacaru_math::storage::Precision;
 use mandacaru_paw::{basis_recipe, basis_recipe::Recipe};
 use pyo3::{
     exceptions::PyValueError,
@@ -17,20 +18,26 @@ fn recipe(text: &str) -> PyResult<Recipe> {
 }
 
 /// `{"shells": [(n, l, zeta, polarization, diffuse, r, values)], "confined": [...],
-/// "polarization": {...} | None, "diffuse": [...]}`.
+/// "polarization": {...} | None, "diffuse": [...]}`, computed in the arithmetic of `precision`.
 #[pyfunction]
+#[pyo3(signature=(context, payload, tables, recipe_json, precision="float64"))]
 fn paw_basis<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     payload: &str,
     tables: &Bound<'py, PyDict>,
     recipe_json: &str,
+    precision: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
+    let precision = Precision::parse(precision).map_err(error)?;
     let dataset = paw_record::import(ctx, payload, tables)?;
     let recipe = recipe(recipe_json)?;
     let (shells, report) = py
-        .detach(|| basis_recipe::species(ctx, &dataset, &recipe))
+        .detach(|| match precision {
+            Precision::Float64 => basis_recipe::species(ctx, &dataset, &recipe),
+            Precision::Float32 => basis_recipe::species_in::<f32>(ctx, &dataset, &recipe),
+        })
         .map_err(error)?;
     let out = PyDict::new(py);
     let list = PyList::empty(py);
@@ -109,16 +116,22 @@ fn paw_basis<'py>(
 /// The states a dataset's basis is built on, `[(l, state, n, semicore, empty, level)]`: every
 /// occupied reference state, then the bound level of every empty channel that has one.
 #[pyfunction]
+#[pyo3(signature=(context, payload, tables, precision="float64"))]
 fn paw_basis_states<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     payload: &str,
     tables: &Bound<'py, PyDict>,
+    precision: &str,
 ) -> PyResult<Vec<(u32, usize, usize, bool, bool, Option<f64>)>> {
     let ctx = &context.inner;
+    let precision = Precision::parse(precision).map_err(error)?;
     let dataset = paw_record::import(ctx, payload, tables)?;
     let states = py
-        .detach(|| basis_recipe::basis_states(ctx, &dataset))
+        .detach(|| match precision {
+            Precision::Float64 => basis_recipe::basis_states(ctx, &dataset),
+            Precision::Float32 => basis_recipe::basis_states_in::<f32>(ctx, &dataset),
+        })
         .map_err(error)?;
     Ok(states
         .into_iter()

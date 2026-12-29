@@ -39,21 +39,31 @@ fn matrix(arrays: &mut Arrays, v: &Value, n: usize) -> Result<DMatrix<f64>> {
 /// A reference density matrix held at the scalar `R`: at float32 the rounded matrix of a channel
 /// with a zero occupation has eigenvalues of rounding size below zero, which the screened-hybrid
 /// terms refuse as "not positive". Those within a few float32 epsilons of the largest eigenvalue
-/// are set to zero; a deeper negative one is kept, and still refused. Float64 returns the matrix
-/// unchanged.
-fn positive_in<R: Real>(matrix: DMatrix<f64>) -> DMatrix<f64> {
+/// are set to zero; a deeper negative one is kept, and still refused. The decomposition, the
+/// floor and the rebuilt matrix are all formed in `R`; the result is stored widened. Float64
+/// returns the matrix unchanged.
+fn positive_in<R: Real>(matrix: DMatrix<R>) -> Result<DMatrix<f64>> {
+    let stored = |m: DMatrix<R>| m.map(|x| x.report());
     if R::PRECISION == mandacaru_math::storage::Precision::Float64 {
-        return matrix;
+        return Ok(stored(matrix));
     }
-    let eigen = nalgebra::SymmetricEigen::new(matrix.clone());
-    let scale = eigen.eigenvalues.iter().fold(0_f64, |m, o| m.max(o.abs()));
-    let floor = -64. * f64::from(f32::EPSILON) * scale;
-    let lowest = eigen.eigenvalues.iter().fold(0_f64, |m, o| m.min(*o));
-    if lowest >= 0. || lowest < floor {
-        return matrix;
+    let (values, vectors) = mandacaru_math::linalg::checked_lower_symmetric(matrix.clone())?;
+    let scale = values
+        .iter()
+        .fold(R::ZERO, |m, o| if o.mag() > m { o.mag() } else { m });
+    let floor = -R::constant(64.) * R::EPS * scale;
+    let lowest = values
+        .iter()
+        .fold(R::ZERO, |m, &o| if o < m { o } else { m });
+    if lowest >= R::ZERO || lowest < floor {
+        return Ok(stored(matrix));
     }
-    let values = eigen.eigenvalues.map(|o| o.max(0.));
-    &eigen.eigenvectors * DMatrix::from_diagonal(&values) * eigen.eigenvectors.transpose()
+    // Only the negative part is taken off: rebuilding the whole matrix from its modes would
+    // round every entry again, this leaves the entries the clipping does not reach as they are.
+    let lifted = values.map(|o| if o < R::ZERO { -o } else { R::ZERO });
+    Ok(stored(
+        matrix + &vectors * DMatrix::from_diagonal(&lifted) * vectors.transpose(),
+    ))
 }
 pub struct Channel {
     pub l: usize,
@@ -344,11 +354,7 @@ impl Species {
         Self::parse_with_options_in::<f64>(ctx, v, arrays, raw)
     }
 
-    pub fn from_dataset(
-        ctx: &Context,
-        ds: &crate::record::PawDataset,
-        raw: bool,
-    ) -> Result<Self> {
+    pub fn from_dataset(ctx: &Context, ds: &crate::record::PawDataset, raw: bool) -> Result<Self> {
         Self::from_dataset_for(ctx, ds, raw, None)
     }
 
@@ -558,10 +564,10 @@ impl Species {
                 coupling: (&transform * coupling * transform.transpose()).map(|x| x.report()),
                 overlap: (&transform * overlap * transform.transpose()).map(|x| x.report()),
                 reference: positive_in::<R>(if raw {
-                    (b.transpose() * reference * b).map(|x| x.report())
+                    b.transpose() * reference * b
                 } else {
-                    reference.map(|x| x.report())
-                }),
+                    reference
+                })?,
                 xc: DMatrix::zeros(refs, refs),
                 core_exchange: DMatrix::zeros(refs, refs),
                 weights: shell_weights,
@@ -571,15 +577,16 @@ impl Species {
             transforms.push(transform);
         }
 
-        let core_offset = terms.core_offset.report();
         let shift = functional
             .and_then(|f| crate::meta_sphere::sphere_functional(f, ds))
-            .map(|target| crate::meta_sphere::SphereShift::new(ctx, ds, target))
+            .map(|target| crate::meta_sphere::SphereShift::new_in::<R>(ctx, ds, target))
             .transpose()?;
-        let mut dft_constant = ds.one_center_energy + core_offset;
+        // The record's constant is rounded once to `R` and every sum is formed in `R`.
+        let mut dft_constant = <R as Real>::constant(ds.one_center_energy) + terms.core_offset;
         if let Some(shift) = &shift {
-            dft_constant += shift.constant;
+            dft_constant += <R as Real>::constant(shift.constant);
         }
+        let dft_constant = dft_constant.report();
         let xc_core = Cubic::new_in::<R>(
             ctx,
             ctx.copy_slice(r_slice)?,
@@ -607,7 +614,9 @@ impl Species {
                 // meta-GGA block replaces it (`ch.xc` stays the record's, which the Hartree-Fock
                 // removal of the semilocal part subtracts).
                 let block = block.map(|x| <R as Real>::constant(x));
-                ch.coupling += (&transform * block * transform.transpose()).map(|x| x.report());
+                ch.coupling = (ch.coupling.map(<R as Real>::constant)
+                    + &transform * block * transform.transpose())
+                .map(|x| x.report());
             }
             ch.core_exchange = block.core_exchange.map(|x| x.report());
             let mix = |waves: &Vec<Vec<f64>>| {
@@ -640,11 +649,7 @@ impl Species {
                 .projectors
                 .iter()
                 .map(|t| {
-                    Cubic::new_in::<R>(
-                        ctx,
-                        ctx.copy_slice(r_slice)?,
-                        ctx.copy_slice(t.as_slice())?,
-                    )
+                    Cubic::new_in::<R>(ctx, ctx.copy_slice(r_slice)?, ctx.copy_slice(t.as_slice())?)
                 })
                 .collect::<Result<Vec<_>>>()?;
             spin_orbit.push(SpinOrbitChannel {
@@ -661,10 +666,7 @@ impl Species {
         // where the waves are not the large combinations of the raw ones ([`Species::dual`]).
         let dual = if raw && <R as Real>::PRECISION == mandacaru_math::storage::Precision::Float32 {
             Some(Box::new(Self::from_dataset_in::<R>(
-                ctx,
-                ds,
-                false,
-                functional,
+                ctx, ds, false, functional,
             )?))
         } else {
             None
@@ -1010,10 +1012,10 @@ impl Species {
                 coupling: (&transform * coupling * transform.transpose()).map(|x| x.report()),
                 overlap: (&transform * overlap * transform.transpose()).map(|x| x.report()),
                 reference: positive_in::<R>(if raw {
-                    (b.transpose() * reference * b).map(|x| x.report())
+                    b.transpose() * reference * b
                 } else {
-                    reference.map(|x| x.report())
-                }),
+                    reference
+                })?,
                 xc: DMatrix::zeros(refs, refs),
                 core_exchange: DMatrix::zeros(refs, refs),
                 weights: shell_weights,
@@ -1022,8 +1024,8 @@ impl Species {
             });
             transforms.push(transform);
         }
-        let core_offset = terms.core_offset.report();
-        let dft_constant = number(&v["one_center_energy"])? + core_offset;
+        let dft_constant =
+            (<R as Real>::constant(number(&v["one_center_energy"])?) + terms.core_offset).report();
         let xc_core = Cubic::new_in::<R>(ctx, ctx.copy_slice(r.as_slice())?, xc_core)?;
         // A payload that names the stored kinetic-energy density of its core (a version 4
         // record's `smooth_core_tau`) is read; one without it has the von Weizsaecker form of
@@ -1063,10 +1065,7 @@ impl Species {
         }
         let dual = match companion {
             Some(mut copy) => Some(Box::new(Self::parse_with_options_in::<R>(
-                ctx,
-                v,
-                &mut copy,
-                false,
+                ctx, v, &mut copy, false,
             )?)),
             None => None,
         };

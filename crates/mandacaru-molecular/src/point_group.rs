@@ -430,6 +430,17 @@ fn joint_axes(operations: &[Matrix3<f64>]) -> Matrix3<f64> {
     }
     let combination = (combination + combination.transpose()) * 0.5;
     let eigen = combination.symmetric_eigen();
+    // The Jacobi fallback of the check cannot fail on a 3 x 3 matrix of these integers.
+    let (values, vectors) = mandacaru_math::linalg::verify_symmetric(
+        nalgebra::DMatrix::from_column_slice(3, 3, combination.as_slice()),
+        nalgebra::DVector::from_column_slice(eigen.eigenvalues.as_slice()),
+        nalgebra::DMatrix::from_column_slice(3, 3, eigen.eigenvectors.as_slice()),
+    )
+    .expect("a 3 x 3 symmetric matrix has an accurate eigen decomposition");
+    let eigen = nalgebra::SymmetricEigen {
+        eigenvalues: Vector3::from_column_slice(values.as_slice()),
+        eigenvectors: Matrix3::from_column_slice(vectors.as_slice()),
+    };
     let mut order: Vec<usize> = (0..3).collect();
     order.sort_by(|&a, &b| eigen.eigenvalues[a].total_cmp(&eigen.eigenvalues[b]));
     // Two sign patterns are at least 2 apart (above), far above this gap.

@@ -10,6 +10,7 @@ hands the solution back as a result. What the route does not build raises by nam
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 
@@ -24,9 +25,8 @@ NAME = "NAO-AE"
 
 
 def is_route(driver, geometry) -> bool:
-    """Whether ``geometry`` is a crystal of a ``NAO-AE`` calculation (periodic along some axis; the route refuses a partial boundary)."""
-    spec = getattr(driver, "_basis_spec", None)
-    return spec is not None and spec.get("name") == NAME and geometry is not None and any(geometry.pbc)
+    """Whether ``geometry`` is a crystal of a ``NAO-AE`` calculation (periodic along some axis: a chain, a layer or a bulk)."""
+    return (spec := getattr(driver, "_basis_spec", None)) is not None and spec.get("name") == NAME and geometry is not None and any(geometry.pbc)
 
 
 def route(driver, geometry, base):
@@ -36,16 +36,24 @@ def route(driver, geometry, base):
     route does not build raises by name."""
     if not is_route(driver, geometry):
         return base
-    _native.nao_ae_crystal_refusals(driver._constructor_options, driver.method, driver._periodic_options.get("smearing", "fermi-dirac"), list(geometry.pbc), list(geometry.magnetic_moments))
-    if (driver._basis_spec.get("spin_orbit") or geometry.moment_vectors is not None) and driver.method not in ("dft", "ghf"):
-        raise NotImplementedError("the spin-orbit and noncollinear NAO-AE crystal is a method='dft' state (semilocal functional)")
+    _native.nao_ae_crystal_refusals(driver._constructor_options, driver.method, driver._periodic_options.get("smearing", "fermi-dirac"), list(geometry.pbc), list(geometry.magnetic_moments), geometry.moment_vectors is not None)
     if driver.method in ("dft", "rhf", "uhf", "ghf"):
         return "periodic_dft"
     check_geometry(driver, geometry)
-    request = {k: v for k, v in _request(driver, geometry).items() if k in ("numbers", "positions", "cell", "spec_json", "mesh", "charge", "precision", "ghosts", "gamma", "tolerance", "max_iterations")}
-    model, _, driver.n_supercells, *report = (_native.nao_ae_crystal_embedded_model(driver.context, embedding=driver._embedding, **request) if driver._embedding is not None else _native.nao_ae_crystal_model(driver.context, **request))
-    driver._embedded = report[0] if report else None
-    driver._supplied_model = model if driver._active_spec is None else model.active_space(json.dumps(driver._active_spec))
+    keys = ("numbers", "positions", "cell", "spec_json", "mesh", "charge", "precision", "ghosts", "gamma", "tolerance", "max_iterations", "pbc", "spin_orbit") + (("hubbard_u", "solvent_json") if driver._embedding is not None else ())
+    request = {k: v for k, v in _request(driver, geometry).items() if k in keys}
+    # A spinor model is double-factorized from its integrals, inside the build that holds them.
+    factorize = driver._basis_spec.get("spin_orbit") and driver._embedding is None and driver._two_body_representation != "dense"
+    if factorize:
+        request["factorization"] = (None if driver._active_spec is None else json.dumps(driver._active_spec), driver._two_body_truncation_ha)
+    model, _, driver.n_supercells, *report =(_native.nao_ae_crystal_embedded_model(driver.context, embedding=driver._embedding, **request) if driver._embedding is not None else _native.nao_ae_crystal_model(driver.context, **request))
+    driver._embedded, driver._nao_bloch, driver._finite_size = (report[0], None, None) if driver._embedding is not None else (None, report[0], ("crystal", report[1]) if report[1] is not None else None)
+    for energy, degeneracy in model.unframed_levels:
+        warnings.warn(f"the {degeneracy}-fold degenerate level at {energy:.6f} Ha of the crystal has no operator that fixes its orbitals: a truncated ansatz or an active space that cuts it depends on the eigensolver's choice", RuntimeWarning, stacklevel=3)
+    if not factorize:
+        model = model if driver._active_spec is None else model.active_space(json.dumps(driver._active_spec))
+        model = model if driver._two_body_representation == "dense" else model.double_factorized(driver._two_body_truncation_ha)
+    driver._supplied_model = model
     return "supplied_quantum"
 
 
@@ -55,7 +63,7 @@ def _request(driver, geometry):
 
     atoms, (size, gamma, _), options = atoms_from_geometry(geometry), monkhorst_pack_kpts(driver._kpts_spec), driver._periodic_options
     return dict(
-        numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(), spec_json=json.dumps({**driver._basis_spec, **({"fit": json.loads(driver._two_body_fit)} if driver._two_body_fit and driver.method in ("dft", "rhf", "uhf", "ghf") else {})}), functional="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc, mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=driver.method == "uhf" or driver._unrestricted, charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, symmetry=bool(driver._periodic_symmetry), free_moment=bool(driver._periodic_options.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments],
+        pbc=[bool(p) for p in geometry.pbc], numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(), spec_json=json.dumps({**driver._basis_spec, **({"fit": json.loads(driver._two_body_fit)} if driver._two_body_fit else {})}), functional="hf" if driver.method in ("rhf", "uhf", "ghf") else driver.xc, mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=driver.method == "uhf" or driver._unrestricted, charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, symmetry=bool(driver._periodic_symmetry), free_moment=bool(driver._periodic_options.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments],
         **({"spin_orbit": True} if driver._basis_spec.get("spin_orbit") else {}), **({"ghf": True} if driver.method == "ghf" else {}), **({"moment_vectors": geometry.moment_vectors.tolist()} if geometry.moment_vectors is not None else {}), **({"smearing_ha": float(options["width_ha"])} if "width_ha" in options else {}), **{k: options[k] for k in ("tolerance", "max_iterations", "smearing", "exxdiv_treatment", "multigrid_scf") if k in options}, **({"ghosts": list(geometry.ghosts)} if geometry.ghosts else {}), **({"hubbard_u": driver._hubbard_u} if driver._hubbard_u is not None else {}), **({"solvent_json": json.dumps(driver._solvent_options)} if driver._solvent_options else {}))
 
 
@@ -80,7 +88,7 @@ class NaoAeCrystalResult(CalculationResult):
                 qp_eigenvalues=qp_list,
                 **{k: o[k] for k in keys if k in o},
             )
-        return _native.nao_ae_crystal_excitations(self.context, **{**self._request, **o}, energy_scale=scale, unit=unit)
+        return _native.nao_ae_crystal_excitations(self.context, **{**_native.nao_ae_three_periodic(self._request, "linear response"), **o}, energy_scale=scale, unit=unit)
 
     def response(self, _r, atomic_units, **o):
         return self._run(atomic_units, **{**o, "kernel": o.get("kernel") or "adiabatic"})["excitations"]
@@ -90,7 +98,7 @@ class NaoAeCrystalResult(CalculationResult):
         return self._run(atomic_units, dielectric=True, **{"approximation": default_approx, **o})["dielectric"]
 
     def propagate(self, _r, atomic_units, **o):
-        return _native.nao_ae_crystal_real_time(self.context, **{**self._request, **o}, atomic_units=atomic_units)
+        return _native.nao_ae_crystal_real_time(self.context, **{**_native.nao_ae_three_periodic(self._request, "real-time propagation"), **o}, atomic_units=atomic_units)
 
     magnetic_moments, partial_charges = (lambda self, **_: moments(self)), (lambda self, method="mulliken", **_: partial_charges(self, method))  # noqa: E731
 
@@ -122,28 +130,19 @@ class NaoAeCrystalResult(CalculationResult):
         return np.asarray(self._raw["eigenvalues_hartree"], dtype=float)
 
 
-def _warm_start_key(request):
-    return (
-        tuple(request["numbers"]), tuple(request["mesh"]), request["functional"], request["spec_json"],
-        bool(request["unrestricted"]), bool(request["gamma"]), bool(request["symmetry"]), request["precision"],
-        bool(request.get("spin_orbit", False)), bool(request.get("ghf", False)), request.get("solvent_json"),
-    )
-
-
 def solve(driver, geometry):
     """Solve the ``NAO-AE`` ground state of the crystal ``geometry`` and return the result."""
     request = _request(driver, geometry)
     req_derivs = driver._session.requested_derivatives()
-    warm_key = _warm_start_key(request)
+    warm_key = _native.nao_ae_warm_start_key(request)
     prev = getattr(driver, "_last_nao_ae_state", None)
     guess_state = prev[1] if (driver._load_state is None and prev is not None and prev[0] == warm_key) else None
     with driver._stage("self-consistent field (SCF)"):
-        solved = _native.nao_ae_crystal(driver.context, prepare_derivatives=bool(req_derivs.get("forces") or req_derivs.get("stress")), save_state=driver._save_state, load_state=driver._load_state, guess_state=guess_state, atomic_units=driver._atomic_units, **request)
+        solved = _native.nao_ae_crystal(driver.context, prepare_derivatives=bool(req_derivs.get("forces") or req_derivs.get("stress")), save_state=driver._save_state, load_state=driver._load_state, guess_state=guess_state, atomic_units=driver._atomic_units, excited_state=driver._scf_options.get("excited_state"), **request)
     if "crystal_state" in solved and solved.get("converged"):
         driver._last_nao_ae_state = (warm_key, solved["crystal_state"])
     result = NaoAeCrystalResult(method=driver.method, context=driver.context, atomic_units=driver._atomic_units, raw=dict(solved, energy=solved["energy_hartree"], free_energy=solved["energy_hartree"]), dispersion=driver._dispersion(geometry))
-    result._request = request
-    result._want_stress = bool(req_derivs.get("stress"))
+    result._request, result._want_stress = request, bool(req_derivs.get("stress"))
     return result
 
 
@@ -155,6 +154,7 @@ def hubbard_response(driver, result, alpha, scale, unit, self_consistent):
 def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), header_written=False, scf_clock_times=()):
     """The blocks of a ``NAO-AE`` crystal run in ``targets``: ``[SYSTEM]``, ``[BASIS]``, ``[SCF SETUP]``, ``[SCF ITERATIONS]`` and ``[SCF SUMMARY]``."""
     from ase.data import chemical_symbols
+    from ..models.radial import ZETA_NAMES
     from ..utils.logging import Logger
 
     raw, spec = result._raw, driver._basis_spec
@@ -162,12 +162,13 @@ def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), he
         if not header_written:
             log.write_system(symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions, units=geometry.units, cell=geometry.cell, pbc=geometry.pbc, magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors))
         if "BASIS" not in live_emitted:
-            log.write_basis({"name": NAME, "size": spec.get("size", "DZP"), "integration_level": spec.get("integration_level", 1), "m_orbitals": raw["m_orbitals"], "n_points": raw["n_points"], "precision": driver._precision, "integration_grid": "atom-centered (grid_spacing ignored for integration)"})
+            # The specification holds the size resolved into its two counts.
+            log.write_basis({"name": NAME, "size": next(name for name, counts in ZETA_NAMES.items() if counts == (spec["n_zeta"], spec["n_polarization"])), "integration_level": spec.get("integration_level", 1), "m_orbitals": raw["m_orbitals"], "n_points": raw["n_points"], "precision": driver._precision, "integration_grid": "atom-centered (grid_spacing ignored for integration)"})
         if "SCF SETUP" not in live_emitted:
             log.write_block("SCF SETUP", {"functional": result._request["functional"], "mesh": str(tuple(result._request["mesh"])), "nk_full": len(raw["kpoints_fractional"]), "nk_ibz": len(raw["ibz_kpoints_fractional"]), "symmetry_operations": raw["symmetry_operations"], "n_points": raw["n_points"], "m_orbitals": raw["m_orbitals"], "bloch_memory_mib": f"{raw['bloch_memory_mib']:.3f}", "compute_device": driver.context.compute_device()})
         if "SCF ITERATIONS" not in live_emitted:
             log.write_scf_iterations(raw.get("scf_iterations", ()), result.energy_unit, energy_name="free_energy", clock_times=scf_clock_times)
-        log.write_block("SCF SUMMARY", {"converged": result.success, "iterations": raw["iterations"], f"energy_{result.energy_unit}": result.optimal_energy}, framed=True)
+        log.write_block("SCF SUMMARY", {"converged": result.success, "iterations": raw["n_iterations"],f"energy_{result.energy_unit}": result.optimal_energy, **({"multigrid_scf": raw["multigrid_scf"]} if raw.get("multigrid_scf") else {})}, framed=True)
         if result.solvation is not None:
             log._emit("")
             log._emit(result.solvation.txt.rstrip())

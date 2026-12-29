@@ -230,9 +230,9 @@ fn one_body_items(integrals: &MolecularIntegrals) -> Vec<Item> {
 }
 
 /// A zigzag chain of `atoms` hydrogen atoms (0.9 Angstrom apart along z, 0.3 off the axis in
-/// turn, so no orbital pair is degenerate by symmetry) carrying generated hydrogen-like orbitals
-/// (`HAO`) with `virtual_orbitals` empty shells on every atom (five functions per atom with two),
-/// on a 0.5 Angstrom grid. The box is wide enough that the padded transform of the Poisson solve
+/// turn, so no orbital pair is degenerate by symmetry) carrying the Gaussian basis with
+/// `virtual_orbitals` empty shells on every atom (five functions per atom with two), on a 0.5
+/// Angstrom grid. The box is wide enough that the padded transform of the Poisson solve
 /// has more points than the 32768 below which it runs on one worker.
 fn chain(
     ctx: &Context,
@@ -257,7 +257,7 @@ fn chain(
         ctx,
         geometry,
         grid,
-        &format!(r#"{{"name":"HAO","virtual_orbitals":{virtual_orbitals}}}"#),
+        crate::basis_specs::gto_hydrogen(virtual_orbitals),
         "spectral",
         tolerance,
     )
@@ -283,7 +283,7 @@ fn scf() -> ScfOptions {
 
 #[test]
 fn closed_shell_scf_on_generated_orbitals_is_bitwise_the_same_on_every_layout() {
-    require_bitwise("HAO H8 RHF, LDA and PBE", |ctx| {
+    require_bitwise("Gaussian H8 RHF, LDA and PBE", |ctx| {
         let base = chain(ctx, 8, 2, None);
         let mut items = one_body_items(&base);
         let rhf = base.mean_field("rhf", [4, 4], &scf()).unwrap();
@@ -298,7 +298,7 @@ fn closed_shell_scf_on_generated_orbitals_is_bitwise_the_same_on_every_layout() 
 
 #[test]
 fn open_shell_scf_on_generated_orbitals_is_bitwise_the_same_on_every_layout() {
-    require_bitwise("HAO H7 UHF, LDA and PBE", |ctx| {
+    require_bitwise("Gaussian H7 UHF, LDA and PBE", |ctx| {
         let base = chain(ctx, 7, 2, None);
         let mut items = Vec::new();
         let uhf = base.mean_field("uhf", [4, 3], &scf()).unwrap();
@@ -374,7 +374,7 @@ fn open_shell_scf_on_paw_orbitals_is_bitwise_the_same_on_every_layout() {
 
 #[test]
 fn spinor_scf_is_bitwise_the_same_on_every_layout() {
-    require_bitwise("generalized Hartree-Fock on HAO H6", |ctx| {
+    require_bitwise("generalized Hartree-Fock on Gaussian H6", |ctx| {
         // One empty shell per atom: the spinor has 24 orbitals, on the grid of the six-atom chain.
         let base = chain(ctx, 6, 1, None);
         let ghf = base.mean_field("ghf", [3, 3], &scf()).unwrap();
@@ -435,7 +435,7 @@ fn eri_items(eri: &Arc<Eri>, tensor: bool) -> Vec<Item> {
 fn the_cholesky_vectors_and_pivots_from_the_grid_are_bitwise_the_same_on_every_layout() {
     // A loose and a tight tolerance: the second keeps many more pivots.
     for tolerance in [1e-3, 1e-8] {
-        require_bitwise(&format!("HAO H7 Cholesky at {tolerance:e}"), |ctx| {
+        require_bitwise(&format!("Gaussian H7 Cholesky at {tolerance:e}"), |ctx| {
             let base = chain(ctx, 7, 2, Some(tolerance));
             let eri = base.eri().unwrap();
             let items = eri_items(&eri, false);
@@ -476,11 +476,11 @@ const ACTIVE_SPACE: &str = r#"{"orbitals": 5, "frozen": [0]}"#;
 #[test]
 fn the_active_space_transform_is_bitwise_the_same_on_every_layout() {
     // The Coulomb factors of generated orbitals, then those of a PAW basis with their augmentation.
-    require_bitwise("four-index transforms of H6 HAO and H4 PAW", |ctx| {
+    require_bitwise("four-index transforms of H6 Gaussian and H4 PAW", |ctx| {
         let mut items = Vec::new();
         let base = chain(ctx, 6, 2, Some(1e-6));
         let state = base.mean_field("rhf", [3, 3], &scf()).unwrap();
-        items.extend(transform_items(ctx, &base, &state, "HAO"));
+        items.extend(transform_items(ctx, &base, &state, "Gaussian"));
         drop((state, base));
         let base = paw_chain(ctx, 4, "lda");
         let state = base.mean_field("rhf", [2, 2], &scf()).unwrap();
@@ -540,21 +540,24 @@ fn transform_items(
 fn the_double_factorized_leaves_are_bitwise_the_same_on_every_layout() {
     // The Cholesky leaves of generated orbitals, whole and truncated, then the augmentation
     // leaves a PAW basis adds to them.
-    require_bitwise("double-factorized leaves of H6 HAO and H4 PAW", |ctx| {
-        let mut items = Vec::new();
-        let base = chain(ctx, 6, 2, Some(1e-6));
-        let state = base.mean_field("rhf", [3, 3], &scf()).unwrap();
-        for truncation in [0., 1e-4] {
-            items.extend(leaf_items(ctx, &base, &state, "HAO", truncation));
-        }
-        drop((state, base));
-        let base = paw_chain(ctx, 4, "lda");
-        let state = base.mean_field("rhf", [2, 2], &scf()).unwrap();
-        for truncation in [0., 1e-4] {
-            items.extend(leaf_items(ctx, &base, &state, "PAW", truncation));
-        }
-        items
-    });
+    require_bitwise(
+        "double-factorized leaves of H6 Gaussian and H4 PAW",
+        |ctx| {
+            let mut items = Vec::new();
+            let base = chain(ctx, 6, 2, Some(1e-6));
+            let state = base.mean_field("rhf", [3, 3], &scf()).unwrap();
+            for truncation in [0., 1e-4] {
+                items.extend(leaf_items(ctx, &base, &state, "Gaussian", truncation));
+            }
+            drop((state, base));
+            let base = paw_chain(ctx, 4, "lda");
+            let state = base.mean_field("rhf", [2, 2], &scf()).unwrap();
+            for truncation in [0., 1e-4] {
+                items.extend(leaf_items(ctx, &base, &state, "PAW", truncation));
+            }
+            items
+        },
+    );
 }
 
 /// The double-factorized active model of `state` at `truncation`: its leaves' eigenvalues and
@@ -591,7 +594,7 @@ fn leaf_items(
 fn the_replayed_coulomb_pivots_are_bitwise_the_same_on_every_layout() {
     // The pivots of the first factorization are replayed at the same geometry: the columns are
     // known in advance and every lane computes the next ones.
-    require_bitwise("HAO H7 replayed Cholesky pivots", |ctx| {
+    require_bitwise("Gaussian H7 replayed Cholesky pivots", |ctx| {
         let base = chain(ctx, 7, 2, Some(1e-5));
         let replayed = base
             .at_geometry_with_fixed_pivots(base.geometry.clone())
@@ -748,7 +751,7 @@ fn the_one_body_matrices_are_bitwise_the_same_when_the_budget_cuts_the_lanes() {
             ctx,
             geometry,
             grid,
-            r#"{"name":"HAO","virtual_orbitals":2}"#,
+            crate::basis_specs::GTO_SPLIT_P,
             "spectral",
             None,
         )?;

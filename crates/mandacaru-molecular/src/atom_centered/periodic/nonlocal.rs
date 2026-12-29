@@ -4,6 +4,7 @@
 //! kernel, and its potentials, forces and stress are exact derivatives of it.
 use super::lattice::Cell;
 use crate::atom_centered::nonlocal::{locals, seconds, Local, Nonlocal, Second, SOURCE_FLOOR};
+use crate::atom_centered::nonlocal_curve::{local, Ser};
 use mandacaru_math::Real;
 use mandacaru_models::nonlocal::beta;
 use rayon::prelude::*;
@@ -631,4 +632,175 @@ impl<R: Real> Kernel<R> {
         }
         (d_v, d_s)
     }
+}
+
+/// The first or second derivative, along a change of the density, of everything the pair sum
+/// gives: the point potentials, the energy per unit weight and the explicit pair derivative.
+pub struct Curve<R> {
+    /// `dE/dn` per unit weight.
+    pub scalar: Vec<R>,
+    /// `dE/d(grad n)` per unit weight.
+    pub vector: [Vec<R>; 3],
+    /// The derivative of the energy with respect to the weight of each point.
+    pub energy: Vec<R>,
+    /// The gradient of [`pair_derivatives`] (`3 * atoms`) and its strain derivative.
+    pub force: Vec<R>,
+    pub virial: [[R; 3]; 3],
+}
+
+/// The pair sum along `n + t dn` (gradients `grad + t dgrad`): the first and the second
+/// derivative at `t = 0` of the fields of [`evaluate`] and of [`pair_derivatives`], by truncated
+/// Taylor series of the same expressions (one pass over the pairs for both).
+#[allow(clippy::too_many_arguments)]
+pub fn curve<R: Real>(
+    points: &[[f64; 3]],
+    weight: &[R],
+    (n, grad): (&[R], &[Vec<R>; 3]),
+    (dn, dgrad): (&[R], &[Vec<R>; 3]),
+    (b, cutoff): (f64, R),
+    (cell, reach): (&Cell, f64),
+    (owner, centers): (&[usize], &[[f64; 3]]),
+) -> [Curve<R>; 2] {
+    let count = points.len();
+    let two = R::constant(2.);
+    let zero = Ser::constant(R::ZERO);
+    let active: Vec<usize> = (0..count).filter(|&g| n[g] > cutoff).collect();
+    let density = |g: usize| Ser([n[g], dn[g], R::ZERO]);
+    let locals_of: Vec<_> = active
+        .iter()
+        .map(|&g| {
+            let dot = |a: &[Vec<R>; 3], b: &[Vec<R>; 3]| -> R {
+                (0..3).fold(R::ZERO, |s, k| s + a[k][g] * b[k][g])
+            };
+            let sigma = Ser([dot(grad, grad), two * dot(grad, dgrad), dot(dgrad, dgrad)]);
+            local(density(g), sigma, b)
+        })
+        .collect();
+    // The ground state decides which sources the sum keeps and where they are.
+    let source: Vec<Source<R>> = active
+        .iter()
+        .zip(&locals_of)
+        .map(|(&g, l)| Source {
+            wt: weight[g] * l.t.0[0],
+            h: l.h.0[0],
+            at: points[g].map(R::constant),
+            owner: owner[g],
+        })
+        .collect();
+    let weighted: Vec<Ser<R>> = active
+        .iter()
+        .zip(&locals_of)
+        .map(|(&g, l)| l.t.scale(weight[g]))
+        .collect();
+    let kept: Vec<usize> = (0..source.len())
+        .filter(|&k| source[k].wt > R::constant(SOURCE_FLOOR))
+        .collect();
+    let refs: Vec<&Source<R>> = kept.iter().map(|&k| &source[k]).collect();
+    let index = Index::new(
+        &refs,
+        &source.iter().map(|s| s.at).collect::<Vec<_>>(),
+        cell,
+        reach,
+    );
+    let packed = Packed::new(&source, &kept, &index);
+    let center: Vec<[R; 3]> = centers.iter().map(|c| c.map(R::constant)).collect();
+    // `F`, `G = dF/dh_i`, the force and the virial of each target.
+    type Row<R> = (Ser<R>, Ser<R>, [Ser<R>; 3], [[Ser<R>; 3]; 3]);
+    let rows: Vec<Row<R>> = (0..source.len())
+        .into_par_iter()
+        .map(|target| {
+            let i = &source[target];
+            let hi = locals_of[target].h;
+            let oi = center[i.owner];
+            let (mut f, mut gsum) = (zero, zero);
+            let mut force = [zero; 3];
+            let mut virial = [[zero; 3]; 3];
+            index.runs(&packed.starts, i.at, |first, last, t| {
+                for s in first..last {
+                    let j = packed.owner[s];
+                    let oj = center[source[j].owner];
+                    let d: [R; 3] = std::array::from_fn(|k| i.at[k] - packed.at[k][s] - t[k]);
+                    let x = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+                    if x >= R::constant(reach * reach) {
+                        continue;
+                    }
+                    let hj = locals_of[j].h;
+                    let one = Ser::constant(R::ONE);
+                    let d1 = hi.scale(x) + one;
+                    let d2 = hj.scale(x) + one;
+                    let d3 = (hi + hj).scale(x) + Ser::constant(two);
+                    let d12 = d1 * d2;
+                    let k = (d12 * d3).inverse();
+                    let k2 = k * k;
+                    let (sw, dsw) = switch(x, reach);
+                    let wt = weighted[j];
+                    f += (wt * k).scale(sw);
+                    gsum -= (wt * k2 * (d2 * d3 + d12)).scale(x * sw);
+                    let slope = k.scale(dsw)
+                        - (k2 * (hi * d2 * d3 + hj * d1 * d3 + (hi + hj) * d12)).scale(sw);
+                    let w = wt * slope;
+                    let delta: [R; 3] = std::array::from_fn(|k| oi[k] - oj[k] - t[k]);
+                    for a in 0..3 {
+                        force[a] += w.scale(d[a]);
+                        for c in 0..3 {
+                            virial[a][c] += w.scale(d[a] * delta[c]);
+                        }
+                    }
+                }
+            });
+            let wi = weighted[target];
+            (
+                f,
+                gsum,
+                force.map(|v| (wi * v).scale(R::constant(-3.))),
+                virial.map(|row| row.map(|v| (wi * v).scale(R::constant(-1.5)))),
+            )
+        })
+        .collect();
+    let take = |s: Ser<R>| [s.0[1], two * s.0[2]];
+    let empty = || Curve {
+        scalar: vec![R::ZERO; count],
+        vector: std::array::from_fn(|_| vec![R::ZERO; count]),
+        energy: vec![R::ZERO; count],
+        force: vec![R::ZERO; 3 * centers.len()],
+        virial: [[R::ZERO; 3]; 3],
+    };
+    let mut out = [empty(), empty()];
+    let correction = R::constant(beta(b));
+    let three_halves = R::constant(1.5);
+    let mut force = vec![[zero; 3]; centers.len()];
+    let mut virial = [[zero; 3]; 3];
+    for (k, &g) in active.iter().enumerate() {
+        let l = &locals_of[k];
+        let (f, gs, ref pair_force, ref pair_virial) = rows[k];
+        let energy = take(density(g).scale(correction) - (l.t * f).scale(three_halves));
+        let scalar = take(
+            Ser::constant(correction) - (f * l.dt_dn + l.t * gs * l.dh_dn).scale(three_halves),
+        );
+        let slope = -(l.t * gs * l.dh_ds).scale(three_halves);
+        let flux: [[R; 2]; 3] =
+            std::array::from_fn(|a| take(slope * Ser([grad[a][g], dgrad[a][g], R::ZERO])));
+        for (order, curve) in out.iter_mut().enumerate() {
+            curve.energy[g] = energy[order];
+            curve.scalar[g] = scalar[order];
+            for a in 0..3 {
+                curve.vector[a][g] = two * flux[a][order];
+            }
+        }
+        for a in 0..3 {
+            force[owner[g]][a] += pair_force[a];
+            for c in 0..3 {
+                virial[a][c] += pair_virial[a][c];
+            }
+        }
+    }
+    for (order, curve) in out.iter_mut().enumerate() {
+        for (atom, f) in force.iter().enumerate() {
+            for a in 0..3 {
+                curve.force[3 * atom + a] = take(f[a])[order];
+            }
+        }
+        curve.virial = virial.map(|row| row.map(|v| take(v)[order]));
+    }
+    out
 }

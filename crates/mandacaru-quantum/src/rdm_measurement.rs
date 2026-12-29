@@ -28,8 +28,9 @@
 //! state the register can hold, so no measured value depends on them). The tapered register cannot
 //! express the dropped strings at all: on a noisy device a state outside the sector is a state the
 //! circuit cannot reach, and this plan does not measure how far noise took it.
-use super::{algebra::Term, properties::SpatialRdms, tapering::Taper, Encoding, C64};
+use super::{algebra::Term, properties::SpatialRdms, tapering::Taper, Encoding, Scalar, C64};
 use mandacaru_math::{product, Context, Error, Reservation, Result};
+use num_complex::Complex;
 use std::collections::HashMap;
 
 /// One measurement basis request: `(basis_rotations, labeled_observables)`.
@@ -38,24 +39,25 @@ pub type MeasurementRequest = (Vec<(String, f64)>, Vec<(String, u32)>);
 /// Pauli coefficients at or below this are roundoff of the mapping and are not measured.
 const ZERO: f64 = 1e-14;
 
-struct Element {
+struct Element<R> {
     index: [usize; 4],
-    constant: f64,
-    terms: Vec<(u32, f64)>,
+    constant: R,
+    terms: Vec<(u32, R)>,
     /// `(a, b, k)`: terms `a < b` of this element read in one basis, whose covariance needs the
     /// product string `k` (measured in that basis on the same shots).
     pairs: Vec<(u32, u32, u32)>,
 }
 
 /// The Pauli strings that determine the spatial 1- and 2-RDMs, and how each element is assembled
-/// from their measured expectation values.
-pub struct RdmMeasurement {
+/// from their measured expectation values. The coefficients and the assembled matrices are the
+/// scalar `R` of the run.
+pub struct RdmMeasurement<R: Scalar = f64> {
     pub m: usize,
     /// The width of the register the strings act on: the tapered one when the plan has a taper.
     pub n_qubits: usize,
     strings: Vec<(u64, u64)>,
-    one: Vec<Element>,
-    two: Vec<Element>,
+    one: Vec<Element<R>>,
+    two: Vec<Element<R>>,
     bases: Vec<Group>,
     /// `(basis, Z mask)` of each product string the in-basis covariances need, indexed after
     /// the strings in [`Self::measured`].
@@ -135,10 +137,10 @@ fn canonical(index: [usize; 4]) -> [usize; 4] {
 /// merge is final: distinct strings can land on one tapered string with opposite signs, or on the
 /// identity, so the roundoff filter ([`ZERO`]) must see the sums. They are mapped in key order, so
 /// the sum of a tapered string does not depend on the hash order.
-fn on_tapered_register(
+fn on_tapered_register<R: Scalar>(
     taper: &Taper,
-    strings: HashMap<(u64, u64), f64>,
-) -> Result<HashMap<(u64, u64), f64>> {
+    strings: HashMap<(u64, u64), R>,
+) -> Result<HashMap<(u64, u64), R>> {
     let mut ordered: Vec<_> = strings.into_iter().collect();
     ordered.sort_unstable_by_key(|a| a.0);
     let mut mapped = HashMap::with_capacity(ordered.len());
@@ -146,22 +148,34 @@ fn on_tapered_register(
         let string = Term {
             x,
             z,
-            coefficient: C64::new(c, 0.),
+            coefficient: Complex::new(c, R::ZERO),
         };
         // A string with no image anticommutes with a generator: zero in the sector, dropped.
         if let Some(image) = taper.map_term(&string)? {
-            *mapped.entry((image.x, image.z)).or_default() += image.coefficient.re;
+            *mapped.entry((image.x, image.z)).or_insert(R::ZERO) += image.coefficient.re;
         }
     }
     Ok(mapped)
 }
 
 impl RdmMeasurement {
+    /// [`RdmMeasurement::in_scalar`] at float64.
+    pub fn new(
+        ctx: &Context,
+        encoding: &Encoding,
+        taper: Option<&Taper>,
+        limit: Option<usize>,
+    ) -> Result<Self> {
+        Self::in_scalar(ctx, encoding, taper, limit)
+    }
+}
+
+impl<R: Scalar> RdmMeasurement<R> {
     /// The measurement of the RDMs of `encoding`'s register, or of the tapered register `taper`
     /// reduces it to (the module's tapered-register paragraph). `limit` caps the distinct Pauli
     /// strings (`measurement_budget["observables"]`) of the register measured: the plan stops and
     /// refuses as soon as it would need more, before it is complete.
-    pub fn new(
+    pub fn in_scalar(
         ctx: &Context,
         encoding: &Encoding,
         taper: Option<&Taper>,
@@ -185,19 +199,20 @@ impl RdmMeasurement {
         let mut index: HashMap<(u64, u64), u32> = HashMap::new();
         let mut strings = Vec::new();
         let mut element =
-            |ladders: &[Vec<(usize, bool)>], at: [usize; 4]| -> Result<Option<Element>> {
-                let mut merged: HashMap<(u64, u64), f64> = HashMap::new();
+            |ladders: &[Vec<(usize, bool)>], at: [usize; 4]| -> Result<Option<Element<R>>> {
+                let mut merged: HashMap<(u64, u64), R> = HashMap::new();
                 for product in ladders {
-                    for t in &encoding.monomial::<f64>(ctx, product)?.terms {
-                        *merged.entry((t.x, t.z)).or_default() += t.coefficient.re;
+                    for t in &encoding.monomial::<R>(ctx, product)?.terms {
+                        *merged.entry((t.x, t.z)).or_insert(R::ZERO) += t.coefficient.re;
                     }
                 }
                 if let Some(taper) = taper {
                     merged = on_tapered_register(taper, merged)?;
                 }
-                let mut constant = 0.;
+                let mut constant = R::ZERO;
                 let mut terms = Vec::new();
-                let mut keys: Vec<_> = merged.into_iter().filter(|(_, c)| c.abs() > ZERO).collect();
+                let zero = R::constant(ZERO);
+                let mut keys: Vec<_> = merged.into_iter().filter(|(_, c)| c.mag() > zero).collect();
                 keys.sort_unstable_by_key(|a| a.0);
                 for (key, c) in keys {
                     if key == (0, 0) {
@@ -222,7 +237,7 @@ impl RdmMeasurement {
                         )));
                     }
                 }
-                let kept = constant != 0. || !terms.is_empty();
+                let kept = constant != R::ZERO || !terms.is_empty();
                 Ok(kept.then_some(Element {
                     index: at,
                     constant,
@@ -370,11 +385,8 @@ impl RdmMeasurement {
 
     /// The measurement of `problem`'s RDMs on its register: the tapered one when the problem is
     /// tapered, where its circuits live.
-    pub fn of_problem<T: super::Scalar>(
-        problem: &super::QuantumProblem<T>,
-        limit: Option<usize>,
-    ) -> Result<Self> {
-        Self::new(
+    pub fn of_problem(problem: &super::QuantumProblem<R>, limit: Option<usize>) -> Result<Self> {
+        Self::in_scalar(
             &problem.context,
             &problem.encoding,
             problem.taper.as_ref(),
@@ -410,7 +422,7 @@ impl RdmMeasurement {
         values: &[f64],
         errors: Option<&[f64]>,
         shots: Option<u64>,
-    ) -> Result<(SpatialRdms, Option<(Vec<f64>, Vec<f64>)>)> {
+    ) -> Result<(SpatialRdms<R>, Option<(Vec<R>, Vec<R>)>)> {
         let count = self.measured();
         if values.len() != count
             || errors.is_some_and(|e| e.len() != count)
@@ -425,35 +437,36 @@ impl RdmMeasurement {
             )));
         }
         let m = self.m;
-        let mut one = ctx.allocate::<C64>(product(&[m, m])?)?;
-        let mut two = ctx.allocate::<C64>(product(&[m, m, m, m])?)?;
-        let mut one_error = errors.map(|_| vec![0.; m * m]);
-        let mut two_error = errors.map(|_| vec![0.; m * m * m * m]);
-        let read = |e: &Element| {
+        let mut one = ctx.allocate::<Complex<R>>(product(&[m, m])?)?;
+        let mut two = ctx.allocate::<Complex<R>>(product(&[m, m, m, m])?)?;
+        let mut one_error = errors.map(|_| vec![R::ZERO; m * m]);
+        let mut two_error = errors.map(|_| vec![R::ZERO; m * m * m * m]);
+        // Each value and error the device reports is rounded once into `R`; sums start from -0,
+        // as `Sum` of floats does.
+        let at = |v: &[f64], i: usize| R::constant(v[i]);
+        let read = |e: &Element<R>| {
             let value = e.constant
                 + e.terms
                     .iter()
-                    .map(|&(i, c)| c * values[i as usize])
-                    .sum::<f64>();
+                    .fold(-R::ZERO, |sum, &(i, c)| sum + c * at(values, i as usize));
             let error = errors.map(|s| {
-                let diagonal: f64 = e
-                    .terms
-                    .iter()
-                    .map(|&(i, c)| (c * s[i as usize]).powi(2))
-                    .sum();
-                let covariance: f64 = shots.map_or(0., |n| {
-                    e.pairs
-                        .iter()
-                        .map(|&(a, b, k)| {
-                            let (i, ci) = e.terms[a as usize];
-                            let (j, cj) = e.terms[b as usize];
-                            let product = values[self.strings.len() + k as usize];
-                            2. * ci * cj * (product - values[i as usize] * values[j as usize])
-                                / n as f64
-                        })
-                        .sum()
+                let diagonal = e.terms.iter().fold(-R::ZERO, |sum, &(i, c)| {
+                    let term = c * at(s, i as usize);
+                    sum + term * term
                 });
-                (diagonal + covariance).max(0.).sqrt()
+                let covariance = shots.map_or(R::ZERO, |n| {
+                    e.pairs.iter().fold(-R::ZERO, |sum, &(a, b, k)| {
+                        let (i, ci) = e.terms[a as usize];
+                        let (j, cj) = e.terms[b as usize];
+                        let product = at(values, self.strings.len() + k as usize);
+                        sum + R::constant(2.)
+                            * ci
+                            * cj
+                            * (product - at(values, i as usize) * at(values, j as usize))
+                            / R::constant(n as f64)
+                    })
+                });
+                (diagonal + covariance).max(R::ZERO).sqrt()
             });
             (value, error)
         };
@@ -461,7 +474,7 @@ impl RdmMeasurement {
             let [p, q, ..] = e.index;
             let (value, error) = read(e);
             for (a, b) in [(p, q), (q, p)] {
-                one.as_mut_slice()[a * m + b] = C64::new(value, 0.);
+                one.as_mut_slice()[a * m + b] = Complex::new(value, R::ZERO);
                 if let (Some(out), Some(err)) = (one_error.as_mut(), error) {
                     out[a * m + b] = err;
                 }
@@ -472,7 +485,7 @@ impl RdmMeasurement {
             let (value, error) = read(e);
             for [a, b, c, d] in [[p, q, r, s], [q, p, s, r], [r, s, p, q], [s, r, q, p]] {
                 let at = ((a * m + b) * m + c) * m + d;
-                two.as_mut_slice()[at] = C64::new(value, 0.);
+                two.as_mut_slice()[at] = Complex::new(value, R::ZERO);
                 if let (Some(out), Some(err)) = (two_error.as_mut(), error) {
                     out[at] = err;
                 }

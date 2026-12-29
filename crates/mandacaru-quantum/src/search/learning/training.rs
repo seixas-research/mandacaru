@@ -247,7 +247,7 @@ impl<T: Real> Model<T> {
     pub fn scores<U: Real>(
         &self,
         context: &Context,
-        graph: &BipartiteGraph,
+        graph: &BipartiteGraph<U>,
         rows: &Candidates<U>,
     ) -> Result<Vec<U>> {
         self.scores_with_curvatures(context, graph, rows, None)
@@ -257,7 +257,7 @@ impl<T: Real> Model<T> {
     pub fn scores_with_curvatures<U: Real>(
         &self,
         context: &Context,
-        graph: &BipartiteGraph,
+        graph: &BipartiteGraph<U>,
         rows: &Candidates<U>,
         curvatures: Option<&[U]>,
     ) -> Result<Vec<U>> {
@@ -268,7 +268,7 @@ impl<T: Real> Model<T> {
     pub fn score_move<U: Real>(
         &self,
         context: &Context,
-        graph: &BipartiteGraph,
+        graph: &BipartiteGraph<U>,
         rows: &Candidates<U>,
         curvatures: Option<&[U]>,
         positions: Option<&[usize]>,
@@ -326,7 +326,7 @@ impl<T: Real> Model<T> {
     pub fn removal_scores<U: Real>(
         &self,
         context: &Context,
-        graph: &BipartiteGraph,
+        graph: &BipartiteGraph<U>,
         sequence: &[usize],
         gradients: &[U],
         curvatures: Option<&[U]>,
@@ -376,7 +376,7 @@ impl<T: Real> Model<T> {
     pub fn move_weights(
         &self,
         context: &Context,
-        graph: &BipartiteGraph,
+        graph: &BipartiteGraph<T>,
         sequence: &[usize],
         base: [f64; 3],
     ) -> Result<[T; 3]> {

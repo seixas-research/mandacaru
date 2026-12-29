@@ -233,20 +233,169 @@ fn jacobi_maximize<T: Real>(
     })
 }
 
-/// Jacobi Foster-Boys localization maximizing `sum_i sum_a (r^a_{ii})^2` over orthonormal pairs.
+/// Second-order ascent of `sum_A sum_i (M^A_{ii})^2` from the frame `matrices` are in. Pair
+/// rotations converge linearly, so a maximum with a soft mode (near-equivalent orbitals about a
+/// molecular axis) outlasts any sweep limit; here each step solves the full Hessian, along every
+/// mode with the size of its curvature (so uphill at a saddle, and not at all along an exactly
+/// flat direction, whose gradient is zero). Converged when the gradient is below `tolerance`
+/// times the operators' spread (their size about their mean diagonal, which no origin shifts).
+fn newton_maximize<T: Real>(
+    matrices: &mut [DMatrix<T>],
+    result: &mut JacobiResult<T>,
+    tolerance: T,
+) -> Result<()> {
+    let n = result.rotation.nrows();
+    let pairs: Vec<(usize, usize)> = (0..n)
+        .flat_map(|p| (p + 1..n).map(move |q| (p, q)))
+        .collect();
+    let np = pairs.len();
+    let half = T::constant(0.5);
+    let two = T::constant(2.);
+    let value = |set: &[DMatrix<T>]| {
+        set.iter().fold(T::ZERO, |sum, m| {
+            (0..n).fold(sum, |s, i| s + m[(i, i)] * m[(i, i)])
+        })
+    };
+    let spread = matrices.iter().fold(T::ONE, |sum, m| {
+        let mean = (0..n).fold(T::ZERO, |s, i| s + m[(i, i)]) / T::constant(n as f64);
+        (0..n * n).fold(sum, |s, k| {
+            let (i, j) = (k / n, k % n);
+            let v = if i == j { m[(i, i)] - mean } else { m[(i, j)] };
+            s + v * v
+        })
+    });
+    for _ in 0..50 {
+        let symmetric: Vec<DMatrix<T>> = matrices
+            .iter()
+            .map(|m| DMatrix::from_fn(n, n, |i, j| half * (m[(i, j)] + m[(j, i)])))
+            .collect();
+        let mut gradient = vec![T::ZERO; np];
+        let mut hessian = DMatrix::<T>::zeros(np, np);
+        for m in &symmetric {
+            for (r, &(p, q)) in pairs.iter().enumerate() {
+                gradient[r] += two * two * m[(p, q)] * (m[(q, q)] - m[(p, p)]);
+            }
+            // `[M, E_r]`, `E_r` the generator of pair `r`; its diagonal is `(-2, 2) M_pq`.
+            let commutator = |(p, q): (usize, usize), a: usize, b: usize| {
+                let mut v = T::ZERO;
+                if b == q {
+                    v += m[(a, p)];
+                }
+                if b == p {
+                    v -= m[(a, q)];
+                }
+                if a == p {
+                    v -= m[(q, b)];
+                }
+                if a == q {
+                    v += m[(p, b)];
+                }
+                v
+            };
+            let diagonal = |(p, q): (usize, usize), i: usize| {
+                if i == p {
+                    -two * m[(p, q)]
+                } else if i == q {
+                    two * m[(p, q)]
+                } else {
+                    T::ZERO
+                }
+            };
+            for (r, &first) in pairs.iter().enumerate() {
+                for (s, &second) in pairs.iter().enumerate().skip(r) {
+                    let squares = (0..n).fold(T::ZERO, |sum, i| {
+                        sum + diagonal(first, i) * diagonal(second, i)
+                    });
+                    let curvature = |x: (usize, usize), y: (usize, usize)| {
+                        two * (m[(y.1, y.1)] - m[(y.0, y.0)]) * commutator(x, y.0, y.1)
+                    };
+                    let entry = two * squares + curvature(first, second) + curvature(second, first);
+                    hessian[(r, s)] += entry;
+                    if r != s {
+                        hessian[(s, r)] += entry;
+                    }
+                }
+            }
+        }
+        let largest = gradient.iter().fold(T::ZERO, |a, g| larger(a, g.mag()));
+        if largest <= tolerance * spread {
+            result.converged = true;
+            break;
+        }
+        let (curvatures, modes) = crate::linalg::real_eigen(hessian)?;
+        let stiffest = curvatures.iter().fold(T::ONE, |a, c| larger(a, c.mag()));
+        let floor = stiffest * <T as Real>::EPS * T::constant(np as f64);
+        let mut step = vec![T::ZERO; np];
+        for (k, curvature) in curvatures.iter().enumerate() {
+            let along = (0..np).fold(T::ZERO, |s, r| s + modes[(r, k)] * gradient[r]);
+            let size = along / larger(curvature.mag(), floor);
+            for r in 0..np {
+                step[r] += modes[(r, k)] * size;
+            }
+        }
+        let reach = T::constant(0.3);
+        let longest = step.iter().fold(T::ZERO, |a, v| larger(a, v.mag()));
+        let mut scale = if longest > reach {
+            reach / longest
+        } else {
+            T::ONE
+        };
+        let before = value(matrices);
+        let slack = before.mag() * <T as Real>::EPS * T::constant(16.);
+        let mut accepted = false;
+        for _ in 0..30 {
+            // The Cayley transform of the generator: exactly orthogonal, `exp(K)` to second
+            // order.
+            let mut k = DMatrix::<T>::zeros(n, n);
+            for (r, &(p, q)) in pairs.iter().enumerate() {
+                k[(p, q)] = half * scale * step[r];
+                k[(q, p)] = -k[(p, q)];
+            }
+            let identity = DMatrix::<T>::identity(n, n);
+            let Some(inverse) = (&identity - &k).try_inverse() else {
+                return Err(invalid("the localization rotation is singular"));
+            };
+            let turn = inverse * (&identity + &k);
+            let trial: Vec<DMatrix<T>> = matrices
+                .iter()
+                .map(|m| turn.transpose() * m * &turn)
+                .collect();
+            if value(&trial) >= before - slack {
+                matrices.clone_from_slice(&trial);
+                result.rotation = &result.rotation * turn;
+                accepted = true;
+                break;
+            }
+            scale *= half;
+        }
+        result.sweeps += 1;
+        if !accepted {
+            break;
+        }
+    }
+    result.objective = value(matrices);
+    Ok(())
+}
+
+/// Jacobi Foster-Boys localization maximizing `sum_i sum_a (r^a_{ii})^2` over orthonormal pairs,
+/// finished by second-order steps (`newton_maximize`) when the sweeps run out.
 /// Mutates `coords` into the rotated frame; returns the orthogonal rotation `U` (`C' = C U`).
 pub fn boys<T: Real>(
     coords: &mut [DMatrix<T>],
     max_iterations: usize,
     tolerance: T,
 ) -> Result<JacobiResult<T>> {
-    jacobi_maximize(
+    let mut result = jacobi_maximize(
         coords,
         2,
         max_iterations,
         tolerance,
         "Foster-Boys localization",
-    )
+    )?;
+    if !result.converged {
+        newton_maximize(coords, &mut result, tolerance)?;
+    }
+    Ok(result)
 }
 
 /// Jacobi Pipek-Mezey localization maximizing `sum_i sum_A (q^A_{ii})^p` (`exponent` 2 or 4)

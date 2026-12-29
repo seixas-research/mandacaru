@@ -60,7 +60,7 @@ def is_git_ignored(name: str) -> bool:
 #: Directories that may live in the repository root.
 ROOT_DIRS_ALLOWED = {".git", ".claude", ".github", "docs", "examples", "plan",
                      DEV_PLAN_DIR, "crates", "build_hooks", "scripts",
-                     "latex", "logo",
+                     "latex", "logo", "user_guide",
                      "src", "test", "dist", "build", ".pytest_cache",
                      ".ruff_cache", ".mypy_cache", "mandacaru.egg-info"}
 

@@ -2,10 +2,15 @@
 //! `E = E_0 + omega`, for a Kramers-unpolarized reference (a
 //! closed shell, with or without spin-orbit coupling; adiabatic LDA or PBE, with or without +U)
 //! or a magnetized one
-//! without spin-orbit coupling (an odd electron count or initial moments; LDA, or PBE with a
-//! minority spin), Tamm-Dancoff or Casida. A fully polarized reference (no minority spin) with a
-//! gradient functional refuses by name (its `phi(zeta)` is not differentiable there); a
-//! magnetized reference with spin-orbit coupling runs (SOC-10b, 2026-11-27).
+//! without spin-orbit coupling (an odd electron count or initial moments), Tamm-Dancoff or
+//! Casida. A fully polarized reference (no minority spin) runs with the GGAs and hybrids on both
+//! routes (PAW-LCAO here, all-electron in [`super::atomic_gradient`]). The meta-GGA runs there
+//! all-electron for a state that keeps the spin ([`check_meta_spin_flip`]) and refuses PAW-LCAO
+//! ([`check_meta_polarization`]). The ground-state minority density is exactly zero, and
+//! the energy of a displaced geometry has a large curvature near a root's near-degeneracy and
+//! steps where grid points cross a sphere cutoff, so that a finite difference needs a step of
+//! `1e-4` Bohr or less to see the derivative. A magnetized reference with spin-orbit coupling
+//! runs (SOC-10b, 2026-11-27).
 //!
 //! In the real embedding of [`Spinor`] a state `(X, Y)` has `p = X + Y` and `q = X - Y`
 //! (`Re <p, q> = 1`), and
@@ -158,6 +163,63 @@ pub(crate) fn fully_polarized<R: MolecularReal>(occupied: &Matrix<R>, m: usize) 
     // occupied spinors at float32.
     let margin = raised_tolerance::<R>(1e-8, 64);
     electrons > R::ZERO && moment > electrons * (R::ONE - margin)
+}
+
+/// Refuses, on the all-electron route, the gradient of a spin-flip state of a fully polarized
+/// spinor reference with a meta-GGA: `directions` (the transition densities) with a part across
+/// the moment. The noncollinear r2SCAN has no third derivative there (on H2+ such a force missed
+/// the difference of its own energy by 6e-3 Ha/Bohr); a state that keeps the spin runs.
+pub(in crate::excitations) fn check_meta_spin_flip<R: MolecularReal>(
+    functional: &str,
+    occupied: &Matrix<R>,
+    m: usize,
+    directions: &[Matrix<R>],
+) -> Result<()> {
+    if !mandacaru_models::functional(functional)?.semilocal.meta() || !fully_polarized(occupied, m)
+    {
+        return Ok(());
+    }
+    let d = occupied * occupied.adjoint();
+    let moment: [R; 3] = std::array::from_fn(|a| noncollinear::component(&d, m, a + 1).trace().re);
+    let size = moment.iter().map(|&x| x * x).sum::<R>().sqrt();
+    let unit = moment.map(|x| x / size);
+    let (mut across, mut total) = (R::ZERO, R::ZERO);
+    for t in directions {
+        let c: [Matrix<R>; 4] = std::array::from_fn(|a| noncollinear::component(t, m, a));
+        let along: Matrix<R> = (0..3).fold(c[0].map(|z| z * R::ZERO), |sum, a| {
+            sum + c[a + 1].map(|z| z * unit[a])
+        });
+        total += c[0].norm_squared();
+        for a in 0..3 {
+            total += c[a + 1].norm_squared();
+            across += (&c[a + 1] - along.map(|z| z * unit[a])).norm_squared();
+        }
+    }
+    let margin = raised_tolerance::<R>(1e-12, 64);
+    if across > total * margin {
+        return Err(mandacaru_math::Error::Unsupported(
+            "excited-state forces of a spin-flip state of a fully polarized spinor reference (no minority spin) with xc='r2scan' are not implemented: the derivative of the meta-GGA kernel across the moment is not available at full polarization; choose a state that keeps the spin, a GGA or hybrid functional, or xc='lda'"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses, on the PAW-LCAO route, the excited-state gradient of a fully polarized spinor
+/// reference with a meta-GGA: the sphere terms there have not been held against a difference of
+/// the energy at full polarization.
+pub(in crate::excitations) fn check_meta_polarization<R: MolecularReal>(
+    functional: &str,
+    occupied: &Matrix<R>,
+    m: usize,
+) -> Result<()> {
+    if mandacaru_models::functional(functional)?.semilocal.meta() && fully_polarized(occupied, m) {
+        return Err(mandacaru_math::Error::Unsupported(
+            "excited-state forces of a fully polarized spinor reference (no minority spin) with xc='r2scan' are not implemented: the derivative of the meta-GGA kernel along the density is not available at full polarization; use a GGA or hybrid functional, or xc='lda'"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The real symmetric half charge `Re(x_0) / 2` of a Hermitian `2m x 2m` matrix: each spin's
@@ -351,19 +413,6 @@ fn fixed<R: MolecularReal>(
 
 /// The explicit nuclear gradient `tr(relaxed F_KS^{(x)}[D_0])` of the Hermitian orbital-response
 /// matrix `relaxed` (`2m x 2m`, orthonormal frame) on a spinor Kohn-Sham reference.
-fn ao_spin_blocks<R: MolecularReal>(
-    integrals: &MolecularIntegrals<R>,
-    mat: &Matrix<R>,
-) -> [DMatrix<R>; 2] {
-    let m = integrals.m();
-    let l = &integrals.lowdin;
-    [0, m].map(|off| {
-        let block = DMatrix::from_fn(m, m, |p, q| mat[(off + p, off + q)].re);
-        let sym = (&block + block.transpose()) * R::constant(0.5);
-        l * sym * l.transpose()
-    })
-}
-
 pub(crate) fn ks_orbital_gradient<R: MolecularReal>(
     op: &Spinor<R>,
     name: &str,
@@ -434,16 +483,13 @@ pub(crate) fn ks_orbital_gradient<R: MolecularReal>(
             *dst += src;
         }
         if let Some(setup) = integrals.paw_setup.as_ref() {
-            let d0_ao = ao_spin_blocks(integrals, d0);
-            let p_ao = ao_spin_blocks(integrals, relaxed);
-            let zero = DMatrix::zeros(m, m);
-            let spheres = setup.hybrid_sphere_derivative(
+            let spheres = setup.hybrid_sphere_spinor_derivative(
                 integrals,
                 omega,
                 fraction,
-                [&d0_ao[0], &d0_ao[1]],
-                [&p_ao[0], &p_ao[1]],
-                [&zero, &zero],
+                d0,
+                relaxed,
+                &[],
             )?;
             for (dst, &src) in total.iter_mut().zip(&spheres) {
                 *dst += src;
@@ -482,31 +528,8 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
     }
     integrals.context.run(|| {
         let op = Spinor::new(integrals, reference)?;
-        let unpolarized = op.unpolarized()?;
         if let Some(name) = functional {
-            let semilocal = mandacaru_models::functional(name)?.semilocal;
-            if semilocal.gradient()
-                && !semilocal.smooth_polarization()
-                && !unpolarized
-                && fully_polarized(&op.orbitals.columns(0, op.o).into_owned(), op.m)
-            {
-            // The third derivative of the reduction layer is exact (its second change is the
-            // derivative of its kernel). The bent H3 (two up, one down) follows reconverged
-            // energies to 4e-10 Ha/Bohr and its first-order Fock the builder to 5e-7 of its scale;
-            // H2 with three electrons, since the noncollinear GGA layer's regime fix, its Fock to
-            // 5e-11 (3.6e-12 of 8.0e-2, 2026-11-29). A fully polarized
-            // reference (no minority spin anywhere, `zeta = 1` everywhere) is refused: the
-            // spin-flip gradient of H2+ misses reconverged energies by 4e-2 to 1.2e-1 Ha/Bohr,
-            // because PBE's correlation scales with `phi(zeta)`, whose derivatives diverge at
-            // `zeta = 1` (the edge of the functional's domain, not of the layer).
-            return Err(mandacaru_math::Error::Unsupported(
-                "excited-state forces of a fully polarized spinor reference (no minority spin) \
-                 with a gradient functional are not implemented: PBE's phi(zeta) is not \
-                 differentiable at full polarization (H2+ misses reconverged energies by 4e-2 to \
-                 1.2e-1 Ha/Bohr); use xc='lda', or xc='reg-pbe', the functional with its spin scaling smoothed at |zeta| = 1"
-                    .into(),
-            ));
-            }
+            check_meta_polarization(name, &op.orbitals.columns(0, op.o).into_owned(), op.m)?;
         }
         let ctx = &integrals.context;
         let (m, o, v) = (op.m, op.o, op.v);
@@ -708,16 +731,13 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
                         fraction,
                     )?;
                     if let Some(setup) = integrals.paw_setup.as_ref() {
-                        let d0_ao = ao_spin_blocks(integrals, &d);
-                        let p_ao = ao_spin_blocks(integrals, &relaxed);
-                        let t_ao = ao_spin_blocks(integrals, &directions[0]);
-                        let spheres = setup.hybrid_sphere_derivative(
+                        let spheres = setup.hybrid_sphere_spinor_derivative(
                             integrals,
                             omega,
                             fraction,
-                            [&d0_ao[0], &d0_ao[1]],
-                            [&p_ao[0], &p_ao[1]],
-                            [&t_ao[0], &t_ao[1]],
+                            &d,
+                            &relaxed,
+                            &directions,
                         )?;
                         for (dst, &src) in x.iter_mut().zip(&spheres) {
                             *dst += src;

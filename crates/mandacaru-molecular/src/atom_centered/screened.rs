@@ -154,15 +154,14 @@ pub(crate) fn rectangular<R: Real>(
 
 impl<R: Real> Screened<R> {
     /// The kernels of the atoms' radial rules, for degrees `0..=lmax`.
-    pub fn new(radials: &[&Radial], lmax: usize, omega: f64) -> Self {
+    pub fn new(radials: &[&Radial<R>], lmax: usize, omega: f64) -> Self {
         let nodes = nodes::<R>(omega);
         let prefactor = R::constant(8. * PI.sqrt());
         let matrices = radials
             .iter()
             .map(|radial| {
                 let nr = radial.len();
-                let r: Vec<R> = radial.r.iter().map(|&v| R::constant(v)).collect();
-                let weight: Vec<R> = radial.weight.iter().map(|&v| R::constant(v)).collect();
+                let (r, weight) = (&radial.r, &radial.weight);
                 let mut out: Vec<Vec<R>> = (0..=lmax).map(|_| vec![R::ZERO; nr * nr]).collect();
                 let mut bessel = vec![R::ZERO; lmax + 1];
                 for j in 0..nr {

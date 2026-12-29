@@ -15,29 +15,35 @@
 //! their density matrix, the same facts [`kinetic_density`] reads here, so the record does not
 //! store them a second time.
 use crate::invalid;
-use mandacaru_math::{radial::gradient, spline::Cubic, Context, Result};
+use mandacaru_math::{radial::gradient_in, spline::Cubic, Context, Real, Result};
 use std::f64::consts::PI;
 
 /// One radial orbital: its angular momentum, its electrons, and `R(r)` on the mesh.
-pub struct Orbital<'a> {
+pub struct Orbital<'a, R = f64> {
     pub l: usize,
     pub electrons: f64,
-    pub radial: &'a [f64],
+    pub radial: &'a [R],
 }
 
 /// The kinetic-energy density of `orbitals` on `r`.
 pub fn kinetic_density(r: &[f64], orbitals: &[Orbital<'_>]) -> Result<Vec<f64>> {
-    let mut tau = vec![0.; r.len()];
+    kinetic_density_in::<f64>(r, orbitals)
+}
+
+/// [`kinetic_density`] in the scalar `R` (the electron counts are rounded once); at `f64` it is
+/// that function.
+pub fn kinetic_density_in<R: Real>(r: &[R], orbitals: &[Orbital<'_, R>]) -> Result<Vec<R>> {
+    let mut tau = vec![R::ZERO; r.len()];
     for orbital in orbitals {
         if orbital.radial.len() != r.len() || !orbital.electrons.is_finite() {
             return Err(invalid("an orbital does not match the radial mesh"));
         }
-        let slope = gradient(r, orbital.radial)?;
-        let centrifugal = (orbital.l * (orbital.l + 1)) as f64;
+        let slope = gradient_in(r, orbital.radial)?;
+        let centrifugal = R::constant((orbital.l * (orbital.l + 1)) as f64);
+        let weight = R::constant(orbital.electrons) / (R::constant(8.) * R::constant(PI));
         for (i, t) in tau.iter_mut().enumerate() {
             let wave = orbital.radial[i];
-            *t += orbital.electrons / (8. * PI)
-                * (slope[i] * slope[i] + centrifugal * wave * wave / (r[i] * r[i]));
+            *t += weight * (slope[i] * slope[i] + centrifugal * wave * wave / (r[i] * r[i]));
         }
     }
     Ok(tau)

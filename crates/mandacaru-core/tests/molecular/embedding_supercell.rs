@@ -22,7 +22,7 @@ fn chain(ctx: &Context, cells: usize) -> MolecularIntegrals {
         ctx,
         &primitive,
         [cells, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.45 / BOHR,
         None,
     )
@@ -212,7 +212,7 @@ fn embedding_supercell_spade_cuts_one_cell_out_of_the_chain() {
         let embedding = integrals.embed(&state, &options).unwrap();
         let record = &embedding.partition.report.selections[0];
         eprintln!(
-            "HAO chain, SPADE: A holds {} of 4 orbitals, gap {:.4}, sigma {:.4?}",
+            "Gaussian chain, SPADE: A holds {} of 4 orbitals, gap {:.4}, sigma {:.4?}",
             record.active, record.gap, record.singular_values
         );
         assert_eq!(

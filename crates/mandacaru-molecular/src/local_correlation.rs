@@ -1,7 +1,7 @@
 //! Local MP2 in Boys-localized occupied orbitals and pair-natural domains, every state in the
 //! scalar `R` of the calculation (the thresholds that read the rounding of a quantity are
 //! raised per type: the entered value at float64).
-use super::{correlation::Mp2Result, invalid, transform, MeanField, MolecularIntegrals};
+use super::{correlation::Mp2Result, invalid, scf::Diis, transform, MeanField, MolecularIntegrals};
 use crate::real::MolecularReal;
 use mandacaru_math::{linalg::real_eigen, product, raised_tolerance, Reservation, Result};
 use nalgebra::DMatrix;
@@ -122,6 +122,29 @@ fn largest_entry<R: MolecularReal>(matrix: &DMatrix<R>) -> R {
         .iter()
         .fold(R::ZERO, |largest, value| R::larger(largest, value.mag()))
 }
+/// Plain sweeps of the coupled amplitude equations before the Pulay acceleration. The sweep is a
+/// Jacobi step: it diverges where the occupied Fock matrix of the localized orbitals couples
+/// pairs more strongly than the energy denominators separate them (localized core and valence
+/// orbitals that mix), although the linear equations have their one solution all the same.
+pub(crate) const PLAIN_SWEEPS: usize = 200;
+/// Replace the amplitudes `next` of a sweep from `old` by their Pulay combination with those of
+/// the last sweeps, the change of each sweep as its error.
+pub(crate) fn extrapolate_amplitudes<R: MolecularReal>(
+    diis: &mut Diis<R>,
+    old: &[&DMatrix<R>],
+    next: Vec<&mut DMatrix<R>>,
+) {
+    let complex = |m: &DMatrix<R>| m.map(|x| Complex::new(x, R::ZERO));
+    let values: Vec<_> = next.iter().map(|t| complex(t)).collect();
+    let errors = next
+        .iter()
+        .zip(old)
+        .map(|(new, old)| complex(&(&**new - *old)))
+        .collect();
+    for (t, mixed) in next.into_iter().zip(diis.mix(&values, errors)) {
+        *t = mixed.map(|x| x.re);
+    }
+}
 fn canonical_domain<R: MolecularReal>(p: &DMatrix<R>) -> Result<DMatrix<R>> {
     let (values, vectors) = real_eigen(p.transpose() * p)?;
     let cutoff = raised_tolerance::<R>(1e-7, 64) * values.iter().copied().fold(R::ONE, R::larger);
@@ -156,7 +179,7 @@ pub(crate) fn same_spin_amplitude<R: MolecularReal>(
     if i < j {
         pair.t.clone()
     } else {
-        -pair.t.transpose()
+        -pair.t.clone()
     }
 }
 
@@ -229,17 +252,18 @@ fn position_matrices<R: MolecularReal>(
     c: &DMatrix<R>,
 ) -> Result<[DMatrix<R>; 3]> {
     let m = integrals.m();
-    let g = integrals.grid.index.points();
-    let dv = R::constant(integrals.grid.index.dv());
+    let g = integrals.quadrature_points();
+    let dv = integrals.quadrature_measure();
     let mut position: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     for start in (0..g).step_by(4096) {
         let size = (g - start).min(4096);
-        let samples = DMatrix::from_fn(size, m, |i, j| {
-            R::constant(integrals.orthonormal_samples.value(j * g + start + i))
-        });
+        let samples = integrals.orthonormal_values(start, size);
         for (axis, r) in position.iter_mut().enumerate() {
             let weighted = DMatrix::from_fn(size, m, |i, j| {
-                samples[(i, j)] * R::constant(integrals.grid.point(start + i)[axis]) * dv
+                samples[(i, j)]
+                    * R::constant(integrals.quadrature_point(start + i)[axis])
+                    * dv
+                    * integrals.quadrature_weight(start + i)
             });
             *r += samples.transpose() * weighted;
         }
@@ -336,17 +360,18 @@ fn build_spin_domains<R: MolecularReal>(
             domains,
         };
     }
-    let g = integrals.grid.index.points();
-    let dv = R::constant(integrals.grid.index.dv());
+    let g = integrals.quadrature_points();
+    let dv = integrals.quadrature_measure();
     let mut doi = DMatrix::<R>::zeros(n, m);
     if n > 0 {
         for start in (0..g).step_by(4096) {
             let size = (g - start).min(4096);
-            let samples = DMatrix::from_fn(size, m, |i, j| {
-                R::constant(integrals.orthonormal_samples.value(j * g + start + i))
-            });
+            let samples = integrals.orthonormal_values(start, size);
             let local = (&samples * lmo_ao).map(|x| x * x);
-            doi += local.transpose() * samples.map(|x| x * x) * dv;
+            let square = DMatrix::from_fn(size, m, |i, j| {
+                samples[(i, j)] * samples[(i, j)] * integrals.quadrature_weight(start + i)
+            });
+            doi += local.transpose() * square * dv;
         }
         doi = doi.map(|x| R::larger(x, R::ZERO).root());
     }
@@ -554,7 +579,14 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
     let tolerance = raised_tolerance::<R>(options.amplitude_tolerance, AMPLITUDE_UNITS);
     let mut iterations = 0;
     let mut converged = pairs.is_empty();
-    for iteration in 0..200 {
+    let guess: Vec<_> = pairs.iter().map(|pair| pair.t.clone()).collect();
+    let mut diis = Diis::new();
+    for iteration in 0..2 * PLAIN_SWEEPS {
+        if iteration == PLAIN_SWEEPS {
+            for (pair, t) in pairs.iter_mut().zip(&guess) {
+                pair.t.copy_from(t);
+            }
+        }
         let mut next = Vec::new();
         let mut largest = R::ZERO;
         for pair in &pairs {
@@ -587,6 +619,10 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
                                 - occupied_fock[(pair.j, pair.j)])
                     }),
             );
+        }
+        if iteration >= PLAIN_SWEEPS {
+            let old: Vec<_> = pairs.iter().map(|pair| &pair.t).collect();
+            extrapolate_amplitudes(&mut diis, &old, next.iter_mut().collect());
         }
         for (pair, t) in pairs.iter_mut().zip(next) {
             pair.t = t;
@@ -1066,7 +1102,18 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
     let tolerance = raised_tolerance::<R>(options.amplitude_tolerance, AMPLITUDE_UNITS);
     let mut iterations = 0;
     let mut converged = same_pairs[0].is_empty() && same_pairs[1].is_empty() && ab_pairs.is_empty();
-    for iteration in 0..200 {
+    let guess: Vec<_> = (same_pairs.iter().flatten().map(|pair| pair.t.clone()))
+        .chain(ab_pairs.iter().map(|pair| pair.t.clone()))
+        .collect();
+    let mut diis = Diis::new();
+    for iteration in 0..2 * PLAIN_SWEEPS {
+        if iteration == PLAIN_SWEEPS {
+            let amplitudes = (same_pairs.iter_mut().flatten().map(|pair| &mut pair.t))
+                .chain(ab_pairs.iter_mut().map(|pair| &mut pair.t));
+            for (t, start) in amplitudes.zip(&guess) {
+                t.copy_from(start);
+            }
+        }
         let mut largest = R::ZERO;
         let mut next_same: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
         for s in 0..2 {
@@ -1141,6 +1188,13 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
                                 - occupied_focks[1][(pair.j, pair.j)])
                     }),
             );
+        }
+        if iteration >= PLAIN_SWEEPS {
+            let old: Vec<_> = (same_pairs.iter().flatten().map(|pair| &pair.t))
+                .chain(ab_pairs.iter().map(|pair| &pair.t))
+                .collect();
+            let next = next_same.iter_mut().flatten().chain(&mut next_ab);
+            extrapolate_amplitudes(&mut diis, &old, next.collect());
         }
         for s in 0..2 {
             for (pair, t) in same_pairs[s].iter_mut().zip(next_same[s].drain(..)) {

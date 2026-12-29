@@ -24,7 +24,7 @@ def _lih():
 def test_molecular_mean_field_partial_charges_conserve_charge_and_polarity(method_scf):
     kwargs = {"xc": "lda"} if method_scf == "dft" else {}
     h2 = _h2()
-    h2.calc = Mandacaru(method=method_scf, basis="HAO", grid_spacing=0.35, **kwargs)
+    h2.calc = Mandacaru(method=method_scf, basis={"name": "NAO-AE", "size": "SZ"}, **kwargs)
     h2.get_potential_energy()
     for pm in ("bader", "hirshfeld", "voronoi"):
         q = h2.calc.get_partial_charges(pm)
@@ -33,11 +33,12 @@ def test_molecular_mean_field_partial_charges_conserve_charge_and_polarity(metho
         assert abs(q[0] - q[1]) < 1e-4
 
     lih = _lih()
-    lih.calc = Mandacaru(method=method_scf, basis="HAO", grid_spacing=0.35, **kwargs)
+    lih.calc = Mandacaru(method=method_scf, basis={"name": "NAO-AE", "size": "SZ"}, **kwargs)
     lih.get_potential_energy()
     for pm in ("bader", "hirshfeld", "voronoi"):
         res = lih.calc.result.partial_charges(pm)
-        assert res["interpolated"] is True
+        # The all-electron populations are integrated on the atom-centered points: no interpolation.
+        assert res["interpolated"] is False
         q = lih.calc.get_partial_charges(pm)
         assert np.allclose(q, res["charges"])
         assert np.isclose(q.sum(), res["net_charge"], atol=1e-6)
@@ -60,8 +61,7 @@ def test_variational_quantum_algorithms_support_all_partial_charge_methods(vq_me
     atoms = _h2()
     atoms.calc = Mandacaru(
         method=vq_method,
-        basis="HAO",
-        grid_spacing=0.4,
+        basis={"name": "NAO-AE", "size": "SZ"},
         **extra,
     )
     atoms.get_potential_energy()
@@ -143,7 +143,7 @@ def test_periodic_crystal_dft_partial_charges():
 
 def test_periodic_quantum_vqe_partial_charges():
     cell = Atoms("H2", positions=[[2.0, 2.0, 1.4], [2.0, 2.0, 2.6]], cell=[4.0, 4.0, 4.0], pbc=True)
-    cell.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35, kpts=(1, 1, 1))
+    cell.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.35, kpts=(1, 1, 1))
     cell.get_potential_energy()
     for pm in ("bader", "hirshfeld", "voronoi"):
         q = cell.calc.get_partial_charges(pm)

@@ -139,9 +139,10 @@ impl<R: MolecularReal> Fit<R> {
 /// spin component (one for a collinear state, two for a spinor).
 pub(super) struct Bands<R>(pub Vec<(DMatrix<R>, DMatrix<R>)>);
 
-/// `sum_s conj(psi_js) psi_as` of the bands at the points `first..first + width` (real and
-/// imaginary parts, `width x bands`).
+/// `sum_s conj(psi_js) psi_as` of the band `j` of `ket` and every band `a` of `bands` at the points
+/// `first..first + width` (real and imaginary parts, `width x bands`).
 fn pair_block<R: MolecularReal>(
+    ket: &Bands<R>,
     bands: &Bands<R>,
     j: usize,
     (first, width): (usize, usize),
@@ -149,10 +150,10 @@ fn pair_block<R: MolecularReal>(
     let m = bands.0[0].0.ncols();
     let mut re = DMatrix::<R>::zeros(width, m);
     let mut im = DMatrix::<R>::zeros(width, m);
-    for (pr, pi) in &bands.0 {
+    for ((kr, ki), (pr, pi)) in ket.0.iter().zip(&bands.0) {
         for a in 0..m {
             for g in 0..width {
-                let (xr, xi) = (pr[(first + g, j)], pi[(first + g, j)]);
+                let (xr, xi) = (kr[(first + g, j)], ki[(first + g, j)]);
                 re[(g, a)] += xr * pr[(first + g, a)] + xi * pi[(first + g, a)];
                 im[(g, a)] += xr * pi[(first + g, a)] - xi * pr[(first + g, a)];
             }
@@ -160,6 +161,10 @@ fn pair_block<R: MolecularReal>(
     }
     (re, im)
 }
+
+/// The partner orbitals of a block's pairs when they are not the block's own bands: the bands at
+/// a ket point of the mesh, their occupations and the weight of that point.
+pub(super) type Partner<R> = (Bands<R>, Vec<R>, R);
 
 /// The smallest eigenvalue of the metric of a crystal's fit that is kept, relative to the largest.
 pub(super) const FIT_FLOOR: f64 = 1e-4;
@@ -253,7 +258,7 @@ impl<R: MolecularReal> Solid<R> {
         let root_t = tables.root.transpose();
         for &j in used {
             let nj = occupation[j] / degeneracy;
-            let (re, im) = pair_block(bands, j, (0, n));
+            let (re, im) = pair_block(bands, bands, j, (0, n));
             let bre = real_product(&root_t, &real_product(&tables.phi_w, &re));
             let bim = real_product(&root_t, &real_product(&tables.phi_w, &im));
             let bre_t = bre.transpose();
@@ -294,7 +299,7 @@ impl<R: MolecularReal> Solid<R> {
             .iter()
             .enumerate()
             .map(|(b, c)| {
-                let used = Self::used_bands(&state.occupations[b]);
+                let used = self.used_bands(&state.occupations[b]);
                 let cu = DMatrix::from_fn(c.nrows(), used.len(), |a, i| c[(a, used[i])]);
                 let occ = used.iter().map(|&i| state.occupations[b][i]).collect();
                 (Bands(vec![self.bloch_k(0).value.bands(&cu)]), occ)
@@ -321,17 +326,19 @@ impl<R: MolecularReal> Solid<R> {
         sweep: Option<&Symmetric>,
         stress: bool,
     ) -> Result<Terms<R>> {
-        self.fit_terms_weighted(blocks, kernel, None, sweep, stress)
+        self.fit_terms_weighted(blocks, None, kernel, None, sweep, stress)
     }
 
     /// [`Self::fit_terms_of`] of the blocks of a k mesh at its Gamma wave vector: block `b` is the
-    /// bands of one k-point with the weight `mesh.0[b]`, the pairs of each block are its own, and
-    /// `mesh.1` is the isolated-hole constant of the mesh (its supercell's Madelung potential)
-    /// and its strain derivative. Without `mesh` it is the Gamma-point fit.
-    #[allow(clippy::type_complexity)]
+    /// bands of one k-point with the weight `mesh.0[b]`, the pairs of each block are its own
+    /// (`partners` when they are the orbitals of its ket point instead, see [`super::ri_mesh`]),
+    /// and `mesh.1` is the isolated-hole constant of the mesh (its supercell's Madelung
+    /// potential) and its strain derivative. Without `mesh` it is the Gamma-point fit.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     pub(super) fn fit_terms_weighted(
         &self,
         blocks: &[(Bands<R>, Vec<R>)],
+        partners: Option<&[Partner<R>]>,
         (fraction, omega, degeneracy): (f64, f64, f64),
         mesh: Option<(&[R], (f64, [[f64; 3]; 3]))>,
         sweep: Option<&Symmetric>,
@@ -361,11 +368,17 @@ impl<R: MolecularReal> Solid<R> {
             // The weight of the k-point of a mesh block (one for the Gamma fit): its pairs enter
             // the energy with the square, the action on its bands with the weight of the partner.
             let wk = mesh.as_ref().map_or(R::ONE, |(w, _)| w[block]);
+            // The orbitals `j` of the pairs, their occupations and the weight of their k-point.
+            let (ket, ket_occ, wkp) = match partners {
+                Some(p) => (&p[block].0, &p[block].1, p[block].2),
+                None => (bands, occ, wk),
+            };
+            let nk = ket_occ.len();
             // The fit coefficients of every pair of used bands.
-            let mut cre = Vec::with_capacity(nu);
-            let mut cim = Vec::with_capacity(nu);
-            for ji in 0..nu {
-                let (re, im) = pair_block(bands, ji, (0, n));
+            let mut cre = Vec::with_capacity(nk);
+            let mut cim = Vec::with_capacity(nk);
+            for ji in 0..nk {
+                let (re, im) = pair_block(ket, bands, ji, (0, n));
                 cre.push(real_product(
                     &tables.inverse,
                     &real_product(&tables.phi_w, &re),
@@ -378,29 +391,51 @@ impl<R: MolecularReal> Solid<R> {
             let parts = bands.0.len();
             let mut ar = vec![DMatrix::<R>::zeros(n, nu); parts];
             let mut ai = vec![DMatrix::<R>::zeros(n, nu); parts];
-            for ji in 0..nu {
-                let nj = occ[ji] / degeneracy;
+            // The potential of an isolated hole (band `j` of the block): a constant v_M per unit
+            // overlap of the band.
+            let mut hole = |j: usize, ar: &mut [DMatrix<R>], ai: &mut [DMatrix<R>]| {
+                let nj = occ[j] / degeneracy;
+                let weight = frac * R::constant(vm) * nj;
+                for g in 0..n {
+                    let mut norm = R::ZERO;
+                    for (s, (pr, pi)) in bands.0.iter().enumerate() {
+                        ar[s][(g, j)] += weight * pr[(g, j)];
+                        ai[s][(g, j)] += weight * pi[(g, j)];
+                        norm += pr[(g, j)] * pr[(g, j)] + pi[(g, j)] * pi[(g, j)];
+                    }
+                    density[g] += occ[j] * weight * norm * wk;
+                }
+                if stress {
+                    for p in 0..3 {
+                        for q in 0..3 {
+                            virial[p][q] += frac * occ[j] * nj * R::constant(vir1[p][q]) * wk;
+                        }
+                    }
+                }
+            };
+            for ji in 0..nk {
+                let nj = ket_occ[ji] / degeneracy;
                 // gamma_ji over the bands i.
-                let weights: Vec<R> = occ.iter().map(|&fi| -frac * fi * nj * wk * wk).collect();
+                let weights: Vec<R> = occ.iter().map(|&fi| -frac * fi * nj * wk * wkp).collect();
                 let scaled_re = column_scaled(&cre[ji], &weights);
                 let scaled_im = column_scaled(&cim[ji], &weights);
                 gamma_pq += real_product(&scaled_re, &cre[ji].transpose())
                     + real_product(&scaled_im, &cim[ji].transpose());
                 for first in (0..n).step_by(CHUNK) {
                     let width = CHUNK.min(n - first);
-                    let (re, im) = pair_block(bands, ji, (first, width));
+                    let (re, im) = pair_block(ket, bands, ji, (first, width));
                     // `rho_ji` over the bands i of this chunk: `width x nu`.
                     let phi_chunk = tables.phi.columns(first, width).transpose();
                     let vre = real_product(&phi_chunk, &cre[ji]);
                     let vim = real_product(&phi_chunk, &cim[ji]);
-                    for (s, (pr, pi)) in bands.0.iter().enumerate() {
+                    for (s, (pr, pi)) in ket.0.iter().enumerate() {
                         for g in 0..width {
                             let (xr, xi) = (pr[(first + g, ji)], pi[(first + g, ji)]);
                             for i in 0..nu {
                                 // A_i += -f n_j psi_j V~_ji.
                                 let (yr, yi) = (vre[(g, i)], vim[(g, i)]);
-                                ar[s][(first + g, i)] -= frac * nj * wk * (xr * yr - xi * yi);
-                                ai[s][(first + g, i)] -= frac * nj * wk * (xr * yi + xi * yr);
+                                ar[s][(first + g, i)] -= frac * nj * wkp * (xr * yr - xi * yi);
+                                ai[s][(first + g, i)] -= frac * nj * wkp * (xr * yi + xi * yr);
                             }
                         }
                     }
@@ -409,23 +444,13 @@ impl<R: MolecularReal> Solid<R> {
                     let mut view = r_sum.columns_mut(first, width);
                     view += block;
                 }
-                // The isolated-hole constant: a potential v_M per unit overlap of band j.
-                let weight = frac * R::constant(vm) * nj;
-                for g in 0..n {
-                    let mut norm = R::ZERO;
-                    for (s, (pr, pi)) in bands.0.iter().enumerate() {
-                        ar[s][(g, ji)] += weight * pr[(g, ji)];
-                        ai[s][(g, ji)] += weight * pi[(g, ji)];
-                        norm += pr[(g, ji)] * pr[(g, ji)] + pi[(g, ji)] * pi[(g, ji)];
-                    }
-                    density[g] += occ[ji] * weight * norm * wk;
+                if partners.is_none() {
+                    hole(ji, &mut ar, &mut ai);
                 }
-                if stress {
-                    for p in 0..3 {
-                        for q in 0..3 {
-                            virial[p][q] += frac * occ[ji] * nj * R::constant(vir1[p][q]) * wk;
-                        }
-                    }
+            }
+            if partners.is_some() {
+                for i in 0..nu {
+                    hole(i, &mut ar, &mut ai);
                 }
             }
             action.extend(ar.into_iter().zip(ai));
@@ -486,14 +511,23 @@ impl<R: MolecularReal> Solid<R> {
         // motion: `(a|dK b)` is not `(b|dK a)` for two different grid functions, so the field
         // term is the mean of the two orders: `sum_P zp_P F[chi_P]` (`zp` the weight of the fit,
         // `chi_P` the auxiliary function) and `sum_P chi_P F[zp_P]`.
-        let (first, second) = {
+        let orders = {
             let _fields = self.ctx.stage("fit: field contractions");
-            (
-                es.fields_contract_many(&self.grid, &tables.chi, &z_sum, sweep),
-                es.fields_contract_many(&self.grid, &z_sum, &tables.chi, sweep),
+            // Both orders share one pass over the images when the memory budget has room for
+            // every batch of the two, one batch at a time otherwise.
+            let batch = es.batch_of(n, naux);
+            let items = 2 * naux.div_ceil(batch);
+            let held = self
+                .ctx
+                .reserve(es.contract_bytes(&self.grid, (batch, items)));
+            es.fields_contract_pairs(
+                &self.grid,
+                &[(&tables.chi, &z_sum), (&z_sum, &tables.chi)],
+                sweep,
+                if held.is_ok() { usize::MAX } else { 1 },
             )
         };
-        for (a, (f, h)) in first.iter().zip(&second).enumerate() {
+        for (a, (f, h)) in orders[0].iter().zip(&orders[1]).enumerate() {
             for g in 0..n {
                 for k in 0..3 {
                     field[a][g][k] = half * (f[g][k] + h[g][k]);
@@ -588,13 +622,16 @@ impl<R: MolecularReal> Solid<R> {
         rho: &DMatrix<R>,
         sweep: Option<&Symmetric>,
     ) -> Result<DMatrix<R>> {
-        let v = {
-            let _forward = self.ctx.stage("fit: lattice potentials (map)");
-            es.hartree_many_at(&self.grid, rho, sweep)?
-        };
-        let u = {
-            let _adjoint = self.ctx.stage("fit: lattice potentials (adjoint)");
-            es.adjoint_many(&self.grid, rho)?
+        let (v, u) = {
+            let _maps = self.ctx.stage("fit: lattice potentials");
+            // Every batch of densities is held through one pass over the points when the memory
+            // budget has room for them, one at a time otherwise.
+            let (np, n) = rho.shape();
+            let batch = es.batch_of(n, np);
+            let more = np.div_ceil(batch).saturating_sub(1);
+            let held = self.ctx.reserve(more * es.batch_bytes(&self.grid, batch));
+            let together = if held.is_ok() { usize::MAX } else { 1 };
+            es.maps_many(&self.grid, rho, sweep, (true, true), together)?
         };
         let half = R::constant(0.5);
         let Some(sweep) = sweep else {

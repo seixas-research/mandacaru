@@ -90,7 +90,7 @@ class TestForwardedOptions:
         assert main([h2_json]) == 0
         options = recorder.instances[0].options
         assert options["method"] == "dft" and options["xc"] == "lda"
-        assert options["basis"] == "HAO" and options["grid_spacing"] == 0.2
+        assert options["basis"] == "NAO-AE" and options["grid_spacing"] == 0.2
         assert options["resources"] == {"memory_limit_bytes": 32768 * 1024**2}
         # Absent, the calculator's own default worker count applies.
         assert "parallelization" not in options
@@ -101,11 +101,11 @@ class TestForwardedOptions:
 
     def test_every_option_given_is_forwarded(self, recorder, h2_json):
         assert main([h2_json, "--method", "dft", "--xc", "pbe", "--basis",
-                     "HAO", "--grid-spacing", "0.3", "--parallelization",
+                     "STO-3G", "--grid-spacing", "0.3", "--parallelization",
                      "kpts=2,threads=3",
                      "--memory-mb", "64", "--save-hamiltonian", "h.parquet"]) == 0
         options = recorder.instances[0].options
-        assert (options["xc"], options["basis"]) == ("pbe", "HAO")
+        assert (options["xc"], options["basis"]) == ("pbe", "STO-3G")
         assert options["grid_spacing"] == 0.3
         assert options["parallelization"] == {"kpts": 2, "threads": 3}
         assert options["resources"] == {"memory_limit_bytes": 64 * 1024**2}
@@ -711,7 +711,10 @@ class TestFarmScan:
             assert task.options["forces"] is True  # the scan's runs carry forces whatever the defaults
 
     def test_a_displacements_farm_tabulates_the_forces_in_the_scan_order(self, tmp_path, capsys):
-        manifest = _write_scan(tmp_path, {"kind": "displacements", "step": 0.3})
+        # Twelve runs: a minimal Gaussian basis is enough for the signs checked below (a manifest
+        # takes the basis by name).
+        manifest = _write_scan(tmp_path, {"kind": "displacements", "step": 0.3},
+                               defaults={"basis": "STO-3G"})
         out = tmp_path / "out"
         assert main(["farm", str(manifest), "--out", str(out), "--threads", "1"]) == 0
         capsys.readouterr()

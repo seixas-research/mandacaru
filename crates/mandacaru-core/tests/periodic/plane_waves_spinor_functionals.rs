@@ -289,7 +289,7 @@ fn r2scan_float32_spinor_follows_float64_in_forces_and_stress() {
 
 #[test]
 fn r2scan_energy_and_stress_of_a_magnetic_atom_do_not_depend_on_the_direction_of_its_moment() {
-    lithium_invariance("r2scan", 220.);
+    lithium_invariance("r2scan", 200.);
 }
 
 /// A fully polarized spinor atom reaches its ground state in about the iterations of the collinear

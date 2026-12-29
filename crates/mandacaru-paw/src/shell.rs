@@ -576,15 +576,25 @@ impl RealOrthonormalMetric {
     /// perturbation `dM`, `tr[B d(M^{-1/2})] = -tr[K dM]`:
     /// `K = U [ (U^T B U)_{ab} / (sqrt(lam_a) sqrt(lam_b) (sqrt(lam_a) + sqrt(lam_b))) ] U^T`.
     pub fn frechet_inv_sqrt(&self, b: &DMatrix<f64>) -> DMatrix<f64> {
+        self.frechet_inv_sqrt_in::<f64>(b)
+    }
+
+    /// [`Self::frechet_inv_sqrt`] in the scalar `R` (the stored factors, rounded once); at `f64`
+    /// it is that function.
+    pub fn frechet_inv_sqrt_in<R: Real>(&self, b: &DMatrix<R>) -> DMatrix<R> {
         let p = self.eigenvalues.len();
-        let u = &self.eigenvectors;
-        let rot = u.transpose() * b * u;
-        let s: Vec<f64> = self.eigenvalues.iter().map(|v| v.sqrt()).collect();
+        let u = self.eigenvectors.map(R::constant);
+        let rot = u.transpose() * b * &u;
+        let s: Vec<R> = self
+            .eigenvalues
+            .iter()
+            .map(|&v| R::constant(v).root())
+            .collect();
         let scaled = DMatrix::from_fn(p, p, |a, b_idx| {
             rot[(a, b_idx)] / (s[a] * s[b_idx] * (s[a] + s[b_idx]))
         });
-        let k = u * scaled * u.transpose();
-        (&k + k.transpose()) * 0.5
+        let k = &u * scaled * u.transpose();
+        (&k + k.transpose()) * R::constant(0.5)
     }
 }
 

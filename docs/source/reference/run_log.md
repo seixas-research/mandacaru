@@ -18,8 +18,8 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6, 6, 6])
 atoms.center()
-atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35,
-                       txt="adapt.log")
+atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"},
+                       grid_spacing=0.35, txt="adapt.log")
 atoms.get_potential_energy()
 ```
 
@@ -167,10 +167,11 @@ The basis that ran, not the options that were typed. For an all-electron basis:
 
 ```text
 [BASIS]
-    name: HAO
+    name: NAO-AE
     family: all-electron
+    options: {diffuse: 0, extra: None, integration_level: 1, linear_dependence_tol: 0.0001, n_polarization: 0, n_zeta: 1, onset: 5.66917837387731, points: 4000, r_max: 25.0, reference_functional: lda, relativity: none, scale: 1.0, spin_orbit: False, tail_norm: 0.0001, valence_tail: 0.01, wall_radius: 7.558904498503081, width: 1.8897261246257702}
     basis_functions: 2
-    s_min: 2.418e-01
+    s_min: 2.138e-01
     precision: float64
     functions:
         symbol  atoms  functions_per_atom
@@ -178,8 +179,8 @@ The basis that ran, not the options that were typed. For an all-electron basis:
         H       2      1
 ```
 
-`options` follows `family` when the basis has options (`{virtual_orbitals: 1}`), as the
-native engine received them, defaults resolved. `basis_functions` is the number of
+`options` follows `family` when the basis has options (above, the `NAO-AE` `SZ` basis of H$_2$,
+lengths in Bohr), as the native engine received them, defaults resolved. `basis_functions` is the number of
 basis functions of the whole system, and `functions` counts them per element.
 `s_min` is the smallest eigenvalue of the overlap matrix of those functions on the grid (with the
 PAW overlap corrections, for a PAW-LCAO basis), the matrix whose inverse square root the
@@ -352,14 +353,10 @@ introduce. The cut and the count are written on every tapered run, zero included
 whose dropped 1-norm exceeds 1e-6 Hartree is refused by name instead. The line adds the
 count of pool generators dropped as symmetry-changing (`; dropped generators: G
 symmetry-changing pool generator(s)`) only when there are any; "dropped terms" are always
-Hamiltonian terms and "dropped generators" always pool generators. For water in the `HAO` basis (frozen oxygen
-1s, six active orbitals, aligned with the grid), the count depends on the grid. On a
-0.20 Angstrom grid the engine finds four generators: `4 qubit(s) removed from a 12-qubit
-register`, the two particle-number parities and two spatial Z2s (the two mirrors), with no
-term dropped. On a 0.35 Angstrom grid it finds three: `3 qubit(s) removed from a 12-qubit
-register`, the two parities and one spatial Z2, with 788 terms dropped and a 1-norm of
-5.63e-9 Hartree, because the mean-field state there breaks both mirrors and keeps only
-the twofold axis. A
+Hamiltonian terms and "dropped generators" always pool generators. For water in the `NAO-AE` `SZ`
+basis (frozen oxygen 1s, six active orbitals) the engine finds four generators:
+`4 qubit(s) removed from a 12-qubit register`, the two particle-number parities and two
+spatial Z2s (the two mirrors), with no term dropped. A
 spatial parity is found only when the orbitals carry the symmetry. A Hamiltonian with
 no symmetry to remove says `none found`. The `qubits` field is then the tapered width.
 `sector="symmetry"` without `taper=True` runs the same search with the same cut, but
@@ -605,19 +602,39 @@ The mean-field calculation every method starts from, in the unit of the log:
 [SCF ITERATIONS]
      iter    electronic_energy (eV)               dE (eV)        residual
     ---------------------------------------------------------------------
-        1            -45.0904756509                     -       4.441e-16
-        2            -45.0904756509         +0.0000000000       1.665e-16
+        1            -48.0113440143                     -       6.217e-15
+        2            -48.0113440143         +0.0000000000       1.110e-15
 ```
 
-A Hartree-Fock or Kohn-Sham run with `scf_options={"symmetrize": True}` adds one line
-between `scf_acceleration` and `scf_history`, and only then (a default run's block is
-unchanged):
+A `precision="float32"` run of a molecule states, at the end of the block, the thresholds that
+float32 put above the ones asked for: `float32_degeneracy_window` (a Kohn-Sham run shares one
+occupation among levels closer than 16 rounding units of the deepest one, so that noise does not
+hand the hole of an open shell from one member to the other; the smearing width stays the one
+asked for) and `float32_scf_residual` (what the residual resolves). A float64 run has neither
+line.
+
+```text
+    float32_degeneracy_window: requested 1.0e-6 Ha, used 4.8e-4 Ha (float32: levels closer than 16 rounding units of the deepest one share their occupation)
+    float32_scf_residual: requested 1.0e-9, used 3.0e-5 (float32 floor: what the SCF residual resolves)
+```
+
+A run that uses the point group in its SCF adds one line, `scf_symmetrization`, between
+`scf_acceleration` and `scf_history`. A Hartree-Fock run, or a Kohn-Sham run on a Gaussian
+basis, projects its density when `scf_options={"symmetrize": True}`:
 
 ```text
     scf_symmetrization: density projected at every iteration onto the point group C2v, order 4
 ```
 
-The line names the group the SCF found at 1e-4 bohr and the number of operations the
+A `NAO-AE` Kohn-Sham molecule projects nothing: it sweeps the grid on the wedge of the group
+([NAO-AE basis](../guide/nao_ae.md)), by default as well as with `symmetrize=True`, and the line
+gives the group, its order and the points swept:
+
+```text
+    scf_symmetrization: no projection; grid sweeps on the wedge of the point group C2v, order 4 (N of M points)
+```
+
+A projection line names the group the SCF found at 1e-4 bohr and the number of operations the
 projection averages over, so a nearly symmetric geometry that found only a subgroup is
 reported as that subgroup. A linear molecule or an atom has a continuous group; the
 projection then uses its exact finite subgroup, and the line says so
@@ -887,7 +904,7 @@ Here `shots=500` and 13 measurement bases give 6,500 shots per growth step.
 
 The sample below and the iteration table after it are from runs with `pool="fermionic"`. The
 default pool of `adapt-vqe` is `ceo`, which prints `pool: ceo`, `pool_class: coupled exchange
-operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), and whose
+operators` and a larger `pool_size` (6 for H2 in the `NAO-AE` `SZ` basis, against 3), and whose
 `operator` column holds the coupled-operator label (see the `ceo` rows below).
 
 ```text
@@ -910,7 +927,7 @@ operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), an
     shots: 0 (exact expectation values)
     energy_unit: eV
     convergence_energy_eV: 0.001
-    reference_energy_eV: -25.6314952746
+    reference_energy_eV: -28.5523636380
 ```
 
 - `classical_optimizer` is the `optimizer["method"]` actually used (SPSA by default
@@ -967,9 +984,9 @@ operators` and a larger `pool_size` (6 for H2 in the `HAO` basis, against 3), an
   the restored energy.
 
 (run-log-symmetry-verification)=
-**`symmetry_verification`.** A run with `symmetry_verification=True` writes one line, after
-`shots` and before `energy_unit`, and a run without the option writes none. It counts the shots of
-every basis the run read:
+**`symmetry_verification`.** A run with `symmetry_verification=True` writes one line in
+`[SUMMARY]`, after `termination` (the counts exist only once the run has read its bases), and a run
+without the option writes none. It counts the shots of every basis the run read:
 
 ```text
     symmetry_verification: <G> Z2 generator(s); kept <kept> of <shots> shots (<percent> %) in <V> of <R> bases read; <U> bases left untouched: <reason>
@@ -980,7 +997,7 @@ and read in all bases, and `<V>` of `<R>` the bases where at least one generator
 Each reason a basis was left untouched adds one `; <U> bases left untouched: <reason>` clause:
 `no generator is diagonal in the measured frame (the basis letters and the circuit's rotations
 anticommute with each)`, or `the Hamiltonian has no Z2 symmetry to check`. A noiseless device
-keeps every shot (100.00 %). The line is written only by `[OPTIMIZATION SETUP]`; the
+keeps every shot (100.00 %). The line is written only by `[SUMMARY]`; the
 [measurement cost guide](#symmetry-verification) says what the post-selection does to the
 estimate.
 
@@ -1378,16 +1395,19 @@ are per call), so a second block of the same calculator can only show the same o
 values. A classical
 run has no `solver_wall_time_s`.
 
-The `device` line says where the float32 kernels of the calculation ran. On a machine with
-a Metal device it counts, per kernel, the runs on the device (`matrix products`,
+The `device` line says where the kernels of the calculation ran, at either precision. With
+a GPU (CUDA on Linux, Metal on Apple silicon) it counts, per kernel, the runs on the device (`matrix products`,
 `transforms`, `Poisson solves`, `rotations`, `overlaps`), then the runs on the host
 *below the device's break-even* (the host is faster there, by the measurements behind each
 threshold) and, apart, the runs on the host *above it but not taken by the device* (a shape
 the kernel does not handle, a memory budget that cannot hold its staging, a failed
 submission): the second count is the work that did not get the device it should have, run on
-the host as the same calculation. It reads `no float32 kernel ran`
-when nothing used one, `not used (no Metal device on this machine)` without a device and
-`not used (switched off for this calculation)` with `resources={"device": False}`.
+the host as the same calculation. The line starts with `GPU (name, backend)` when any kernel
+ran on the device and `CPU (GPU available: ...)` when none did; it reads `CPU (CUDA not found;
+running on CPU)` (Linux) or `CPU (no supported GPU device found; running on CPU)` without a
+device and `CPU (GPU disabled for this calculation)` with `resources={"device": False}`. On a
+Metal device, which computes float32 only, the line also says that float64 kernels run on the
+host.
 
 The `native stages` table breaks the native engine's time down; it does not add to the sum
 of the stages above, which hold it (a phase that runs while the calculator keeps no clock,

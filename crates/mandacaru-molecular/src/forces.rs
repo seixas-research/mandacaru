@@ -401,7 +401,7 @@ where
 {
     /// Analytic crystal stress per primitive cell of a converged determinant on a PAW-LCAO
     /// supercell, formed in the scalar of the calculation.
-    pub fn stress(&self, state: &MeanField<R>) -> Result<super::periodic::paw::SupercellStress> {
+    pub fn stress(&self, state: &MeanField<R>) -> Result<super::periodic::paw::SupercellStress<R>> {
         if !state.converged {
             return Err(invalid("crystal stress requires a converged SCF state"));
         }

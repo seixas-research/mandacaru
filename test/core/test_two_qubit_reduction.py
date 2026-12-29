@@ -40,7 +40,7 @@ def _h2():
 @pytest.fixture(scope="module")
 def reference():
     atoms = _h2()
-    atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis="HAO", grid_spacing=0.4,
+    atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
                            trace=False, profile=False, max_iterations=4)
     atoms.get_total_energy()
     return atoms.calc.result.optimal_energy, atoms.calc.result.reference_energy
@@ -82,7 +82,7 @@ class TestPoolsOnTheReducedRegister:
     def test_qubit_excitation_pools_are_tapered(self, pool):
         """They commute with both tapered symmetries, so the taper is exact."""
         atoms = _h2()
-        atoms.calc = Mandacaru(method="adapt-vqe", pool=pool, basis="HAO",
+        atoms.calc = Mandacaru(method="adapt-vqe", pool=pool, basis={"name": "NAO-AE", "size": "SZ"},
                                grid_spacing=0.4, mapping="parity_reduced",
                                trace=False, max_iterations=1)
         atoms.get_total_energy()
@@ -93,7 +93,7 @@ class TestPoolsOnTheReducedRegister:
         atoms = _h2()
         with pytest.raises(ValueError, match="untapered register"):
             atoms.calc = Mandacaru(method="adapt-vqe", pool="qubit",
-                                   basis="HAO", grid_spacing=0.4,
+                                   basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
                                    mapping="parity_reduced", trace=False,
                                    max_iterations=1)
             atoms.get_total_energy()
@@ -104,7 +104,7 @@ class TestDrivers:
         exact, hf = reference
         atoms = _h2()
         atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic",
-                               basis="HAO", grid_spacing=0.4,
+                               basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
                                mapping="parity_reduced", trace=False,
                                profile=True, max_iterations=4)
         atoms.get_total_energy()
@@ -122,7 +122,7 @@ class TestDrivers:
     def test_vqe_reaches_the_untapered_energy(self, reference):
         exact, _hf = reference
         atoms = _h2()
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4,
+        atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
                                mapping="parity_reduced",
                                optimizer=LBFGS, trace=False)
         atoms.get_total_energy()
@@ -132,14 +132,14 @@ class TestDrivers:
 
     def test_the_old_constructor_argument_is_removed(self):
         with pytest.raises(TypeError, match="two_qubit_reduction"):
-            Mandacaru(method="adapt-vqe", pool="fermionic", basis="HAO",
+            Mandacaru(method="adapt-vqe", pool="fermionic", basis={"name": "NAO-AE", "size": "SZ"},
                       two_qubit_reduction=True)
 
     def test_subspace_solvers_run_on_the_reduced_register(self):
         energies = {}
         for mapping in ("jordan_wigner", "parity_reduced"):
             atoms = _h2()
-            atoms.calc = Mandacaru(method="subspace-vqe", basis="HAO",
+            atoms.calc = Mandacaru(method="subspace-vqe", basis={"name": "NAO-AE", "size": "SZ"},
                                    grid_spacing=0.4, mapping=mapping,
                                    trace=False)
             atoms.get_total_energy()
@@ -151,14 +151,14 @@ class TestDrivers:
                            energies["jordan_wigner"][1], atol=1e-6)
 
     def test_the_dry_run_counts_the_reduced_register(self):
-        estimate = estimate_qubits(_h2(), basis="HAO", mapping="parity_reduced")
+        estimate = estimate_qubits(_h2(), basis={"name": "NAO-AE", "size": "SZ"}, mapping="parity_reduced")
         assert estimate.n_qubits == 2
 
     def test_measured_energy_on_the_reduced_register(self, reference):
         exact, _hf = reference
         atoms = _h2()
         atoms.calc = Mandacaru(method="adapt-vqe", pool="fermionic",
-                               basis="HAO", grid_spacing=0.4,
+                               basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
                                mapping="parity_reduced", trace=False,
                                profile=False, max_iterations=4,
                                execute_circuits=True)

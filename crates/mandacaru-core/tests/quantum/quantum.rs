@@ -7,7 +7,7 @@ use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions};
 fn context() -> Context {
     Context::new(Some(1), 64 * 1024 * 1024).unwrap()
 }
-/// H2 (0.74 Angstrom, HAO, jordan_wigner, with singles) built from its integrals; the
+/// H2 (0.74 Angstrom, NAO-AE SZ, jordan_wigner, with singles) built from its integrals; the
 /// integrals are released, only the problem stays in the context.
 fn h2_problem(ctx: &Context, sector: bool, dense: bool) -> QuantumProblem {
     let geometry = Geometry::new(
@@ -20,9 +20,15 @@ fn h2_problem(ctx: &Context, sector: bool, dense: bool) -> QuantumProblem {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let reference = integrals
         .mean_field("rhf", [1, 1], &Default::default())
         .unwrap();
@@ -221,9 +227,28 @@ fn sector_invariance_combines_cancelling_pauli_terms() {
     assert!(basis.check_invariant(&leak).is_err());
 }
 
+/// The lowest eigenvalue of the problem's Hamiltonian over the two-electron states of its
+/// register, by dense diagonalization.
+fn two_electron_ground(ctx: &Context, problem: &QuantumProblem) -> f64 {
+    let n = problem.hamiltonian.n;
+    let basis = Basis::register(ctx, n).unwrap();
+    let dense = problem.hamiltonian.dense(ctx, &basis).unwrap();
+    let size = 1usize << n;
+    let states: Vec<usize> = (0..size).filter(|i| i.count_ones() == 2).collect();
+    nalgebra::DMatrix::from_fn(states.len(), states.len(), |i, j| {
+        dense.as_slice()[states[i] * size + states[j]]
+    })
+    .symmetric_eigen()
+    .eigenvalues
+    .iter()
+    .fold(f64::INFINITY, |m, &e| m.min(e))
+}
+
 #[test]
 fn h2_vqe_and_adapt_reach_the_same_energy_in_every_storage() {
     let ctx = context();
+    let exact = two_electron_ground(&ctx, &h2_problem(&ctx, false, false));
+    let mut first = None;
     for sector in [false, true] {
         for dense in [false, true] {
             let problem = h2_problem(&ctx, sector, dense);
@@ -244,8 +269,16 @@ fn h2_vqe_and_adapt_reach_the_same_energy_in_every_storage() {
                     };
                     let result = problem.solve(&options, None).unwrap();
                     assert!(result.success, "{}", result.message);
-                    assert!((result.energy + 0.9507746213870719).abs() < 1e-12);
-                    assert!((result.reference + 0.9371240086056045).abs() < 1e-13);
+                    assert!(
+                        (result.energy - exact).abs() < 1e-10,
+                        "{} against {exact}",
+                        result.energy
+                    );
+                    // The correlation energy lowers the determinant's, and every storage starts
+                    // from the same determinant.
+                    assert!(result.energy < result.reference - 1e-3);
+                    let reference = *first.get_or_insert(result.reference);
+                    assert!((result.reference - reference).abs() < 1e-12);
                     if adapt {
                         assert_eq!(result.labels, ["D(0,2->1,3)"]);
                     }
@@ -285,14 +318,12 @@ fn nonfinite_objectives_and_invalid_quantum_inputs_are_errors() {
 }
 
 #[test]
-fn spsa_on_the_h2_problem_reproduces_its_recorded_state_vector_run() {
-    // Recorded before the strict two-evaluation form existed (default track_best).
+fn spsa_on_the_h2_problem_is_deterministic_and_reaches_the_exact_energy() {
     let ctx = context();
     let problem = h2_problem(&ctx, true, false);
-    for (adapt, evaluations, energy) in [
-        (false, 46, -0.9507155950597947),
-        (true, 138, -0.950774621387072),
-    ] {
+    let exact = two_electron_ground(&ctx, &h2_problem(&ctx, false, false));
+    // 46 is the SPSA run of 15 iterations; ADAPT makes one such run per operator it grows.
+    for adapt in [false, true] {
         let options = SolveOptions {
             adapt,
             optimizer: optimizer::Options {
@@ -303,13 +334,16 @@ fn spsa_on_the_h2_problem_reproduces_its_recorded_state_vector_run() {
             ..Default::default()
         };
         let result = problem.solve(&options, None).unwrap();
-        assert_eq!(result.history.len(), evaluations, "adapt={adapt}");
-        // The model is rebuilt from the integrals, so the energy agrees to rounding.
+        let runs = result.history.len() / 46;
+        assert_eq!(result.history.len() % 46, 0, "adapt={adapt}");
+        assert!(if adapt { runs >= 1 } else { runs == 1 }, "adapt={adapt}");
         assert!(
-            (result.energy - energy).abs() < 1e-12,
-            "adapt={adapt}: {} against {energy}",
+            result.energy >= exact - 1e-10 && result.energy - exact < 1e-3,
+            "adapt={adapt}: {} against {exact}",
             result.energy
         );
+        let again = problem.solve(&options, None).unwrap();
+        assert_eq!(again.energy.to_bits(), result.energy.to_bits());
         assert!(!result.budget_stopped);
     }
     drop(problem);

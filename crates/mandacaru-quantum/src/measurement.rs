@@ -635,14 +635,13 @@ pub fn mps_job_gigabytes(bases: u64) -> f64 {
 
 /// `<psi| P |psi>` of every Pauli string on a state of the whole `n`-qubit register (qubit zero
 /// the most significant bit of an amplitude's index): the exact values a state-vector simulator
-/// returns in place of shots.
-pub fn state_expectations(
+/// returns in place of shots. Computed in the scalar `T` of the state.
+pub fn state_expectations<T: mandacaru_algebra::Scalar>(
     ctx: &Context,
     labels: &[String],
-    state: &[mandacaru_math::C64],
-) -> Result<Vec<f64>> {
+    state: &[num_complex::Complex<T>],
+) -> Result<Vec<T>> {
     use mandacaru_algebra::{Basis, Operator};
-    use mandacaru_math::C64;
     let n = labels_width(labels)?;
     if labels.is_empty() {
         return Ok(Vec::new());
@@ -656,13 +655,14 @@ pub fn state_expectations(
     labels
         .iter()
         .map(|label| {
-            let operator = Operator::new(ctx, n, &[(label.clone(), C64::new(1., 0.))])?;
+            let one = num_complex::Complex::new(T::ONE, T::ZERO);
+            let operator = Operator::new(ctx, n, &[(label.clone(), one)])?;
             let image = operator.apply(ctx, &basis, state)?;
+            // Summed from -0, as `Sum` of floats starts.
             Ok(state
                 .iter()
                 .zip(image.as_slice())
-                .map(|(a, b)| (a.conj() * b).re)
-                .sum())
+                .fold(-T::ZERO, |sum, (a, b)| sum + (a.conj() * b).re))
         })
         .collect()
 }

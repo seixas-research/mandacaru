@@ -846,19 +846,6 @@ impl<R: Scalar> FactorizedMeasurement<R> {
         self.bases.len()
     }
 
-    /// `<H>` from the readings of a device (Python floats: the one 64-bit interface), the
-    /// plan's constant reported to the same type.
-    pub fn energy_reported(&self, values: &[f64]) -> Result<f64> {
-        if values.len() != self.bases.len() || values.iter().any(|v| !v.is_finite()) {
-            return Err(invalid(format!(
-                "the factorized energy needs {} finite basis values, got {}",
-                self.bases.len(),
-                values.len()
-            )));
-        }
-        Ok(self.constant.report() + values.iter().sum::<f64>())
-    }
-
     /// `<H>` from the expectation value of each basis's observable, in basis order.
     pub fn energy(&self, values: &[R]) -> Result<R> {
         if values.len() != self.bases.len() || values.iter().any(|v| !v.is_finite()) {

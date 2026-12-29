@@ -15,6 +15,7 @@ use berry_models_support::*;
 use mandacaru_math::C64;
 use mandacaru_periodic::{
     berry::links, berry::topology, berry::topology::Adaptive, berry::topology::Flow,
+    berry::topology::KRAMERS_TOLERANCE,
 };
 use std::f64::consts::PI;
 
@@ -58,7 +59,7 @@ const SETTINGS: Adaptive = Adaptive {
 };
 
 fn z2(h: &dyn Fn(f64, f64) -> Matrix, occupied: usize, gauge: &mut Option<Rng>) -> u8 {
-    topology::z2(&flow(h, occupied, 0.5, SETTINGS, gauge))
+    topology::z2(&flow(h, occupied, 0.5, SETTINGS, gauge), KRAMERS_TOLERANCE)
         .unwrap()
         .parity
 }
@@ -255,8 +256,8 @@ fn a_random_gauge_at_every_k_changes_neither_the_centers_nor_the_invariants() {
         assert!((a - b).abs() < 1e-9, "{a} against {b}");
     }
     let (a, b) = (
-        topology::z2(&plain).unwrap(),
-        topology::z2(&rotated).unwrap(),
+        topology::z2(&plain, KRAMERS_TOLERANCE).unwrap(),
+        topology::z2(&rotated, KRAMERS_TOLERANCE).unwrap(),
     );
     assert_eq!((a.parity, a.crossings), (b.parity, b.crossings));
     for (x, y) in a.gaps.iter().zip(&b.gaps) {
@@ -279,23 +280,17 @@ fn a_random_gauge_at_every_k_changes_neither_the_centers_nor_the_invariants() {
 fn the_flow_of_a_z2_odd_model_switches_kramers_partners_and_the_even_one_does_not() {
     // Kane-Mele, lambda_v = 0: the two centers split from a degenerate pair at k_perp = 0 and meet
     // again at 1/2 with the partners exchanged: the line in the gap is crossed once.
-    let odd = topology::z2(&flow(
-        &kane_mele(0.1, 0.05, 0.),
-        2,
-        0.5,
-        SETTINGS,
-        &mut None,
-    ))
+    let odd = topology::z2(
+        &flow(&kane_mele(0.1, 0.05, 0.), 2, 0.5, SETTINGS, &mut None),
+        KRAMERS_TOLERANCE,
+    )
     .unwrap();
     assert_eq!((odd.parity, odd.crossings % 2), (1, 1));
     assert!(odd.lines.len() == odd.gaps.len() && odd.gaps.iter().all(|g| *g > 0.));
-    let even = topology::z2(&flow(
-        &kane_mele(0.1, 0.05, 0.8),
-        2,
-        0.5,
-        SETTINGS,
-        &mut None,
-    ))
+    let even = topology::z2(
+        &flow(&kane_mele(0.1, 0.05, 0.8), 2, 0.5, SETTINGS, &mut None),
+        KRAMERS_TOLERANCE,
+    )
     .unwrap();
     assert_eq!(even.crossings % 2, 0);
 }
@@ -317,7 +312,7 @@ fn a_spin_degenerate_manifold_counts_every_crossing_twice() {
             })
             .collect(),
     };
-    let z = topology::z2(&doubled).unwrap();
+    let z = topology::z2(&doubled, KRAMERS_TOLERANCE).unwrap();
     assert_eq!((z.parity, z.crossings % 2), (0, 0));
 }
 
@@ -326,17 +321,21 @@ fn a_time_reversal_breaking_flow_raises_and_so_does_a_flow_that_moves_too_far_fo
     // Qi-Wu-Zhang alone (one center, a Chern insulator): no Kramers pairs.
     let h = |kx: f64, ky: f64| sigma(qwz(1., kx, ky));
     let one = flow(&h, 1, 0.5, SETTINGS, &mut None);
-    let message = topology::z2(&one).unwrap_err().to_string();
+    let message = topology::z2(&one, KRAMERS_TOLERANCE)
+        .unwrap_err()
+        .to_string();
     assert!(message.contains("not time-reversal invariant"), "{message}");
     // Pairs that split on a time-reversal-invariant line.
     let split = Flow {
         k: vec![0., 0.5],
         centers: vec![vec![0.1, 0.1], vec![0.1, 0.102]],
     };
-    let message = topology::z2(&split).unwrap_err().to_string();
+    let message = topology::z2(&split, KRAMERS_TOLERANCE)
+        .unwrap_err()
+        .to_string();
     assert!(message.contains("Kramers"), "{message}");
     // A flow to 1/2 only.
-    assert!(topology::z2(&flow(&h, 1, 1., SETTINGS, &mut None)).is_err());
+    assert!(topology::z2(&flow(&h, 1, 1., SETTINGS, &mut None), KRAMERS_TOLERANCE).is_err());
     // A center that moves a lot, with no halvings left: the error names the plane.
     let kane = kane_mele(0.1, 0.05, 0.);
     let err = topology::adaptive(
@@ -371,8 +370,13 @@ fn the_largest_gap_and_the_kramers_check_see_through_the_wrap_around() {
     let (line, _) = topology::largest_gap(&[0., 0.5]).unwrap();
     assert!((line - 0.25).abs() < 1e-12, "{line}");
     // A pair straddling 0 (1e-9 below and above the cell edge) is a pair.
-    topology::check_kramers(&[1e-9, 0.3, 0.3, 1. - 1e-9], 0.).unwrap();
-    assert!(topology::check_kramers(&[0.3, 0.3, 0.4], 0.).is_err());
+    topology::check_kramers(&[1e-9, 0.3, 0.3, 1. - 1e-9], 0., KRAMERS_TOLERANCE).unwrap();
+    assert!(topology::check_kramers(&[0.3, 0.3, 0.4], 0., KRAMERS_TOLERANCE).is_err());
+    // float64 keeps the pinned value; float32 raises it above the splitting its centers carry.
+    assert_eq!(topology::kramers_tolerance::<f64>(), KRAMERS_TOLERANCE);
+    let split = [0.1, 0.1 + 2.4e-4];
+    assert!(topology::check_kramers(&split, 0., topology::kramers_tolerance::<f64>()).is_err());
+    topology::check_kramers(&split, 0., topology::kramers_tolerance::<f32>()).unwrap();
 }
 
 /// The centers of `models` (decoupled, so the union of their centers) with `flat` Kramers pairs of
@@ -401,7 +405,7 @@ fn direct_sum_z2(models: &[(&dyn Fn(f64, f64) -> Matrix, usize)], flat: usize) -
         Ok(direct_sum(models, flat, t, &mut None))
     })
     .unwrap();
-    topology::z2(&flow).unwrap().parity
+    topology::z2(&flow, KRAMERS_TOLERANCE).unwrap().parity
 }
 
 #[test]

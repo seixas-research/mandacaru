@@ -12,17 +12,15 @@
 //!   $-\partial f/\partial\varepsilon$ term and the $\mathbf{q}=\mathbf{0}$ chemical-potential shift $\delta\mu$),
 //! - Pulay / Anderson DIIS mixing on the complex screening potential for rapid convergence.
 
-use super::perturbation::{BarePerturbation, CMat};
+use super::perturbation::{add_carrying, czero, BarePerturbation, CMat, Carried};
 use crate::atom_centered::periodic::bloch::Bloch;
 use crate::atom_centered::periodic::ewald::Wave;
 use crate::atom_centered::periodic::solid::{Options, Solid, State};
+use crate::real::MolecularReal;
 use mandacaru_math::Result;
-use mandacaru_models::grid_xc::GridReal;
 use nalgebra::{DMatrix, DVector};
 use num_complex::Complex;
 use rayon::prelude::*;
-
-type C64 = Complex<f64>;
 
 /// Packed upper triangle of the symmetric 5x5 semilocal Hessian (`up, down, uu, ud, dd`).
 const PACKED5: usize = 15;
@@ -33,26 +31,29 @@ fn packed5(i: usize, j: usize) -> usize {
 }
 
 /// Precomputed ground-state semilocal XC second-derivative point kernel on `solid.grid`.
-pub(super) struct XcPointKernel {
+pub(super) struct XcPointKernel<R: MolecularReal> {
     pub gradient: bool,
     pub n_pts: usize,
     /// Packed 5x5 symmetric Hessian at every grid point.
-    second: Vec<f64>,
+    second: Vec<R>,
     /// First partials `(dE/dsigma_uu, dE/dsigma_ud, dE/dsigma_dd)` at every grid point (GGA only).
-    first: Vec<f64>,
+    first: Vec<R>,
     /// Ground-state per-spin density gradient `grad_rho_spin[axis][g] = 0.5 * grad_rho_tot` (GGA only).
-    grad_spin: [Vec<f64>; 3],
+    grad_spin: [Vec<R>; 3],
 }
 
-impl XcPointKernel {
+impl<R: MolecularReal> XcPointKernel<R> {
     pub(super) fn build(
-        solid: &Solid<f64>,
-        state: &State<f64>,
+        solid: &Solid<R>,
+        state: &State<R>,
         options: &Options,
-        k_weights: &[f64],
-        psi_k: &[CMat],
-        dpsi_k: &[[CMat; 3]],
+        k_weights: &[R],
+        psi_k: &[CMat<R>],
+        dpsi_k: &[[CMat<R>; 3]],
     ) -> Result<Self> {
+        let half = R::constant(0.5);
+        let two = R::constant(2.0);
+        let empty = R::constant(1e-14);
         let def = mandacaru_models::functional(&options.functional)?;
         let kind = def.semilocal;
         let gradient = kind.gradient();
@@ -60,14 +61,14 @@ impl XcPointKernel {
         let nk = k_weights.len();
 
         // Compute ground-state total density and gradient at every grid point
-        let mut rho = vec![0.0f64; n_pts];
-        let mut grho: [Vec<f64>; 3] = std::array::from_fn(|_| vec![0.0f64; n_pts]);
+        let mut rho = vec![R::ZERO; n_pts];
+        let mut grho: [Vec<R>; 3] = std::array::from_fn(|_| vec![R::ZERO; n_pts]);
         for ik in 0..nk {
             let wk = k_weights[ik];
             let psi = &psi_k[ik];
             let occs = &state.occupations[ik];
             for (p, &f) in occs.iter().enumerate() {
-                if f <= 1e-14 {
+                if f <= empty {
                     continue;
                 }
                 let wf = wk * f;
@@ -76,7 +77,7 @@ impl XcPointKernel {
                     rho[g] += wf * v.norm_sqr();
                 }
                 if gradient {
-                    let wf2 = 2.0 * wf;
+                    let wf2 = two * wf;
                     for a in 0..3 {
                         let dp = &dpsi_k[ik][a];
                         for g in 0..n_pts {
@@ -89,26 +90,26 @@ impl XcPointKernel {
             }
         }
 
-        let mut second = vec![0.0f64; n_pts * PACKED5];
-        let mut first = vec![0.0f64; if gradient { 3 * n_pts } else { 0 }];
-        let grad_spin: [Vec<f64>; 3] = if gradient {
-            std::array::from_fn(|a| grho[a].iter().map(|&v| 0.5 * v).collect())
+        let mut second = vec![R::ZERO; n_pts * PACKED5];
+        let mut first = vec![R::ZERO; if gradient { 3 * n_pts } else { 0 }];
+        let grad_spin: [Vec<R>; 3] = if gradient {
+            std::array::from_fn(|a| grho[a].iter().map(|&v| half * v).collect())
         } else {
             std::array::from_fn(|_| vec![])
         };
 
         for g in 0..n_pts {
-            let up = 0.5 * rho[g];
-            if rho[g] <= f64::WEIGHT_CUTOFF {
+            let up = half * rho[g];
+            if rho[g] <= R::WEIGHT_CUTOFF {
                 continue;
             }
             let sig = if gradient {
                 let s = grad_spin[0][g].powi(2) + grad_spin[1][g].powi(2) + grad_spin[2][g].powi(2);
                 [s, s, s]
             } else {
-                [0.0; 3]
+                [R::ZERO; 3]
             };
-            let (_, fp, hess) = f64::point_hessian(kind, [up, up, sig[0], sig[1], sig[2]], false)?;
+            let (_, fp, hess) = R::point_hessian(kind, [up, up, sig[0], sig[1], sig[2]], false)?;
             let row = &mut second[g * PACKED5..(g + 1) * PACKED5];
             for i in 0..5 {
                 for j in i..5 {
@@ -135,31 +136,33 @@ impl XcPointKernel {
 
     /// Apply the real local XC kernel to a real density perturbation `drho` (and optional `dgrad`),
     /// returning `(dv_xc_scalar, dv_xc_vector)` for the spin-restricted channel.
-    fn apply_real(&self, drho: &[f64], dgrad: Option<&[Vec<f64>; 3]>) -> (Vec<f64>, [Vec<f64>; 3]) {
+    fn apply_real(&self, drho: &[R], dgrad: Option<&[Vec<R>; 3]>) -> (Vec<R>, [Vec<R>; 3]) {
         let n = self.n_pts;
-        let mut v_s = vec![0.0f64; n];
-        let mut v_v: [Vec<f64>; 3] = if self.gradient {
-            std::array::from_fn(|_| vec![0.0f64; n])
+        let half = R::constant(0.5);
+        let two = R::constant(2.0);
+        let mut v_s = vec![R::ZERO; n];
+        let mut v_v: [Vec<R>; 3] = if self.gradient {
+            std::array::from_fn(|_| vec![R::ZERO; n])
         } else {
             std::array::from_fn(|_| vec![])
         };
         for g in 0..n {
             let h = &self.second[g * PACKED5..(g + 1) * PACKED5];
-            let dn = 0.5 * drho[g];
-            let mut dx = [dn, dn, 0.0, 0.0, 0.0];
+            let dn = half * drho[g];
+            let mut dx = [dn, dn, R::ZERO, R::ZERO, R::ZERO];
             if let (true, Some(dg)) = (self.gradient, dgrad) {
                 for a in 0..3 {
                     let u = self.grad_spin[a][g];
-                    let du = 0.5 * dg[a][g];
-                    let term = 2.0 * u * du;
+                    let du = half * dg[a][g];
+                    let term = two * u * du;
                     dx[2] += term;
                     dx[3] += term;
                     dx[4] += term;
                 }
             }
-            let mut resp = [0.0f64; 5];
+            let mut resp = [R::ZERO; 5];
             for i in 0..5 {
-                let mut s = 0.0;
+                let mut s = R::ZERO;
                 for j in 0..5 {
                     s += h[packed5(i, j)] * dx[j];
                 }
@@ -170,8 +173,8 @@ impl XcPointKernel {
                 let f = &self.first[3 * g..3 * g + 3];
                 for a in 0..3 {
                     let u = self.grad_spin[a][g];
-                    let du = 0.5 * dg[a][g];
-                    v_v[a][g] = 2.0 * resp[2] * u + 2.0 * f[0] * du + resp[3] * u + f[1] * du;
+                    let du = half * dg[a][g];
+                    v_v[a][g] = two * resp[2] * u + two * f[0] * du + resp[3] * u + f[1] * du;
                 }
             }
         }
@@ -181,31 +184,35 @@ impl XcPointKernel {
     /// Apply the local XC kernel to a complex Bloch-modulated perturbation `(drho, dgrad)`.
     pub(super) fn apply_complex(
         &self,
-        drho: &[C64],
-        dgrad: Option<&[Vec<C64>; 3]>,
-    ) -> (Vec<C64>, Option<[Vec<C64>; 3]>) {
-        let dr_re: Vec<f64> = drho.iter().map(|z| z.re).collect();
-        let dr_im: Vec<f64> = drho.iter().map(|z| z.im).collect();
+        drho: &[Complex<R>],
+        dgrad: Option<&[Vec<Complex<R>>; 3]>,
+    ) -> (Vec<Complex<R>>, Option<[Vec<Complex<R>>; 3]>) {
+        let dr_re: Vec<R> = drho.iter().map(|z| z.re).collect();
+        let dr_im: Vec<R> = drho.iter().map(|z| z.im).collect();
         let (dg_re, dg_im) = match dgrad {
             Some(dg) => (
-                Some(std::array::from_fn(|a| dg[a].iter().map(|z| z.re).collect::<Vec<f64>>())),
-                Some(std::array::from_fn(|a| dg[a].iter().map(|z| z.im).collect::<Vec<f64>>())),
+                Some(std::array::from_fn(|a| {
+                    dg[a].iter().map(|z| z.re).collect::<Vec<R>>()
+                })),
+                Some(std::array::from_fn(|a| {
+                    dg[a].iter().map(|z| z.im).collect::<Vec<R>>()
+                })),
             ),
             None => (None, None),
         };
         let (vs_re, vv_re) = self.apply_real(&dr_re, dg_re.as_ref());
         let (vs_im, vv_im) = self.apply_real(&dr_im, dg_im.as_ref());
-        let vs: Vec<C64> = vs_re
+        let vs: Vec<Complex<R>> = vs_re
             .into_iter()
             .zip(vs_im)
-            .map(|(r, i)| C64::new(r, i))
+            .map(|(r, i)| Complex::new(r, i))
             .collect();
         let vv = if self.gradient {
             Some(std::array::from_fn(|a| {
                 vv_re[a]
                     .iter()
                     .zip(vv_im[a].iter())
-                    .map(|(&r, &i)| C64::new(r, i))
+                    .map(|(&r, &i)| Complex::new(r, i))
                     .collect()
             }))
         } else {
@@ -217,17 +224,17 @@ impl XcPointKernel {
 
 /// Evaluate band orbitals `psi_k[ik]` (`n_pts x m`) and optionally their gradients `dpsi_k[ik][3]`
 /// at arbitrary fractional k-points `k_fracs` using `solid.bloch`.
-pub(super) fn eval_band_orbitals(
-    solid: &Solid<f64>,
+pub(super) fn eval_band_orbitals<R: MolecularReal>(
+    solid: &Solid<R>,
     k_fracs: &[[f64; 3]],
-    coeffs: &[CMat],
+    coeffs: &[CMat<R>],
     need_grad: bool,
-) -> (Vec<CMat>, Vec<[CMat; 3]>) {
+) -> (Vec<CMat<R>>, Vec<[CMat<R>; 3]>) {
     let n_pts = solid.grid.len();
     let nk = k_fracs.len();
     let m = solid.m();
-    let mut psi: Vec<CMat> = (0..nk).map(|_| CMat::zeros(n_pts, m)).collect();
-    let mut dpsi: Vec<[CMat; 3]> = if need_grad {
+    let mut psi: Vec<CMat<R>> = (0..nk).map(|_| CMat::zeros(n_pts, m)).collect();
+    let mut dpsi: Vec<[CMat<R>; 3]> = if need_grad {
         (0..nk)
             .map(|_| std::array::from_fn(|_| CMat::zeros(n_pts, m)))
             .collect()
@@ -252,12 +259,12 @@ pub(super) fn eval_band_orbitals(
                 // Check if k_fracs[ik] matches solid.kpoints[ik]; if so use project_k, else project_frac
                 project_arbitrary_k(&solid.bloch, &real, k_fracs[ik], &mut buf);
                 let (re, im) = buf.value.bands(&coeffs[ik]);
-                let p_c = CMat::from_fn(pts.len(), m, |r, c| C64::new(re[(r, c)], im[(r, c)]));
+                let p_c = CMat::from_fn(pts.len(), m, |r, c| Complex::new(re[(r, c)], im[(r, c)]));
                 loc_psi.push(p_c);
                 if need_grad {
-                    let dp_c: [CMat; 3] = std::array::from_fn(|a| {
+                    let dp_c: [CMat<R>; 3] = std::array::from_fn(|a| {
                         let (gre, gim) = buf.gradient[a].bands(&coeffs[ik]);
-                        CMat::from_fn(pts.len(), m, |r, c| C64::new(gre[(r, c)], gim[(r, c)]))
+                        CMat::from_fn(pts.len(), m, |r, c| Complex::new(gre[(r, c)], gim[(r, c)]))
                     });
                     loc_dpsi.push(dp_c);
                 }
@@ -279,12 +286,12 @@ pub(super) fn eval_band_orbitals(
     (psi, dpsi)
 }
 
-/// Project a `RealChunk<f64>` onto an arbitrary fractional k-point (whether on `solid.kpoints` or shifted `k+q`).
-fn project_arbitrary_k(
-    bloch: &crate::atom_centered::periodic::bloch::BlochTable<f64>,
-    chunk: &crate::atom_centered::periodic::bloch::RealChunk<f64>,
+/// Project a real-space chunk onto an arbitrary fractional k-point (on `solid.kpoints` or shifted `k+q`).
+fn project_arbitrary_k<R: MolecularReal>(
+    bloch: &crate::atom_centered::periodic::bloch::BlochTable<R>,
+    chunk: &crate::atom_centered::periodic::bloch::RealChunk<R>,
     k_frac: [f64; 3],
-    buf: &mut Bloch<f64>,
+    buf: &mut Bloch<R>,
 ) {
     // Check if k_frac matches an existing solid.kpoints entry (fast path)
     for (ik, kp) in bloch.kpoints_slice().iter().enumerate() {
@@ -301,11 +308,12 @@ fn project_arbitrary_k(
 
 /// Apply the symmetrized complex Hartree operator to a batch of complex Bloch-modulated densities
 /// `drhos[batch][g]`, reusing `wave_phases` and spherical harmonics across all perturbations!
-fn hartree_complex_batch(
-    solid: &Solid<f64>,
-    wave: Option<&Wave<f64>>,
-    drhos: &[Vec<C64>],
-) -> Result<Vec<Vec<C64>>> {
+fn hartree_complex_batch<R: MolecularReal>(
+    solid: &Solid<R>,
+    wave: Option<&Wave<R>>,
+    drhos: &[Vec<Complex<R>>],
+) -> Result<Vec<Vec<Complex<R>>>> {
+    let half = R::constant(0.5);
     let np = drhos.len();
     if np == 0 {
         return Ok(vec![]);
@@ -313,32 +321,63 @@ fn hartree_complex_batch(
     let n = drhos[0].len();
     match wave {
         None => {
-            // Gamma point (q = 0): real Hartree acts independently on Re and Im parts
-            drhos
+            // Gamma point (q = 0): real Hartree acts independently on Re and Im parts, all of
+            // them through one pass of the lattice map (the bits of one density at a time).
+            let imaginary: Vec<bool> = drhos
                 .iter()
-                .map(|drho| {
-                    let re: Vec<f64> = drho.iter().map(|z| z.re).collect();
-                    let im: Vec<f64> = drho.iter().map(|z| z.im).collect();
-                    let hr = solid.es.hartree(&solid.grid, &re)?;
-                    let ar = solid.es.hartree_adjoint(&solid.grid, &re)?;
-                    let im_norm: f64 = im.iter().map(|x| x * x).sum();
-                    let (hi, ai) = if im_norm > 1e-28 {
-                        (
-                            solid.es.hartree(&solid.grid, &im)?,
-                            solid.es.hartree_adjoint(&solid.grid, &im)?,
-                        )
+                .map(|d| d.iter().map(|z| z.im * z.im).sum::<R>() > R::constant(1e-28))
+                .collect();
+            let mut rows: Vec<(usize, bool)> = vec![];
+            for (b, &complex) in imaginary.iter().enumerate() {
+                rows.push((b, false));
+                if complex {
+                    rows.push((b, true));
+                }
+            }
+            let densities = DMatrix::<R>::from_fn(rows.len(), n, |r, g| {
+                let (b, im) = rows[r];
+                if im {
+                    drhos[b][g].im
+                } else {
+                    drhos[b][g].re
+                }
+            });
+            let many = solid
+                .es
+                .mean_potential_exact(&solid.grid, &densities, None)?;
+            let potential = |r: usize| -> Result<Vec<R>> {
+                match &many {
+                    Some(v) => Ok((0..n).map(|g| v[(r, g)]).collect()),
+                    // The cached tables of the images: one density at a time.
+                    None => {
+                        let x: Vec<R> = densities.row(r).iter().copied().collect();
+                        let h = solid.es.hartree(&solid.grid, &x)?;
+                        let adjoint = solid.es.hartree_adjoint(&solid.grid, &x)?;
+                        Ok(h.iter()
+                            .zip(&adjoint)
+                            .map(|(&h, &a)| half * (h + a))
+                            .collect())
+                    }
+                }
+            };
+            let mut next = 0;
+            imaginary
+                .iter()
+                .map(|&complex| {
+                    let vr = potential(next)?;
+                    let vi = if complex {
+                        potential(next + 1)?
                     } else {
-                        (vec![0.0; n], vec![0.0; n])
+                        vec![R::ZERO; n]
                     };
-                    Ok((0..n)
-                        .map(|g| C64::new(0.5 * (hr[g] + ar[g]), 0.5 * (hi[g] + ai[g])))
-                        .collect())
+                    next += 1 + usize::from(complex);
+                    Ok((0..n).map(|g| Complex::new(vr[g], vi[g])).collect())
                 })
                 .collect()
         }
         Some(w) => {
-            let mut re_mat = DMatrix::<f64>::zeros(np, n);
-            let mut im_mat = DMatrix::<f64>::zeros(np, n);
+            let mut re_mat = DMatrix::<R>::zeros(np, n);
+            let mut im_mat = DMatrix::<R>::zeros(np, n);
             for (b, row) in drhos.iter().enumerate() {
                 for g in 0..n {
                     re_mat[(b, g)] = row[g].re;
@@ -351,9 +390,9 @@ fn hartree_complex_batch(
                 .map(|b| {
                     (0..n)
                         .map(|g| {
-                            C64::new(
-                                0.5 * (hr[(b, g)] + ar[(b, g)]),
-                                0.5 * (hi[(b, g)] + ai[(b, g)]),
+                            Complex::new(
+                                half * (hr[(b, g)] + ar[(b, g)]),
+                                half * (hi[(b, g)] + ai[(b, g)]),
                             )
                         })
                         .collect()
@@ -365,65 +404,76 @@ fn hartree_complex_batch(
 
 /// Band-basis divergence-free response factor $\chi_{mn} = \frac{f_n - f_m}{\varepsilon_n - \varepsilon_m}$
 /// and Fermi-surface derivative $g_n = -\partial f/\partial \varepsilon$ for Fermi-Dirac / Gaussian smearing.
-fn band_response_factor(
-    e_n: f64,
-    f_n: f64,
-    e_m: f64,
-    f_m: f64,
-    smearing: f64,
-    degeneracy: f64,
-) -> (f64, f64, f64) {
-    let g_of = |f: f64| -> f64 {
-        if smearing > 0.0 {
-            (f * (degeneracy - f) / (degeneracy * smearing)).max(0.0)
-        } else {
-            0.0
-        }
-    };
+fn band_response_factor<R: MolecularReal>(
+    e_n: R,
+    f_n: R,
+    e_m: R,
+    f_m: R,
+    smearing: R,
+    degeneracy: R,
+) -> (R, R, R) {
+    let g_of = |f: R| -> R { fermi_slope(f, smearing, degeneracy) };
     let gn = g_of(f_n);
     let gm = g_of(f_m);
-    let near = if smearing > 0.0 { 1e-3 * smearing } else { 1e-9 };
-    let de = e_n - e_m;
-    let chi = if de.abs() > near {
-        (f_n - f_m) / de
-    } else if smearing > 0.0 {
-        -0.5 * (gn + gm)
+    let near = if smearing > R::ZERO {
+        R::constant(1e-3) * smearing
     } else {
-        0.0
+        R::constant(1e-9)
+    };
+    let de = e_n - e_m;
+    let chi = if de.mag() > near {
+        (f_n - f_m) / de
+    } else if smearing > R::ZERO {
+        R::constant(-0.5) * (gn + gm)
+    } else {
+        R::ZERO
     };
     (chi, gn, gm)
 }
 
+/// `-df/de` from the occupation itself (zero without smearing, never negative).
+fn fermi_slope<R: MolecularReal>(f: R, smearing: R, degeneracy: R) -> R {
+    if smearing <= R::ZERO {
+        return R::ZERO;
+    }
+    let g = f * (degeneracy - f) / (degeneracy * smearing);
+    if g > R::ZERO {
+        g
+    } else {
+        R::ZERO
+    }
+}
+
 /// Converged self-consistent DFPT linear-response state for one Cartesian perturbation `p = 3*kappa + alpha`.
-pub(super) struct PerturbationResponse {
+pub(super) struct PerturbationResponse<R: MolecularReal> {
     /// Band-basis first-order density matrix $\tilde{D}^{(1)}(\mathbf{k}+\mathbf{q}, \mathbf{k})$.
-    pub d1_band: Vec<CMat>,
+    pub d1_band: Vec<CMat<R>>,
     /// Band-basis energy-weighted first-order density matrix $\tilde{W}^{(1)}(\mathbf{k}+\mathbf{q}, \mathbf{k})$.
-    pub w1_band: Vec<CMat>,
+    pub w1_band: Vec<CMat<R>>,
     /// Total self-consistent AO first-order Hamiltonian $H^{(1),\text{tot}}(\mathbf{k}+\mathbf{q}, \mathbf{k})$.
-    pub h1_tot_ao: Vec<CMat>,
+    pub h1_tot_ao: Vec<CMat<R>>,
     /// Converged screening potential $\delta V_{\text{Hxc}}^{\text{scalar}}(\mathbf{r}; \mathbf{q})$.
-    pub dv_hxc_scalar: Vec<C64>,
+    pub dv_hxc_scalar: Vec<Complex<R>>,
     /// Converged GGA screening flux $\delta \mathbf{v}_{\text{xc}}(\mathbf{r}; \mathbf{q})$ (None for LDA).
-    pub dv_hxc_vector: Option<[Vec<C64>; 3]>,
+    pub dv_hxc_vector: Option<[Vec<Complex<R>>; 3]>,
     /// Converged coefficient density response $\delta\rho^{\text{coeff}}(\mathbf{r}; \mathbf{q})$.
     #[allow(dead_code)]
-    pub drho_coeff: Vec<C64>,
+    pub drho_coeff: Vec<Complex<R>>,
     pub iterations: usize,
-    pub residual: f64,
+    pub residual: R,
     pub converged: bool,
 }
 
 /// Pulay / Anderson DIIS mixer on a real packed state vector (packing real & imag parts of screening fields).
-struct DiisMixer {
+struct DiisMixer<R> {
     max_hist: usize,
-    beta: f64,
-    xs: Vec<Vec<f64>>,
-    rs: Vec<Vec<f64>>,
+    beta: R,
+    xs: Vec<Vec<R>>,
+    rs: Vec<Vec<R>>,
 }
 
-impl DiisMixer {
-    fn new(max_hist: usize, beta: f64) -> Self {
+impl<R: MolecularReal> DiisMixer<R> {
+    fn new(max_hist: usize, beta: R) -> Self {
         Self {
             max_hist,
             beta,
@@ -432,9 +482,9 @@ impl DiisMixer {
         }
     }
 
-    fn mix(&mut self, x_in: Vec<f64>, f_out: &[f64]) -> Vec<f64> {
+    fn mix(&mut self, x_in: Vec<R>, f_out: &[R]) -> Vec<R> {
         let n = x_in.len();
-        let r: Vec<f64> = (0..n).map(|i| f_out[i] - x_in[i]).collect();
+        let r: Vec<R> = (0..n).map(|i| f_out[i] - x_in[i]).collect();
         self.xs.push(x_in);
         self.rs.push(r);
         if self.xs.len() > self.max_hist {
@@ -447,25 +497,40 @@ impl DiisMixer {
                 .map(|i| self.xs[0][i] + self.beta * self.rs[0][i])
                 .collect();
         }
-        let mut b = DMatrix::<f64>::zeros(k + 1, k + 1);
+        let mut b = DMatrix::<R>::zeros(k + 1, k + 1);
         for i in 0..k {
             for j in i..k {
-                let dot: f64 = self.rs[i].iter().zip(&self.rs[j]).map(|(a, b)| a * b).sum();
+                let dot: R = self.rs[i]
+                    .iter()
+                    .zip(&self.rs[j])
+                    .map(|(&a, &b)| a * b)
+                    .sum();
                 b[(i, j)] = dot;
                 b[(j, i)] = dot;
             }
-            b[(i, k)] = -1.0;
-            b[(k, i)] = -1.0;
+            b[(i, k)] = -R::ONE;
+            b[(k, i)] = -R::ONE;
         }
-        // Small Tikhonov regularization for numerical robustness
-        let scale = (0..k).map(|i| b[(i, i)]).fold(0.0_f64, f64::max).max(1e-30);
+        // Small Tikhonov regularization for numerical robustness; below ten rounding units
+        // it would not change the diagonal (the unit is zero at float64).
+        let mut scale = R::constant(1e-30);
         for i in 0..k {
-            b[(i, i)] += 1e-12 * scale;
+            if b[(i, i)] > scale {
+                scale = b[(i, i)];
+            }
         }
-        let mut rhs = DVector::<f64>::zeros(k + 1);
-        rhs[k] = -1.0;
+        let mut ridge = R::constant(1e-12);
+        let floor = R::constant(10.0) * R::TOLERANCE_UNIT;
+        if floor > ridge {
+            ridge = floor;
+        }
+        for i in 0..k {
+            b[(i, i)] += ridge * scale;
+        }
+        let mut rhs = DVector::<R>::zeros(k + 1);
+        rhs[k] = -R::ONE;
         let coeffs = match b.lu().solve(&rhs) {
-            Some(sol) if sol.iter().all(|v| v.is_finite()) => sol,
+            Some(sol) if sol.iter().all(|v| v.is_finite_value()) => sol,
             _ => {
                 // Fallback to simple linear mixing of latest step
                 let last = k - 1;
@@ -474,7 +539,7 @@ impl DiisMixer {
                     .collect();
             }
         };
-        let mut out = vec![0.0f64; n];
+        let mut out = vec![R::ZERO; n];
         for j in 0..k {
             let cj = coeffs[j];
             for i in 0..n {
@@ -486,7 +551,7 @@ impl DiisMixer {
 }
 
 /// Pack `(dv_scalar, dv_vector)` into a real vector for DIIS mixing.
-fn pack_fields(vs: &[C64], vv: Option<&[Vec<C64>; 3]>) -> Vec<f64> {
+fn pack_fields<R: MolecularReal>(vs: &[Complex<R>], vv: Option<&[Vec<Complex<R>>; 3]>) -> Vec<R> {
     let extra = if vv.is_some() { 3 * vs.len() * 2 } else { 0 };
     let mut out = Vec::with_capacity(vs.len() * 2 + extra);
     for z in vs {
@@ -505,16 +570,21 @@ fn pack_fields(vs: &[C64], vv: Option<&[Vec<C64>; 3]>) -> Vec<f64> {
 }
 
 /// Unpack real vector back into `(dv_scalar, dv_vector)`.
-fn unpack_fields(buf: &[f64], n_pts: usize, has_vec: bool) -> (Vec<C64>, Option<[Vec<C64>; 3]>) {
-    let vs: Vec<C64> = (0..n_pts)
-        .map(|g| C64::new(buf[2 * g], buf[2 * g + 1]))
+#[allow(clippy::type_complexity)]
+fn unpack_fields<R: MolecularReal>(
+    buf: &[R],
+    n_pts: usize,
+    has_vec: bool,
+) -> (Vec<Complex<R>>, Option<[Vec<Complex<R>>; 3]>) {
+    let vs: Vec<Complex<R>> = (0..n_pts)
+        .map(|g| Complex::new(buf[2 * g], buf[2 * g + 1]))
         .collect();
     let vv = if has_vec {
         let base = 2 * n_pts;
         Some(std::array::from_fn(|a| {
             let off = base + a * 2 * n_pts;
             (0..n_pts)
-                .map(|g| C64::new(buf[off + 2 * g], buf[off + 2 * g + 1]))
+                .map(|g| Complex::new(buf[off + 2 * g], buf[off + 2 * g + 1]))
                 .collect()
         }))
     } else {
@@ -528,27 +598,35 @@ fn unpack_fields(buf: &[f64], n_pts: usize, has_vec: bool) -> (Vec<C64>, Option<
 /// $\mathbf{q}$-dependent dynamical matrix $\tilde{\Phi}(\mathbf{q})$ (before $\mathbf{q}=\mathbf{0}$
 /// on-site ASR subtraction).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn solve_sternheimer_q(
-    solid: &Solid<f64>,
-    state: &State<f64>,
+pub(super) fn solve_sternheimer_q<R: MolecularReal>(
+    solid: &Solid<R>,
+    state: &State<R>,
     options: &Options,
-    xc_kernel: &XcPointKernel,
+    xc_kernel: &XcPointKernel<R>,
     q_frac: [f64; 3],
-    k_weights: &[f64],
-    coeffs_k: &[CMat],
-    evals_k: &[Vec<f64>],
-    occs_k: &[Vec<f64>],
-    psi_k: &[CMat],
-    dpsi_k: &[[CMat; 3]],
-    coeffs_kq: &[CMat],
-    evals_kq: &[Vec<f64>],
-    occs_kq: &[Vec<f64>],
-    psi_kq: &[CMat],
-    dpsi_kq: &[[CMat; 3]],
-    bare: &BarePerturbation,
+    k_weights: &[R],
+    coeffs_k: &[CMat<R>],
+    evals_k: &[Vec<R>],
+    occs_k: &[Vec<R>],
+    psi_k: &[CMat<R>],
+    dpsi_k: &[[CMat<R>; 3]],
+    coeffs_kq: &[CMat<R>],
+    evals_kq: &[Vec<R>],
+    occs_kq: &[Vec<R>],
+    psi_kq: &[CMat<R>],
+    dpsi_kq: &[[CMat<R>; 3]],
+    bare: &BarePerturbation<R>,
     dfpt_tol: f64,
     dfpt_max_iter: usize,
-) -> Result<(Vec<PerturbationResponse>, CMat)> {
+) -> Result<(Vec<PerturbationResponse<R>>, Carried<R>)> {
+    // A relative residual below 200 rounding units is not resolved (zero unit at float64).
+    let mut tolerance = R::constant(dfpt_tol);
+    let floor = R::constant(200.0) * R::TOLERANCE_UNIT;
+    if floor > tolerance {
+        tolerance = floor;
+    }
+    let half = R::constant(0.5);
+    let slope_floor = R::constant(1e-12);
     let n_pts = solid.grid.len();
     let n_pert = 3 * bare.n_atoms;
     let nk = bare.nk;
@@ -559,8 +637,8 @@ pub(super) fn solve_sternheimer_q(
     } else {
         Some(solid.es.wave(&solid.grid, q_frac))
     };
-    let smearing = options.smearing;
-    let degeneracy = state.degeneracy;
+    let smearing = R::constant(options.smearing);
+    let degeneracy = R::constant(state.degeneracy);
 
     // Precompute bare band-basis H1_bare and S1 for every perturbation & k-point
     let mut h1_bare_band = vec![vec![CMat::zeros(m, m); nk]; n_pert];
@@ -573,11 +651,11 @@ pub(super) fn solve_sternheimer_q(
     }
 
     // Total Fermi-surface DOS weight for q=0 chemical potential shift
-    let mut total_g_dos = 0.0;
-    if is_gamma && smearing > 0.0 {
+    let mut total_g_dos = R::ZERO;
+    if is_gamma && smearing > R::ZERO {
         for ik in 0..nk {
             for &f in &occs_k[ik] {
-                total_g_dos += k_weights[ik] * (f * (degeneracy - f) / (degeneracy * smearing)).max(0.0);
+                total_g_dos += k_weights[ik] * fermi_slope(f, smearing, degeneracy);
             }
         }
     }
@@ -585,8 +663,8 @@ pub(super) fn solve_sternheimer_q(
     // Solve all `n_pert` perturbations in lockstep so `hartree_wave` + `adjoint_wave` share
     // one trigonometric/harmonic pass across all perturbations (~3N_atoms speedup at q != 0!).
     let vh0_all = hartree_complex_batch(solid, wave.as_ref(), &bare.drho_basis)?;
-    let mut dv_s_all: Vec<Vec<C64>> = Vec::with_capacity(n_pert);
-    let mut dv_v_all: Vec<Option<[Vec<C64>; 3]>> = Vec::with_capacity(n_pert);
+    let mut dv_s_all: Vec<Vec<Complex<R>>> = Vec::with_capacity(n_pert);
+    let mut dv_v_all: Vec<Option<[Vec<Complex<R>>; 3]>> = Vec::with_capacity(n_pert);
     for (p, vh0) in vh0_all.into_iter().enumerate() {
         let dgrad_b = xc_kernel.gradient.then(|| &bare.dgrad_basis[p]);
         let (vxc0_s, vxc0_v) = xc_kernel.apply_complex(&bare.drho_basis[p], dgrad_b);
@@ -594,13 +672,13 @@ pub(super) fn solve_sternheimer_q(
         dv_v_all.push(vxc0_v);
     }
 
-    let mut mixers: Vec<DiisMixer> = (0..n_pert).map(|_| DiisMixer::new(8, 0.5)).collect();
+    let mut mixers: Vec<DiisMixer<R>> = (0..n_pert).map(|_| DiisMixer::new(8, half)).collect();
     let mut d1_all = vec![vec![CMat::zeros(m, m); nk]; n_pert];
     let mut w1_all = vec![vec![CMat::zeros(m, m); nk]; n_pert];
     let mut h1_tot_all = vec![vec![CMat::zeros(m, m); nk]; n_pert];
-    let mut drho_coeff_all = vec![vec![C64::new(0.0, 0.0); n_pts]; n_pert];
+    let mut drho_coeff_all = vec![vec![czero::<R>(); n_pts]; n_pert];
     let mut iters_all = vec![0usize; n_pert];
-    let mut res_all = vec![f64::INFINITY; n_pert];
+    let mut res_all = vec![R::constant(f64::INFINITY); n_pert];
     let mut conv_all = vec![false; n_pert];
 
     for iter in 0..dfpt_max_iter {
@@ -612,13 +690,14 @@ pub(super) fn solve_sternheimer_q(
 
         // Steps 1-2: Band projection + Sternheimer density response for each active perturbation
         let mut drho_tot_batch = Vec::with_capacity(active.len());
-        let mut dgrad_tot_batch: Vec<Option<[Vec<C64>; 3]>> = Vec::with_capacity(active.len());
+        let mut dgrad_tot_batch: Vec<Option<[Vec<Complex<R>>; 3]>> =
+            Vec::with_capacity(active.len());
 
         for &p in &active {
             iters_all[p] = iter + 1;
             let dv_s = &dv_s_all[p];
             let dv_v = &dv_v_all[p];
-            let mut sum_diag_mu = C64::new(0.0, 0.0);
+            let mut sum_diag_mu = czero::<R>();
             for ik in 0..nk {
                 let pkq = &psi_kq[ik];
                 let pk = &psi_k[ik];
@@ -647,11 +726,10 @@ pub(super) fn solve_sternheimer_q(
                 }
                 h1_tot_all[p][ik] = &h1_bare_band[p][ik] + dv_band;
 
-                if is_gamma && total_g_dos > 1e-12 {
+                if is_gamma && total_g_dos > slope_floor {
                     for n_b in 0..m {
-                        let f = occs_k[ik][n_b];
-                        let gn = (f * (degeneracy - f) / (degeneracy * smearing)).max(0.0);
-                        if gn > 0.0 {
+                        let gn = fermi_slope(occs_k[ik][n_b], smearing, degeneracy);
+                        if gn > R::ZERO {
                             let eps_1 = h1_tot_all[p][ik][(n_b, n_b)]
                                 - s1_band[p][ik][(n_b, n_b)] * evals_k[ik][n_b];
                             sum_diag_mu += eps_1 * (k_weights[ik] * gn);
@@ -659,15 +737,15 @@ pub(super) fn solve_sternheimer_q(
                     }
                 }
             }
-            let dmu = if is_gamma && total_g_dos > 1e-12 {
+            let dmu = if is_gamma && total_g_dos > slope_floor {
                 sum_diag_mu / total_g_dos
             } else {
-                C64::new(0.0, 0.0)
+                czero::<R>()
             };
 
-            drho_coeff_all[p].fill(C64::new(0.0, 0.0));
-            let mut dgrad_coeff: Option<[Vec<C64>; 3]> = if xc_kernel.gradient {
-                Some(std::array::from_fn(|_| vec![C64::new(0.0, 0.0); n_pts]))
+            drho_coeff_all[p].fill(czero());
+            let mut dgrad_coeff: Option<[Vec<Complex<R>>; 3]> = if xc_kernel.gradient {
+                Some(std::array::from_fn(|_| vec![czero(); n_pts]))
             } else {
                 None
             };
@@ -688,12 +766,12 @@ pub(super) fn solve_sternheimer_q(
                             band_response_factor(en, fn_, em, fm, smearing, degeneracy);
                         let hmn = h1[(m_b, n_b)];
                         let smn = s1[(m_b, n_b)];
-                        let e_avg = 0.5 * (en + em);
-                        let f_avg = 0.5 * (fn_ + fm);
+                        let e_avg = half * (en + em);
+                        let f_avg = half * (fn_ + fm);
                         let mut d_val = (hmn - smn * e_avg) * chi - smn * f_avg;
                         let mut w_val = hmn * (f_avg + e_avg * chi)
-                            - smn * (f_avg * (en + em) + 0.5 * (en * en + em * em) * chi);
-                        if is_gamma && m_b == n_b && gn > 0.0 {
+                            - smn * (f_avg * (en + em) + half * (en * en + em * em) * chi);
+                        if is_gamma && m_b == n_b && gn > R::ZERO {
                             d_val += dmu * gn;
                             w_val += dmu * (gn * en);
                         }
@@ -725,10 +803,10 @@ pub(super) fn solve_sternheimer_q(
                 w1_all[p][ik] = w1;
             }
 
-            let drho_tot: Vec<C64> = (0..n_pts)
+            let drho_tot: Vec<Complex<R>> = (0..n_pts)
                 .map(|g| drho_coeff_all[p][g] + bare.drho_basis[p][g])
                 .collect();
-            let dgrad_tot: Option<[Vec<C64>; 3]> = dgrad_coeff.map(|dgc| {
+            let dgrad_tot: Option<[Vec<Complex<R>>; 3]> = dgrad_coeff.map(|dgc| {
                 std::array::from_fn(|a| {
                     (0..n_pts)
                         .map(|g| dgc[a][g] + bare.dgrad_basis[p][a][g])
@@ -744,21 +822,22 @@ pub(super) fn solve_sternheimer_q(
         for (idx, &p) in active.iter().enumerate() {
             let (vxc_s_out, vxc_v_out) =
                 xc_kernel.apply_complex(&drho_tot_batch[idx], dgrad_tot_batch[idx].as_ref());
-            let dv_s_out: Vec<C64> = vh_out_batch[idx]
+            let dv_s_out: Vec<Complex<R>> = vh_out_batch[idx]
                 .iter()
                 .zip(vxc_s_out)
                 .map(|(&a, b)| a + b)
                 .collect();
-            let mut diff2 = 0.0;
-            let mut norm2 = 0.0;
+            let mut diff2 = R::ZERO;
+            let mut norm2 = R::ZERO;
             for g in 0..n_pts {
                 let wg = solid.weight[g];
                 diff2 += wg * (dv_s_out[g] - dv_s_all[p][g]).norm_sqr();
                 norm2 += wg * dv_s_out[g].norm_sqr();
             }
-            let residual = (diff2 / norm2.max(1e-20)).sqrt();
+            let smallest = R::constant(1e-20);
+            let residual = (diff2 / if norm2 > smallest { norm2 } else { smallest }).sqrt();
             res_all[p] = residual;
-            if residual < dfpt_tol {
+            if residual < tolerance {
                 dv_s_all[p] = dv_s_out;
                 dv_v_all[p] = vxc_v_out;
                 conv_all[p] = true;
@@ -796,45 +875,51 @@ pub(super) fn solve_sternheimer_q(
     // + sum_k w_k sum_{m,n} [ D1_{p_col, mn} conj(H1_bare_{p_row, mn}) - W1_{p_col, mn} conj(S1_{p_row, mn}) ]
     // + int w_g [ conj(drho_basis[p_row]) * dv_hxc_scalar[p_col]
     //           + sum_a conj(dgrad_basis[p_row][a]) * dv_hxc_vector[p_col][a] ]
-    let mut phi_tilde = &bare.phi_ion_pair + &bare.phi_cross_basis + &bare.phi_basis_ext;
+    let mut phi_tilde = Carried::zeros(n_pert);
+    phi_tilde.high.copy_from(&bare.phi_ion_pair);
+    phi_tilde.merge(&bare.phi_cross_basis);
+    phi_tilde.merge(&bare.phi_basis_ext);
     for pr in 0..n_pert {
         for pc in 0..n_pert {
-            let mut resp_term = C64::new(0.0, 0.0);
+            let mut resp_term = czero::<R>();
             for ik in 0..nk {
                 let wk = k_weights[ik];
                 let d1 = &responses[pc].d1_band[ik];
                 let w1 = &responses[pc].w1_band[ik];
                 let hb = &h1_bare_band[pr][ik];
                 let sb = &s1_band[pr][ik];
-                let mut tr = C64::new(0.0, 0.0);
+                let mut tr = czero::<R>();
                 for mb in 0..m {
                     for nb in 0..m {
-                        tr += d1[(mb, nb)] * hb[(mb, nb)].conj()
-                            - w1[(mb, nb)] * sb[(mb, nb)].conj();
+                        tr +=
+                            d1[(mb, nb)] * hb[(mb, nb)].conj() - w1[(mb, nb)] * sb[(mb, nb)].conj();
                     }
                 }
                 resp_term += tr * wk;
             }
             // Basis-density x screening potential term
-            let mut hxc_basis = C64::new(0.0, 0.0);
+            let mut hxc_basis = czero::<R>();
+            let mut hxc_low = czero::<R>();
             let dr_b = &bare.drho_basis[pr];
             let dvs = &responses[pc].dv_hxc_scalar;
             for g in 0..n_pts {
-                hxc_basis += dr_b[g].conj() * dvs[g] * solid.weight[g];
+                let term = dr_b[g].conj() * dvs[g] * solid.weight[g];
+                add_carrying(&mut hxc_basis, &mut hxc_low, term);
             }
             if let Some(dvv) = &responses[pc].dv_hxc_vector {
                 for a in 0..3 {
                     let dgb = &bare.dgrad_basis[pr][a];
                     for g in 0..n_pts {
-                        hxc_basis += dgb[g].conj() * dvv[a][g] * solid.weight[g];
+                        let term = dgb[g].conj() * dvv[a][g] * solid.weight[g];
+                        add_carrying(&mut hxc_basis, &mut hxc_low, term);
                     }
                 }
             }
-            phi_tilde[(pr, pc)] += resp_term + hxc_basis;
+            phi_tilde.add((pr, pc), resp_term + hxc_basis);
+            phi_tilde.low[(pr, pc)] += hxc_low;
         }
     }
 
     // Symmetrize Hermitian part (removes tiny ~1e-9 iterative residual asymmetry)
-    let phi_herm = (&phi_tilde + phi_tilde.adjoint()) * C64::new(0.5, 0.0);
-    Ok((responses, phi_herm))
+    Ok((responses, phi_tilde.hermitian()))
 }

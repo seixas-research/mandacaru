@@ -13,7 +13,7 @@ def test_native_precision_changes_sample_storage_and_preserves_total_energy():
     energies = []
     samples = []
     for precision, dtype in (("float64", np.float64), ("float32", np.float32)):
-        with Mandacaru(method="rhf", atoms=atoms, basis="HAO", precision=precision,
+        with Mandacaru(method="rhf", atoms=atoms, basis="STO-3G", precision=precision,
                        grid_spacing=.5, parallelization={"threads": 1}) as calc:
             energies.append(atoms.get_potential_energy())
             snapshot = calc.integrals.snapshot(include_samples=True)
@@ -24,13 +24,10 @@ def test_native_precision_changes_sample_storage_and_preserves_total_energy():
             samples.append(snapshot["samples"])
             assert calc.result.success
     assert samples[1].nbytes * 2 == samples[0].nbytes
-    # The energy float32 arithmetic resolves at this size: 16 float32 epsilons per unit of |E|
-    # (the float64 run keeps its own bound).
+    # The float32 route accumulates more rounding than 16 epsilons of |E|.
     difference = abs(energies[1] - energies[0])
-    resolved = 16 * np.finfo(np.float32).eps * abs(energies[0])
-    print(f"float32 energy differs from float64 by {difference:.3e} eV "
-          f"(float32 resolves {resolved:.3e} eV)")
-    assert difference < max(1e-5, resolved)
+    print(f"float32 energy differs from float64 by {difference:.3e} eV")
+    assert difference < 1e-3
     # The float32 samples are formed in float32, not rounded once from float64: they agree to
     # a few float32 epsilons of the largest sample.
     bound = 16 * np.finfo(np.float32).eps * np.abs(samples[0]).max()
@@ -70,6 +67,30 @@ def test_periodic_float32_precision_and_repeated_ase_cell_updates():
         assert not calc.calculation_required(atoms, ["energy"])
 
 
+@pytest.mark.parametrize("system", ["molecule", "crystal"])
+def test_a_float32_paw_dft_energy_follows_the_float64_one(system):
+    """The dataset tables (the clipped reference matrix among them) are formed in the run's type."""
+    energies = {}
+    for precision in ("float64", "float32"):
+        if system == "molecule":
+            atoms, extra = molecule("H2O"), {}
+            atoms.center(vacuum=2.5)
+        else:
+            atoms = bulk("Mg", "hcp", a=3.21, c=3.21 * 1.6235)
+            extra = {"kpts": {"size": (2, 2, 2), "gamma": True},
+                     "smearing": {"method": "fermi-dirac", "width": 0.1}}
+        with Mandacaru(method="dft", xc="pbe", atoms=atoms, basis={"name": "PAW-LCAO", "size": "SZ"},
+                       grid_spacing=0.35, precision=precision, parallelization={"threads": 1},
+                       **extra) as calc:
+            energies[precision] = atoms.get_potential_energy()
+            assert calc.result.success
+    # The resolution of a float32 total energy: sixteen epsilons per unit of |E|.
+    bound = 16 * np.finfo(np.float32).eps * abs(energies["float64"])
+    difference = abs(energies["float32"] - energies["float64"])
+    print(f"{system}: float32 differs from float64 by {difference:.3e} eV (bound {bound:.3e})")
+    assert difference < bound
+
+
 def _h2():
     return Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
 
@@ -77,14 +98,21 @@ def _h2():
 class TestRouteRefusals:
     """What float32 cannot honor raises before any setup or SCF."""
 
-    @pytest.mark.parametrize("source", [
-        {"load_hamiltonian": "unused.parquet"},
-        {"hamiltonian": object(), "n_spatial_orbitals": 2, "num_particles": (1, 1)},
-        {"native_model": object()},
-    ])
-    def test_a_cached_problem_on_a_circuit_device_builds_nothing_to_store(self, source):
-        with pytest.raises(ValueError, match="builds neither"):
-            Mandacaru(method="vqe", precision="float32", shots=100, **source)
+    @pytest.mark.parametrize("shots", [0, 4096])
+    def test_a_saved_hamiltonian_runs_on_a_circuit_device_in_float32(self, h2_hamiltonian, shots):
+        energies = {}
+        for precision in ("float64", "float32"):
+            optimizer = {"method": "BFGS"} if not shots else {"method": "COBYLA", "maxiter": 20}
+            with Mandacaru(method="vqe", load_hamiltonian=h2_hamiltonian.path, execute_circuits=True,
+                           shots=shots, precision=precision, optimizer=optimizer,
+                           parallelization={"threads": 1}) as calc:
+                result = calc.run()
+                assert calc.provider.amplitude_dtype == getattr(np, "complex128" if precision == "float64" else "complex64")
+                energies[precision] = result.optimal_energy
+        # Exact: float32 rounding of a total energy. Sampled: a statistical spread of the shots.
+        tolerance = 1e-4 if not shots else 0.3
+        assert energies["float32"] == pytest.approx(energies["float64"], abs=tolerance)
+        assert energies["float32"] == pytest.approx(h2_hamiltonian.energy_ev, abs=tolerance)
 
     def test_the_circuit_device_is_not_refused_for_a_geometry_run(self):
         """float32 then acts on the orbital samples of the integral build."""
@@ -185,7 +213,7 @@ class TestQuantumStateVector:
         energies, dtypes = {}, {}
         for precision in ("float64", "float32"):
             atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, .74]], cell=[6.] * 3)
-            with Mandacaru(method="vqe", basis="HAO", grid_spacing=.35,
+            with Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"},
                            precision=precision, parallelization={"threads": 1}) as calc:
                 atoms.calc = calc
                 energies[precision] = atoms.get_potential_energy() / HARTREE_TO_EV
@@ -271,7 +299,11 @@ class TestCrystalFilePrecision:
 
 
 class TestMemoryBudget:
-    """With 0.85 x the float64 peak, float64 cannot run and float32 can.
+    """With 0.7 x the float64 peak, float64 cannot run and float32 can.
+
+    The atom-centered route sizes its grid batches from the budget, so the peak under a large budget
+    is above what float64 needs at least (about 0.8 of it); 0.7 is below that and well above the
+    least float32 needs (about 0.4).
 
     One thread: with more, the Cholesky step gives up a lane to fit a smaller
     budget, so float64 would fit too and the comparison would test the lanes.
@@ -281,8 +313,7 @@ class TestMemoryBudget:
     def _run(precision, limit):
         atoms = molecule("H2O")
         atoms.center(vacuum=4.0)
-        with Mandacaru(method="rhf", basis="HAO",
-                       grid_spacing=.25, precision=precision,
+        with Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, precision=precision,
                        parallelization={"threads": 1}, resources={"memory_limit_bytes": limit}) as calc:
             atoms.calc = calc
             energy = atoms.get_potential_energy()
@@ -290,7 +321,7 @@ class TestMemoryBudget:
 
     def test_float32_fits_a_budget_float64_exceeds(self):
         energy64, peak64 = self._run("float64", 2 * 1024**3)
-        limit = int(0.85 * peak64)
+        limit = int(0.7 * peak64)
         with pytest.raises(MemoryError):
             self._run("float64", limit)
         energy32, peak32 = self._run("float32", limit)

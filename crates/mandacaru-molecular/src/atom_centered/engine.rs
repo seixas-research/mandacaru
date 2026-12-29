@@ -8,7 +8,11 @@ use super::{
     screened::Screened,
 };
 use mandacaru_basis::{zora_kernel, zora_source, AtomPotential, Basis, RadialMemo};
-use mandacaru_math::{gemm::real_product, Buffer, Context, Real, Reservation, Result};
+use mandacaru_math::{
+    gemm::quadrature_product_in,
+    projection::{long_sum, Series},
+    Buffer, Context, Real, Reservation, Result,
+};
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -39,6 +43,11 @@ pub struct Engine<R: GridReal> {
     /// Whether the density, the Hartree and the exchange-correlation matrices are swept over the
     /// wedge of the group (off by default: every number of an ungrouped run is unchanged).
     pub(super) group_on: std::sync::atomic::AtomicBool,
+    /// Whether a sweep has run on the wedge since the group was last turned on or off: what the
+    /// run log states of an SCF (a density that is not invariant is swept whole).
+    pub(super) group_swept: std::sync::atomic::AtomicBool,
+    /// The calculation's context: its device takes the matrix products over the grid points.
+    context: Context,
     _memory: Reservation,
 }
 
@@ -95,7 +104,7 @@ impl<R: GridReal> Engine<R> {
             None
         };
         let grid = Grid::<R>::new_in_frame(ctx, numbers, centers, levels, frame.as_ref())?;
-        let lmax = levels.iter().map(|l| l.lmax).max().unwrap_or(0);
+        let lmax = super::grid::multipole_cutoff(levels);
         let (m, n) = (basis.orbitals.len(), grid.len());
         let _stage = ctx.stage("atom-centered basis values");
         let _memory = ctx.reserve(4 * m * n * std::mem::size_of::<R>())?;
@@ -116,11 +125,11 @@ impl<R: GridReal> Engine<R> {
                 .zip(dz.as_mut_slice().par_chunks_mut(m))
                 .enumerate()
                 .for_each(|(g, (((value, gx), gy), gz))| {
-                    let point = grid.points[g].map(R::constant);
+                    let point = grid.points[g];
                     let mut memo = RadialMemo::<R>::default();
                     for (k, orbital) in basis.orbitals.iter().enumerate() {
-                        value[k] = orbital.evaluate_with_in(point, &mut memo);
-                        let d = orbital.gradient_with_in(point, &mut memo);
+                        value[k] = orbital.evaluate_from_in(point, &mut memo);
+                        let d = orbital.gradient_from_in(point, &mut memo);
                         gx[k] = d[0];
                         gy[k] = d[1];
                         gz[k] = d[2];
@@ -150,6 +159,8 @@ impl<R: GridReal> Engine<R> {
             layout: basis.orbitals.iter().map(|o| (o.atom, o.l, o.m)).collect(),
             group: std::sync::OnceLock::new(),
             group_on: std::sync::atomic::AtomicBool::new(false),
+            group_swept: std::sync::atomic::AtomicBool::new(false),
+            context: ctx.clone(),
             _memory,
         })
     }
@@ -171,6 +182,10 @@ impl<R: GridReal> Engine<R> {
     pub fn m(&self) -> usize {
         self.phi.nrows()
     }
+    /// `a b` on the context's device when its shape rule sends it there, else on the host.
+    fn product(&self, a: &DMatrix<R>, b: &DMatrix<R>) -> DMatrix<R> {
+        quadrature_product_in(&self.context, a, b)
+    }
     /// `int f phi_a phi_b` for a function `f` at the points.
     pub fn matrix_of(&self, f: &[R]) -> DMatrix<R> {
         let weighted: Vec<R> = f
@@ -178,7 +193,7 @@ impl<R: GridReal> Engine<R> {
             .zip(&self.grid.weight)
             .map(|(f, w)| *f * *w)
             .collect();
-        real_product(&column_scaled(&self.phi, &weighted), &self.phi.transpose())
+        self.product(&column_scaled(&self.phi, &weighted), &self.phi.transpose())
     }
     pub fn overlap(&self) -> DMatrix<R> {
         self.matrix_of(&vec![R::ONE; self.grid.len()])
@@ -211,7 +226,7 @@ impl<R: GridReal> Engine<R> {
         };
         let mut t = DMatrix::<R>::zeros(self.m(), self.m());
         for a in 0..3 {
-            t += real_product(
+            t += self.product(
                 &column_scaled(&self.dphi[a], &half),
                 &self.dphi[a].transpose(),
             );
@@ -273,7 +288,7 @@ impl<R: GridReal> Engine<R> {
         if let Some(wedge) = self.symmetric_wedge(std::slice::from_ref(d)) {
             return self.density_in(wedge, d);
         }
-        let c = real_product(d, &self.phi);
+        let c = self.product(d, &self.phi);
         (0..self.grid.len())
             .map(|g| c.column(g).dot(&self.phi.column(g)))
             .collect()
@@ -315,25 +330,24 @@ impl<R: GridReal> Engine<R> {
             let u = self.adjoint_in(wedge, &rho)?;
             let half = R::constant(0.5);
             let mut mean = vec![R::ZERO; rho.len()];
-            let mut energy = R::ZERO;
+            let mut energy = Series::<R>::new();
             for (q, &p) in wedge.rep.iter().enumerate() {
                 mean[p] = half * (v[q] + u[p]);
-                energy += rho[p] * v[q] * wedge.orbit_weight[q];
+                energy.add(rho[p] * v[q] * wedge.orbit_weight[q]);
             }
-            return Ok((energy * half, self.matrix_in(wedge, &mean)));
+            return Ok((energy.value() * half, self.matrix_in(wedge, &mean)));
         }
         let rho = match wedge {
             Some(wedge) => self.density_in(wedge, d),
             None => self.density(d),
         };
         let (v, mean) = self.hartree_symmetric(&rho)?;
-        let energy = rho
-            .iter()
-            .zip(&v)
-            .zip(&self.grid.weight)
-            .map(|((r, v), w)| *r * *v * *w)
-            .sum::<R>()
-            * R::constant(0.5);
+        let energy = long_sum(
+            rho.iter()
+                .zip(&v)
+                .zip(&self.grid.weight)
+                .map(|((r, v), w)| *r * *v * *w),
+        ) * R::constant(0.5);
         let matrix = match wedge {
             Some(wedge) => self.matrix_in(wedge, &mean),
             None => self.matrix_of(&mean),
@@ -353,8 +367,9 @@ impl<R: GridReal> Engine<R> {
         if let Some((_, kernel)) = held.iter().find(|(bits, _)| *bits == omega.to_bits()) {
             return kernel.clone();
         }
-        let radials: Vec<&super::radial::Radial> =
-            self.grid.atoms.iter().map(|a| &a.radial).collect();
+        let cast: Vec<super::radial::Radial<R>> =
+            self.grid.atoms.iter().map(|a| a.radial.cast()).collect();
+        let radials: Vec<_> = cast.iter().collect();
         let kernel = std::sync::Arc::new(Screened::new(&radials, self.lmax, omega));
         held.push((omega.to_bits(), kernel.clone()));
         kernel
@@ -371,7 +386,7 @@ impl<R: GridReal> Engine<R> {
         }
         let m = c.ncols();
         let n = self.grid.len();
-        let orbitals = real_product(&c.transpose(), &self.phi);
+        let orbitals = self.product(&c.transpose(), &self.phi);
         let pairs: Vec<(usize, usize)> =
             (0..m).flat_map(|p| (0..=p).map(move |q| (p, q))).collect();
         let npair = pairs.len();
@@ -408,7 +423,7 @@ impl<R: GridReal> Engine<R> {
             for second in (0..npair).step_by(block) {
                 let other = block.min(npair - second);
                 let rho2 = DMatrix::from_column_slice(n, other, &density_of(second, other));
-                let part = real_product(&rho2.transpose(), &weighted);
+                let part = self.product(&rho2.transpose(), &weighted);
                 for i in 0..other {
                     for j in 0..count {
                         full[(second + i, first + j)] = part[(i, j)];

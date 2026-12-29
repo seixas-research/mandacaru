@@ -81,6 +81,8 @@ def test_the_float32_chain_is_downfolded_in_float32_to_the_float64_model(chain):
     narrow, wide = wannier.downfold(), chain.downfold()
     n = narrow.n_spatial_orbitals
     assert n == 2 and narrow.num_particles == (1, 1)
+    for name in ("one_body", "two_body", "kohn_sham", "density_matrix"):
+        assert getattr(narrow, name).dtype in (np.float32, np.complex64), name
     scale = abs(wide.two_body).max()
     # float32 arithmetic leaves 1e-5 of the float64 numbers: equal to float32 accuracy, but not
     # the float64 bits (a run that silently stayed in float64 would reproduce them to 1e-12)

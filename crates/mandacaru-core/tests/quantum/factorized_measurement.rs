@@ -1,5 +1,6 @@
 //! The factorized (`O(M)` basis-rotation) measurement on H2 and LiH models built here from their
-//! real-space integrals (HAO basis; LiH with a frozen core and the other two orbitals active).
+//! real-space integrals (minimal numerical orbitals; LiH with a frozen core and the other two
+//! orbitals active).
 //!
 //! The Givens rotations of every basis pin the generator order and phase, through the energy of
 //! the measured circuits against the commuting-group measurement of the same Hamiltonian.
@@ -39,9 +40,15 @@ fn model(ctx: &Context, name: &str) -> Model {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let electrons = if name == "H2" { 1 } else { 2 };
     let reference = integrals
         .mean_field("rhf", [electrons, electrons], &Default::default())
@@ -672,7 +679,7 @@ fn the_measured_energy_of_a_bloch_chain_is_its_classical_energy() {
         &ctx,
         &primitive,
         [2, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.45 / BOHR,
         None,
     )

@@ -18,6 +18,51 @@ use nalgebra::{Matrix3, Vector3};
 use std::f64::consts::PI;
 use std::iter::Sum;
 
+/// The points a density is partitioned on: those of a uniform grid ([`SpatialGrid`]) or the
+/// weighted points of an atom-centered quadrature ([`Weighted`]).
+pub trait PointSet<R: Real> {
+    fn points(&self) -> usize;
+    fn position(&self, k: usize) -> [f64; 3];
+    fn measure(&self, k: usize) -> R;
+    fn distances(&self) -> Result<DistanceKernel>;
+}
+
+impl<R: Real> PointSet<R> for SpatialGrid {
+    fn points(&self) -> usize {
+        self.index.points()
+    }
+    fn position(&self, k: usize) -> [f64; 3] {
+        self.point(k)
+    }
+    fn measure(&self, _k: usize) -> R {
+        R::constant(self.index.dv())
+    }
+    fn distances(&self) -> Result<DistanceKernel> {
+        DistanceKernel::new(self)
+    }
+}
+
+/// An isolated molecule's quadrature: the integral of `f` is `sum_k weights[k] f(points[k])`.
+pub struct Weighted<'a, R: Real> {
+    pub points: &'a [[f64; 3]],
+    pub weights: &'a [R],
+}
+
+impl<R: Real> PointSet<R> for Weighted<'_, R> {
+    fn points(&self) -> usize {
+        self.points.len()
+    }
+    fn position(&self, k: usize) -> [f64; 3] {
+        self.points[k]
+    }
+    fn measure(&self, k: usize) -> R {
+        self.weights[k]
+    }
+    fn distances(&self) -> Result<DistanceKernel> {
+        Ok(DistanceKernel::open())
+    }
+}
+
 /// The multiples of the rounding unit of the scalar the tie tolerances of the tracing are never
 /// under (float64: the tolerances as entered).
 const TIE_UNITS: u32 = 64;
@@ -144,12 +189,7 @@ pub struct DistanceKernel {
 impl DistanceKernel {
     pub fn new(grid: &SpatialGrid) -> Result<Self> {
         if !grid.periodic {
-            return Ok(Self {
-                periodic: false,
-                inv_cell: Matrix3::identity(),
-                cell: Matrix3::identity(),
-                shifts: vec![Vector3::zeros()],
-            });
+            return Ok(Self::open());
         }
         let [nx, ny, nz] = grid.index.shape();
         let cell = Matrix3::from_columns(&[
@@ -171,6 +211,16 @@ impl DistanceKernel {
             cell,
             shifts: reduced_shifts,
         })
+    }
+
+    /// The plain Euclidean distances of an isolated system.
+    pub fn open() -> Self {
+        Self {
+            periodic: false,
+            inv_cell: Matrix3::identity(),
+            cell: Matrix3::identity(),
+            shifts: vec![Vector3::zeros()],
+        }
     }
 
     /// Shortest Cartesian distance from `point` to `center` modulo periodic boundary conditions.
@@ -238,19 +288,19 @@ fn accumulate_voronoi<R: Real>(
 }
 
 fn accumulate_hirshfeld<R: Real>(
-    grid: &SpatialGrid,
+    grid: &dyn PointSet<R>,
     kernel: &DistanceKernel,
     density: &[R],
     centers: &[Vector3<f64>],
     proatomic: &[ProatomicRadial],
 ) -> Vec<R> {
     let n_atoms = centers.len();
-    let dv = R::constant(grid.index.dv());
     let mut pops = vec![R::ZERO; n_atoms];
     let mut weights = vec![0.; n_atoms];
     let mut scratch = vec![(0usize, 0.); n_atoms];
     for (k, &rho) in density.iter().enumerate() {
-        let p = Vector3::from(grid.point(k));
+        let p = Vector3::from(grid.position(k));
+        let dv = grid.measure(k);
         let mut total = 0.;
         for a in 0..n_atoms {
             let d = kernel.distance(p, centers[a]);
@@ -1040,7 +1090,7 @@ pub fn compute_partial_charges<R: Real + Sum>(
 /// into per-atom scalar magnetic moments using Hirshfeld proatomic weights plus PAW on-site
 /// spin augmentation moments.
 pub fn compute_magnetic_moments<R: Real + Sum>(
-    grid: &SpatialGrid,
+    grid: &dyn PointSet<R>,
     spin_densities: &[&[R]],
     positions: &[[f64; 3]],
     augmentation: &[Vec<f64>],
@@ -1058,7 +1108,7 @@ pub fn compute_magnetic_moments<R: Real + Sum>(
             "proatomic densities and augmentation must match atom and spin-component counts",
         ));
     }
-    let n_pts = grid.index.points();
+    let n_pts = grid.points();
     for &s in spin_densities {
         if s.len() != n_pts {
             return Err(invalid("spin density length must match grid points"));
@@ -1069,7 +1119,7 @@ pub fn compute_magnetic_moments<R: Real + Sum>(
         finite(p, "atom position")?;
     }
     let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
-    let kernel = DistanceKernel::new(grid)?;
+    let kernel = grid.distances()?;
     let mut comp_moments: Vec<Vec<R>> = Vec::with_capacity(spin_densities.len());
     for (s, aug) in spin_densities.iter().zip(augmentation) {
         if aug.len() != n_atoms {
@@ -1096,6 +1146,14 @@ pub fn compute_magnetic_moments<R: Real + Sum>(
             "spinor magnetic moments require 3 Pauli components",
         ));
     }
+    Ok(project_moments(&comp_moments))
+}
+
+/// One signed moment per atom from the Cartesian spin components `comp_moments[c][atom]` of a
+/// noncollinear state: the projection on the total moment (on the largest atomic one when the
+/// total vanishes), zeros when every atom's vanishes.
+pub fn project_moments<R: Real + Sum>(comp_moments: &[Vec<R>]) -> Vec<f64> {
+    let n_atoms = comp_moments[0].len();
     let negligible = raised_tolerance::<R>(1e-10, TIE_UNITS);
     let total = [
         comp_moments[0].iter().copied().sum::<R>(),
@@ -1121,7 +1179,7 @@ pub fn compute_magnetic_moments<R: Real + Sum>(
             }
         }
         if best_norm <= negligible {
-            return Ok(vec![0.0; n_atoms]);
+            return vec![0.0; n_atoms];
         }
         [
             best_vec[0] / best_norm,
@@ -1129,14 +1187,14 @@ pub fn compute_magnetic_moments<R: Real + Sum>(
             best_vec[2] / best_norm,
         ]
     };
-    Ok((0..n_atoms)
+    (0..n_atoms)
         .map(|a| {
             (comp_moments[0][a] * axis[0]
                 + comp_moments[1][a] * axis[1]
                 + comp_moments[2][a] * axis[2])
                 .report()
         })
-        .collect())
+        .collect()
 }
 
 /// Compute Hirshfeld effective-to-free atomic volume ratios
@@ -1144,12 +1202,12 @@ pub fn compute_magnetic_moments<R: Real + Sum>(
 /// $$V_i^{\text{AIM}} = \int r_i^3 w_i(\mathbf{r}) \rho(\mathbf{r})\,d^3r, \qquad
 ///   w_i(\mathbf{r}) = \frac{\rho_i^0(r_i)}{\sum_j \rho_j^0(r_j)}.$$
 pub fn compute_hirshfeld_volume_ratios<R: Real>(
-    grid: &SpatialGrid,
+    grid: &dyn PointSet<R>,
     density: &[R],
     positions: &[[f64; 3]],
     proatomic: &[ProatomicRadial],
 ) -> Result<Vec<f64>> {
-    let n_pts = grid.index.points();
+    let n_pts = grid.points();
     if density.len() != n_pts {
         return Err(invalid(format!(
             "density length ({}) must match grid points ({n_pts})",
@@ -1167,15 +1225,15 @@ pub fn compute_hirshfeld_volume_ratios<R: Real>(
         finite(p, "atom position")?;
     }
     let centers: Vec<Vector3<f64>> = positions.iter().map(|&p| Vector3::from(p)).collect();
-    let kernel = DistanceKernel::new(grid)?;
-    let dv = R::constant(grid.index.dv());
+    let kernel = grid.distances()?;
     let mut aim_volumes = vec![R::ZERO; n_atoms];
     let mut dists = vec![0.0f64; n_atoms];
     let mut weights = vec![0.0f64; n_atoms];
     let mut scratch = vec![(0usize, 0.0f64); n_atoms];
 
     for (k, &rho) in density.iter().enumerate() {
-        let p = Vector3::from(grid.point(k));
+        let p = Vector3::from(grid.position(k));
+        let dv = grid.measure(k);
         let mut total = 0.0;
         for a in 0..n_atoms {
             let d = kernel.distance(p, centers[a]);

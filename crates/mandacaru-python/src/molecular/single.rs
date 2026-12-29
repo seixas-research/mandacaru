@@ -6,7 +6,10 @@
 //! route is accepted.
 use super::{array, error, Array, PySpatialGrid};
 use mandacaru_math::{storage::Precision, Context, SpatialGrid};
-use mandacaru_molecular::{MeanField, MolecularIntegrals, ScfOptions};
+use mandacaru_molecular::{
+    integrals::{orbital_samples, output_grid_of, OUTPUT_GRID_SPACING},
+    MeanField, MolecularIntegrals, ScfOptions,
+};
 use numpy::Complex32;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -36,22 +39,30 @@ impl PyIntegralsF32 {
         (kinetic, cholesky_tolerance): (&str, Option<f64>),
     ) -> PyResult<Self> {
         let geometry = geometry.inner.clone();
+        // An all-electron molecule builds no grid from the requested spacing: its integrals are
+        // atom-centered, and the default grid of its sampled output does not follow the request.
+        let all_electron = super::is_all_electron(basis_spec);
         let grid = match grid {
             Some(grid) => grid.inner.clone(),
+            None if all_electron => output_grid_of(
+                &geometry,
+                OUTPUT_GRID_SPACING * mandacaru_math::units::ANGSTROM_TO_BOHR,
+            )
+            .map_err(error)?,
             None => SpatialGrid::from_geometry(&geometry, [spacing_bohr; 3], false, false)
                 .map_err(error)?,
         };
         let inner = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(ctx, || {
                 let basis = mandacaru_basis::Basis::build(ctx, &geometry, basis_spec)?;
-                let samples = basis.sample(ctx, &grid, Precision::Float32)?;
+                let samples = orbital_samples(ctx, &basis, &grid, Precision::Float32)?;
                 MolecularIntegrals::<f32>::build(
                     ctx,
                     (geometry, grid, basis),
                     samples,
                     (kinetic, cholesky_tolerance),
                 )
-            })
+            }))
             .map_err(error)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -92,9 +103,9 @@ impl PyIntegralsF32 {
             guesses,
             symmetrize,
         };
-        let distributed = crate::group::size() > 1;
+        let distributed = crate::group::size() > 1 && self.inner.atomic.is_none();
         let inner = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(&self.inner.context, || {
                 if distributed {
                     crate::group::with_ranks(|ranks| {
                         let shared = self.inner.cholesky_on(ranks)?;
@@ -104,7 +115,7 @@ impl PyIntegralsF32 {
                 } else {
                     self.inner.mean_field(method, num_particles, &options)
                 }
-            })
+            }))
             .map_err(error)?;
         Ok(PyMeanFieldF32 {
             inner: Arc::new(inner),

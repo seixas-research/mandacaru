@@ -1,5 +1,6 @@
-//! DFT+U on the crystal: the correlated shell of an atom is the Loewdin-orthonormalized first
-//! radial function of its channel, so the occupation matrix of the shell is the block of
+//! DFT+U on the crystal: the correlated shell of an atom is the Loewdin-orthonormalized valence
+//! radial function of its channel ([`mandacaru_basis::Basis::correlated_function`]), so the
+//! occupation matrix of the shell is the block of
 //! `S_k^(1/2) D_k S_k^(1/2)` of that function's `2l+1` components, summed over the k-points (the
 //! overlap `S_k` of the Bloch sums; the orthonormalization of the whole lattice is the block
 //! diagonal of those). The occupations are completed over the space group (the irreducible
@@ -81,9 +82,7 @@ impl<R: MolecularReal> Solid<R> {
             for column in 0..p {
                 let wanted = column as i32 - entry.l as i32;
                 let found = basis
-                    .orbitals
-                    .iter()
-                    .position(|o| o.atom == a && o.l == entry.l && o.m == wanted)
+                    .correlated_function(a, entry.l, wanted)
                     .ok_or_else(|| {
                         invalid(format!(
                             "the basis has no l = {} function on the {symbol} atom {a}",
@@ -154,7 +153,7 @@ impl<R: MolecularReal> Solid<R> {
     /// The occupation matrices of the shells of the bands `coefficients` filled as `occupations`
     /// say: `n^s = sum_k w_k Re[Q^T S^(1/2) D S^(1/2) Q]` per spin (a restricted channel holds both
     /// spins, so its matrix is halved), completed over the space group.
-    pub(super) fn hubbard_occupations(
+    pub(crate) fn hubbard_occupations(
         &self,
         coefficients: &[Matrix<R>],
         occupations: &[Vec<R>],
@@ -204,7 +203,7 @@ impl<R: MolecularReal> Solid<R> {
     /// channel-major, holding the spin degeneracy of a restricted channel): the same map as
     /// [`Self::hubbard_occupations`], linear in the density, so it is also the change of the
     /// occupations under a change of the density.
-    pub(super) fn hubbard_occupations_of(
+    pub(crate) fn hubbard_occupations_of(
         &self,
         density: &[Matrix<R>],
         channels: usize,
@@ -247,14 +246,24 @@ impl<R: MolecularReal> Solid<R> {
         channels: usize,
         exact: f64,
     ) -> Occupations<R> {
-        let Some(h) = self.hubbard.as_ref() else {
-            return vec![];
-        };
         if channels == 1 {
             for shell in &mut n[0] {
                 *shell *= R::constant(0.5);
             }
         }
+        self.hubbard_symmetrize(n, channels, exact)
+    }
+
+    /// The occupation matrices `n` of the irreducible k-points completed over the space group.
+    fn hubbard_symmetrize(
+        &self,
+        mut n: Occupations<R>,
+        channels: usize,
+        exact: f64,
+    ) -> Occupations<R> {
+        let Some(h) = self.hubbard.as_ref() else {
+            return vec![];
+        };
         if let Some(sym) = self.active_symmetry(exact) {
             let inverse = R::constant(1. / sym.len() as f64);
             let mut out: Occupations<R> = n
@@ -296,7 +305,7 @@ impl<R: MolecularReal> Solid<R> {
     /// The energy `E_U` and the potentials `V^s = dE/dn^s` of the occupations (`[channel][shell]`).
     /// `shifts` (one per shell, or empty) is the uniform shift `alpha` of the linear response: it
     /// adds `alpha tr n` to the energy and `alpha` to the diagonal of the potential.
-    pub(super) fn hubbard_potentials(
+    pub(crate) fn hubbard_potentials(
         &self,
         n: &Occupations<R>,
         shifts: &[R],
@@ -328,7 +337,7 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// The Fock addition of k-point `k` and channel `ch`: `S^(1/2) Q V Q^T S^(1/2)`.
-    pub(super) fn hubbard_fock(&self, k: usize, v: &[DMatrix<R>]) -> Matrix<R> {
+    pub(crate) fn hubbard_fock(&self, k: usize, v: &[DMatrix<R>]) -> Matrix<R> {
         let m = self.m();
         let mut out = Matrix::<R>::zeros(m, m);
         let Some(h) = self.hubbard.as_ref() else {
@@ -355,6 +364,7 @@ impl<R: MolecularReal> Solid<R> {
         coefficients: &[Matrix<R>],
         occupations: &[Vec<R>],
         channels: usize,
+        exact: f64,
     ) -> Result<Vec<Vec<Matrix<R>>>> {
         let Some(h) = self.hubbard.as_ref() else {
             return Ok(vec![]);
@@ -397,6 +407,24 @@ impl<R: MolecularReal> Solid<R> {
                 *shell *= Complex::new(R::constant(0.5), R::ZERO);
             }
         }
+        // The k-points of a field's little group: complete both parts over the group.
+        let part = |f: fn(&Complex<R>) -> R| -> Occupations<R> {
+            n.iter()
+                .map(|c| c.iter().map(|x| x.map(|z| f(&z))).collect())
+                .collect()
+        };
+        let re = self.hubbard_symmetrize(part(|z| z.re), channels, exact);
+        let im = self.hubbard_symmetrize(part(|z| z.im), channels, exact);
+        let n: Vec<Vec<Matrix<R>>> = re
+            .iter()
+            .zip(&im)
+            .map(|(a, b)| {
+                a.iter()
+                    .zip(b)
+                    .map(|(a, b)| a.zip_map(b, Complex::new))
+                    .collect()
+            })
+            .collect();
         let mut out: Vec<Vec<Matrix<R>>> = vec![vec![]; channels];
         for (s, shell) in h.model.shells.iter().enumerate() {
             let full: Vec<Matrix<R>> = n.iter().map(|c| c[s].clone()).collect();
@@ -459,9 +487,9 @@ impl<R: MolecularReal> Solid<R> {
     /// `Z = U [(U^T M U)_ab / (r_a + r_b)] U^T`: the eigenbasis derivative of the square root.
     /// `None` without a request.
     pub(crate) fn hubbard_response(&self, state: &State<R>) -> Result<Option<Vec<Matrix<R>>>> {
-        let Some(h) = self.hubbard.as_ref() else {
+        if self.hubbard.is_none() {
             return Ok(None);
-        };
+        }
         let (m, nk) = (self.m(), self.kpoints.len());
         let n = self.hubbard_occupations(
             &state.coefficients,
@@ -481,24 +509,40 @@ impl<R: MolecularReal> Solid<R> {
                 c[(a, i)] * Complex::new(state.occupations[b][used[i]], R::ZERO)
             });
             let d = scaled * c.adjoint();
-            let mut potential = Matrix::<R>::zeros(m, m);
-            for (index, v) in h.indices.iter().zip(&v[ch]) {
-                for (i, &ri) in index.iter().enumerate() {
-                    for (j, &rj) in index.iter().enumerate() {
-                        potential[(ri, rj)] += Complex::new(v[(i, j)], R::ZERO);
-                    }
-                }
-            }
-            let x = &d * &h.root[k] * potential;
-            let sym = &x + x.adjoint();
-            let rotated = h.vectors[k].adjoint() * sym * &h.vectors[k];
-            let divided = DMatrix::from_fn(m, m, |a, b2| {
-                rotated[(a, b2)] * Complex::new(R::ONE / (h.roots[k][a] + h.roots[k][b2]), R::ZERO)
-            });
-            let z = &h.vectors[k] * divided * h.vectors[k].adjoint();
+            let z = self.hubbard_overlap_response(k, &d, &v[ch]);
             let wk = Complex::new(R::constant(self.kpoints[k].weight), R::ZERO);
             out.push(z.map(|e| e * wk));
         }
         Ok(Some(out))
+    }
+
+    /// The derivative with respect to the overlap of `sum_shells tr[V n]` at k-point `k`, `n` the
+    /// shell occupations of the density matrix `density`, at fixed `V` and `density`: the `Z` of
+    /// [`Self::hubbard_response`] without the k weight. Zero without a request.
+    pub(crate) fn hubbard_overlap_response(
+        &self,
+        k: usize,
+        density: &Matrix<R>,
+        v: &[DMatrix<R>],
+    ) -> Matrix<R> {
+        let m = self.m();
+        let Some(h) = self.hubbard.as_ref() else {
+            return Matrix::<R>::zeros(m, m);
+        };
+        let mut potential = Matrix::<R>::zeros(m, m);
+        for (index, v) in h.indices.iter().zip(v) {
+            for (i, &ri) in index.iter().enumerate() {
+                for (j, &rj) in index.iter().enumerate() {
+                    potential[(ri, rj)] += Complex::new(v[(i, j)], R::ZERO);
+                }
+            }
+        }
+        let x = density * &h.root[k] * potential;
+        let sym = &x + x.adjoint();
+        let rotated = h.vectors[k].adjoint() * sym * &h.vectors[k];
+        let divided = DMatrix::from_fn(m, m, |a, b| {
+            rotated[(a, b)] * Complex::new(R::ONE / (h.roots[k][a] + h.roots[k][b]), R::ZERO)
+        });
+        &h.vectors[k] * divided * h.vectors[k].adjoint()
     }
 }

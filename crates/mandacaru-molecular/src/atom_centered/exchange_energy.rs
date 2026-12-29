@@ -2,10 +2,10 @@
 //! reported on its own: `-(f/2) sum_s w_s tr[D_s K_s]` of the screened or full interaction, whatever
 //! two-body route (pivoted Cholesky or density fit) built the factors. It is the `ExactExchange`
 //! slot of the energy at the converged density, so it is the term the total energy carries.
-use super::kohn_sham;
+use super::{kohn_sham, spinor};
 use crate::{real::MolecularReal, scf::MeanField, MolecularIntegrals};
 use mandacaru_math::Result;
-use mandacaru_models::term::EnergySlot;
+use mandacaru_models::{spin::SpinRep, term::EnergySlot};
 
 impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The method name and auxiliary basis options `(method, threshold, l_max)` when the
@@ -36,8 +36,14 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         {
             return Ok(None);
         }
-        let h = self.core_operator(state.method)?;
-        let (_, energies) = kohn_sham::evaluate(self, &h, &state.densities, name, None)?;
+        // A spinor state has one `2m x 2m` density and its own evaluator.
+        let energies = if state.method == SpinRep::Spinor {
+            let h = spinor::one_body(self)?;
+            spinor::evaluate(self, &h, &state.densities[0], name)?.terms
+        } else {
+            let h = self.core_operator(state.method)?;
+            kohn_sham::evaluate(self, &h, &state.densities, name, None)?.1
+        };
         Ok(energies.get(EnergySlot::ExactExchange))
     }
 }

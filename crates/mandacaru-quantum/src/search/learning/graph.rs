@@ -1,31 +1,33 @@
 //! Hamiltonian factor-graph and excitation descriptors for learned proposals.
 use crate::QuantumProblem;
 use mandacaru_algebra::{CrystalMomentum, CrystalPointSymmetry, Encoding, Scalar};
-use mandacaru_math::{product, Context, Error, Real, Reservation, Result, C64};
+use mandacaru_math::{gemm::raised_tolerance, product, Context, Error, Real, Reservation, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use serde_json::Value;
-pub type Matrix = DMatrix<f64>;
-pub struct BipartiteGraph {
+pub type Matrix<R = f64> = DMatrix<R>;
+/// The graph of one problem, in the precision `R` of the calculation that reads it.
+pub struct BipartiteGraph<R: Real = f64> {
     /// Qubit node features (`n x 8`: `[ref, coord, z_diag, deg_log, qx, qy, qz, is_bloch]`).
-    pub qubit: Matrix,
-    pub term: Matrix,
-    pub incidence: [Matrix; 3],
-    pub weighted: [Matrix; 3],
-    pub pool: [Matrix; 3],
-    pub descriptors: Matrix,
+    pub qubit: Matrix<R>,
+    pub term: Matrix<R>,
+    pub incidence: [Matrix<R>; 3],
+    pub weighted: [Matrix<R>; 3],
+    pub pool: [Matrix<R>; 3],
+    pub descriptors: Matrix<R>,
     /// Order-aware non-commuting qubit-support overlap between pool generators (`p x p`, `BG3`).
-    pub overlap: Matrix,
-    pub term_weights: Vec<f64>,
-    pub support: Vec<f64>,
-    pub reach: Vec<f64>,
-    pub global: Matrix,
-    pub reference_energy: f64,
+    pub overlap: Matrix<R>,
+    pub term_weights: Vec<R>,
+    pub support: Vec<R>,
+    pub reach: Vec<R>,
+    pub global: Matrix<R>,
+    pub reference_energy: R,
     _memory: Reservation,
 }
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
 }
-fn terms(value: &Value, n: usize) -> Result<Vec<(String, C64)>> {
+fn terms<R: Real>(value: &Value, n: usize) -> Result<Vec<(String, Complex<R>)>> {
     value
         .as_array()
         .ok_or_else(|| invalid("model terms must be an array"))?
@@ -47,11 +49,15 @@ fn terms(value: &Value, n: usize) -> Result<Vec<(String, C64)>> {
                 .as_f64()
                 .filter(|v| v.is_finite())
                 .ok_or_else(|| invalid("model coefficients must be finite"))?;
-            Ok((label.to_owned(), C64::new(real, imag)))
+            // A JSON number is float64: the stored problem is the outside interface.
+            Ok((
+                label.to_owned(),
+                Complex::new(R::constant(real), R::constant(imag)),
+            ))
         })
         .collect()
 }
-impl BipartiteGraph {
+impl<R: Real> BipartiteGraph<R> {
     pub fn from_metadata(context: &Context, value: &Value) -> Result<Self> {
         if value["format"] != "mandacaru-search-problem" || value["version"] != 1 {
             return Err(invalid("unsupported learned-proposal problem format"));
@@ -130,10 +136,11 @@ impl BipartiteGraph {
         }
         Ok(graph)
     }
-    /// The graph of a problem of either precision. It is setup data read once from the problem's
-    /// operators (their coefficients widened exactly to `f64`, the format the stored models and
-    /// the graph's own features have), not a quantity of the calculation.
-    pub fn from_problem<T: Scalar>(problem: &QuantumProblem<T>) -> Result<Self> {
+    /// The graph of a problem, built from its operators in the problem's precision.
+    pub fn from_problem(problem: &QuantumProblem<R>) -> Result<Self>
+    where
+        R: Scalar,
+    {
         let _temporary = problem.context.reserve(product(&[
             problem.hamiltonian.terms.len()
                 + problem
@@ -143,22 +150,16 @@ impl BipartiteGraph {
                     .sum::<usize>(),
             problem.hamiltonian.n + 64,
         ])?)?;
-        let widened = |labels: Vec<(String, num_complex::Complex<T>)>| -> Vec<(String, C64)> {
-            labels
-                .into_iter()
-                .map(|(label, c)| (label, C64::new(c.re.report(), c.im.report())))
-                .collect()
-        };
         let pool = problem
             .pool
             .iter()
-            .map(|g| widened(g.operator.labels()))
+            .map(|g| g.operator.labels())
             .collect::<Vec<_>>();
         let mut graph = Self::new(
             &problem.context,
             problem.hamiltonian.n,
             problem.encoding.reference(),
-            &widened(problem.hamiltonian.labels()),
+            &problem.hamiltonian.labels(),
             &pool,
         )?;
         if let Some(momentum) = &problem.momentum {
@@ -180,9 +181,9 @@ impl BipartiteGraph {
         }
         for i in 0..n {
             for axis in 0..symmetry.characters.len().min(3) {
-                self.qubit[(i, 4 + axis)] = symmetry.characters[axis][i % m].re;
+                self.qubit[(i, 4 + axis)] = R::constant(symmetry.characters[axis][i % m].re);
             }
-            self.qubit[(i, 7)] = 1.;
+            self.qubit[(i, 7)] = R::ONE;
         }
         self
     }
@@ -205,9 +206,9 @@ impl BipartiteGraph {
         for i in 0..n {
             let k = momentum.orbital_k[i % m];
             for axis in 0..3 {
-                self.qubit[(i, 4 + axis)] = wrap(k[axis], momentum.mesh[axis]);
+                self.qubit[(i, 4 + axis)] = R::constant(wrap(k[axis], momentum.mesh[axis]));
             }
-            self.qubit[(i, 7)] = 1.;
+            self.qubit[(i, 7)] = R::ONE;
         }
         self
     }
@@ -215,10 +216,14 @@ impl BipartiteGraph {
         context: &Context,
         n: usize,
         reference: u64,
-        h: &[(String, C64)],
-        pool: &[Vec<(String, C64)>],
+        h: &[(String, Complex<R>)],
+        pool: &[Vec<(String, Complex<R>)>],
     ) -> Result<Self> {
-        if n == 0 || n > 62 || reference >= (1u64 << n) || h.iter().any(|(_, c)| c.im.abs() > 1e-12)
+        let hermitian = raised_tolerance::<R>(1e-12, 64);
+        if n == 0
+            || n > 62
+            || reference >= (1u64 << n)
+            || h.iter().any(|(_, c)| c.im.abs() > hermitian)
         {
             return Err(invalid(
                 "factor graphs need a positive register and a Hermitian Hamiltonian",
@@ -239,23 +244,28 @@ impl BipartiteGraph {
             .into_iter()
             .try_fold(0usize, |a, b| a.checked_add(b).ok_or(Error::Overflow))?;
         let memory = context.reserve(
-            product(&[cells, 8])?
+            product(&[cells, std::mem::size_of::<R>()])?
                 .checked_add(product(&[n + t + p, 128])?)
                 .ok_or(Error::Overflow)?,
         )?;
-        let mut incidence = std::array::from_fn(|_| Matrix::zeros(t, n));
-        let mut weighted = std::array::from_fn(|_| Matrix::zeros(t, n));
-        let mut pool_edges = std::array::from_fn(|_| Matrix::zeros(p, n));
-        let mut descriptors = Matrix::zeros(p, 4);
-        let mut term = Matrix::zeros(t, 6);
-        let mut qubit = Matrix::zeros(n, 8);
-        let scale = h.iter().map(|(_, c)| c.norm()).fold(0., f64::max);
-        let scale = if scale > 0. { scale } else { 1. };
-        let mut reference_energy = 0.;
-        let mut weights = vec![0.; t];
-        let mut support = vec![0.; t];
-        let mut reach = vec![0.; n];
-        let mut degree = vec![0.; n];
+        let mut incidence = std::array::from_fn(|_| Matrix::<R>::zeros(t, n));
+        let mut weighted = std::array::from_fn(|_| Matrix::<R>::zeros(t, n));
+        let mut pool_edges = std::array::from_fn(|_| Matrix::<R>::zeros(p, n));
+        let mut descriptors = Matrix::<R>::zeros(p, 4);
+        let mut term = Matrix::<R>::zeros(t, 6);
+        let mut qubit = Matrix::<R>::zeros(n, 8);
+        let count = |k: usize| R::constant(k as f64);
+        let norm = |c: &Complex<R>| c.re.hypot(c.im);
+        let scale = h
+            .iter()
+            .map(|(_, c)| norm(c))
+            .fold(R::ZERO, |a, v| a.max(v));
+        let scale = if scale > R::ZERO { scale } else { R::ONE };
+        let mut reference_energy = R::ZERO;
+        let mut weights = vec![R::ZERO; t];
+        let mut support = vec![R::ZERO; t];
+        let mut reach = vec![R::ZERO; n];
+        let mut degree = vec![R::ZERO; n];
         let letter = |b: u8| match b {
             b'X' => Some(0),
             b'Y' => Some(1),
@@ -265,12 +275,12 @@ impl BipartiteGraph {
         for (a, (label, coefficient)) in h.iter().enumerate() {
             if label.len() != n
                 || label.bytes().any(|b| !b"IXYZ".contains(&b))
-                || !coefficient.re.is_finite()
-                || !coefficient.im.is_finite()
+                || !coefficient.re.is_finite_value()
+                || !coefficient.im.is_finite_value()
             {
                 return Err(invalid("invalid factor graph Hamiltonian term"));
             }
-            let magnitude = coefficient.norm() / scale;
+            let magnitude = norm(coefficient) / scale;
             weights[a] = magnitude;
             let counts: Vec<_> = (0..3)
                 .map(|s| label.bytes().filter(|&b| letter(b) == Some(s)).count())
@@ -284,47 +294,47 @@ impl BipartiteGraph {
                     .count()
                     % 2
                     != 0;
-                reference_energy += coefficient.re * if odd { -1. } else { 1. };
+                reference_energy += coefficient.re * if odd { -R::ONE } else { R::ONE };
             }
             term[(a, 0)] = magnitude;
-            term[(a, 1)] = (magnitude + 1e-6).ln();
-            term[(a, 2)] = size as f64 / n as f64;
+            term[(a, 1)] = (magnitude + R::constant(1e-6)).ln();
+            term[(a, 2)] = count(size) / count(n);
             for s in 0..3 {
-                term[(a, 3 + s)] = counts[s] as f64 / n as f64;
+                term[(a, 3 + s)] = count(counts[s]) / count(n);
             }
             for (i, b) in label.bytes().enumerate() {
                 if let Some(s) = letter(b) {
-                    incidence[s][(a, i)] = 1.;
+                    incidence[s][(a, i)] = R::ONE;
                     weighted[s][(a, i)] = magnitude;
-                    degree[i] += 1.;
+                    degree[i] += R::ONE;
                     reach[i] += magnitude;
                     if size == 1 && s == 2 {
                         qubit[(i, 2)] += coefficient.re / scale;
                     }
                 }
             }
-            support[a] = 1. / (size as f64 + 1e-12);
+            support[a] = R::ONE / R::constant(size as f64 + 1e-12);
         }
         for (i, row) in reach.iter_mut().enumerate() {
-            *row = 1. / (*row + 1e-12);
+            *row = R::ONE / (*row + R::constant(1e-12));
             qubit[(i, 0)] = if reference & (1 << (n - 1 - i)) != 0 {
-                1.
+                R::ONE
             } else {
-                0.
+                R::ZERO
             };
-            qubit[(i, 1)] = i as f64 / n.saturating_sub(1).max(1) as f64;
-            qubit[(i, 3)] = f64::ln_1p(degree[i]) / f64::ln_1p(t.max(1) as f64);
+            qubit[(i, 1)] = count(i) / count(n.saturating_sub(1).max(1));
+            qubit[(i, 3)] = degree[i].ln_1p() / count(t.max(1)).ln_1p();
         }
         for (mu, terms) in pool.iter().enumerate() {
-            let total = terms.iter().map(|(_, c)| c.norm()).sum::<f64>();
-            if total == 0. {
+            let total = terms.iter().fold(R::ZERO, |sum, (_, c)| sum + norm(c));
+            if total == R::ZERO {
                 continue;
             }
             for (label, coefficient) in terms {
                 if label.len() != n
                     || label.bytes().any(|b| !b"IXYZ".contains(&b))
-                    || !coefficient.re.is_finite()
-                    || !coefficient.im.is_finite()
+                    || !coefficient.re.is_finite_value()
+                    || !coefficient.im.is_finite_value()
                 {
                     return Err(invalid("invalid factor graph excitation term"));
                 }
@@ -332,11 +342,11 @@ impl BipartiteGraph {
                     .map(|s| label.bytes().filter(|&b| letter(b) == Some(s)).count())
                     .collect();
                 let size = counts.iter().sum::<usize>();
-                let denominator = size.max(1) as f64;
-                let weight = coefficient.norm() / total;
-                descriptors[(mu, 0)] += weight * size as f64 / n as f64;
+                let denominator = count(size.max(1));
+                let weight = norm(coefficient) / total;
+                descriptors[(mu, 0)] += weight * count(size) / count(n);
                 for s in 0..3 {
-                    descriptors[(mu, s + 1)] += weight * counts[s] as f64 / denominator;
+                    descriptors[(mu, s + 1)] += weight * count(counts[s]) / denominator;
                 }
                 for (i, b) in label.bytes().enumerate() {
                     if let Some(s) = letter(b) {
@@ -345,10 +355,10 @@ impl BipartiteGraph {
                 }
             }
         }
-        let mut overlap = Matrix::zeros(p, p);
+        let mut overlap = Matrix::<R>::zeros(p, p);
         for mu in 0..p {
             for nu in mu..p {
-                let mut sum = 0.;
+                let mut sum = R::ZERO;
                 for i in 0..n {
                     let (x0, y0, z0) = (
                         pool_edges[0][(mu, i)],
@@ -362,7 +372,7 @@ impl BipartiteGraph {
                     );
                     sum += x0 * (y1 + z1) + y0 * (x1 + z1) + z0 * (x1 + y1);
                 }
-                let clipped = sum.min(1.);
+                let clipped = sum.min(R::ONE);
                 overlap[(mu, nu)] = clipped;
                 overlap[(nu, mu)] = clipped;
             }
@@ -378,10 +388,10 @@ impl BipartiteGraph {
             term_weights: weights,
             support,
             reach,
-            global: Matrix::from_row_slice(
+            global: Matrix::<R>::from_row_slice(
                 1,
                 3,
-                &[scale.ln(), (n as f64).ln(), (t as f64).ln_1p()],
+                &[scale.ln(), count(n).ln(), count(t).ln_1p()],
             ),
             reference_energy,
             _memory: memory,
@@ -392,7 +402,7 @@ pub fn compress<T: Real>(value: T) -> T {
     value.sgn() * (value.mag() / T::constant(1e-5)).ln_1p()
 }
 /// The features of the insertion candidates at one state, in the precision `T` of the calculation
-/// that produced the gradients (the graph, set up from the problem's metadata, is `f64`).
+/// that produced the gradients.
 pub struct Candidates<T: Real = f64> {
     pub occupancy: DMatrix<T>,
     pub positional: DMatrix<T>,
@@ -405,7 +415,7 @@ pub struct Candidates<T: Real = f64> {
 impl<T: Real> Candidates<T> {
     pub fn new(
         context: &Context,
-        graph: &BipartiteGraph,
+        graph: &BipartiteGraph<T>,
         sequence: &[usize],
         operators: &[usize],
         gradients: &[T],
@@ -452,7 +462,7 @@ impl<T: Real> Candidates<T> {
         for r in 0..rows {
             let mu = operators[r];
             for column in 0..4 {
-                descriptors[(r, column)] = T::constant(graph.descriptors[(mu, column)]);
+                descriptors[(r, column)] = graph.descriptors[(mu, column)];
             }
             descriptors[(r, 4)] = if maximum > T::ZERO {
                 gradients[mu].mag() / maximum
@@ -467,7 +477,7 @@ impl<T: Real> Candidates<T> {
                 let mut acc = T::ZERO;
                 for (position, &op) in sequence.iter().enumerate() {
                     acc += (T::constant((position + 1) as f64) / sum_positions)
-                        * T::constant(graph.overlap[(mu, op)]);
+                        * graph.overlap[(mu, op)];
                 }
                 sequence_overlap[r] = acc;
             }

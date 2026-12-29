@@ -128,7 +128,7 @@ class TestThePlanIsMadeBeforeTheJobIsQueued:
         for method, options in (("vqe", {}),
                                 ("adapt-vqe", {"pool": "qeb",
                                                "max_iterations": 2})):
-            calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.30,
+            calc = Mandacaru(method=method, basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.30,
                              trace=False, shots=1024,
                              measurement_budget={"observables": 3}, **options)
             with pytest.raises(ValueError, match="observables budget exceeded"):
@@ -136,7 +136,7 @@ class TestThePlanIsMadeBeforeTheJobIsQueued:
             assert calc.provider.run_usage()["jobs"] == 0
 
     def test_a_bases_ceiling_refuses_too(self):
-        calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.30,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.30,
                          trace=False, shots=1024,
                          measurement_budget={"bases": 1})
         with pytest.raises(ValueError, match="bases budget exceeded"):
@@ -147,7 +147,7 @@ class TestThePlanIsMadeBeforeTheJobIsQueued:
         """The default ceilings stay; a large run is told what to pass instead."""
         import re
 
-        calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.30,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.30,
                          trace=False, shots=1024,
                          measurement_budget={"bases": 1})
         with pytest.raises(ValueError) as refused:
@@ -157,7 +157,7 @@ class TestThePlanIsMadeBeforeTheJobIsQueued:
         assert found and int(found.group(1)) > 1
         assert (f'pass measurement_budget={{"bases": N}} sized for this run '
                 f"(here N >= {found.group(1)})") in message
-        calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.30,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.30,
                          trace=False, shots=1024,
                          measurement_budget={"observables": 3})
         with pytest.raises(ValueError, match=r'measurement_budget=\{"observables": N\}'):
@@ -405,7 +405,7 @@ class TestTheRunBudget:
         job where the ceiling is crossed."""
         from mandacaru.backends.measurement import RunBudgetExceeded
 
-        calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, shots=1000,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4, shots=1000,
                          trace=False,
                          backend_options={"run_budget": {
                              "jobs": None, "total_shots": 50_000}})
@@ -420,7 +420,7 @@ class TestTheRunBudget:
         """Nelder-Mead has no evaluation bound, so the pre-flight lets it
         start; the ledger stops it at job 6 and the best point is the
         result, flagged unconverged -- not an exception that loses it."""
-        calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.4, shots=1000,
+        calc = Mandacaru(method=method, basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4, shots=1000,
                          optimizer={"method": "Nelder-Mead", "maxiter": 200},
                          trace=False,
                          backend_options={"seed": 3,
@@ -434,7 +434,7 @@ class TestTheRunBudget:
     def test_the_ceiling_is_never_crossed(self):
         """Whatever else a stopped run keeps, the ledger refuses the submission
         that would cross the ceiling, so the quota is never overspent."""
-        calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, shots=1000,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4, shots=1000,
                          optimizer={"method": "Nelder-Mead", "maxiter": 200},
                          trace=False,
                          backend_options={"run_budget": {"jobs": 10}})
@@ -445,7 +445,7 @@ class TestTheRunBudget:
     def test_an_optimization_that_cannot_fit_is_refused_up_front(self):
         from mandacaru.backends.measurement import RunBudgetExceeded
 
-        calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, shots=1000,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4, shots=1000,
                          trace=False,
                          backend_options={"run_budget": {"jobs": 10}})
         with pytest.raises(RunBudgetExceeded, match="jobs 201 > 10"):

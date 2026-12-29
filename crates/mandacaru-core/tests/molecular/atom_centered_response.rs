@@ -117,7 +117,8 @@ fn the_roots_of_a_linear_molecule_carry_irreps_with_the_parity_of_their_intensit
 /// The first roots of a Casida request, restricted (`spin` set) or unrestricted (`None`).
 fn poles(functional: &str, spacing: f64, unrestricted: bool, spin: Option<Spin>) -> Vec<f64> {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
-    let integrals = hydrogen(&ctx, spacing);
+    // a meta-GGA's transition densities take the finer rule: the coarsest one keeps it affordable
+    let integrals = hydrogen_with(&ctx, spacing, functional == "r2scan");
     let options = ScfOptions {
         tolerance: 1e-10,
         ..Default::default()
@@ -208,7 +209,9 @@ fn the_roots_of_a_polar_linear_molecule_carry_subgroup_irreps() {
     let labels = &found.symmetry.labels;
     assert_eq!(labels.len(), found.energies.len(), "{:?}", found.symmetry);
     assert!(
-        labels.iter().all(|l| !l.is_empty() && l.as_str() != "mixed"),
+        labels
+            .iter()
+            .all(|l| !l.is_empty() && l.as_str() != "mixed"),
         "{:?}",
         found.symmetry
     );

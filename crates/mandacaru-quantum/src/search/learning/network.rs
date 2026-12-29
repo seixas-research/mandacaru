@@ -1,7 +1,7 @@
 //! Two term/qubit message-passing layers and a first-choice scoring head.
 use super::{
     data::EditKind,
-    graph::{BipartiteGraph, Candidates, Matrix},
+    graph::{BipartiteGraph, Candidates},
     ranker::{standardized, standardized_unclipped},
 };
 use mandacaru_math::{
@@ -154,21 +154,13 @@ impl<T: Real> Parameters<T> {
             .collect()
     }
 }
-/// A setup matrix of the graph (`f64`, built from the problem's metadata) rounded once to the
-/// precision of the tape; the identity at `f64`.
-fn narrow<T: Real>(matrix: &Matrix) -> DMatrix<T> {
-    matrix.map(T::constant)
-}
-fn narrow_all<T: Real>(values: &[f64]) -> Vec<T> {
-    values.iter().map(|&v| T::constant(v)).collect()
-}
 pub fn embed<T: Real>(
     tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
-    graph: &BipartiteGraph,
+    graph: &BipartiteGraph<T>,
 ) -> Result<(Id, Id)> {
-    let q = tape.constant(&narrow(&graph.qubit))?;
-    let h = tape.constant(&narrow(&graph.term))?;
+    let q = tape.constant(&graph.qubit)?;
+    let h = tape.constant(&graph.term)?;
     let mut hq = tape.matmul(q, p["qubit_in"])?;
     hq = tape.add(hq, p["qubit_bias"])?;
     hq = tape.tanh(hq)?;
@@ -178,12 +170,12 @@ pub fn embed<T: Real>(
     let incidence = graph
         .incidence
         .iter()
-        .map(|m| tape.constant(&narrow(m)))
+        .map(|m| tape.constant(m))
         .collect::<Result<Vec<_>>>()?;
     let weighted = graph
         .weighted
         .iter()
-        .map(|m| tape.constant(&narrow(&m.transpose())))
+        .map(|m| tape.constant(&m.transpose()))
         .collect::<Result<Vec<_>>>()?;
     for layer in 0..LAYERS {
         let mut message = None;
@@ -199,7 +191,7 @@ pub fn embed<T: Real>(
         let message = message.ok_or_else(|| {
             mandacaru_math::Error::Invalid("no Pauli-to-term incidence edges".into())
         })?;
-        let message = tape.scale_rows(message, &narrow_all(&graph.support))?;
+        let message = tape.scale_rows(message, &graph.support)?;
         let combined = tape.concat(&[hp, message])?;
         let update = tape.matmul(combined, p[&format!("term_update.{layer}")])?;
         let update = tape.add(update, p[&format!("term_update_bias.{layer}")])?;
@@ -218,7 +210,7 @@ pub fn embed<T: Real>(
         let message = message.ok_or_else(|| {
             mandacaru_math::Error::Invalid("no Pauli-to-qubit weighted edges".into())
         })?;
-        let message = tape.scale_rows(message, &narrow_all(&graph.reach))?;
+        let message = tape.scale_rows(message, &graph.reach)?;
         let combined = tape.concat(&[hq, message])?;
         let update = tape.matmul(combined, p[&format!("qubit_update.{layer}")])?;
         let update = tape.add(update, p[&format!("qubit_update_bias.{layer}")])?;
@@ -228,7 +220,7 @@ pub fn embed<T: Real>(
     let mut za = None;
     for letter in 0..3 {
         let transformed = tape.matmul(hq, p[&format!("readout.{letter}")])?;
-        let edge = tape.constant(&narrow(&graph.pool[letter]))?;
+        let edge = tape.constant(&graph.pool[letter])?;
         let part = tape.matmul(edge, transformed)?;
         za = Some(if let Some(prior) = za {
             tape.add(prior, part)?
@@ -246,7 +238,7 @@ pub fn embed<T: Real>(
     let ones = tape.constant(&DMatrix::<T>::from_element(1, nq, T::ONE))?;
     let mean_q = tape.matmul(average, hq)?;
     let sum_q = tape.matmul(ones, hq)?;
-    let term_weights = narrow_all::<T>(&graph.term_weights);
+    let term_weights = graph.term_weights.clone();
     let total = running_sum(term_weights.iter().copied()) + T::constant(1e-12);
     let weights = tape.constant(&DMatrix::<T>::from_row_slice(
         1,
@@ -259,7 +251,7 @@ pub fn embed<T: Real>(
         }))?;
     let mean_p = tape.matmul(weights_normalized, hp)?;
     let sum_p = tape.matmul(weights, hp)?;
-    let global = tape.constant(&narrow(&graph.global))?;
+    let global = tape.constant(&graph.global)?;
     Ok((tape.concat(&[mean_q, sum_q, mean_p, sum_p, global])?, za))
 }
 /// Evaluates canonical 12-feature GNN candidate scores (`[base(9), overlap, curvature, pos]`)
@@ -278,7 +270,7 @@ pub struct ScoreFeatures<'a, T: Real = f64> {
 pub fn scores<T: Real>(
     tape: &mut Tape<T>,
     p: &BTreeMap<String, Id>,
-    graph: &BipartiteGraph,
+    graph: &BipartiteGraph<T>,
     rows: &Candidates<T>,
     features: ScoreFeatures<'_, T>,
 ) -> Result<Id> {

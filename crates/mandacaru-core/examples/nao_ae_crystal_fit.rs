@@ -5,7 +5,7 @@
 //! (SZ), 1 (DZP) or 2 (TZ2P), ROUTE `pair`, `ri-v[:THRESHOLD[:LMAX[:none|l/zeta;l/zeta]]]` or `ri-lvl[...]` and a level 0 grid.
 use mandacaru_math::Context;
 use mandacaru_molecular::atom_centered::periodic::{
-    driver::{solve_with_forces, Problem},
+    driver::{quantum_model_with_reference, solve_with_forces, Problem},
     Options,
 };
 use std::time::Instant;
@@ -24,6 +24,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             vec![1, 1],
             vec![[2.5, 2.5, 1.6], [2.5, 2.5, 3.4]],
             [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]],
+        ),
+        // Two H atoms 1 Angstrom apart along x: the two-cell supercell of the H chain.
+        "hchain" => (
+            vec![1, 1],
+            vec![[0.; 3], [1.889_726_1, 0., 0.]],
+            [
+                [3.779_452_2, 0., 0.],
+                [0., 18.897_261, 0.],
+                [0., 0., 18.897_261],
+            ],
         ),
         "lih" => {
             let h = 3.85;
@@ -84,6 +94,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut spec: serde_json::Value = serde_json::from_str(&format!(
         r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"none"}}"#
     ))?;
+    // `default` takes the recipe `basis="NAO-AE"` of the public interface (DZP, level 1) instead
+    // of SIZE and the level.
+    if flag("default") {
+        spec = serde_json::json!({
+            "name": "NAO-AE", "n_zeta": 2, "n_polarization": 1, "onset": 5.669_178_373_877_31,
+            "width": 1.889_726_124_625_770_2, "wall_radius": 7.558_904_498_503_081, "scale": 1.0,
+            "points": 4000, "r_max": 25.0, "linear_dependence_tol": 0.0001, "tail_norm": 0.0001,
+            "valence_tail": 0.01, "integration_level": 1, "relativity": "none", "diffuse": 0,
+            "extra": null, "reference_functional": "lda", "spin_orbit": false
+        });
+    }
     if route.starts_with('{') {
         // A fit entry as JSON, like the specification of a test.
         spec["fit"] = serde_json::from_str(route)?;
@@ -110,8 +131,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // `mesh=N1:N2:N3` runs the hybrid on that Gamma-centered k mesh. A density fit (`ri-v`,
     // `ri-lvl`; energy, forces and stress, collinear or spinor) samples the mesh itself (true-k);
-    // with `fold` (or `symmetry`) it is folded into its supercell, a second discretization of the
-    // same fit: the two energies of one mesh differ by about 3e-6 Ha (H2, default set), so a
+    // `symmetry` solves it on the irreducible points. With `fold` it is folded into its supercell,
+    // a second discretization of the same fit: the two energies of one mesh differ by about 3e-6 Ha (H2, default set), so a
     // comparison of energies uses one route.
     let mesh: [usize; 3] = match a.iter().find_map(|f| f.strip_prefix("mesh=")) {
         Some(m) => {
@@ -133,6 +154,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             moment: flag("spin").then_some(0.),
             symmetry: flag("symmetry"),
             fold_mesh: flag("fold"),
+            // `isolated=X:Y:Z` (1 per non-periodic axis): a chain or a layer.
+            isolated: match a.iter().find_map(|f| f.strip_prefix("isolated=")) {
+                Some(s) => {
+                    let v: Vec<bool> = s.split(':').map(|c| c == "1").collect();
+                    [v[0], v[1], v[2]]
+                }
+                None => [false; 3],
+            },
             // `shifted=X:Y:Z` (0 or 1 per axis) shifts the mesh by half a step on those axes.
             shifted: match a.iter().find_map(|f| f.strip_prefix("shifted=")) {
                 Some(s) => {
@@ -155,6 +184,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ctx = Context::new(Some(2), 6 << 30)?;
     let (forces, stress) = (flag("grad"), flag("stress"));
     let started = Instant::now();
+    // `model` builds the second-quantized model a quantum method runs on (Hartree-Fock of the
+    // cell and its integrals), with the time of each stage.
+    if flag("model") {
+        let (_, energy, _) = quantum_model_with_reference::<f64>(&ctx, &problem)?;
+        println!(
+            "{system} model: E {energy:.10} seconds {:.2}",
+            started.elapsed().as_secs_f64()
+        );
+        for (name, seconds) in ctx.stage_seconds() {
+            println!("stage {name}: {seconds:.2} s");
+        }
+        return Ok(());
+    }
     let (out, d) = if flag("f32") {
         solve_with_forces::<f32>(&ctx, &problem, forces, stress)?
     } else {
@@ -170,6 +212,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     for (name, seconds) in ctx.stage_seconds() {
         println!("stage {name}: {seconds:.2} s");
+    }
+    // `bits` prints the bit patterns of the energies, the forces and the stress, to compare builds.
+    if flag("bits") {
+        let mut words = vec![out.energy.to_bits(), out.exact_exchange.to_bits()];
+        if let Some((f, s)) = &d {
+            words.extend(f.iter().flatten().map(|v| v.to_bits()));
+            words.extend(s.iter().flatten().flatten().map(|v| v.to_bits()));
+        }
+        println!(
+            "bits {}",
+            words
+                .iter()
+                .map(|w| format!("{w:016x}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
     }
     if let Some((f, s)) = d {
         println!("forces {:?}", f);

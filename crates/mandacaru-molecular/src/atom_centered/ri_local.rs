@@ -24,8 +24,14 @@
 //! quadrature derivatives are those of [`super::ri_gradient`], whose sweep is reused.
 use super::{
     engine::Engine,
-    ri::{at_points, auxiliary, cholesky_upper, short_range_auxiliary, symmetrized, POINT_CHUNK},
-    ri_gradient::{finish, grid_geometry},
+    ri::{
+        at_points, auxiliary, cholesky_upper, inverse_upper, short_range_auxiliary, symmetrized,
+        POINT_CHUNK,
+    },
+    ri_gradient::{
+        atomic_leaves, compensated_residual, eigen_root_derivative, finish, grid_geometry,
+        pair_sweep, spinor_images, upper_half_diagonal,
+    },
 };
 use crate::{integrals::Eri, invalid, real::MolecularReal};
 use mandacaru_basis::{auxiliary::AuxiliaryBasis, Basis, Orbital, Radial};
@@ -97,6 +103,27 @@ fn pseudo_inverse<R: MolecularReal>(matrix: DMatrix<R>) -> Result<DMatrix<R>> {
         scaled.column_mut(k).scale_mut(factor);
     }
     Ok(real_product(&scaled, &vectors.transpose()))
+}
+
+/// The solution `x V_AB = b` of one local set from the pseudo-inverse of its metric, the rows of
+/// `b` over the functions `aux`. In float32 the product alone is off by the condition of the set's
+/// metric: two corrections by a residual formed with error-free products bring `x` to the solution
+/// of the float32 data, as for the whole fit ([`super::ri_gradient`]).
+fn local_solve<R: MolecularReal>(
+    b: &DMatrix<R>,
+    metric: &DMatrix<R>,
+    aux: &[usize],
+    inverse: &DMatrix<R>,
+) -> DMatrix<R> {
+    let mut x = real_product(b, inverse);
+    if std::mem::size_of::<R>() == 4 {
+        let local = DMatrix::from_fn(aux.len(), aux.len(), |i, j| metric[(aux[i], aux[j])]);
+        for _ in 0..2 {
+            let residual = compensated_residual(b, &x, &local);
+            x += real_product(&residual, inverse);
+        }
+    }
+    x
 }
 
 /// One pair of atoms `A <= B` whose orbitals overlap.
@@ -230,7 +257,8 @@ impl<R: MolecularReal> Local<R> {
                 metric[(block.aux[i], block.aux[j])]
             });
             block.inverse = pseudo_inverse(local)?;
-            block.coefficient = real_product(&block.coefficient, &block.inverse);
+            block.coefficient =
+                local_solve(&block.coefficient, &metric, &block.aux, &block.inverse);
             Ok(())
         })?;
         Ok(Self {
@@ -282,27 +310,10 @@ pub(crate) fn local_eri<R: MolecularReal>(
     let _stage = ctx.stage("exact-exchange factors (localized density fit)");
     let local = Local::<R>::build(ctx, engine, basis, omega)?;
     let nao = local.nao;
-    let naux = local.naux();
     // `V = L L^T` (the Cholesky factor, or the eigenvectors times the square roots of the
     // eigenvalues above the floor when the metric has a near-null direction): the columns `L_k`
     // give `sum_k B_k B_k = C V C`.
-    let root = match cholesky_upper(&local.metric) {
-        Some(u) => u.transpose(),
-        None => {
-            let (values, vectors) = real_eigen(local.metric.clone())?;
-            let top = values.last().copied().unwrap_or(R::ZERO);
-            if top <= R::ZERO {
-                return Err(invalid(
-                    "the Coulomb metric of the auxiliary basis is not positive",
-                ));
-            }
-            let floor = top * R::OVERLAP_FLOOR;
-            let keep: Vec<usize> = (0..naux).filter(|&k| values[k] > floor).collect();
-            DMatrix::from_fn(naux, keep.len(), |p, k| {
-                vectors[(p, keep[k])] * values[keep[k]].root()
-            })
-        }
-    };
+    let (root, _) = metric_root(&local.metric)?;
     let rank = root.ncols();
     // The products of each block, `pairs x rank` (a block holds only the pairs of its two atoms,
     // so a pair of atoms beyond the walls holds nothing), instead of a dense `nao^2 x rank` array.
@@ -357,6 +368,212 @@ pub(crate) fn local_eri<R: MolecularReal>(
         residual: None,
         pivots,
     })
+}
+
+/// `Y = V_AB^-1 G` on the local set of each block, from `g` and into a `nao^2 x naux` array.
+fn solve_blocks<R: MolecularReal>(local: &Local<R>, g: &DMatrix<R>) -> DMatrix<R> {
+    let nao = local.nao;
+    let mut y = DMatrix::<R>::zeros(nao * nao, local.naux());
+    for block in &local.blocks {
+        let rows = DMatrix::from_fn(block.pairs.len(), block.aux.len(), |r, c| {
+            let (mu, nu) = block.pairs[r];
+            g[(mu * nao + nu, block.aux[c])]
+        });
+        let solved = local_solve(&rows, &local.metric, &block.aux, &block.inverse);
+        for (r, &(mu, nu)) in block.pairs.iter().enumerate() {
+            for (c, &p) in block.aux.iter().enumerate() {
+                y[(mu * nao + nu, p)] = solved[(r, c)];
+                y[(nu * nao + mu, p)] = solved[(r, c)];
+            }
+        }
+    }
+    y
+}
+
+/// The rows `i >= j` of a `nao^2 x k` array of symmetric matrices.
+fn lower_rows<R: MolecularReal>(full: &DMatrix<R>, nao: usize) -> DMatrix<R> {
+    let pairs: Vec<(usize, usize)> = (0..nao)
+        .flat_map(|i| (0..=i).map(move |j| (i, j)))
+        .collect();
+    DMatrix::from_fn(pairs.len(), full.ncols(), |b, k| {
+        full[(pairs[b].0 * nao + pairs[b].1, k)]
+    })
+}
+
+/// The symmetric matrices `(weight, X)` as the columns of a `nao^2 x k` array.
+fn full_rows<R: MolecularReal>(matrices: &[(R, DMatrix<R>)], nao: usize) -> DMatrix<R> {
+    DMatrix::from_fn(nao * nao, matrices.len(), |row, k| {
+        let (i, j) = (row / nao, row % nao);
+        (matrices[k].1[(i, j)] + matrices[k].1[(j, i)]) * R::constant(0.5)
+    })
+}
+
+fn local_memory<R: MolecularReal>(local: &Local<R>, columns: usize) -> usize {
+    let (nao, naux) = (local.nao, local.naux());
+    let npair = nao * (nao + 1) / 2;
+    (6 * naux * POINT_CHUNK
+        + 2 * npair * POINT_CHUNK
+        + 5 * nao * nao * naux
+        + 3 * columns * (nao * nao + naux)
+        + 4 * naux * naux)
+        * std::mem::size_of::<R>()
+}
+
+/// [`super::ri_gradient::fitted_coulomb_gradient`] of the localized fit: with
+/// `h_k = C^T X_k` the fit coefficients of the form `k`, `E = sum_k lambda_k h_k^T V h_k / 2`,
+/// differentiated through the local solves as the exchange is.
+pub(super) fn local_coulomb_gradient<R: MolecularReal>(
+    ctx: &Context,
+    engine: &Engine<R>,
+    basis: &Basis,
+    forms: &[(R, DMatrix<R>)],
+    omega: f64,
+) -> Result<(Vec<R>, Vec<R>)> {
+    let atoms = engine.grid.centers.len();
+    let mut pulay = vec![R::ZERO; 3 * atoms];
+    let mut grid_term = vec![R::ZERO; 3 * atoms];
+    if forms.is_empty() {
+        return Ok((pulay, grid_term));
+    }
+    let local = Local::<R>::build(ctx, engine, basis, omega)?;
+    let nao = local.nao;
+    let _memory = ctx.reserve(local_memory(&local, forms.len()))?;
+    let dense = local.dense();
+    let x = full_rows(forms, nao);
+    let hat = real_product(&x.transpose(), &dense);
+    let weigh = |a: &DMatrix<R>| {
+        let mut out = a.clone();
+        for (k, mut row) in out.row_iter_mut().enumerate() {
+            row *= forms[k].0;
+        }
+        out
+    };
+    let image = weigh(&real_product(&hat, &local.metric));
+    let y = solve_blocks(&local, &real_product(&x, &image));
+    let s_hat = real_product(&hat.transpose(), &weigh(&hat));
+    let yc = real_product(&y.transpose(), &dense);
+    let s = yc.clone() + yc.transpose() - s_hat;
+    pair_sweep(
+        engine,
+        basis,
+        (&local.potentials, &local.densities),
+        &grid_geometry(engine),
+        &lower_rows(&y, nao),
+        &s,
+        R::ONE,
+        (&mut pulay, &mut grid_term),
+    );
+    Ok((pulay, grid_term))
+}
+
+/// [`super::ri_gradient::fitted_leaf_gradient`] of the localized fit, whose factors are
+/// `B = C G` with `G G^T = V` (the Cholesky factor, or the eigenvectors times the roots of their
+/// eigenvalues), so both the local solves and the root of the metric are differentiated.
+pub(super) fn local_leaf_gradient<R: MolecularReal>(
+    ctx: &Context,
+    engine: &Engine<R>,
+    basis: &Basis,
+    lowdin: &DMatrix<R>,
+    leaves: &DMatrix<R>,
+) -> Result<(Vec<R>, Vec<R>)> {
+    let atoms = engine.grid.centers.len();
+    let local = Local::<R>::build(ctx, engine, basis, 0.)?;
+    let nao = local.nao;
+    let _memory = ctx.reserve(local_memory(&local, leaves.ncols()))?;
+    let (root, cholesky) = metric_root(&local.metric)?;
+    if leaves.ncols() != root.ncols() || leaves.nrows() != nao * nao {
+        return Err(invalid(
+            "the leaves must be m^2 x rank over the fit factors",
+        ));
+    }
+    let dense = local.dense();
+    let w = full_rows(&atomic_leaves(lowdin, leaves), nao);
+    let y = solve_blocks(&local, &real_product(&w, &root.transpose()));
+    // `<M, dG>` of the root, `M = C^T W`, as `<q, dV>`.
+    let m = real_product(&dense.transpose(), &w);
+    let q = if cholesky {
+        // `dU = Phi(R^T dV R) U`, `R = U^-1`: `H = Phi(M^T U^T)` and `q = R H R^T`.
+        let u = root.transpose();
+        let r = inverse_upper(&u);
+        let h = upper_half_diagonal(&real_product(&m.transpose(), &u.transpose()));
+        real_product(&real_product(&r, &h), &r.transpose())
+    } else {
+        eigen_root_derivative(&local.metric, &m, R::constant(0.5))?
+    };
+    let yc = real_product(&y.transpose(), &dense);
+    let s = yc.clone() + yc.transpose() - (&q + q.transpose());
+    let mut pulay = vec![R::ZERO; 3 * atoms];
+    let mut grid = vec![R::ZERO; 3 * atoms];
+    pair_sweep(
+        engine,
+        basis,
+        (&local.potentials, &local.densities),
+        &grid_geometry(engine),
+        &lower_rows(&y, nao),
+        &s,
+        R::ONE,
+        (&mut pulay, &mut grid),
+    );
+    Ok((pulay, grid))
+}
+
+/// The root `G` of the metric (`G G^T = V`) that the factors of the localized fit take, and
+/// whether it is the Cholesky factor.
+fn metric_root<R: MolecularReal>(metric: &DMatrix<R>) -> Result<(DMatrix<R>, bool)> {
+    if let Some(u) = cholesky_upper(metric) {
+        return Ok((u.transpose(), true));
+    }
+    let naux = metric.nrows();
+    let (values, vectors) = real_eigen(metric.clone())?;
+    let top = values.last().copied().unwrap_or(R::ZERO);
+    if top <= R::ZERO {
+        return Err(invalid(
+            "the Coulomb metric of the auxiliary basis is not positive",
+        ));
+    }
+    let floor = top * R::OVERLAP_FLOOR;
+    let keep: Vec<usize> = (0..naux).filter(|&k| values[k] > floor).collect();
+    Ok((
+        DMatrix::from_fn(naux, keep.len(), |p, k| {
+            vectors[(p, keep[k])] * values[keep[k]].root()
+        }),
+        false,
+    ))
+}
+
+/// [`super::ri_gradient::fitted_spinor_exchange_gradient`] of the localized fit: the spinor's
+/// images of the local fit coefficients, solved on each local set.
+pub(super) fn local_spinor_exchange_gradient<R: MolecularReal>(
+    ctx: &Context,
+    engine: &Engine<R>,
+    basis: &Basis,
+    components: &[DMatrix<R>; 4],
+    fraction: f64,
+    omega: f64,
+) -> Result<(Vec<R>, Vec<R>)> {
+    let atoms = engine.grid.centers.len();
+    let local = Local::<R>::build(ctx, engine, basis, omega)?;
+    let nao = local.nao;
+    let spinors = components[0].ncols();
+    let _memory = ctx.reserve(local_memory(&local, spinors * spinors))?;
+    let dense = local.dense();
+    let (g, s_hat) = spinor_images(&dense, &local.metric, components);
+    let y = solve_blocks(&local, &g);
+    let yc = real_product(&y.transpose(), &dense);
+    let s = yc.clone() + yc.transpose() - s_hat;
+    let mut pulay = vec![R::ZERO; 3 * atoms];
+    let mut grid_term = vec![R::ZERO; 3 * atoms];
+    pair_sweep(
+        engine,
+        basis,
+        (&local.potentials, &local.densities),
+        &grid_geometry(engine),
+        &lower_rows(&y, nao),
+        &s,
+        -R::constant(fraction),
+        (&mut pulay, &mut grid_term),
+    );
+    Ok((pulay, grid_term))
 }
 
 /// The exchange terms of the gradient of the localized fit, `3 * atoms` values each, with the
@@ -417,7 +634,7 @@ pub(crate) fn local_exchange_gradient<R: MolecularReal>(
                 let (mu, nu) = block.pairs[r];
                 g_columns[block.aux[c]][(mu, nu)]
             });
-            let solved = real_product(&rows, &block.inverse);
+            let solved = local_solve(&rows, &local.metric, &block.aux, &block.inverse);
             for (r, &(mu, nu)) in block.pairs.iter().enumerate() {
                 for (c, &p) in block.aux.iter().enumerate() {
                     y[(mu * nao + nu, p)] = solved[(r, c)];

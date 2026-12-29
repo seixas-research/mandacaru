@@ -1,7 +1,7 @@
 //! The spectral function of a Bloch run along a band path.
 //!
 //! [`mandacaru_periodic::kpath::select`] names the mesh points on the path; this module resolves
-//! `A(k, omega)` there with [`bloch_spectral`], once per distinct source point. Without a zone
+//! `A(k, omega)` there with [`bloch_spectral_on`], once per distinct source point. Without a zone
 //! the sources are the path's own mesh points, so every row is an exact Lehmann spectrum of the
 //! state. With a [`Zone`] the sources are the irreducible representatives of their stars and a
 //! row is that of its star's representative: the state is assumed symmetric under the point
@@ -10,7 +10,7 @@
 //! of their broadened spectral functions is the [`Audit::residual`]. A variational state of a
 //! degenerate shell (the restricted reference of a half-filled square lattice, whose X and Y
 //! points are degenerate) breaks the symmetry and the residual shows it.
-use super::periodic::{bloch_spectral, BlochSpectral};
+use super::periodic::{bloch_spectral_on, BlochSpectral};
 use super::real::MolecularReal;
 use super::{transform::Model, MeanField, MolecularIntegrals};
 use crate::{spectral::OccupationState, spectral::Spectral};
@@ -93,6 +93,19 @@ pub fn bloch_path_spectral<T: MolecularReal>(
     (path, zone): (&PathPoints, Option<&Zone>),
     options: PathSpectralOptions<'_, T>,
 ) -> Result<PathSpectral<T>> {
+    let reference = crate::periodic::BlochReference::from_molecular(integrals, mean_field)?;
+    bloch_path_spectral_on(ctx, &reference, model, state, (path, zone), options)
+}
+
+/// [`bloch_path_spectral`] on the reference of any engine.
+pub fn bloch_path_spectral_on<T: MolecularReal>(
+    ctx: &Context,
+    reference: &crate::periodic::BlochReference<T>,
+    model: &Model<T>,
+    state: &OccupationState<T>,
+    (path, zone): (&PathPoints, Option<&Zone>),
+    options: PathSpectralOptions<'_, T>,
+) -> Result<PathSpectral<T>> {
     let PathSpectralOptions {
         eta,
         axis,
@@ -115,21 +128,13 @@ pub fn bloch_path_spectral<T: MolecularReal>(
         };
         row.push(index);
     }
-    let computed = bloch_spectral(ctx, integrals, mean_field, model, state, &sources, krylov)?;
+    let computed = bloch_spectral_on(ctx, reference, model, state, &sources, krylov)?;
     let axis = match axis {
         Some(a) => a.to_vec(),
         None => computed.default_axis(eta, n_axis)?,
     };
     let audit = match zone {
-        Some(zone) => audit(
-            ctx,
-            integrals,
-            mean_field,
-            model,
-            state,
-            zone,
-            (&axis, eta, krylov),
-        )?,
+        Some(zone) => audit(ctx, reference, model, state, zone, (&axis, eta, krylov))?,
         None => None,
     };
     Ok(PathSpectral {
@@ -141,8 +146,7 @@ pub fn bloch_path_spectral<T: MolecularReal>(
 
 fn audit<T: MolecularReal>(
     ctx: &Context,
-    integrals: &MolecularIntegrals<T>,
-    mean_field: &MeanField<T>,
+    reference: &crate::periodic::BlochReference<T>,
     model: &Model<T>,
     state: &OccupationState<T>,
     zone: &Zone,
@@ -171,10 +175,9 @@ fn audit<T: MolecularReal>(
         .find(|(k, &s)| s == star && !same(**k, representative))
         .map(|(k, _)| *k)
         .ok_or_else(|| invalid("a star of the mesh has one distinct point"))?;
-    let pair = bloch_spectral(
+    let pair = bloch_spectral_on(
         ctx,
-        integrals,
-        mean_field,
+        reference,
         model,
         state,
         &[representative, image],

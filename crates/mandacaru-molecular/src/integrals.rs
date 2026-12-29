@@ -6,8 +6,7 @@ use mandacaru_math::linalg::real_eigen;
 use mandacaru_math::C64;
 use mandacaru_math::{product, Buffer, Context, Geometry, Reservation, Result};
 use mandacaru_math::{
-    storage::Precision, storage::RealSamples, storage::Rows, storage::Sample,
-    storage::SampleBlocks, with_rows,
+    storage::Precision, storage::RealSamples, storage::Sample, storage::SampleBlocks, with_rows,
 };
 use mandacaru_paw::{pair_leaves::PairColumns, pair_leaves::PairCorrection};
 use nalgebra::DMatrix;
@@ -452,45 +451,15 @@ impl<R: MolecularReal> Eri<R> {
         })
     }
 }
-impl Eri<f32> {
-    /// The factors of a float32 Cholesky base under the float64 interface of the routes that are
-    /// not generic in the scalar yet (the factors stay float32; only the residual is widened).
-    pub(crate) fn into_float64(self) -> Result<Eri<f64>> {
-        match self {
-            Self::Augmented {
-                m,
-                base,
-                correction,
-            } => Ok(Eri::Augmented {
-                m,
-                base: Arc::new(
-                    Arc::try_unwrap(base)
-                        .map_err(|_| invalid("a shared Coulomb base is not carried to float64"))?
-                        .into_float64()?,
-                ),
-                correction,
-            }),
-            Self::Cholesky {
-                m,
-                rank,
-                factors,
-                residual,
-                pivots,
-            } => Ok(Eri::Cholesky {
-                m,
-                rank,
-                factors,
-                residual: residual.map(f64::from),
-                pivots,
-            }),
-            _ => Err(invalid("only a Cholesky base is carried to float64")),
-        }
-    }
-}
 pub struct MolecularIntegrals<R: MolecularReal = f64> {
     pub context: Context,
     pub geometry: Geometry,
+    /// The integration grid of a basis on a uniform grid. An all-electron basis integrates on
+    /// its atom-centered points and holds a placeholder here, with no samples beside it.
     pub grid: SpatialGrid,
+    /// The uniform grid sampled fields of an all-electron basis default to (`None` for a basis
+    /// on a uniform grid, whose [`Self::grid`] is that default). No number reads it.
+    pub output: Option<SpatialGrid>,
     pub basis: Basis,
     pub samples: Arc<RealSamples>,
     pub orthonormal_samples: Arc<RealSamples>,
@@ -525,7 +494,7 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     /// formed there, not on the uniform grid. `None` for every other basis.
     pub atomic: Option<Arc<crate::atom_centered::Engine<R>>>,
     /// The correlated shells of a `hubbard_u` request on an all-electron basis: each is the
-    /// Löwdin-orthonormalized first radial function of the shell's channel on its atom
+    /// Löwdin-orthonormalized valence radial function of the shell's channel on its atom
     /// (`with_atomic_hubbard`); `None` for no request.
     pub atomic_hubbard: Option<Arc<crate::hubbard::MolecularHubbard>>,
     /// A molecule's spin-orbit term in the orthonormal frame (`spinor_dft::spin_orbit_term`), formed
@@ -540,6 +509,8 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     _matrices: Reservation,
 }
 mod atomic;
+mod quadrature;
+pub use quadrature::{orbital_samples, output_grid_of, OUTPUT_GRID_SPACING};
 mod atomic_hubbard;
 pub use atomic::ScaledZora;
 mod atomic_gradient;
@@ -601,11 +572,12 @@ impl MolecularIntegrals {
                     Some(self.cholesky_tolerance),
                 );
             }
-            let samples = basis.sample(&self.context, &self.grid, Precision::Float64)?;
+            let grid = self.output_grid();
+            let samples = orbital_samples(&self.context, &basis, grid, Precision::Float64)?;
             Self::from_basis(
                 &self.context,
                 geometry,
-                self.grid.clone(),
+                grid.clone(),
                 basis,
                 samples,
                 &self.kinetic_method,
@@ -670,27 +642,17 @@ impl MolecularIntegrals {
             return Ok(factors);
         }
         let fixed = self.fixed_pivots.as_ref().map(|p| p.as_slice());
-        let base = Arc::new(match self.orthonormal_samples.rows() {
-            Rows::Float64(samples) => grid::cholesky_from_grid_with_solver(
-                &self.context,
-                &self.grid,
-                samples,
-                self.m(),
-                self.cholesky_tolerance,
-                &mut self.grid_poisson::<f64>()?,
-                fixed,
-            )?,
-            Rows::Float32(samples) => grid::cholesky_from_grid_with_solver(
-                &self.context,
-                &self.grid,
-                samples,
-                self.m(),
-                self.cholesky_tolerance,
-                &mut self.grid_poisson::<f32>()?,
-                fixed,
-            )?
-            .into_float64()?,
-        });
+        let samples = <f64 as mandacaru_math::storage::Sample>::view(&self.orthonormal_samples)
+            .ok_or_else(|| invalid("the orthonormal samples are not stored in float64"))?;
+        let base = Arc::new(grid::cholesky_from_grid_with_solver(
+            &self.context,
+            &self.grid,
+            samples,
+            self.m(),
+            self.cholesky_tolerance,
+            &mut self.grid_poisson::<f64>()?,
+            fixed,
+        )?);
         let factors = if let Some(correction) = self.corrections.as_ref() {
             Arc::new(Eri::Augmented {
                 m: self.m(),
@@ -707,6 +669,10 @@ impl MolecularIntegrals {
 
 /// The particle counts of a calculation: the electrons and the moment, whatever the scalar.
 impl<R: MolecularReal> MolecularIntegrals<R> {
+    /// Whether these are the integrals of a Born-von Karman supercell (PAW-LCAO or Gaussian).
+    pub(crate) fn is_supercell(&self) -> bool {
+        self.paw_supercell.is_some() || self.supercell.is_some()
+    }
     /// [`Self::particles`] from the initial magnetic moment of each atom (their sum is the
     /// total moment).
     pub fn particles_from_moments(
@@ -760,13 +726,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return source.electrons;
         }
         self.corrections.as_ref().map_or_else(
-            || {
-                self.geometry
-                    .charges()
-                    .iter()
-                    .map(|&z| z as usize)
-                    .sum()
-            },
+            || self.geometry.charges().iter().map(|&z| z as usize).sum(),
             |c| c.electrons,
         )
     }
@@ -785,20 +745,25 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let v_m = 2. * self.madelung / neutral as f64;
         self.nuclear + R::constant(0.5 * (electrons as f64 - neutral as f64) * v_m)
     }
-    /// `v_M` (Hartree): the exchange's dropped `G = 0` term of a periodic Hamiltonian (an HAO or
-    /// PAW-LCAO supercell), the Madelung constant of its own lattice; zero for a molecule. The
+    /// `v_M` (Hartree): the exchange's dropped `G = 0` term of a periodic Hamiltonian (an
+    /// all-electron or PAW-LCAO supercell), the Madelung constant of its own lattice; zero for a molecule. The
     /// supercell's occupied levels lie `-v_M` above the isolated system's (the virtual ones do
     /// not move), so MP-type denominators add `v_M` to the occupied levels
     /// ([`super::correlation::natural_orbitals`]); the stored levels, the Fock and every orbital
     /// Hessian (A + B, CPHF, z-vector) keep it, where it cancels against the `+v_M` of `(ab|ij)`.
-    /// A geometry constant, held in float64 and rounded once into the scalar `R` of a model.
+    /// Summed in the scalar `R` of the model; the float64 returned holds that value exactly.
     pub fn exchange_madelung(&self) -> Result<f64> {
+        Ok(self.exchange_madelung_in()?.report())
+    }
+
+    /// [`Self::exchange_madelung`] in the scalar `R` of the model.
+    pub fn exchange_madelung_in(&self) -> Result<R> {
         use super::periodic::paw::HamiltonianKind;
         match self.kind() {
-            HamiltonianKind::Hao | HamiltonianKind::PawSupercell => {
-                super::periodic::madelung_constant(&self.context, self.geometry.cell())
+            HamiltonianKind::AllElectronSupercell | HamiltonianKind::PawSupercell => {
+                super::periodic::madelung_constant_in::<R>(&self.context, self.geometry.cell())
             }
-            HamiltonianKind::PawMolecule | HamiltonianKind::AllElectronMolecule => Ok(0.),
+            HamiltonianKind::PawMolecule | HamiltonianKind::AllElectronMolecule => Ok(R::ZERO),
         }
     }
 }
@@ -815,7 +780,7 @@ impl MolecularIntegrals {
         cholesky: Option<f64>,
     ) -> Result<Self> {
         let basis = Basis::build(ctx, &geometry, basis_spec)?;
-        let samples = basis.sample(ctx, &grid, Precision::Float64)?;
+        let samples = orbital_samples(ctx, &basis, &grid, Precision::Float64)?;
         Self::from_basis(ctx, geometry, grid, basis, samples, kinetic, cholesky, None)
     }
     /// Float64 integrals from a basis and its raw orbital samples on `grid`; float32 samples
@@ -866,7 +831,7 @@ impl MolecularIntegrals {
             if corrections.is_some() || periodic.is_some() {
                 return Err(invalid("NAO-AE is an isolated all-electron basis"));
             }
-            return Self::build_atomic(ctx, (geometry, grid, basis), samples, (kinetic, cholesky));
+            return Self::build_atomic(ctx, (geometry, grid, basis), (kinetic, cholesky));
         }
         if geometry.has_ghosts() {
             return Err(invalid("ghost atoms are built for the NAO-AE basis only"));
@@ -1154,6 +1119,7 @@ impl MolecularIntegrals {
             resolution_ratios,
             corrections: corrections.map(Arc::new),
             paw_setup: None,
+            output: None,
             supercell,
             madelung,
             paw_supercell: None,
@@ -1216,10 +1182,11 @@ impl MolecularIntegrals<f32> {
                     Some(self.cholesky_tolerance),
                 );
             }
-            let samples = basis.sample(&self.context, &self.grid, Precision::Float32)?;
+            let grid = self.output_grid();
+            let samples = orbital_samples(&self.context, &basis, grid, Precision::Float32)?;
             Self::build(
                 &self.context,
-                (geometry, self.grid.clone(), basis),
+                (geometry, grid.clone(), basis),
                 samples,
                 (&self.kinetic_method, Some(self.cholesky_tolerance)),
             )
@@ -1266,7 +1233,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         use super::periodic::paw::HamiltonianKind;
         match (&self.paw_supercell, &self.supercell, &self.paw_setup) {
             (Some(_), _, _) => HamiltonianKind::PawSupercell,
-            (None, Some(_), _) => HamiltonianKind::Hao,
+            (None, Some(_), _) => HamiltonianKind::AllElectronSupercell,
             (None, None, Some(_)) => HamiltonianKind::PawMolecule,
             (None, None, None) => HamiltonianKind::AllElectronMolecule,
         }
@@ -1282,25 +1249,23 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             ));
         }
         let centers = self.geometry.positions();
-        let solv = crate::solvation::MolecularSolvation::new(
-            &self.context,
-            &self.basis,
-            centers,
-            model,
-        )?;
+        let solv =
+            crate::solvation::MolecularSolvation::new(&self.context, &self.basis, centers, model)?;
         self.solvent = Some(std::sync::Arc::new(solv));
         Ok(self)
     }
 
     /// Whether the Hamiltonian carries a spin-orbit term: a PAW-LCAO molecule or supercell of a
-    /// spin-orbit dataset, or a molecular basis with a populated spin-orbit operator.
+    /// spin-orbit dataset. The all-electron basis forms its term when a spinor solve asks for it
+    /// and keeps it: that cache says nothing about the Hamiltonian, so the collinear routes of the
+    /// same integrals run before and after a spinor solve alike.
     pub fn has_spin_orbit(&self) -> bool {
         self.paw_setup.as_ref().is_some_and(|s| s.has_spin_orbit())
             || self
                 .paw_supercell
                 .as_ref()
                 .is_some_and(|s| s.spin_orbit.is_some())
-            || self.spin_orbit.get().is_some_and(Option::is_some)
+            || (self.atomic.is_none() && self.spin_orbit.get().is_some_and(Option::is_some))
     }
     /// Refuse a Hartree-Fock Hamiltonian when a PAW species' frozen core has no exchange
     /// operator with the valence (the guard sits at the Hartree-Fock
@@ -1366,6 +1331,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
         if self.fixed_pivots.is_some() {
             return unsupported("a fixed pivot plan (a geometry continuation or a force)");
+        }
+        if self.atomic.is_some() {
+            return unsupported("an all-electron basis, whose ranks each hold its factors");
         }
         let samples = R::view(&self.orthonormal_samples).ok_or_else(|| {
             invalid("the orthonormal samples are not stored in the calculation's scalar")
@@ -1494,7 +1462,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         cholesky: Option<f64>,
     ) -> Result<Self> {
         let basis = Basis::build(ctx, &geometry, basis_spec)?;
-        let samples = basis.sample(ctx, &grid, <R as mandacaru_math::Real>::PRECISION)?;
+        let samples = orbital_samples(ctx, &basis, &grid, <R as mandacaru_math::Real>::PRECISION)?;
         Self::build(ctx, (geometry, grid, basis), samples, (kinetic, cholesky))
     }
     /// The integrals of an isolated all-electron molecule in the scalar `R`, from the orbital
@@ -1531,7 +1499,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         parts: (Geometry, SpatialGrid, Basis),
         samples: RealSamples,
         cholesky: Option<f64>,
-        periodic: PeriodicElectrostatics,
+        periodic: PeriodicElectrostatics<R>,
     ) -> Result<Self> {
         Self::build_core(
             ctx,
@@ -1548,7 +1516,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         samples: RealSamples,
         (kinetic, cholesky): (&str, Option<f64>),
         mut corrections: Option<MolecularCorrections>,
-        periodic: Option<PeriodicElectrostatics>,
+        periodic: Option<PeriodicElectrostatics<R>>,
     ) -> Result<Self> {
         if grid.periodic && periodic.is_none() {
             return Err(invalid("molecular integrals require an isolated grid; a periodic cell is built by molecular::periodic (the Born-von Karman supercell)"));
@@ -1568,7 +1536,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     "NAO-AE is an all-electron basis without corrections",
                 ));
             }
-            return Self::build_atomic(ctx, (geometry, grid, basis), samples, (kinetic, cholesky));
+            return Self::build_atomic(ctx, (geometry, grid, basis), (kinetic, cholesky));
         }
         if geometry.has_ghosts() {
             return Err(invalid("ghost atoms are built for the NAO-AE basis only"));
@@ -1632,7 +1600,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 continue;
             }
             if let Some(p) = &periodic {
-                external.as_mut_slice()[k] = R::constant(p.external.as_slice()[k]);
+                external.as_mut_slice()[k] = p.external.as_slice()[k];
                 continue;
             }
             let point = grid.point(k).map(R::constant);
@@ -1851,12 +1819,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 nuclear += nuclei[a].0 * nuclei[b].0 / distance;
             }
         }
-        // A supercell's ion-ion and Madelung energies are lattice sums of the geometry, formed in
-        // float64 and rounded once.
+        // A supercell's ion-ion and Madelung energies are its lattice sums in `R`.
         let (madelung, supercell) = match periodic {
             Some(p) => {
-                nuclear = R::constant(p.ions + p.madelung);
-                (p.madelung, Some(p.supercell))
+                nuclear = p.ions + p.madelung;
+                (p.madelung.report(), Some(p.supercell))
             }
             None => (0., None),
         };
@@ -1892,6 +1859,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             resolution_ratios,
             corrections: corrections.map(Arc::new),
             paw_setup: None,
+            output: None,
             supercell,
             madelung,
             paw_supercell: None,

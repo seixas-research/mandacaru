@@ -18,6 +18,28 @@ use paw_forces_support::synthetic::{
 
 const HARTREE_PER_BOHR_TO_EV_PER_ANGSTROM: f64 = 27.211386245988 / 0.529177210903;
 
+/// A bent H3 doublet with a mirror plane between its two end atoms: the unrestricted
+/// Hartree-Fock gradients of the ends are mirror images, and each stretched end is pulled back
+/// toward the middle atom. Across the plane the forces need not sum to zero: the unfiltered,
+/// cusped synthetic functions give this grid a large egg box along `y`.
+#[test]
+fn the_uhf_forces_of_a_stretched_doublet_are_mirror_images_and_restoring() {
+    let ctx = Context::new(Some(2), 512 << 20).unwrap();
+    {
+        let positions = [[-2.2, 0., 0.], [0., 0.6, 0.], [2.2, 0., 0.]];
+        let base = integrals(&ctx, &positions, "pbe");
+        let state = solve(&base, Method::Hf("uhf"), [2, 1]);
+        let gradient = base.gradient(&state).unwrap();
+        let g = gradient.total.as_slice();
+        // x -> -x swaps atoms 0 and 2.
+        assert!((g[0] + g[6]).abs() < 1e-7 && (g[1] - g[7]).abs() < 1e-7);
+        assert!(g[3].abs() < 1e-7, "{:e}", g[3]);
+        // The energy rises when an end atom moves further out.
+        assert!(g[6] > 1e-3 && g[0] < -1e-3);
+    }
+    assert_eq!(ctx.memory_used(), 0);
+}
+
 #[test]
 fn the_net_force_is_the_egg_box_ripple_the_fixed_grid_energy_has_under_a_rigid_translation() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();

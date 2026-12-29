@@ -26,6 +26,8 @@ pub struct LiveLog {
     last_was_block: bool,
     widths: Vec<usize>,
     previous: Option<f64>,
+    /// Whether the open growth table has the `sigma` column (its first row carried an error).
+    sigma: bool,
     started: bool,
     emitted: Vec<String>,
     scf_clock_times: Vec<String>,
@@ -41,6 +43,7 @@ impl LiveLog {
             last_was_block: false,
             widths: Vec::new(),
             previous: None,
+            sigma: false,
             started: false,
             emitted: Vec::new(),
             scf_clock_times: Vec::new(),
@@ -184,9 +187,9 @@ impl LiveLog {
                     de_threshold: None,
                     energy_unit: &unit,
                     has_expr: false,
-                    has_sigma: false,
+                    has_sigma: self.sigma,
                     expressivity: None,
-                    energy_error: None,
+                    energy_error: self.energy(row, "energy_error"),
                     optimizer_steps: Some(Self::count(row, "optimizer_steps")),
                     cnot_count: None,
                     depth: None,
@@ -236,7 +239,8 @@ impl LiveLog {
             "evaluation" => render_evaluation_heading(&self.unit),
             "growth" => {
                 self.previous = self.energy(row, "reference");
-                render_iteration_heading(&self.unit, false, false, None, None)
+                self.sigma = row.value("energy_error").is_some();
+                render_iteration_heading(&self.unit, false, self.sigma, None, None)
             }
             _ => render_chain_heading(&self.unit),
         }

@@ -472,6 +472,17 @@ fn verified_hermitian<T: Real>(
     }
     if n > JACOBI_LIMIT {
         if strict::<T>() {
+            // Too large for Jacobi rotations: the decomposition within the accepted error,
+            // from the iteration deflated against the norm when the first one did not converge.
+            let candidate = match unchecked {
+                Some(found) => Some(found),
+                None => hermitian::decompose_by_norm(&matrix)?,
+            };
+            if let Some((values, vectors)) = candidate {
+                if hermitian_error(&matrix, &values, &vectors)? <= accept {
+                    return Ok((values, vectors));
+                }
+            }
             return Err(crate::Error::Kernel(format!(
                 "the Hermitian eigensolver of a {n} x {n} matrix did not converge or did not \
                  reach the requested accuracy"
@@ -602,6 +613,12 @@ pub fn checked_symmetric<T: Real>(matrix: DMatrix<T>) -> Result<(DVector<T>, DMa
     if decomposition_error(&matrix, &spectrum.eigenvalues, &spectrum.eigenvectors) <= accept {
         return Ok((spectrum.eigenvalues, spectrum.eigenvectors));
     }
+    jacobi_checked(matrix)
+}
+/// The Jacobi decomposition of the symmetric `matrix`: at float64 an error when it does not
+/// converge to the accepted accuracy.
+fn jacobi_checked<T: Real>(matrix: DMatrix<T>) -> Result<(DVector<T>, DMatrix<T>)> {
+    let accept = acceptance::<T>(matrix.nrows());
     let (values, vectors, converged) = jacobi(matrix.clone());
     if strict::<T>() {
         if !converged {
@@ -616,6 +633,55 @@ pub fn checked_symmetric<T: Real>(matrix: DMatrix<T>) -> Result<(DVector<T>, DMa
         }
     }
     Ok((values, vectors))
+}
+/// The eigen decomposition of the symmetric matrix held in the **lower triangle** of `matrix`,
+/// which is the only part `SymmetricEigen::new` reads (a matrix that is symmetric to rounding, or
+/// stored that way, is that matrix): the QR iteration's result unchanged, to the last bit, when
+/// its residual and orthogonality against that matrix pass, the Jacobi decomposition of it when
+/// they do not.
+pub fn checked_lower_symmetric<T: Real>(matrix: DMatrix<T>) -> Result<(DVector<T>, DMatrix<T>)> {
+    if matrix.iter().any(|v| !v.is_finite_value()) {
+        return Err(invalid("nonfinite symmetric matrix"));
+    }
+    let spectrum = SymmetricEigen::new(matrix.clone());
+    verify_symmetric(matrix, spectrum.eigenvalues, spectrum.eigenvectors)
+}
+/// The check of [`checked_lower_symmetric`] on a decomposition the caller formed (its own
+/// stopping rule, or a fixed-size matrix).
+pub fn verify_symmetric<T: Real>(
+    mut matrix: DMatrix<T>,
+    values: DVector<T>,
+    vectors: DMatrix<T>,
+) -> Result<(DVector<T>, DMatrix<T>)> {
+    matrix.fill_upper_triangle_with_lower_triangle();
+    if decomposition_error(&matrix, &values, &vectors) <= acceptance::<T>(matrix.nrows()) {
+        return Ok((values, vectors));
+    }
+    jacobi_checked(matrix)
+}
+/// The Hermitian counterpart of [`checked_lower_symmetric`], redone by the verified Hermitian
+/// route when the QR iteration's result fails its check.
+pub fn checked_hermitian<T: Real>(
+    mut matrix: DMatrix<Complex<T>>,
+) -> Result<(DVector<T>, DMatrix<Complex<T>>)> {
+    if matrix
+        .iter()
+        .any(|v| !v.re.is_finite_value() || !v.im.is_finite_value())
+    {
+        return Err(invalid("nonfinite Hermitian matrix"));
+    }
+    let spectrum = SymmetricEigen::new(matrix.clone());
+    for j in 0..matrix.ncols() {
+        matrix[(j, j)].im = T::ZERO;
+        for i in j + 1..matrix.nrows() {
+            matrix[(j, i)] = matrix[(i, j)].conj();
+        }
+    }
+    let error = hermitian_error(&matrix, &spectrum.eigenvalues, &spectrum.eigenvectors)?;
+    if error <= acceptance::<T>(matrix.nrows()) {
+        return Ok((spectrum.eigenvalues, spectrum.eigenvectors));
+    }
+    verified_hermitian(matrix)
 }
 pub fn real_eigen<T: Real>(matrix: DMatrix<T>) -> Result<(Vec<T>, DMatrix<T>)> {
     if matrix.iter().any(|v| !v.is_finite_value()) {

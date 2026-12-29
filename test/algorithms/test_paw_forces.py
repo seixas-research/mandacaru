@@ -375,6 +375,28 @@ class TestDlpnoActiveSpaceForce:
         assert np.all(np.isfinite(local))
         assert local == pytest.approx(self.force(method="mp2"), abs=1e-3)
 
+    @pytest.mark.parametrize("symbols, positions, magmoms, orbitals", [
+        # Two active occupied orbitals (per spin in the open shell) beside an active virtual.
+        ("H4", [[0, 0, 0], [0.02, 0, 0.9], [0, 0.03, 2.1], [0.01, 0, 3.0]], None, 3),
+        ("H5", [[0, 0, 0], [0.02, 0, 0.9], [0, 0.03, 2.0], [0.01, 0, 2.9], [0, 0.02, 4.0]],
+         [1, 0, 0, 0, 0], 4),
+    ])
+    def test_two_occupied_orbitals_keep_the_canonical_force(self, symbols, positions, magmoms,
+                                                            orbitals):
+        """The natural orbitals rotate the active occupied block too, and the local pairs'
+        force has to carry that response; with one active occupied orbital it vanishes."""
+        forces = {}
+        for method, settings in (("mp2", {}), ("dlpno-mp2", self.FORCE_GRADE)):
+            atoms = Atoms(symbols, positions=positions, magmoms=magmoms, cell=[8.0] * 3)
+            atoms.center()
+            atoms.calc = Mandacaru(
+                method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.35,
+                max_iterations=1, active_space={"method": method, "orbitals": orbitals, **settings},
+                project_translation=False, profile=False, trace=False)
+            forces[method] = atoms.get_forces()
+        assert np.abs(forces["mp2"]).max() > 0.1
+        assert forces["dlpno-mp2"] == pytest.approx(forces["mp2"], abs=1e-5)
+
     @pytest.mark.parametrize("space", [
         {"method": "dlpno-mp2", "pno_cutoff": -1.0},
         {"method": "dlpno-mp2", "amplitude_tolerance": 0.0},

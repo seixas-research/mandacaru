@@ -496,6 +496,8 @@ pub struct SpinorMetaKernel<T: GridReal = f64> {
     points: usize,
     /// Whether the reference is Kramers-unpolarized (its magnetization is roundoff).
     unpolarized: bool,
+    /// Whether the reference has no minority spin at any point of appreciable density.
+    polarized: bool,
     relativistic: bool,
     /// Ground-state Pauli fields (`4 n`), kinetic densities (`4 n`), and gradients (`12 n`), kept
     /// for [`Self::second_change`].
@@ -559,6 +561,13 @@ impl<T: GridReal> SpinorMetaKernel<T> {
             ));
         }
         let unpolarized = unpolarized_fields(fields, n);
+        let polarized = (0..n).all(|k| {
+            fields[k] <= T::constant(1e-6)
+                || super::noncollinear_meta::fully_polarized_moment(&meta_point(
+                    fields, tau, slopes, n, k,
+                ))
+                .is_some()
+        });
         let mut packed = ctx.allocate::<T>(product(&[n, META_PACKED])?)?;
         for first in (0..n).step_by(BLOCK) {
             let last = (first + BLOCK).min(n);
@@ -587,6 +596,7 @@ impl<T: GridReal> SpinorMetaKernel<T> {
         Ok(Self {
             points: n,
             unpolarized,
+            polarized,
             relativistic,
             fields: ctx.copy_slice(fields)?,
             tau: ctx.copy_slice(tau)?,
@@ -687,12 +697,15 @@ impl<T: GridReal> SpinorMetaKernel<T> {
                 let base = meta_point(f0, t0, s0, n, k);
                 let delta = meta_point(dfields, dtau, dslopes, n, k);
                 let curv = [tau2[k], tau2[n + k], tau2[2 * n + k], tau2[3 * n + k]];
-                super::noncollinear_meta::second_change(
-                    &super::noncollinear_meta::R2scanRelativistic(self.relativistic),
-                    &base,
-                    &delta,
-                    curv,
-                )
+                let f = super::noncollinear_meta::R2scanRelativistic(self.relativistic);
+                if self.polarized {
+                    if let Some(p) = super::noncollinear_meta::second_change_fully_polarized(
+                        &f, &base, &delta, curv,
+                    )? {
+                        return Ok(p);
+                    }
+                }
+                super::noncollinear_meta::second_change(&f, &base, &delta, curv)
             })?;
             for (k, p) in (first..last).zip(&outs) {
                 potentials.as_mut_slice()[k] = p.n;

@@ -64,7 +64,7 @@ impl PyWannierResult {
         };
         let inner = held!(&self.inner, owner => {
             let owner = owner.clone();
-            py.detach(|| owner.downfold(&request).map(|d| d.reported()))
+            py.detach(crate::cancel::pooled(&owner.crystal.context, || owner.downfold(&request).map(crate::downfold::Fragment::from)))
         })
         .map_err(error)?;
         Ok(PyDownfolded {
@@ -93,7 +93,7 @@ impl PyWannierResult {
     ) -> PyResult<Bound<'py, PyDict>> {
         let h = held!(&self.inner, owner => {
             let owner = owner.clone();
-            py.detach(|| owner.anomalous_hall(size, refine))
+            py.detach(crate::cancel::pooled(&owner.crystal.context, || owner.anomalous_hall(size, refine)))
         })
         .map_err(error)?;
         super::berry::hall_dict(py, &h, "wannier")
@@ -289,12 +289,16 @@ fn interpolate_of<'py, R: PeriodicReal>(
     let j = channel.hoppings.functions;
     if !eigenvectors {
         let out = py
-            .detach(|| channel.hoppings.interpolate(ctx, &points))
+            .detach(crate::cancel::pooled(ctx, || {
+                channel.hoppings.interpolate(ctx, &points)
+            }))
             .map_err(error)?;
         return Ok(array(py, &[n_k, j], out.as_slice().to_vec())?.into_any());
     }
     let (e_buf, vecs) = py
-        .detach(|| channel.interpolation.interpolate_with_vectors(ctx, &points))
+        .detach(crate::cancel::pooled(ctx, || {
+            channel.interpolation.interpolate_with_vectors(ctx, &points)
+        }))
         .map_err(error)?;
     let e_arr = array(py, &[n_k, j], e_buf.as_slice().to_vec())?;
     let mut flat_vecs = Vec::with_capacity(n_k * j * j);

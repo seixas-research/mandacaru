@@ -1,61 +1,83 @@
 //! Regularized incomplete gamma function and its inverse.
-use super::{invalid, roots::brent};
-use crate::Result;
+use super::{invalid, roots::brent_in};
+use crate::{storage::Precision, Real, Result};
+use nalgebra::ComplexField;
 
-const EPS: f64 = 1e-16;
-const TINY: f64 = 1e-300;
 const ITERATIONS: usize = 10_000;
 
+/// `ln Gamma(a)` of the scalar's own library routine.
+fn ln_gamma<R: Real>(a: R) -> R {
+    if R::PRECISION == Precision::Float64 {
+        R::constant(libm::lgamma(a.report()))
+    } else {
+        // `a` is a float32 value, so both casts are exact.
+        R::constant(f64::from(libm::lgammaf(a.report() as f32)))
+    }
+}
+
 /// `ln(x^a e^-x / Gamma(a))`, the logarithm of the prefactor of both expansions.
-fn log_prefactor(a: f64, x: f64) -> f64 {
-    a * x.ln() - x - libm::lgamma(a)
+fn log_prefactor<R: Real>(a: R, x: R) -> R {
+    a * ComplexField::ln(x) - x - ln_gamma(a)
 }
 
 /// Regularized upper incomplete gamma function `Q(a, x) = Gamma(a, x) / Gamma(a)`
 /// for `a > 0`, `x >= 0`: the series for `P` below `a + 1`, the continued
 /// fraction (modified Lentz) above it, so a small tail keeps its relative accuracy.
 pub fn gamma_q(a: f64, x: f64) -> Result<f64> {
-    if !(a.is_finite() && a > 0. && x.is_finite() && x >= 0.) {
+    gamma_q_in::<f64>(a, x)
+}
+
+/// [`gamma_q`] in the arithmetic of `R`.
+pub fn gamma_q_in<R: Real>(a: R, x: R) -> Result<R> {
+    if !(a.is_finite_value() && a > R::ZERO && x.is_finite_value() && x >= R::ZERO) {
         return Err(invalid(
             "the incomplete gamma function needs a > 0 and x >= 0",
         ));
     }
-    if x == 0. {
-        return Ok(1.);
+    if x == R::ZERO {
+        return Ok(R::ONE);
     }
-    if x < a + 1. {
-        let mut term = 1. / a;
+    // The expansions stop at the scalar's rounding and keep the Lentz denominators away from zero.
+    let (eps, tiny) = if R::PRECISION == Precision::Float64 {
+        (R::constant(1e-16), R::constant(1e-300))
+    } else {
+        (R::EPS, R::constant(1e-30))
+    };
+    let two = R::constant(2.);
+    if x < a + R::ONE {
+        let mut term = R::ONE / a;
         let mut sum = term;
         let mut ap = a;
         for _ in 0..ITERATIONS {
-            ap += 1.;
+            ap += R::ONE;
             term *= x / ap;
             sum += term;
-            if term.abs() < sum.abs() * EPS {
-                return Ok(1. - sum * log_prefactor(a, x).exp());
+            if term.mag() < sum.mag() * eps {
+                return Ok(R::ONE - sum * ComplexField::exp(log_prefactor(a, x)));
             }
         }
     } else {
-        let mut b = x + 1. - a;
-        let mut c = 1. / TINY;
-        let mut d = 1. / b;
+        let mut b = x + R::ONE - a;
+        let mut c = R::ONE / tiny;
+        let mut d = R::ONE / b;
         let mut h = d;
         for i in 1..ITERATIONS {
-            let an = -(i as f64) * (i as f64 - a);
-            b += 2.;
+            let i = R::constant(i as f64);
+            let an = -i * (i - a);
+            b += two;
             d = an * d + b;
-            if d.abs() < TINY {
-                d = TINY;
+            if d.mag() < tiny {
+                d = tiny;
             }
             c = b + an / c;
-            if c.abs() < TINY {
-                c = TINY;
+            if c.mag() < tiny {
+                c = tiny;
             }
-            d = 1. / d;
+            d = R::ONE / d;
             let delta = d * c;
             h *= delta;
-            if (delta - 1.).abs() < EPS {
-                return Ok(log_prefactor(a, x).exp() * h);
+            if (delta - R::ONE).mag() < eps {
+                return Ok(ComplexField::exp(log_prefactor(a, x)) * h);
             }
         }
     }
@@ -65,31 +87,36 @@ pub fn gamma_q(a: f64, x: f64) -> Result<f64> {
 /// The `x` with `Q(a, x) = y`, for `a > 0` and `0 < y < 1`: bracketed by doubling,
 /// refined by Brent's method on `ln Q - ln y` and polished by two Newton steps.
 pub fn gamma_q_inverse(a: f64, y: f64) -> Result<f64> {
-    if !(a.is_finite() && a > 0. && y.is_finite() && y > 0. && y < 1.) {
+    gamma_q_inverse_in::<f64>(a, y)
+}
+
+/// [`gamma_q_inverse`] in the arithmetic of `R`.
+pub fn gamma_q_inverse_in<R: Real>(a: R, y: R) -> Result<R> {
+    if !(a.is_finite_value() && a > R::ZERO && y.is_finite_value() && y > R::ZERO && y < R::ONE) {
         return Err(invalid(
             "the inverse incomplete gamma needs a > 0 and 0 < y < 1",
         ));
     }
-    let target = y.ln();
-    let mut high = a + 1.;
+    let target = ComplexField::ln(y);
+    let mut high = a + R::ONE;
     for _ in 0..2048 {
-        if gamma_q(a, high)?.ln() < target {
+        if ComplexField::ln(gamma_q_in(a, high)?) < target {
             break;
         }
-        high *= 2.;
+        high *= R::constant(2.);
     }
-    let mut x = brent(
-        |x| Ok(gamma_q(a, x)?.ln() - target),
-        0.,
+    let mut x = brent_in(
+        |x| Ok(ComplexField::ln(gamma_q_in(a, x)?) - target),
+        R::ZERO,
         high,
-        0.,
-        4. * f64::EPSILON,
+        R::ZERO,
+        R::constant(4.) * <R as Real>::EPS,
         200,
     )?;
     for _ in 0..2 {
-        let density = log_prefactor(a, x).exp() / x;
-        if density > 0. && density.is_finite() {
-            x += (gamma_q(a, x)? - y) / density;
+        let density = ComplexField::exp(log_prefactor(a, x)) / x;
+        if density > R::ZERO && density.is_finite_value() {
+            x += (gamma_q_in(a, x)? - y) / density;
         }
     }
     Ok(x)

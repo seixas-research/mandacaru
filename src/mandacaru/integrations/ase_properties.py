@@ -62,10 +62,19 @@ class ASEProperties(OrbitalFields):
 
         return calculate(self._calculation_owner(), n_functions, guess=guess, windows=windows, bands=bands, kpts=kpts, max_iterations=max_iterations, tolerance=tolerance, step=step, localization=localization, populations=populations, exponent=exponent)
 
-    def get_partial_charges(self, method="bader", *, state=0, grid=None, interpolate=True):
-        """Atomic partial charges (``"mulliken"``, ``"bader"``, ``"hirshfeld"``, or ``"voronoi"``) in e."""
+    def get_partial_charges(self, method="bader", **options):
+        """Atomic partial charges (``"mulliken"``, ``"bader"``, ``"hirshfeld"``, or ``"voronoi"``) in e.
+
+        Bader basins are traced on ``grid``, or a grid of ``grid_spacing`` Angstrom (default: the
+        calculation's output grid, 0.2 Angstrom for ``NAO-AE``). ``NAO-AE`` integrates the
+        density on its atom-centered points, so its ``"hirshfeld"``, ``"voronoi"`` and
+        ``"mulliken"`` charges depend on no grid.
+
+        ``options``: ``state``, ``grid``, ``grid_spacing`` and ``interpolate`` of
+        :meth:`~mandacaru.results.CalculationResult.partial_charges`.
+        """
         return np.asarray(self._calculation_owner().result.partial_charges(
-            method, state=state, grid=grid, interpolate=interpolate)["charges"], dtype=float)
+            method, **options)["charges"], dtype=float)
 
     def get_charges(self, atoms=None):
         """ASE ``get_charges()`` hook mapped to :meth:`get_partial_charges` (in e)."""
@@ -308,7 +317,7 @@ class ASEProperties(OrbitalFields):
     def get_dipole_moment(self, atoms=None):
         """The electric dipole moment ``(3,)`` of a converged molecule's mean-field state
         (``method="dft"``, ``"rhf"`` or ``"uhf"``), about the
-        origin of the coordinates, in e Angstrom (e Bohr with ``atomic_units=True``).
+        origin of the coordinates, in e Angstrom (an ASE property, also with ``atomic_units=True``).
 
         It is the ions' charges at their positions (the PAW valence charges on PAW-LCAO) less
         the electrons' position expectation, with the PAW one-center dipole; a neutral
@@ -372,7 +381,7 @@ class ASEProperties(OrbitalFields):
         For DFT+U and r2SCAN crystals, whose kernels respond to the current, ``N_dia`` is measured first
         by self-consistency at a static field (``diamagnetic_source``; ``kernel="adiabatic"`` or ``"hartree"``).
         r2SCAN with ``kernel="hartree"``, fractional occupations, metals,
-        charged cells and hybrid crystals raise; at ``precision="float32"`` a molecule's collinear or spinor state propagates in float32 and a crystal widens orbitals per step, and DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
+        charged cells and hybrid crystals raise; at ``precision="float32"`` the state of a molecule or a crystal propagates in float32 (the returned series are float64 records of those values), and DFT+U with ``kernel="hartree"`` runs, gated by its norm, energy
         and +U Fock derivative (its spectrum differs from the dielectric function's by the on-site remainder, a model difference). Each call appends a ``[REAL TIME]`` block to the run log.
         """
         from .real_time import real_time
@@ -462,8 +471,8 @@ class ASEProperties(OrbitalFields):
         (default: the SCF's). ``solvent_optical_mode`` overrides the optical response of the
         calculation's implicit solvent (see :meth:`get_dielectric_function`). A metal, an
         unconverged SCF and a molecule raise. Each call appends a ``[G0W0 QUASIPARTICLE ENERGIES]`` block to the run log.
-        At ``precision="float32"`` the SCF is float32 and the self-energy arithmetic is float64
-        (the float64 readers take the exactly widened state).
+        At ``precision="float32"`` the SCF, the screening, the self-energy and the quasiparticle
+        solve run in float32; the returned values are float64 records of those numbers.
         """
         from .quasiparticle import gw
 
@@ -562,7 +571,7 @@ class ASEProperties(OrbitalFields):
         if _bloch.is_supercell(calculation):
             # The supercell mean field unfolded onto the mesh points, per primitive cell.
             points = _bloch.supercell(calculation)["kpoints"]
-            raw = _native.bloch_bands(calculation.native_reference, [list(map(float, k)) for k in points])
+            raw = _native.bloch_bands(_bloch.source(calculation), [list(map(float, k)) for k in points])
             return np.asarray(raw["eigenvalues"]), np.asarray(raw["uniform_weights"])
         if calculation.result.periodic is not None:
             state = self._periodic_snapshot(per_spin)
@@ -580,9 +589,9 @@ class ASEProperties(OrbitalFields):
         if (level := nao_ae_spectrum.fermi(calculation)) is not None: return _native.to_user_units(float(level), "energy")
         if calculation.result.periodic is not None:
             return _native.to_user_units(float(self._periodic_snapshot()["fermi_level"]), "energy")
-        if calculation.native_reference is None:
+        if (reference := calculation.native_reference or calculation._nao_bloch) is None:
             raise RuntimeError("a cached quantum Hamiltonian has no molecular orbital spectrum")
-        return calculation.native_reference.highest_occupied_ev()
+        return reference.highest_occupied_ev()
 
     def get_number_of_spins(self):
         return self._spectrum()[0].shape[0]

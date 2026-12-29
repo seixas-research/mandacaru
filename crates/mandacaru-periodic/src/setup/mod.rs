@@ -986,6 +986,43 @@ impl PeriodicSetup {
         )
     }
 
+    /// Whether a discretization pin of this setup follows its grid spacing: the basis filter at the
+    /// Nyquist wave vector of the grid (no cutoff requested) or the ion width. Such a pin moves
+    /// continuously with a strain of the cell, so the stress of the setup's energy includes it.
+    pub fn follows_grid(&self) -> bool {
+        self.recipe
+            .as_ref()
+            .is_some_and(|r| r.filter_cutoff.is_none() || r.sigma.is_none())
+    }
+
+    /// This setup with its grid-following pins ([`PeriodicSetup::follows_grid`]) taken at `factor`
+    /// times its grid spacing; the lattice, the atoms, the node counts and every requested pin are
+    /// held.
+    pub fn at_spacing_factor(&self, ctx: &Context, factor: f64) -> Result<Self> {
+        let mut input = self.recipe.clone().ok_or_else(|| {
+            mandacaru_math::Error::Unsupported(
+                "this setup holds no request to rebuild its pins from".into(),
+            )
+        })?;
+        let spacing = factor
+            * (0..3)
+                .map(|a| input.lattice.column(a).norm() / input.grid_shape[a] as f64)
+                .fold(0f64, f64::max);
+        if input.filter_cutoff.is_none() {
+            input.filter_cutoff = Some(std::f64::consts::PI / spacing);
+        }
+        if input.sigma.is_none() {
+            input.sigma = Some(mandacaru_paw::local_split::ion_width(spacing));
+        }
+        create_setup_with_ghosts(
+            ctx,
+            input,
+            self.directions.clone(),
+            self.ghosts.clone(),
+            self.datasets.clone(),
+        )
+    }
+
     /// The fractional coordinates of the atoms in this cell.
     pub fn fractional(&self) -> Result<Vec<[f64; 3]>> {
         let inverse = self

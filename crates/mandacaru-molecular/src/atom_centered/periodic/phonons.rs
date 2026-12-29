@@ -196,9 +196,12 @@ pub fn periodic_ir_raman<R: MolecularReal>(
     problem: &Problem,
     request: &PeriodicSpectroscopyRequest,
 ) -> Result<PeriodicSpectroscopyResult> {
+    problem.require_periodic("infrared and Raman spectra")?;
     let h = request.displacement;
     if !(h.is_finite() && h > 0.0 && h <= 0.1) {
-        return Err(invalid("displacement step must be finite and in (0, 0.1] Bohr"));
+        return Err(invalid(
+            "displacement step must be finite and in (0, 0.1] Bohr",
+        ));
     }
     let natoms = problem.numbers.len();
     if natoms == 0 {

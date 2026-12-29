@@ -17,7 +17,7 @@
 //! `2m x 2m` density from the Cholesky factors of the pair matrix) and DFT+U (the spinor shells of
 //! [`crate::hubbard`]) run here, and the rVV10 nonlocal correlation of the charge density (summed on the coarse rule of [`super::kohn_sham::nonlocal_engine`]).
 use crate::{real::MolecularReal, spinor_dft::SpinorEvaluation, MolecularIntegrals};
-use mandacaru_math::{gemm::real_product, Error, Result};
+use mandacaru_math::{gemm::real_product, projection::Series, Error, Result};
 use mandacaru_models::{
     noncollinear,
     noncollinear_gga::{Fields, Semilocal},
@@ -101,11 +101,23 @@ pub(crate) fn evaluate<R: MolecularReal>(
     d: &Matrix<R>,
     name: &str,
 ) -> Result<SpinorEvaluation<R>> {
-    check(name)?;
     let engine = integrals
         .atomic
         .as_ref()
         .ok_or_else(|| crate::invalid("the integrals carry no atom-centered engine"))?;
+    evaluate_on_engine(integrals, engine, h, d, name)
+}
+
+/// [`evaluate`] with the Coulomb and exchange-correlation potentials of an explicit `engine`
+/// (the level-0 grid of a multigrid SCF).
+pub(crate) fn evaluate_on_engine<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    engine: &super::Engine<R>,
+    h: &Matrix<R>,
+    d: &Matrix<R>,
+    name: &str,
+) -> Result<SpinorEvaluation<R>> {
+    check(name)?;
     let (m, l) = (integrals.m(), &integrals.lowdin);
     let definition = mandacaru_models::functional(name)?;
     // The AO-frame real symmetric matrix of each Pauli channel and its density at the points.
@@ -151,14 +163,14 @@ pub(crate) fn evaluate<R: MolecularReal>(
     }
     let mut fock = h.clone();
     noncollinear::assemble_into(&mut fock, &channels, m);
-    let mut one_body = R::ZERO;
+    let mut one_body = Series::<R>::new();
     for a in 0..2 * m {
         for b in 0..2 * m {
-            one_body += (d[(a, b)] * h[(b, a)]).re;
+            one_body.add((d[(a, b)] * h[(b, a)]).re);
         }
     }
     let mut energies = Energies::default();
-    energies.add(EnergySlot::OneBody, one_body);
+    energies.add(EnergySlot::OneBody, one_body.value());
     energies.add(EnergySlot::Hartree, e_hartree);
     energies.add(EnergySlot::Xc, e_xc);
     // The exact exchange of the spinor density: `-f/2 tr[D K]` and `-f K` in the Fock matrix.
@@ -316,7 +328,7 @@ pub(crate) fn xc_point_fields_weighted<R: MolecularReal>(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let mut e_xc = R::ZERO;
+    let mut e_xc = Series::<R>::new();
     let mut tau_potential: Vec<Vec<R>> = if meta {
         vec![vec![R::ZERO; n]; 4]
     } else {
@@ -328,7 +340,7 @@ pub(crate) fn xc_point_fields_weighted<R: MolecularReal>(
         .collect();
     for (g, partial) in partials.iter().enumerate() {
         let Some(p) = partial else { continue };
-        e_xc += p.energy * weight[g];
+        e_xc.add(p.energy * weight[g]);
         potential[0][g] = p.n;
         for a in 0..3 {
             potential[a + 1][g] = p.m[a];
@@ -355,7 +367,7 @@ pub(crate) fn xc_point_fields_weighted<R: MolecularReal>(
         }
     }
     Ok(XcFields {
-        energy: e_xc,
+        energy: e_xc.value(),
         density,
         potential,
         flux,

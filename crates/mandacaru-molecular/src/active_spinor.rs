@@ -300,7 +300,13 @@ impl<R: MolecularReal> MeanField<R> {
             } else {
                 None
             };
+            // A PAW-LCAO supercell's frame resolves its degenerate spinors into Kramers pairs
+            // fixed by operators of the crystal, so a cut between pairs is deterministic.
+            let framed = integrals.paw_supercell.is_some() && !self.frame_unresolved;
             for group in clusters(&self.energies[0], &[(0..n).collect()])? {
+                if framed {
+                    break;
+                }
                 let unresolved_split = match &irrep_labels {
                     Some(labels) => group.iter().any(|&a| {
                         group

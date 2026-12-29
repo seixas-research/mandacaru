@@ -185,20 +185,20 @@ fn exchange_curves<R: Real + Scalar>(
 /// The density below which the hole model is zero (`exchange_hole_batch`).
 const HOLE_FLOOR: f64 = 1e-12;
 
-/// Radial semilocal exchange energy and potentials `(energy, local, gradient)`.
+/// Radial semilocal exchange energy, integrated over the first `upto` nodes, and potentials
+/// `(energy, local, gradient)` on all of them.
 fn radial_exchange<R: Real + Scalar>(
     ctx: &Context,
     r: &[f64],
     shell: &[R],
     density: &[R],
     exchange: SphereExchange,
+    upto: usize,
 ) -> Result<(R, Vec<R>, Vec<R>)> {
     let slope = gradient_first_edge(r, density)?;
     let (energy, local, gradient) = exchange_curves(ctx, density, &slope, exchange)?;
-    let integrand = (0..r.len())
-        .map(|i| energy[i] * shell[i])
-        .collect::<Vec<_>>();
-    Ok((trapezoid(r, &integrand), local, gradient))
+    let integrand = (0..upto).map(|i| energy[i] * shell[i]).collect::<Vec<_>>();
+    Ok((trapezoid(&r[..upto], &integrand), local, gradient))
 }
 
 /// `(X0 - V.D0, {l: V_l})`: the reference atom's one-center short-range semilocal
@@ -269,6 +269,14 @@ pub fn frozen_terms_in<R: Real + Scalar>(
         .collect::<Vec<_>>();
     let mut energy = [R::ZERO; 2];
     let mut potentials = Vec::new();
+    let inside = nodes_inside(
+        r,
+        channels
+            .iter()
+            .map(|c| c.projector_radius)
+            .fold(f64::NEG_INFINITY, f64::max),
+    );
+    let mut densities = Vec::new();
     for side in 0..2 {
         let mut n = vec![R::ZERO; grid];
         for c in &channels {
@@ -293,24 +301,35 @@ pub fn frozen_terms_in<R: Real + Scalar>(
                 *n += lit::<R>(*core);
             }
         }
-        let (side_energy, local, gradient) = radial_exchange(ctx, r, &shell, &n, exchange)?;
+        let (side_energy, local, gradient) = radial_exchange(ctx, r, &shell, &n, exchange, grid)?;
         energy[side] = side_energy;
         potentials.push((local, gradient));
+        densities.push(n);
+    }
+    // Past the sphere the two sides carry the same density and their energies cancel. A reference
+    // wave that diverges in the tail (Cu, the raw projector basis, an occupation at the rounding
+    // of zero) makes each side's replacement integral 6e14 Ha there, and their difference is
+    // lost: float32 gets 0 and float64 -0.016 where the sphere holds -0.024 Ha. When float32
+    // cannot resolve the sides to `RESOLUTION` Ha it stops both at the sphere, as the matrix
+    // elements below do; otherwise, and always at float64, the whole grid stands.
+    const RESOLUTION: f64 = 1e-4;
+    if exchange == SphereExchange::Replacement
+        && R::PRECISION != mandacaru_math::storage::Precision::Float64
+        && energy
+            .iter()
+            .any(|e| e.mag() * R::EPS > lit::<R>(RESOLUTION))
+    {
+        for (side, density) in densities.iter().enumerate() {
+            energy[side] = radial_exchange(ctx, r, &shell, density, exchange, inside)?.0;
+        }
     }
     let core_energy = match core_density {
         Some(core) => {
             let core: Vec<R> = core.iter().map(|v| lit::<R>(*v)).collect();
-            radial_exchange(ctx, r, &shell, &core, exchange)?.0
+            radial_exchange(ctx, r, &shell, &core, exchange, grid)?.0
         }
         None => R::ZERO,
     };
-    let inside = nodes_inside(
-        r,
-        channels
-            .iter()
-            .map(|c| c.projector_radius)
-            .fold(f64::NEG_INFINITY, f64::max),
-    );
     let mut blocks = Vec::new();
     let mut linear = R::ZERO;
     for c in &channels {

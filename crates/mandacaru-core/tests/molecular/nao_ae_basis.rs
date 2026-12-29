@@ -164,3 +164,24 @@ fn the_scalar_relativistic_gradient_atom_converges_on_the_mapped_grid_with_the_l
     assert!(lda < -0.006 && lda > -0.012, "{lda}");
     assert!((pbe - lda).abs() < 1e-3, "lda {lda} pbe {pbe}");
 }
+
+#[test]
+fn every_radial_function_arrives_at_its_wall_with_no_value_and_no_slope() {
+    // A slope left at the wall steps the integrals as a grid point crosses it, so the energy of a
+    // geometry jumps and its force is no longer its derivative.
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    for wall in [2.5, 2.51, 3.5, 6.] {
+        let spec = serde_json::json!({
+            "name": "NAO-AE", "n_zeta": 2, "n_polarization": 1, "onset": wall * 2. / 3.,
+            "width": wall / 3., "wall_radius": wall, "scale": 1.0, "points": 600, "r_max": 20.0,
+            "linear_dependence_tol": 1e-4, "tail_norm": null, "integration_level": 0
+        });
+        for (l, table) in mandacaru_basis::nao_ae::build(&ctx, 1, &spec).unwrap() {
+            let (value, slope) = table.value_slope(table.radius() - 1e-9);
+            assert!(
+                value.abs() < 1e-12 && slope.abs() < 1e-8,
+                "wall {wall} l {l}: value {value:e}, slope {slope:e}"
+            );
+        }
+    }
+}

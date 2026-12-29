@@ -4,7 +4,7 @@
 //! whose vectors are orthonormal but whose residual is far from rounding, most
 //! often on degenerate or clustered spectra. Both solvers check their result
 //! and fall back to Jacobi rotations; these cases fail without that check.
-use mandacaru_math::{linalg::eigen, linalg::real_eigen};
+use mandacaru_math::{linalg::checked_lower_symmetric, linalg::eigen, linalg::real_eigen};
 use nalgebra::{linalg::SymmetricEigen, DMatrix};
 use num_complex::Complex64 as C64;
 
@@ -190,6 +190,20 @@ fn the_reproducer_is_decomposed_accurately_by_both_solvers() {
     check_complex(&a.map(|x| C64::new(x, 0.)));
 }
 
+/// A stored matrix symmetric only to the figures it was written with (a dataset's reference
+/// density): the lower-triangle check accepts it and returns `SymmetricEigen::new`'s bits.
+#[test]
+fn a_matrix_held_in_its_lower_triangle_is_decomposed_as_the_qr_iteration_reads_it() {
+    let mut a = symmetric(&mut Lcg(7), 4);
+    a[(0, 3)] += 1e-8;
+    let qr = SymmetricEigen::new(a.clone());
+    let (values, vectors) = checked_lower_symmetric(a.clone()).unwrap();
+    assert_eq!(values, qr.eigenvalues);
+    assert_eq!(vectors, qr.eigenvectors);
+    let (values, vectors) = checked_lower_symmetric(a.map(|x| x as f32)).unwrap();
+    assert_eq!(values.len(), vectors.nrows());
+}
+
 #[test]
 fn random_matrices_of_many_sizes() {
     let mut rng = Lcg(12345);
@@ -300,4 +314,22 @@ fn a_qr_result_between_a_tenth_and_the_full_bound_is_resolved_to_the_tighter_err
         complex_hits >= 5,
         "only {complex_hits} complex matrices in the band"
     );
+}
+
+/// A float32 sum over a quadrature grid's worth of points keeps a few epsilons; float64 is the
+/// plain product, bit for bit.
+#[test]
+fn a_float32_quadrature_product_keeps_float32_accuracy() {
+    use mandacaru_math::gemm::{quadrature_product, real_product};
+    let points = 200_000;
+    let sample = |i: usize, k: usize| 1.0 + ((i * 7919 + k * 104_729) % 1000) as f64 / 997.0;
+    let a = DMatrix::from_fn(3, points, sample);
+    let b = DMatrix::from_fn(points, 2, |k, j| sample(j, k));
+    let exact = real_product(&a, &b);
+    assert_eq!(quadrature_product(&a, &b), exact);
+    let single = quadrature_product(&a.map(|v| v as f32), &b.map(|v| v as f32));
+    for (x, y) in single.iter().zip(exact.iter()) {
+        let relative = (f64::from(*x) - y).abs() / y.abs();
+        assert!(relative < 2e-6, "relative error {relative:e}");
+    }
 }

@@ -863,28 +863,21 @@ fn lift_with<P: MetaPoint<S::Base>, S: Num>(
     // The kinetic channels are sums over the orbital gradients, and where the exact `tau_0` and `T`
     // vanish (a stationary point of a one-orbital channel, such as the bond midpoint of H2+) each
     // is the rounding of those sums, of either sign and size `eps` times the sums, not times
-    // itself. float32 measures the band on the uniform-gas kinetic density `0.3 (3 pi^2 n)^(2/3) n`
-    // as well, the scale r2SCAN's `alpha` divides by: at that midpoint (n = 0.155) `tau_0` and
-    // `T_z` came out `+-1.7e-8` (`1.3e-7` of the uniform-gas value), the clamp of `tau_0` made a
-    // negative one zero while `T_z` kept its sign, and the minority frame density
-    // `(0 - 1.7e-8) / 2` fell below a band of `1e-5 |tau_0| = 0`: its indicator dropped the
-    // point's kinetic potential from 0.0296 to 0 and moved the virtual levels of the spinor
-    // r2SCAN H2+ cation by 3.9e-4 Ha with one ulp of the density matrix (`a_float32_fully_
-    // polarized_spinor_r2scan_reference_responds`). The quotient ratio of `|T|` takes the same
-    // scale: at the n = 0.19 points of that cation `|T| = 1.2e-4` is 1e-3 of the kinetic scale,
-    // and the corner form, which divides by `mu |T|`, made the transverse `(T_x, T_x)` entry a
-    // quotient of roundings (the Gauss form holds it to 2.4e-4 of float64's 4.711e-2). float64
-    // keeps its band and its ratio on `tau_0`.
-    let kinetic_scale = if B::<S>::TOLERANCE_UNIT > zero {
-        let density = max(nv, zero);
-        let fermi = nalgebra::ComplexField::powf(
-            lit::<B<S>>(3. * std::f64::consts::PI * std::f64::consts::PI) * density,
-            lit(2. / 3.),
-        );
-        tau.v.re().mag() + lit::<B<S>>(0.3) * fermi * density
-    } else {
-        tau.v.re().mag()
-    };
+    // itself. The band is therefore measured on `|tau_0|` plus the uniform-gas kinetic density
+    // `0.3 (3 pi^2 n)^(2/3) n`, the scale r2SCAN's `alpha` divides by. On `|tau_0|` alone, at
+    // that midpoint the clamp of `tau_0` made a negative one zero while `T_z` kept its sign, the
+    // minority frame density fell below a band of zero width, and its indicator dropped the
+    // point's kinetic potential, moving virtual levels of the spinor r2SCAN H2+ cation by
+    // 3.9e-4 and 9.9e-3 Ha (float64) with one ulp of the density matrix
+    // (`a_float32_fully_polarized_spinor_r2scan_reference_responds`). The quotient ratio of
+    // `|T|` takes the same scale: where `|T|` is small on it, the corner form, which divides by
+    // `mu |T|`, is a quotient of roundings, and the Gauss form is taken.
+    let density = max(nv, zero);
+    let fermi = nalgebra::ComplexField::powf(
+        lit::<B<S>>(3. * std::f64::consts::PI * std::f64::consts::PI) * density,
+        lit(2. / 3.),
+    );
+    let kinetic_scale = tau.v.re().mag() + lit::<B<S>>(0.3) * fermi * density;
     let mut point = Point {
         f,
         n,
@@ -1756,6 +1749,98 @@ pub fn second_change<T: GridReal, P: MetaPoint<T>>(
         magnetized_second_change(f, fields, change, tau2)?
     };
     Ok(partials_from_array(arr))
+}
+
+/// The unit moment `m / |m|` of a fully polarized point: no minority density, the gradient and
+/// the kinetic density of the moment along the moment (all within the rounding of the sums that
+/// make them). `None` anywhere else.
+pub(crate) fn fully_polarized_moment<T: GridReal>(fields: &MetaFields<T>) -> Option<[T; 3]> {
+    let m = fields.m;
+    let mu = (m[0] * m[0] + m[1] * m[1] + m[2] * m[2]).root();
+    let n = fields.n;
+    if !(n > T::ZERO && mu > T::ZERO) {
+        return None;
+    }
+    let noise = T::DENSITY_NOISE * n;
+    if Clamp::of_density((n - mu) * lit(0.5), noise) == Clamp::Open {
+        return None;
+    }
+    let unit = [m[0] / mu, m[1] / mu, m[2] / mu];
+    // The relative size of what may remain across the moment: the square root of the rounding of
+    // the densities (a transverse amplitude enters the minority density quadratically).
+    let across = T::DENSITY_NOISE.sqrt();
+    let off = |v: [T; 3], along: T| {
+        let d: [T; 3] = std::array::from_fn(|a| v[a] - along * unit[a]);
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).root()
+    };
+    let g = (0..3)
+        .map(|i| fields.grad_n[i] * fields.grad_n[i])
+        .fold(T::ZERO, |a, b| a + b)
+        .root();
+    for i in 0..3 {
+        if off(fields.grad_m[i], fields.grad_n[i]) > across * (g + n) {
+            return None;
+        }
+    }
+    if off(fields.t, fields.tau) > across * (fields.tau.mag() + n) {
+        return None;
+    }
+    Some(unit)
+}
+
+/// [`second_change`] at a fully polarized point, for a `change` that keeps the states of one spin
+/// (its part across the moment, a spin flip, is ignored: the caller refuses it). The change is
+/// then one of the unrestricted majority channel, whose partials come from the point function's
+/// analytic third derivative: the difference of [`hessian`] that [`second_change`] takes would
+/// step off the clamped minority density, and off the iso-orbital boundary of a one-orbital
+/// density. `None` where the point is not fully polarized.
+pub fn second_change_fully_polarized<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<Option<MetaPartials<T>>> {
+    let Some(unit) = fully_polarized_moment(fields) else {
+        return Ok(None);
+    };
+    let zero = T::ZERO;
+    let mut out = [zero; K];
+    if fields.n <= T::WEIGHT_CUTOFF {
+        return Ok(Some(partials_from_array(out)));
+    }
+    if tau2.iter().any(|&v| v != zero) {
+        let mut x2 = [zero; K];
+        x2[16..20].copy_from_slice(&tau2);
+        add_hessian_vec(f, fields, &x2, T::ONE, &mut out)?;
+    }
+    let half = lit::<T>(0.5);
+    let along = |v: [T; 3]| v[0] * unit[0] + v[1] * unit[1] + v[2] * unit[2];
+    let dot = |a: [T; 3], b: [T; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let c_n = half * (change.n + along(change.m));
+    let c_g: [T; 3] = std::array::from_fn(|i| half * (change.grad_n[i] + along(change.grad_m[i])));
+    let c_tau = half * (change.tau + along(change.t));
+    let g = fields.grad_n;
+    let mut curve = [[zero; 3]; 7];
+    curve[0] = [fields.n, c_n, zero];
+    curve[2] = [dot(g, g), lit::<T>(2.) * dot(g, c_g), dot(c_g, c_g)];
+    curve[5] = [fields.tau, c_tau, zero];
+    let r = f.curve(curve)?;
+    // The majority potential `v` enters the charge and the moment as `v / 2` each.
+    out[0] += half * r[0][2];
+    out[16] += half * r[5][2];
+    for a in 0..3 {
+        out[1 + a] += half * r[0][2] * unit[a];
+        out[17 + a] += half * r[5][2] * unit[a];
+    }
+    for i in 0..3 {
+        // The flux `2 v_s grad n_up`, its `t^2` coefficient, halved as above.
+        let flux = r[2][2] * g[i] + r[2][1] * c_g[i];
+        out[4 + i] += flux;
+        for a in 0..3 {
+            out[7 + 3 * i + a] += flux * unit[a];
+        }
+    }
+    Ok(Some(partials_from_array(out)))
 }
 
 fn partials_from_array<T: Real>(d: [T; K]) -> MetaPartials<T> {

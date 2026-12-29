@@ -41,7 +41,8 @@ def crystal_filter_wavevector(spec, lattice_columns_bohr, shape):
 def stress_checked(driver, stress):
     """``stress``, with a warning when the crystal's basis followed the grid (the default capped by a coarse grid, or
     ``"auto"``): the analytic stress does not differentiate that change of basis."""
-    report = getattr(driver, "_basis_report", None) or {}
+    # The stress of a quantum method's PAW-LCAO supercell differentiates the change of basis: nothing to report.
+    report = not getattr(getattr(driver, "capabilities", None), "quantum", False) and getattr(driver, "_basis_report", None) or {}
     if report.get("capped") or report.get("options", {}).get("filter_cutoff") in (True, "auto"):
         warnings.warn(
             "the basis filter follows the grid of this crystal: the analytic stress is the stress of a fixed basis, "

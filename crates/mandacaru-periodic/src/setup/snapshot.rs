@@ -51,7 +51,7 @@ pub(crate) fn load_snapshot_datasets<R: PeriodicReal>(
         records.push(Arc::new(record));
     }
     // The records as the setup that built the snapshot read them: a meta-GGA's sphere terms.
-    let records = mandacaru_paw::meta_sphere::spheres_for(ctx, records, &crystal.functional)?;
+    let records = R::spheres_for(ctx, records, &crystal.functional)?;
     Ok((records, kind))
 }
 

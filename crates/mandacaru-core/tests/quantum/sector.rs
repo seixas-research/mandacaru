@@ -10,8 +10,8 @@
 //! * The density matrices of a state of the sector are the number sector's.
 //! * What the restriction cannot hold is refused by name.
 //!
-//! The molecules are built here from their real-space integrals (HAO basis, a frozen core and an
-//! active space), as in `tapering.rs`.
+//! The molecules are built here from their integrals (minimal numerical orbitals, a frozen core
+//! and an active space), as in `tapering.rs`.
 use mandacaru_algebra::{
     Basis, CrystalMomentum, CrystalPointSymmetry, Encoding, Operator, SectorLabels,
 };
@@ -80,9 +80,15 @@ pub(crate) fn molecule(ctx: &Context, name: &str) -> Arc<Model> {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let reference = integrals
         .mean_field(
             "rhf",

@@ -11,7 +11,7 @@ here.
 ## Which model to use for geometry work
 
 The grid is uniform and does not follow the atoms. An all-electron basis
-on that grid (`HAO`, the named Gaussian families) must resolve the nuclear 1s
+on that grid (the named Gaussian families) must resolve the nuclear 1s
 cusp, and it cannot: the energy is not converged with respect to the grid
 spacing near a core, and neither are its forces. Do not use them for geometry
 optimization or dynamics.
@@ -34,11 +34,11 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 
 | Calculation | Forces |
 | --- | --- |
-| `rhf`, `uhf`, `dft` with an all-electron basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
+| `rhf`, `uhf`, `dft` with a Gaussian basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
 | `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`; restricted or unrestricted, `float64` or `float32`) with `basis="NAO-AE"` on a molecule | [analytic stationary gradient](#nao-ae-forces) on the atom-centered grid, with the exact-exchange terms of Hartree-Fock and the hybrids; no stress (isolated molecules only); `rvv10` raises `NotImplementedError` |
 | `rhf`, `uhf`, `dft` with a PAW-LCAO basis | [analytic stationary gradient](#forces-paw-lcao) (real, collinear state; fractional occupations and `hubbard_u` included) |
 | `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational); a [double-factorized](#forces-factorized) `two_body`, a [`dlpno-mp2`](#forces-dlpno) active space and [diffuse shells](#forces-diffuse) have their own conditions; a Z2-tapered register (`taper=True`, `vqe` and `adapt-vqe`) has the same force, its densities read through the lift to the fermionic register |
-| `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model has the dense force at `truncation` 0 and raises above it; `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
+| `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model has the force of its truncated energy (the dense force at `truncation` 0); `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
 | `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`, with or without `hubbard_u`) and `ghf` with noncollinear moments on `basis="NAO-AE"` (`spin_orbit=True` included) on a molecule | analytic spinor gradient in Rust: the collinear terms on the four Pauli channels (the kinetic-density potential of a meta-GGA, the exact exchange of the occupied spinors, the overlap response of the `+U` shells) and the derivative of the spin-orbit operator through the orbitals, the points and the free-atom potential's Hessian; `float64` and `float32`; stress raises |
@@ -47,7 +47,7 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
 | `vasqa`, `valsqa` on a circuit device | not available |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust, the supercell of a spin-orbit dataset included (its generalized Hartree-Fock reference and the quantum state, through the crystal's spinor force engine with the derivative of the folded spin-orbit term; [the spin-orbit crystal](#bloch-spin-orbit)); a circuit run (shots, a device) raises |
-| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), HAO or Gaussian basis | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
+| the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), Gaussian basis | central finite differences of the energy per cell; refused when the active space splits an exactly degenerate orbital group ([below](#forces-split-group)) |
 | `dft` on periodic structures (crystals) | analytic Rust gradient for LDA, PBE, r2SCAN, rVV10 and HSE06, unpolarized, spin-polarized and with spin-orbit coupling; stress tensor via `get_stress()` for the same functionals; a DFT+U crystal takes them too, with a spin-orbit dataset, or with an `hse06` hybrid that is collinear (unpolarized, spin-polarized or antiferromagnetic) on the whole mesh, its time-reversal half or a mesh the space group reduces ([hybrid crystals](#dft-u-hybrid-crystals)); a spinor hybrid crystal with `hubbard_u` raises `NotImplementedError` |
 
 **Memory of a force.** The variational force of a molecule holds no four-index
@@ -206,8 +206,8 @@ geometry that the force differentiates.
 
 (forces-split-group)=
 **An active space that splits a degenerate group is refused where no frame fixes
-it.** On a crystal's supercell, and on a molecular reference the frame does not
-cover (a non-aufbau or complex one), the orbitals inside an exactly degenerate group
+it.** On a crystal's supercell in Bloch or MP2 natural orbitals, and on a molecular reference
+the frame does not cover (a non-aufbau or complex one), the orbitals inside an exactly degenerate group
 are the eigensolver's choice. A force of a model that freezes or keeps some members
 of a group and deletes the others raises `NotImplementedError`, naming the group
 and the remedy (an active space that keeps each group whole): the zero in-group
@@ -315,6 +315,15 @@ force differentiates the model that the energy reports. On a molecule:
   bent H₄, the dense route's own miss there). At the default tolerance the residual is
   at the floor of the comparison, $5\times10^{-8}$ to $10^{-7}$ eV/Å.
 
+(forces-truncated-jumps)=
+**The truncated energy is piecewise smooth.** The dropped pairs are chosen by one error bound
+over all leaves, so along a path the number of kept pairs changes and the energy steps by the
+contribution of the pair that switches (bent water on `NAO-AE` `SZ` at 0.1 eV: 68 kept pairs
+become 67 between two geometries 0.001 angstrom apart, a step of about $2\times10^{-5}$ eV).
+The force is the derivative on the side of the geometry it is computed at; a finite difference
+taken across a switch is not. An optimizer or a molecular dynamics run that needs a smooth
+surface uses `truncation` 0 or the dense representation.
+
 (forces-crossing)=
 **A kept set with a degenerate pair is refused.** For each Cholesky leaf that drops
 eigenpairs, the force takes the smallest relative gap in magnitude between a kept
@@ -384,13 +393,16 @@ and the spin-orbit term adds the derivative of its projections.
 
 The conditions, each a `NotImplementedError` naming it:
 
-- a double-factorized spinor model is refused only at a `truncation` above 0 (the
-  message says "truncated double-factorized"; the force would need the derivative of
-  the dropped leaf pairs, which no spinor engine gives). At `truncation` 0 only
-  round-off pairs are dropped and the force is the dense one. Use `truncation` 0 or
-  `"representation": "dense"`; a frozen core and an active space
-  of Kramers pairs ([the active space](active_space.md)) have the force of the
-  state embedded in the whole spinor space (the response uses the full tensors);
+- a double-factorized spinor model has the force of its own truncated energy: the dense
+  part of the leaves plus the derivative of the pairs they drop. At `truncation` 0 only
+  round-off pairs are dropped and the force is the dense one; a truncation that cuts two
+  nearly degenerate pair eigenvalues is refused by name (the dropped set is then not
+  differentiable). A frozen core and an active space of Kramers pairs
+  ([the active space](active_space.md)) have the force of the state embedded in the whole
+  spinor space (the response uses the full tensors);
+- an `NAO-AE` molecule with spin-orbit coupling (`relativity` and `spin_orbit` in the basis
+  dict) has the same force, the derivative of its spin-orbit projections on the atom-centered
+  grid;
 - a model built with `active_space={"symmetry": True}` is refused (a spinor crystal's labeled
   Bloch model too, whose orbitals are turned the same way): its spinors are turned
   inside the degenerate clusters of the reference into eigenvectors of the double
@@ -429,8 +441,8 @@ is implemented for both closed-shell (`rhf`) and unrestricted (`uhf`) Hartree-Fo
 references at force-grade and production settings: `frozen` core, partial domains
 (`full_domains=False`), and `pno_cutoff > 0`. The Lagrangian differentiates the
 coupled PNO-domain amplitude equations, the PNO-truncation eigenvector subspace
-response, and the Boys localization rotation (Hessian, overlap Pulay, and AO
-dipole-matrix derivatives).
+response, the occupied-density response, and the Boys localization rotation
+(Hessian and AO dipole-matrix derivatives).
 
 ```python
 from mandacaru import Mandacaru
@@ -443,11 +455,21 @@ calc = Mandacaru(method="adapt-vqe",
 
 At force-grade settings (`pno_cutoff=0`, `full_domains=True`,
 `amplitude_tolerance <= 1e-12`, no `frozen` orbitals) the force equals the
-canonical MP2 selection's force to $2.1\times10^{-12}$ eV/Å on water,
-$2.1\times10^{-13}$ on H₄, and $1.1\times10^{-13}$ on H₂. The force refuses
-with `NotImplementedError` only when a PNO truncation cuts between a kept and
-a dropped PNO eigenvalue with relative gap below $10^{-8}$, or when the
+canonical MP2 selection's force within $10^{-5}$ eV/Å (H₄ and an H₅ doublet).
+With a frozen core or truncated pair natural orbitals it matches central
+differences of the energy: $3\times10^{-6}$ eV/Å on water (NAO-AE `SZ`, frozen
+core), $1.2\times10^{-6}$ eV/Å on water (`DZ`, `pno_cutoff=1e-4`), and below
+$10^{-5}$ eV/Å on an H₃ doublet (`DZ`, `pno_cutoff=1e-4`, differences
+extrapolated to zero step). The force cannot be better than the Hartree-Fock
+force under it, which on NAO-AE has a grid floor ($9\times10^{-4}$ eV/Å on N$_2$
+at integration level 1, the same with canonical MP2). The force refuses with `NotImplementedError` only
+when a PNO truncation cuts between a kept and a dropped PNO eigenvalue with
+relative gap below $10^{-8}$ (symmetric and open-shell systems often have such
+coinciding pairs at some cutoffs; change `pno_cutoff`), or when the
 active-space cut itself falls inside a nearly degenerate natural-orbital block.
+The PAW-LCAO unrestricted Hartree-Fock force has a separate open error: on an
+H₅ doublet it differs from finite differences by about $2\times10^{-2}$ eV/Å
+with or without an active space.
 
 (forces-polish)=
 ### A loose stop is continued before the force
@@ -582,9 +604,13 @@ whole optimization. Do not compare forces from calculations on different grids.
 
 Because the grid does not move with the atoms, the force is the exact
 derivative of the discretized energy, egg-box term included. The net force on a
-free molecule is therefore a direct measure of the grid error: reduce
-`grid_spacing` until it is small next to the residual forces you want to
-resolve.
+free molecule therefore measures the error of the discretization: the grid, and
+also a cell too small for the basis. Reduce `grid_spacing` until it is small next
+to the residual forces you want to resolve, and check the cell as well. A cell
+that cuts the tails of the basis functions gives a net force that a finer grid
+does not remove. Measured on a PAW-LCAO H5 doublet chain with uneven bonds, the
+net force was 0.078, 0.121 and 0.153 eV/Å at grid steps of 0.3, 0.2 and 0.15 Å in
+an 8 Å cell, and 0.0014 and 0.0013 eV/Å in 11 and 14 Å cells at 0.3 Å.
 
 (forces-eggbox)=
 ### How large the egg-box is on a PAW-LCAO basis
@@ -668,15 +694,12 @@ Molecular forces raise for:
   noncollinear state other than the spinor states of a PAW-LCAO molecule (the
   spinor Kohn–Sham and Hartree–Fock states have their own gradients, above);
 - a state that does not reproduce its own energy on the rebuilt integrals;
-- the force of a quantum method with `precision="float32"` (`ValueError`, before
-  any SCF): the analytic variational force is implemented in `float64` only,
-  while the mean-field PAW-LCAO gradient takes `float32`;
 - the force of a double-factorized `two_body` model: a PAW supercell model that
   drops pairs, a model over complex Bloch orbitals, and a kept set with a
   kept and a dropped eigenvalue less than $10^{-5}$ apart in relative magnitude
   ([above](#forces-crossing));
-- the force of a `dlpno-mp2` active space that is not at force-grade settings or
-  that freezes orbitals ([above](#forces-dlpno)), and of an MP2 active space whose
+- the force of a `dlpno-mp2` active space whose PNO truncation cuts inside a
+  nearly degenerate block ([above](#forces-dlpno)), and of an MP2 active space whose
   cut falls inside a nearly degenerate block ([above](#forces-near-cut));
 - a variational state whose parameters and operator sequence do not prepare the
   state they accompany, a parameter Hessian with a negative curvature beyond its

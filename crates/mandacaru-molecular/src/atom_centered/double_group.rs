@@ -101,6 +101,41 @@ fn product<R: MolecularReal>(a: &Matrix<R>, adjoint: bool, b: &Matrix<R>) -> Res
     mandacaru_math::gemm::complex_product(a.as_view(), adjoint, b.as_view())
 }
 
+/// One step of eigenvector refinement (Ogita and Aishima) of the eigenvectors `x` of the
+/// Hermitian `f`, returning the refined pairs in the order given. An eigensolver is accurate to
+/// the rounding unit times the norm of the matrix: with the core levels of a heavy atom (500 Ha
+/// for bromine) over a gap of 0.2 Ha that is a density noise of 1e-4 in float32, above what the
+/// SCF resolves. The projected `x^H f x` rounds with each vector's own components on the core,
+/// so the first-order correction of the vectors from it brings them to the rounding of their own
+/// levels. A pair whose correction would not be small (its square below the rounding), a Kramers
+/// or other degenerate pair, is only orthonormalized.
+fn refined<R: MolecularReal>(f: &Matrix<R>, x: Matrix<R>) -> Result<(Vec<R>, Matrix<R>)> {
+    let n = x.ncols();
+    let s = product(&x, true, &product(f, false, &x)?)?;
+    let defect = Matrix::<R>::identity(n, n) - product(&x, true, &x)?;
+    let levels: Vec<R> = (0..n)
+        .map(|i| s[(i, i)].re / (R::ONE - defect[(i, i)].re))
+        .collect();
+    let small = R::EPS.sqrt();
+    let half = R::constant(0.5);
+    let coupled = |i: usize, j: usize| s[(i, j)] + defect[(i, j)] * levels[j];
+    let correction = Matrix::<R>::from_fn(n, n, |i, j| {
+        let gap = levels[j] - levels[i];
+        // Both halves of a rotation or neither: one alone would break the orthonormality.
+        let largest = coupled(i, j)
+            .re
+            .hyp(coupled(i, j).im)
+            .larger(coupled(j, i).re.hyp(coupled(j, i).im));
+        if i != j && largest < small * gap.mag() {
+            coupled(i, j) / Complex::new(gap, R::ZERO)
+        } else {
+            defect[(i, j)] * half
+        }
+    });
+    let refined = &x + product(&x, false, &correction)?;
+    Ok((levels, refined))
+}
+
 /// `T v` for the columns of `v` in the spin-blocked layout: `(i sigma_y) K`.
 fn reversed<R: MolecularReal>(v: &Matrix<R>) -> Matrix<R> {
     let m = v.nrows() / 2;
@@ -444,12 +479,20 @@ impl<R: MolecularReal> Engine<R> {
     /// The eigenpairs (ascending) of the Hermitian spinor Fock matrix `f` (`2m x 2m`, spin-blocked
     /// Loewdin functions `lowdin`): block by block through the double group of the grid and
     /// Kramers pairing when the group is on, and the plain eigensolver otherwise or when the
-    /// blocks do not hold.
+    /// blocks do not hold. In float32 the pairs are refined once against `f` ([`refined`]).
     pub(crate) fn spinor_eigen(
         &self,
         f: Matrix<R>,
         lowdin: &DMatrix<R>,
     ) -> Result<(Vec<R>, Matrix<R>)> {
+        if std::mem::size_of::<R>() != 4 {
+            return self.spinor_eigen_once(f, lowdin);
+        }
+        let (_, c) = self.spinor_eigen_once(f.clone(), lowdin)?;
+        refined(&f, c)
+    }
+
+    fn spinor_eigen_once(&self, f: Matrix<R>, lowdin: &DMatrix<R>) -> Result<(Vec<R>, Matrix<R>)> {
         let solver = self.double_group_solver();
         let wedge = (self.group_on.load(Ordering::Relaxed) && f.nrows() == 2 * lowdin.nrows())
             .then(|| self.group.get().and_then(|w| w.as_ref()))

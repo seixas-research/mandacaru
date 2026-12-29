@@ -81,6 +81,10 @@ pub struct PairAction<'a, R: MolecularReal = f64> {
     pub c: DMatrix<R>,
     pub exact: &'a [Form<R>],
     pub crossing: Option<CrossingProbes<R>>,
+    /// The leaf differential `D_l` over the Lowdin frame (`m^2 x r`) of a density-fitted
+    /// all-electron model, whose leaves are its fit factors: they are differentiated themselves
+    /// (there is no pivot, so `z` and `c` are empty).
+    pub leaves: Option<DMatrix<R>>,
 }
 
 /// What the contraction of a [`PairAction`] with the grid takes from the model and the geometry
@@ -143,6 +147,50 @@ impl<R: MolecularReal> PreparedPairAction<R> {
         }
         Ok(())
     }
+}
+
+/// [`MolecularIntegrals::pair_forms`].
+pub(crate) struct PairForms<R> {
+    pub forms: Vec<(R, DMatrix<R>)>,
+    pub kappas: Vec<DMatrix<R>>,
+    pub pivots: Vec<(usize, usize)>,
+}
+
+/// The Coulomb forms `sum_k lambda_k (rho_k|rho_k) / 2` over `m` orbitals as the eigenforms of the
+/// same quadratic form on the `m (m + 1) / 2` symmetric pairs, when that is fewer: one Coulomb
+/// form per eigenvalue above roundoff. The pairs carry `sqrt(2)` off the diagonal, so the
+/// packing is an isometry and the eigenvectors unpack to symmetric matrices.
+pub(crate) fn compressed_forms<R: MolecularReal>(
+    forms: &[(R, DMatrix<R>)],
+    m: usize,
+) -> Result<Vec<(R, DMatrix<R>)>> {
+    let pairs = m * (m + 1) / 2;
+    if forms.len() <= pairs {
+        return Ok(forms.to_vec());
+    }
+    let index: Vec<(usize, usize)> = (0..m).flat_map(|a| (a..m).map(move |b| (a, b))).collect();
+    let root = R::constant(std::f64::consts::SQRT_2);
+    let weight = |a: usize, b: usize| if a == b { R::ONE } else { root };
+    let packed = DMatrix::from_fn(pairs, forms.len(), |p, k| {
+        let (a, b) = index[p];
+        weight(a, b) * forms[k].1[(a, b)]
+    });
+    let scaled = DMatrix::from_fn(pairs, forms.len(), |p, k| packed[(p, k)] * forms[k].0);
+    let (mu, v) = real_eigen(&scaled * packed.transpose())?;
+    let largest = mu.iter().fold(R::ZERO, |a, x| a.max(x.mag()));
+    let floor = largest * R::EPS * R::constant(8.);
+    Ok((0..pairs)
+        .filter(|&k| mu[k].mag() > floor)
+        .map(|k| {
+            let mut x = DMatrix::<R>::zeros(m, m);
+            for (p, &(a, b)) in index.iter().enumerate() {
+                let value = v[(p, k)] / weight(a, b);
+                x[(a, b)] = value;
+                x[(b, a)] = value;
+            }
+            (mu[k], x)
+        })
+        .collect())
 }
 
 /// The base of an augmented factorization (the Cholesky vectors).
@@ -603,6 +651,8 @@ pub struct Truncation<R: MolecularReal = f64> {
     pub z: DMatrix<R>,
     pub c: DMatrix<R>,
     pub plan: Arc<PivotPlan<R>>,
+    /// [`PairAction::leaves`] of a density-fitted model.
+    pub leaves: Option<DMatrix<R>>,
     /// The smallest relative magnitude gap between a kept and a dropped eigenvalue over the
     /// Cholesky leaves (infinite when no leaf drops anything).
     pub gap: R,
@@ -640,6 +690,7 @@ impl<R: MolecularReal> Truncation<R> {
             c: self.c,
             exact: &[],
             crossing: Some(self.probes),
+            leaves: self.leaves,
         }
     }
 }
@@ -663,7 +714,44 @@ pub fn truncation_response<R: MolecularReal>(
     orbitals: &DMatrix<R>,
     active_two: &[R],
 ) -> Result<Truncation<R>> {
-    truncation_response_with(ctx, eri, None, factorized, orbitals, active_two)
+    truncation_response_with(ctx, eri, None, factorized, orbitals, active_two, false)
+}
+
+/// The plan and the leaf count of the leaves a truncation response differentiates: the pivots of
+/// a Cholesky factorization, or none for the factors of a density-fitted model (`fitted`), which
+/// are differentiated themselves.
+fn leaf_plan<R: MolecularReal>(eri: &Eri<R>, fitted: bool) -> Result<(Arc<PivotPlan<R>>, usize)> {
+    if fitted {
+        let r = eri
+            .factor_count()
+            .ok_or_else(|| invalid("a density-fitted model holds factors"))?;
+        let plan = PivotPlan {
+            m: eri.m(),
+            pivots: vec![],
+            triangle: DMatrix::zeros(0, 0),
+        };
+        return Ok((Arc::new(plan), r));
+    }
+    let plan = Arc::new(eri.fixed_pivot_plan()?);
+    let r = plan.rank();
+    Ok((plan, r))
+}
+
+/// `c D_l c^T` of the leaves `d` (`n^2 x r`, row-major) over the columns `c` (`m x n`):
+/// `m^2 x r`, the form of [`PairAction::leaves`].
+fn frame_leaves<R: MolecularReal>(c: &DMatrix<R>, d: &DMatrix<R>) -> DMatrix<R> {
+    let (m, n) = c.shape();
+    let mut out = DMatrix::zeros(m * m, d.ncols());
+    for l in 0..d.ncols() {
+        let leaf = DMatrix::from_fn(n, n, |i, j| d[(i * n + j, l)]);
+        let moved = c * leaf * c.transpose();
+        for i in 0..m {
+            for j in 0..m {
+                out[(i * m + j, l)] = moved[(i, j)];
+            }
+        }
+    }
+    out
 }
 
 /// [`truncation_response`] with an optional PAW-supercell `PairColumns` source for
@@ -675,6 +763,7 @@ pub fn truncation_response_with<R: MolecularReal>(
     factorized: &DoubleFactorized<R>,
     orbitals: &DMatrix<R>,
     active_two: &[R],
+    fitted: bool,
 ) -> Result<Truncation<R>> {
     let _stage = ctx.stage("truncation response");
     let n = orbitals.ncols();
@@ -684,8 +773,7 @@ pub fn truncation_response_with<R: MolecularReal>(
             "the active two-body density must have n^4 elements",
         ));
     }
-    let plan = Arc::new(eri.fixed_pivot_plan()?);
-    let r = plan.rank();
+    let (plan, r) = leaf_plan(eri, fitted)?;
     let splits = factorized.split_leaves(eri, orbitals)?;
     if splits.iter().filter(|s| !s.augmentation).count() != r
         || splits.iter().take(r).any(|s| s.augmentation)
@@ -793,7 +881,17 @@ pub fn truncation_response_with<R: MolecularReal>(
         let d = DMatrix::from_fn(n, n, |i, j| difference[(i * n + j, l)]);
         fock += base.factor(l) * orbitals * d;
     }
-    let (z, c) = pivot_adjoint_for_eri(eri, &plan, columns, Some(orbitals), &difference, &full)?;
+    let (z, c, leaves) = if fitted {
+        (
+            DMatrix::zeros(n2, 0),
+            DMatrix::zeros(0, 0),
+            Some(frame_leaves(orbitals, &difference)),
+        )
+    } else {
+        let (z, c) =
+            pivot_adjoint_for_eri(eri, &plan, columns, Some(orbitals), &difference, &full)?;
+        (z, c, None)
+    };
     let probes = CrossingProbes::<R> {
         cuts,
         leaves: full,
@@ -806,6 +904,7 @@ pub fn truncation_response_with<R: MolecularReal>(
         z,
         c,
         plan,
+        leaves,
         gap,
         probes,
     })
@@ -823,6 +922,8 @@ pub struct SpinorTruncation<R: MolecularReal = f64> {
     pub z: DMatrix<R>,
     pub c: DMatrix<R>,
     pub plan: Arc<PivotPlan<R>>,
+    /// [`PairAction::leaves`] of a density-fitted model.
+    pub leaves: Option<DMatrix<R>>,
     pub gap: R,
     pub probes: CrossingProbes<R>,
 }
@@ -838,6 +939,7 @@ impl<R: MolecularReal> SpinorTruncation<R> {
             c: self.c,
             exact: &[],
             crossing: Some(self.probes),
+            leaves: self.leaves,
         }
     }
 }
@@ -862,6 +964,7 @@ pub fn spinor_truncation_response<R: MolecularReal>(
         full_spinors,
         active_indices,
         active_two,
+        false,
     )
 }
 
@@ -875,6 +978,7 @@ pub fn spinor_truncation_response_with<R: MolecularReal>(
     full_spinors: &DMatrix<Complex<R>>,
     active_indices: &[usize],
     active_two: &[Complex<R>],
+    fitted: bool,
 ) -> Result<SpinorTruncation<R>> {
     let _stage = ctx.stage("truncation response");
     let m = eri.m();
@@ -886,8 +990,7 @@ pub fn spinor_truncation_response_with<R: MolecularReal>(
         ));
     }
     let v_act = DMatrix::from_fn(n_full, n_act, |i, a| full_spinors[(i, active_indices[a])]);
-    let plan = Arc::new(eri.fixed_pivot_plan()?);
-    let r = plan.rank();
+    let (plan, r) = leaf_plan(eri, fitted)?;
     let splits = factorized.split_leaves(eri, &v_act)?;
     if splits.iter().filter(|s| !s.augmentation).count() != r
         || splits.iter().take(r).any(|s| s.augmentation)
@@ -1025,7 +1128,12 @@ pub fn spinor_truncation_response_with<R: MolecularReal>(
         a_lowdin.set_column(l, &DVector::from_vec(l_flat));
     }
     cuts.sort_by(|a, b| a.gap.total_order(b.gap));
-    let (z, c) = pivot_adjoint_for_eri(eri, &plan, columns, None, &y_lowdin, &a_lowdin)?;
+    let (z, c, leaves) = if fitted {
+        (DMatrix::zeros(m2, 0), DMatrix::zeros(0, 0), Some(y_lowdin))
+    } else {
+        let (z, c) = pivot_adjoint_for_eri(eri, &plan, columns, None, &y_lowdin, &a_lowdin)?;
+        (z, c, None)
+    };
     let probes = CrossingProbes::<R> {
         cuts,
         leaves: a_lowdin,
@@ -1037,6 +1145,7 @@ pub fn spinor_truncation_response_with<R: MolecularReal>(
         z,
         c,
         plan,
+        leaves,
         gap,
         probes,
     })
@@ -1103,6 +1212,7 @@ pub fn forms_pair_action<'a, R: MolecularReal>(
         c,
         exact: forms,
         crossing: None,
+        leaves: None,
     })
 }
 
@@ -1200,18 +1310,28 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let (n2, r) = probes.leaves.shape();
         let mut y = DMatrix::<R>::zeros(n2, r);
         y.set_column(cut.leaf, &DVector::from_column_slice(&cut.direction));
-        let eri = R::whole_eri(self)?;
         let overlap = DMatrix::from_row_slice(self.m(), self.m(), self.overlap.as_slice());
         let basis_to_lowdin = &overlap * &self.lowdin * frame;
-        let columns = self.paw_supercell.as_ref().map(|s| s.columns.as_ref());
-        let (z, c) = pivot_adjoint_for_eri(
-            &eri,
-            plan,
-            columns,
-            Some(&basis_to_lowdin),
-            &y,
-            &probes.leaves,
-        )?;
+        let (z, c, leaves) = if self.fitted() {
+            let q = frame.ncols();
+            (
+                DMatrix::zeros(q * q, 0),
+                DMatrix::zeros(0, 0),
+                Some(frame_leaves(&basis_to_lowdin, &y)),
+            )
+        } else {
+            let eri = R::whole_eri(self)?;
+            let columns = self.paw_supercell.as_ref().map(|s| s.columns.as_ref());
+            let (z, c) = pivot_adjoint_for_eri(
+                &eri,
+                plan,
+                columns,
+                Some(&basis_to_lowdin),
+                &y,
+                &probes.leaves,
+            )?;
+            (z, c, None)
+        };
         let action = PairAction {
             plan: Arc::clone(plan),
             frame: frame.clone(),
@@ -1219,6 +1339,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             c,
             exact: &[],
             crossing: None,
+            leaves,
         };
         let (explicit, overlap) = self.pair_action_gradient(&action)?;
         // The frame term joins the energy-weighted density as `-sym(M)`: its derivative is the
@@ -1285,7 +1406,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         &self,
         prepared: &PreparedPairAction<R>,
         action: &PairAction<'_, R>,
-    ) -> Result<([[f64; 3]; 3], DMatrix<R>)> {
+    ) -> Result<([[R; 3]; 3], DMatrix<R>)> {
         self.require_pair_action_shapes(action)?;
         prepared.require_matches(action)?;
         R::supercell_pair_stress(self, action)
@@ -1298,12 +1419,76 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             || action.c.shape() != (r, r)
             || action.plan.m != m
             || action.exact.iter().any(|f| f.orbitals() != q)
+            || action.leaves.as_ref().is_some_and(|l| l.nrows() != m * m)
         {
             return Err(invalid(
                 "the pivot-side differential must match the basis and the factorization",
             ));
         }
         Ok(())
+    }
+
+    /// The pivot-side differential `action` as Coulomb forms over the Lowdin orbitals: the
+    /// energy is `sum_k lambda_k (rho_k|rho_k) / 2` of `rho_k = sum X_k,ab phi_a phi_b` (`forms`),
+    /// and `kappas` (one per pivot, with its orbital pair) weight the motion of the pivot
+    /// orbitals with the overlap (the frame term).
+    pub(crate) fn pair_forms(&self, action: &PairAction<'_, R>) -> Result<PairForms<R>> {
+        let (m, q, r) = (self.m(), action.frame.ncols(), action.plan.rank());
+        let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
+        let s_half = &overlap * &self.lowdin;
+        let c = &s_half * &action.frame;
+        let mut pivots = Vec::with_capacity(r);
+        let mut unit_pairs = Vec::with_capacity(r);
+        let mut z_tilde = Vec::with_capacity(r);
+        let mut forms: Vec<(R, DMatrix<R>)> = Vec::with_capacity(2 * r + r + action.exact.len());
+        let half = R::constant(0.5);
+        for s in 0..r {
+            let (a, b) = action.plan.orbitals(s);
+            pivots.push((a, b));
+            let mut e_s = DMatrix::<R>::zeros(m, m);
+            e_s[(a, b)] += half;
+            e_s[(b, a)] += half;
+            let z_s = DMatrix::from_fn(q, q, |i, j| {
+                half * (action.z[(i * q + j, s)] + action.z[(j * q + i, s)])
+            });
+            let z_low = &c * z_s * c.transpose();
+            forms.push((half, &z_low + &e_s));
+            forms.push((-half, &z_low - &e_s));
+            z_tilde.push(z_low);
+            unit_pairs.push(e_s);
+        }
+        if r > 0 {
+            let (mu, v) = real_eigen(-(&action.c + action.c.transpose()) * half)?;
+            for k in 0..r {
+                if mu[k].mag() <= R::constant(1e-16) {
+                    continue;
+                }
+                let mut rho_k = DMatrix::<R>::zeros(m, m);
+                for s in 0..r {
+                    rho_k += &unit_pairs[s] * v[(s, k)];
+                }
+                forms.push((R::constant(2.) * mu[k], rho_k));
+            }
+        }
+        for form in action.exact {
+            forms.push((-form.lambda, &c * form.dense() * c.transpose()));
+        }
+        let mut kappas = Vec::with_capacity(r);
+        for s in 0..r {
+            let mut kappa = z_tilde[s].clone();
+            for sp in 0..r {
+                let w = R::constant(-2.) * action.c[(s, sp)];
+                if w != R::ZERO {
+                    kappa += &unit_pairs[sp] * w;
+                }
+            }
+            kappas.push(kappa);
+        }
+        Ok(PairForms {
+            forms,
+            kappas,
+            pivots,
+        })
     }
 
     /// The part of the contraction of `action` that depends on the model and the geometry alone:
@@ -1361,6 +1546,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
         if let Some(source) = &self.paw_supercell {
             return R::supercell_pair_action(self, source, action);
+        }
+        if self.atomic.is_some() {
+            return self.atomic_pair_action_gradient(action);
         }
         self.context.run(|| {
             let ctx = &self.context;
@@ -1591,57 +1779,13 @@ where
         source: &super::integrals::PawSupercellSource<R>,
         action: &PairAction<'_, R>,
     ) -> Result<(Vec<(R, DMatrix<R>)>, DMatrix<R>)> {
-        let (m, q, r) = (self.m(), action.frame.ncols(), action.plan.rank());
-        let overlap = DMatrix::from_row_slice(m, m, self.overlap.as_slice());
+        let PairForms {
+            forms,
+            kappas,
+            pivots,
+        } = self.pair_forms(action)?;
+        let overlap = DMatrix::from_row_slice(self.m(), self.m(), self.overlap.as_slice());
         let s_half = &overlap * &self.lowdin;
-        let c = &s_half * &action.frame;
-        let mut pivots = Vec::with_capacity(r);
-        let mut unit_pairs = Vec::with_capacity(r);
-        let mut z_tilde = Vec::with_capacity(r);
-        let mut forms: Vec<(R, DMatrix<R>)> = Vec::with_capacity(2 * r + r + action.exact.len());
-        let half = R::constant(0.5);
-        for s in 0..r {
-            let (a, b) = action.plan.orbitals(s);
-            pivots.push((a, b));
-            let mut e_s = DMatrix::<R>::zeros(m, m);
-            e_s[(a, b)] += half;
-            e_s[(b, a)] += half;
-            let z_s = DMatrix::from_fn(q, q, |i, j| {
-                half * (action.z[(i * q + j, s)] + action.z[(j * q + i, s)])
-            });
-            let z_low = &c * z_s * c.transpose();
-            forms.push((half, &z_low + &e_s));
-            forms.push((-half, &z_low - &e_s));
-            z_tilde.push(z_low);
-            unit_pairs.push(e_s);
-        }
-        if r > 0 {
-            let (mu, v) = real_eigen(-(&action.c + action.c.transpose()) * half)?;
-            for k in 0..r {
-                if mu[k].mag() <= R::constant(1e-16) {
-                    continue;
-                }
-                let mut rho_k = DMatrix::<R>::zeros(m, m);
-                for s in 0..r {
-                    rho_k += &unit_pairs[s] * v[(s, k)];
-                }
-                forms.push((R::constant(2.) * mu[k], rho_k));
-            }
-        }
-        for form in action.exact {
-            forms.push((-form.lambda, &c * form.dense() * c.transpose()));
-        }
-        let mut kappas = Vec::with_capacity(r);
-        for s in 0..r {
-            let mut kappa = z_tilde[s].clone();
-            for sp in 0..r {
-                let w = R::constant(-2.) * action.c[(s, sp)];
-                if w != R::ZERO {
-                    kappa += &unit_pairs[sp] * w;
-                }
-            }
-            kappas.push(kappa);
-        }
         let m_low = source.coulomb.pair_frame_gradient(&kappas, &pivots)?;
         let frame_gradient = &s_half * m_low;
         Ok((forms, inverse_root_adjoint(&overlap, &frame_gradient)?))
@@ -1683,7 +1827,7 @@ where
     pub(crate) fn pair_action_stress_core(
         &self,
         action: &PairAction<'_, R>,
-    ) -> Result<([[f64; 3]; 3], DMatrix<R>)> {
+    ) -> Result<([[R; 3]; 3], DMatrix<R>)> {
         let source = self.paw_supercell.as_ref().ok_or_else(|| {
             mandacaru_math::Error::Unsupported(
                 "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
@@ -1700,7 +1844,7 @@ where
         )?;
         let cells = R::constant(product(&source.mesh)? as f64);
         let raw = two.total();
-        let scaled = std::array::from_fn(|a| std::array::from_fn(|b| (raw[a][b] / cells).widen()));
+        let scaled = std::array::from_fn(|a| std::array::from_fn(|b| raw[a][b] / cells));
         Ok((scaled, frame))
     }
 }

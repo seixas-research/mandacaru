@@ -209,10 +209,10 @@ def test_a_folder_needs_a_library_basis():
     from mandacaru import Mandacaru
 
     with pytest.raises(ValueError, match="applies to a PAW-LCAO"):
-        Mandacaru(method="rhf", basis="HAO", paw_dataset="lda-fr")
+        Mandacaru(method="rhf", basis="NAO-AE", paw_dataset="lda-fr")
     # The functional's own set is chosen only where a library is read, so an
     # all-electron basis with xc="pbe" is not an error.
-    assert Mandacaru(method="dft", xc="pbe", basis="HAO").basis == "HAO"
+    assert Mandacaru(method="dft", xc="pbe", basis="NAO-AE").basis == "NAO-AE"
 
 
 @pytest.mark.parametrize("xc, folder", [

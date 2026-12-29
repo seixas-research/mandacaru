@@ -1,7 +1,7 @@
 //! Projection-based embedding in float32: every stage (the Kohn-Sham reference, the restricted
 //! open-shell state, localization, partition, the Huzinaga projector, the embedded SCF and the
-//! Hamiltonian) runs in `f32`, and the model is widened once, at the end, for the solvers. The
-//! recovery errors are printed; they are a few float32 units of the energy, not 1e-8.
+//! Hamiltonian) runs in `f32`, and the model the solvers take is `f32` too. The recovery errors
+//! are printed; they are a few float32 units of the energy, not 1e-8.
 use crate::paw_molecular_support::{analytic_shells, dataset, molecule_float32};
 use mandacaru_math::Context;
 use mandacaru_molecular::embedding::{
@@ -113,7 +113,7 @@ fn embedding_float32_open_shell_unrestricted_and_restricted_recover_the_whole_sy
 }
 
 #[test]
-fn embedding_float32_hamiltonian_is_widened_for_the_solvers_and_keeps_its_reference_energy() {
+fn embedding_float32_hamiltonian_stays_float32_and_keeps_its_reference_energy() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     {
         let integrals = hydrogen(&ctx, true);
@@ -126,9 +126,9 @@ fn embedding_float32_hamiltonian_is_widened_for_the_solvers_and_keeps_its_refere
             .unwrap();
         let report = &problem.diagnostics;
         let whole = (state.electronic_energy + integrals.nuclear) as f64;
-        assert!((problem.dft_in_dft_energy - whole).abs() < f64::from(TOLERANCE));
+        assert!((f64::from(problem.dft_in_dft_energy) - whole).abs() < f64::from(TOLERANCE));
         assert_eq!(problem.model.particles, [1, 1]);
-        // The model's constant and the float32 reference energy agree: the widening is exact.
+        // The model's constant and the reference energy of the float32 report.
         let reference = report["energy"]["reference"].as_f64().unwrap();
         eprintln!(
             "float32: model constant {:.7}, reference {reference:.7}, projector residual {:.2e}",

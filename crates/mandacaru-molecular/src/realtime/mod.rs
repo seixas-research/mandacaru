@@ -479,7 +479,26 @@ fn run<R: MolecularReal>(
             )
         })
     };
-    let x = along(&positions);
+    // Along a direction no orbital pair couples the generator is the rounding of the position
+    // integrals alone, not Hermitian relative to its own size, and the eigensolver that
+    // diagonalizes it refuses it. Against the length scale of the positions it is zero, and is
+    // taken as zero; any coupled generator keeps its bits.
+    let mut x = along(&positions);
+    let extent = positions
+        .iter()
+        .flat_map(|p| p.iter())
+        .fold(R::ONE, |largest, v| {
+            let size = mandacaru_math::Real::mag(*v);
+            if size > largest {
+                size
+            } else {
+                largest
+            }
+        });
+    let resolved = R::constant(state_m as f64) * <R as mandacaru_math::Real>::EPS * extent;
+    if x.iter().all(|z| z.norm_sqr() <= resolved * resolved) {
+        x.fill(Complex::new(R::ZERO, R::ZERO));
+    }
     let aliased_weight = aliased(&levels, &x, request.time_step);
     let raw_gradients = multipoles::gradient_integrals(integrals)?;
     let gradients: [DMatrix<R>; 3] = if spinor {

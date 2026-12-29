@@ -50,8 +50,13 @@ fn hole_parameters<S: Scalar, const N: usize>(
         t = bent * bent;
     }
     let t2 = t * t;
+    // `t^(5/2)` and its first two derivatives are zero at a vanishing contraction, where its third
+    // derivative is not finite: the curve arithmetic of the third-order kernel would form
+    // `0 * inf` there (a grid point of exactly zero density gradient). Its contribution to every
+    // coefficient of such a curve is zero.
+    let tail = if t.re() == 0. { Jet::c(0.) } else { t.pow(2.5) };
     let h = t * (0.00979681 + 0.0410834 * t)
-        / (1. + 0.187440 * t2 + 0.00120824 * t.pow(2.5) + 0.0347188 * t * t2);
+        / (1. + 0.187440 * t2 + 0.00120824 * tail + 0.0347188 * t * t2);
     let hs = t * h;
     let f = 6.4753871 * h + 0.47965830;
     let eg = if t.re() <= 0.08 * 0.08 {
@@ -91,6 +96,13 @@ fn e1_plus_log<S: Scalar, const N: usize>(x: Jet<S, N>) -> Jet<S, N> {
     const EULER: f64 = 0.577_215_664_901_532_9;
     if x.re() == 0. {
         return Jet::c(-EULER);
+    }
+    // In an arithmetic without float64's range the logarithm's slope `1/x` and its square pass
+    // the largest number as `x -> 0` (`x ~ t^2`: a flat density, a small squared slope), and the
+    // chain rule gives `0 * inf`. Below 1e-20 the analytic part is all of the value: the dropped
+    // `-x ln x` is under 5e-19, against `gamma` at one rounding (6e-8).
+    if S::LARGEST < f64::MAX && x.re() < 1e-20 {
+        return (1. - EULER) * x - EULER;
     }
     if x.re() < 3. {
         let mut term = x;
@@ -491,6 +503,60 @@ pub fn exchange_hole_replaced_curve_in<S: Real + Scalar>(
         return Err(invalid("nonfinite exchange hole curve"));
     }
     Ok((a, b))
+}
+/// The energy density, partials and second partials of the unpolarized exchange hole along the
+/// curve `(rho(t), sigma(t))` (each `[c0, c1, c2]`), as the coefficients of `1, t, t^2`: the `t`
+/// coefficient of a second partial is the third derivative along the curve (the noncollinear
+/// second change of a sphere's polarization). Zero at `rho <= 1e-12`.
+#[allow(clippy::type_complexity)]
+pub fn exchange_hole_replaced_curve_hessian_in<S: Real + Scalar>(
+    rho: [S; 3],
+    sigma: [S; 3],
+    omega: f64,
+    replacement: f64,
+) -> Result<([S; 3], [[S; 3]; 2], [[[S; 3]; 2]; 2])> {
+    if !omega.is_finite()
+        || omega < 0.
+        || !replacement.is_finite()
+        || rho.iter().chain(&sigma).any(|v| !Real::is_finite_value(*v))
+    {
+        return Err(invalid(
+            "exchange hole requires a finite curve and screening",
+        ));
+    }
+    let zero = [S::ZERO; 3];
+    if Scalar::re(rho[0]) <= 1e-12 {
+        return Ok((zero, [zero; 2], [[zero; 2]; 2]));
+    }
+    let c = super::tangent_seeds::<S, 2>(Scalar::re(rho[0]), [0.25, 4. / 3.]);
+    let seeded = |value: [S; 3], i: usize| {
+        Jet::<_, 2>::seeded(Jet::<_, 2>::seeded(Taylor2::new(value), i, c[i]), i, c[i])
+    };
+    let e = replaced_hole(
+        seeded(rho, 0),
+        seeded(sigma, 1),
+        omega,
+        replacement,
+        Quadrature::Direct,
+    )?;
+    let half = Taylor2::new([<S as Scalar>::constant(0.5), S::ZERO, S::ZERO]);
+    let first: [[S; 3]; 2] = std::array::from_fn(|i| e.d[i].v.c.map(|v| super::unseed(v, c[i])));
+    let second: [[[S; 3]; 2]; 2] = std::array::from_fn(|i| {
+        std::array::from_fn(|j| {
+            let mean = (e.d[i].d[j] + e.d[j].d[i]) * half;
+            mean.c.map(|v| super::unseed_partial(v, &[c[i], c[j]]))
+        })
+    });
+    if first
+        .iter()
+        .chain(second.iter().flatten())
+        .flatten()
+        .chain(&e.v.v.c)
+        .any(|v| !Real::is_finite_value(*v))
+    {
+        return Err(invalid("nonfinite exchange hole curve"));
+    }
+    Ok((e.v.v.c, first, second))
 }
 /// Full or short-range unpolarized exchange hole: input (rho,sigma),
 /// output (energy density, d/drho, d/dsigma).

@@ -1,6 +1,7 @@
-//! Checked uniform-grid radial eigensolves and not-a-knot cubic interpolation.
+//! Checked uniform-grid radial eigensolves and cubic interpolation of functions that end at a wall.
 use super::invalid;
-use mandacaru_math::{product, spline::Cubic, Buffer, Context, Result};
+use mandacaru_math::{product, spline::Cubic, Buffer, Context, Real, Result};
+use nalgebra::ComplexField;
 
 #[derive(Debug)]
 pub struct Table {
@@ -10,6 +11,9 @@ pub struct Table {
     second: Buffer<f64>,
     pub energy: f64,
     pub kinetic: f64,
+    /// The radial function of its channel that a `+U` request acts on
+    /// ([`super::Basis::correlated_function`]).
+    valence: bool,
 }
 impl Table {
     pub fn new(
@@ -45,37 +49,36 @@ impl Table {
         let mut second = ctx.allocate::<f64>(n)?;
         let mut upper = ctx.allocate::<f64>(n)?;
         let y = values.as_slice();
-        // Eliminate the two not-a-knot boundary equations before Thomas solve.
-        for i in 1..n - 1 {
+        // Not-a-knot at the nucleus, whose equation is eliminated before the Thomas solve, and a
+        // flat end at the wall: the function is zero from the wall on, so its interpolant has to
+        // arrive with slope zero. A grid point that crosses the wall then adds to the integrals
+        // continuously, and the energy of a geometry has no step there.
+        for i in 1..n {
             let left = knot(i) - knot(i - 1);
-            let right = knot(i + 1) - knot(i);
-            let (lower, diagonal, up) = if i == 1 {
-                (
-                    0.,
-                    left * (1. + left / right) + 2. * (left + right),
-                    right - left * left / right,
-                )
-            } else if i == n - 2 {
-                (
-                    left - right * right / left,
-                    2. * (left + right) + right * (1. + right / left),
-                    0.,
-                )
+            let (lower, diagonal, up, rhs) = if i == n - 1 {
+                (left, 2. * left, 0., -6. * (y[i] - y[i - 1]) / left)
             } else {
-                (left, 2. * (left + right), right)
+                let right = knot(i + 1) - knot(i);
+                let rhs = 6. * ((y[i + 1] - y[i]) / right - (y[i] - y[i - 1]) / left);
+                if i == 1 {
+                    (
+                        0.,
+                        left * (1. + left / right) + 2. * (left + right),
+                        right - left * left / right,
+                        rhs,
+                    )
+                } else {
+                    (left, 2. * (left + right), right, rhs)
+                }
             };
-            let rhs = 6. * ((y[i + 1] - y[i]) / right - (y[i] - y[i - 1]) / left);
             let pivot = diagonal - lower * upper.as_slice()[i - 1];
             upper.as_mut_slice()[i] = up / pivot;
             second.as_mut_slice()[i] = (rhs - lower * second.as_slice()[i - 1]) / pivot;
         }
-        for i in (1..n - 2).rev() {
+        for i in (1..n - 1).rev() {
             second.as_mut_slice()[i] -= upper.as_slice()[i] * second.as_slice()[i + 1];
         }
         second.as_mut_slice()[0] = 2. * second.as_slice()[1] - second.as_slice()[2];
-        let ratio = (end - knot(n - 2)) / step;
-        second.as_mut_slice()[n - 1] =
-            (1. + ratio) * second.as_slice()[n - 2] - ratio * second.as_slice()[n - 3];
         let mut kinetic = 0.;
         for i in 1..n - 1 {
             let r = i as f64 * step;
@@ -95,7 +98,17 @@ impl Table {
             second,
             energy,
             kinetic,
+            valence: false,
         })
+    }
+    /// This table marked as the valence shell of its channel.
+    pub(crate) fn into_valence(mut self) -> Self {
+        self.valence = true;
+        self
+    }
+    /// Whether this is the valence shell of its channel.
+    pub fn is_valence(&self) -> bool {
+        self.valence
     }
     pub fn radius(&self) -> f64 {
         self.end
@@ -175,43 +188,63 @@ impl Table {
 /// Without `tail_norms` each zeta splits the previous one at the radius leaving
 /// `split_norm` of its squared norm outside, halved for every further zeta. With
 /// them every zeta splits the first one, leaving `tail_norms[k]^2` outside.
-pub fn zeta_values(
+pub fn zeta_values<R: Real>(
     ctx: &Context,
-    r: &[f64],
-    first: &[f64],
+    r: &[R],
+    first: &[R],
     l: usize,
     count: usize,
     split_norm: f64,
     tail_norms: Option<&[f64]>,
-) -> Result<Vec<Buffer<f64>>> {
-    let fractions = tail_norms.map(|v| v.iter().map(|x| x.powi(2)).collect::<Vec<_>>());
-    zeta_values_by_fraction(ctx, r, first, l, count, split_norm, fractions.as_deref())
+) -> Result<Vec<Buffer<R>>> {
+    // The squares are formed in `R` (the options are rounded once).
+    let fractions = tail_norms.map(|v| {
+        v.iter()
+            .map(|&x| ComplexField::powi(R::constant(x), 2))
+            .collect::<Vec<_>>()
+    });
+    split_zetas(ctx, r, first, l, count, split_norm, fractions.as_deref())
 }
 /// [`zeta_values`] with the first-zeta tails given as the squared-norm fractions
 /// left outside the split radius (`tail_fractions[k]` rather than its square
 /// root): the convention of the polarization zetas.
-pub fn zeta_values_by_fraction(
+pub fn zeta_values_by_fraction<R: Real>(
     ctx: &Context,
-    r: &[f64],
-    first: &[f64],
+    r: &[R],
+    first: &[R],
     l: usize,
     count: usize,
     split_norm: f64,
     tail_fractions: Option<&[f64]>,
-) -> Result<Vec<Buffer<f64>>> {
+) -> Result<Vec<Buffer<R>>> {
+    let fractions = tail_fractions.map(|v| v.iter().map(|&x| R::constant(x)).collect::<Vec<_>>());
+    split_zetas(ctx, r, first, l, count, split_norm, fractions.as_deref())
+}
+/// The split of [`zeta_values_by_fraction`] with every number in `R`.
+fn split_zetas<R: Real>(
+    ctx: &Context,
+    r: &[R],
+    first: &[R],
+    l: usize,
+    count: usize,
+    split_norm: f64,
+    tail_fractions: Option<&[R]>,
+) -> Result<Vec<Buffer<R>>> {
     if count == 0
         || count > 4
         || !split_norm.is_finite()
         || !(0. ..1.).contains(&split_norm)
         || split_norm == 0.
         || tail_fractions.is_some_and(|v| {
-            v.len() < count - 1 || v.iter().any(|x| !x.is_finite() || *x <= 0. || *x >= 1.)
+            v.len() < count - 1
+                || v.iter()
+                    .any(|x| !x.is_finite_value() || *x <= R::ZERO || *x >= R::ONE)
         })
     {
         return Err(invalid("invalid zeta count or tail norms"));
     }
     let n = r.len();
-    if n < 4 || first.len() != n || r[0] < 0. || r.windows(2).any(|w| w[1] <= w[0]) {
+    if n < 4 || first.len() != n || r[0] < R::ZERO || r.windows(2).any(|w| w[1] <= w[0]) {
         return Err(invalid(
             "the zeta split needs matching values on an increasing grid from r >= 0",
         ));
@@ -219,14 +252,15 @@ pub fn zeta_values_by_fraction(
     mandacaru_math::finite(r, "zeta grid")?;
     mandacaru_math::finite(first, "zeta values")?;
     let l_i = i32::try_from(l).map_err(|_| invalid("angular momentum too large"))?;
-    let trapezoid = |f: &[f64]| {
+    let half = R::constant(0.5);
+    let trapezoid = |f: &[R]| {
         (1..n)
-            .map(|i| 0.5 * (f[i - 1] + f[i]) * (r[i] - r[i - 1]))
-            .sum::<f64>()
+            .map(|i| half * (f[i - 1] + f[i]) * (r[i] - r[i - 1]))
+            .fold(-R::ZERO, |sum, term| sum + term)
     };
     let _work = ctx.reserve(product(&[n, 24])?)?;
     let mut out = vec![ctx.copy_slice(first)?];
-    let mut fraction = split_norm;
+    let mut fraction = R::constant(split_norm);
     for zeta in 1..count {
         let previous = out[if tail_fractions.is_some() {
             0
@@ -238,48 +272,51 @@ pub fn zeta_values_by_fraction(
             fraction = tails[zeta - 1];
         }
         let density = (0..n)
-            .map(|i| previous[i].powi(2) * r[i].powi(2))
+            .map(|i| ComplexField::powi(previous[i], 2) * ComplexField::powi(r[i], 2))
             .collect::<Vec<_>>();
         let total = trapezoid(&density);
-        if total <= 0. {
+        if total <= R::ZERO {
             return Err(invalid("zero-norm radial function"));
         }
-        let mut inner = 0.;
+        let mut inner = R::ZERO;
         let mut best = 0;
-        let mut error = f64::INFINITY;
+        let mut error = R::constant(f64::INFINITY);
         for i in 0..n {
             if i > 0 {
-                inner += 0.5 * (density[i - 1] + density[i]) * (r[i] - r[i - 1]);
+                inner += half * (density[i - 1] + density[i]) * (r[i] - r[i - 1]);
             }
-            let diff = ((total - inner) / total - fraction).abs();
+            let diff = ((total - inner) / total - fraction).mag();
             if diff < error {
                 error = diff;
                 best = i;
             }
         }
         let radius = r[best.max(1)];
-        let spline = Cubic::new(ctx, ctx.copy_slice(r)?, ctx.copy_slice(previous)?)?;
+        let spline = Cubic::<R>::new(ctx, ctx.copy_slice(r)?, ctx.copy_slice(previous)?)?;
         let (value, slope) = spline.value_slope(radius);
-        let b = (l as f64 * value / radius - slope) / (2. * radius.powi(l_i + 1));
-        let a = value / radius.powi(l_i) + b * radius * radius;
-        let mut values = ctx.allocate::<f64>(n)?;
+        let b = (R::constant(l as f64) * value / radius - slope)
+            / (R::constant(2.) * ComplexField::powi(radius, l_i + 1));
+        let a = value / ComplexField::powi(radius, l_i) + b * radius * radius;
+        let mut values = ctx.allocate::<R>(n)?;
         for i in 0..n {
             if r[i] < radius {
-                values.as_mut_slice()[i] = previous[i] - r[i].powi(l_i) * (a - b * r[i] * r[i]);
+                values.as_mut_slice()[i] =
+                    previous[i] - ComplexField::powi(r[i], l_i) * (a - b * r[i] * r[i]);
             }
         }
-        if !values.as_slice().iter().any(|v| v.abs() > 1e-12) {
+        let zero = R::constant(1e-12);
+        if !values.as_slice().iter().any(|v| v.mag() > zero) {
             break;
         }
         let weight = (0..n)
-            .map(|i| values.as_slice()[i].powi(2) * r[i].powi(2))
+            .map(|i| ComplexField::powi(values.as_slice()[i], 2) * ComplexField::powi(r[i], 2))
             .collect::<Vec<_>>();
-        let norm = trapezoid(&weight).sqrt();
+        let norm = ComplexField::sqrt(trapezoid(&weight));
         for value in values.as_mut_slice() {
             *value /= norm;
         }
         out.push(values);
-        fraction *= 0.5;
+        fraction *= half;
     }
     Ok(out)
 }

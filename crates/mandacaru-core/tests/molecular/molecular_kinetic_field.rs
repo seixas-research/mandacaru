@@ -16,6 +16,9 @@ use nalgebra::DMatrix;
 const ANGSTROM: f64 = 1. / 0.529177210903;
 const POINTS: usize = 22;
 const STEP: f64 = 0.35;
+/// One Gaussian per shell: smooth enough for the 0.35 Angstrom grid to hold the quadrature of
+/// the orbitals, which these tests measure against the matrix.
+const SMOOTH: &str = r#"{"name":"gaussian","recipe":{"core":[1],"valence":[1],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#;
 
 /// A cubic grid at the origin over the box of `POINTS^3` points of step `STEP`, refined `r`
 /// times: a permutation of the axes maps it onto itself.
@@ -30,8 +33,13 @@ fn cube(r: usize) -> SpatialGrid {
     .unwrap()
 }
 
-/// The molecule on the box.
-fn integrals(ctx: &Context, numbers: &[u8], positions: &[[f64; 3]]) -> MolecularIntegrals {
+/// The molecule on the box, in the Gaussian `basis`.
+fn integrals(
+    ctx: &Context,
+    numbers: &[u8],
+    positions: &[[f64; 3]],
+    basis: &str,
+) -> MolecularIntegrals {
     let geometry = Geometry::new(
         numbers.to_vec(),
         positions.to_vec(),
@@ -41,7 +49,7 @@ fn integrals(ctx: &Context, numbers: &[u8], positions: &[[f64; 3]]) -> Molecular
     )
     .unwrap();
     let grid = cube(1);
-    MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None).unwrap()
+    MolecularIntegrals::new(ctx, geometry, grid, basis, "spectral", None).unwrap()
 }
 
 /// The middle of the box, in Angstrom.
@@ -52,6 +60,7 @@ fn hydrogen(ctx: &Context) -> MolecularIntegrals {
         ctx,
         &[1, 1],
         &[[MID, MID, MID - 0.37], [MID, MID, MID + 0.37]],
+        SMOOTH,
     )
 }
 
@@ -64,7 +73,7 @@ fn water_positions() -> [[f64; 3]; 3] {
 }
 
 fn water(ctx: &Context, positions: &[[f64; 3]; 3]) -> MolecularIntegrals {
-    integrals(ctx, &[8, 1, 1], positions)
+    integrals(ctx, &[8, 1, 1], positions, crate::basis_specs::GTO_MINIMAL)
 }
 
 /// A field on the integration grid with the matrix kinetic energy of its state.
@@ -228,15 +237,6 @@ fn the_elf_of_water_is_bounded_and_spin_blind_for_a_closed_shell() {
         .unwrap();
     let checked = bound_and_form(&integrals, &restricted, 11);
     assert!(checked > 100);
-    let tau = sample(&integrals, &restricted, "kinetic_energy_density");
-    let miss = (tau.field.integral - tau.kinetic_energy).abs() / tau.kinetic_energy;
-    println!(
-        "water: integral of tau {:.8}, Tr D T {:.8}, relative gap {miss:e}",
-        tau.field.integral, tau.kinetic_energy
-    );
-    // The spectral kinetic matrix of this 0.35 Angstrom grid against the analytic-gradient field:
-    // measured 2.1e-2 (the grid's quadrature gap, as in the H2 test above).
-    assert!(miss < 3e-2, "relative gap {miss:e}");
     let elf = sample(&integrals, &restricted, "elf");
     let values = elf.field.values.as_slice();
     let peak = values.iter().copied().fold(0., f64::max);

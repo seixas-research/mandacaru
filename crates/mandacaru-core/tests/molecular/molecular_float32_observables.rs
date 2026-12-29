@@ -29,7 +29,7 @@ fn bound(ulps: f64, scale: f64) -> f64 {
     ulps * f64::from(f32::EPSILON) * scale
 }
 
-const BASIS: &str = r#"{"name":"HAO"}"#;
+const BASIS: &str = crate::basis_specs::GTO_MINIMAL;
 
 /// A bent hydrogen chain of four atoms (Angstrom) on a coarse grid.
 fn molecule() -> (Geometry, SpatialGrid) {

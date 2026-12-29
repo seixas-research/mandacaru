@@ -18,14 +18,6 @@ use std::sync::{Arc, Mutex};
 
 /// A complex matrix of the calculation's scalar.
 type Matrix<R = f64> = DMatrix<Complex<R>>;
-/// A complex matrix as float64 numbers.
-fn widened_complex<R: MolecularReal>(m: &Matrix<R>) -> Matrix<f64> {
-    m.map(|v| C64::new(v.re.widen(), v.im.widen()))
-}
-/// The inverse of [`widened_complex`].
-fn narrowed_complex<R: MolecularReal>(m: &Matrix<f64>) -> Matrix<R> {
-    m.map(|v| Complex::new(R::narrow(v.re), R::narrow(v.im)))
-}
 /// The refusal of a mean-field request: an unknown method name or invalid controls.
 const INVALID_SCF: &str = "invalid SCF method, occupation, iteration budget or tolerance";
 /// Multi-level integration-grid SCF strategy for `NAO-AE`.
@@ -120,6 +112,52 @@ impl ScfOptions {
         Ok(())
     }
 }
+/// The thresholds float32 put above the ones asked for, `(asked, used)`, for the run log; both
+/// `None` in float64.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Raised<R = f64> {
+    /// The residual threshold of the SCF.
+    pub residual: Option<(R, R)>,
+    /// What a requested multigrid mode did (`None` when none was requested).
+    pub multigrid: Option<MultigridNote>,
+}
+/// The run log's account of an explicit `multigrid_scf` request: the mode, the Fock builds it
+/// made on each grid and, when the mode could not run or cannot gain, why.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultigridNote {
+    pub mode: &'static str,
+    /// Fock builds of the target grid and of the level-0 grid inside the multigrid cycle
+    /// (both zero when it did not run).
+    pub target: usize,
+    pub coarse: usize,
+    pub reason: Option<&'static str>,
+}
+impl MultigridNote {
+    pub fn not_run(mode: &'static str, reason: &'static str) -> Self {
+        Self {
+            mode,
+            target: 0,
+            coarse: 0,
+            reason: Some(reason),
+        }
+    }
+    pub fn line(&self) -> String {
+        let reason = self.reason.map_or(String::new(), |r| format!("; {r}"));
+        if self.target == 0 && self.coarse == 0 {
+            format!("{} not run{reason}", self.mode)
+        } else if self.target == 0 {
+            format!(
+                "{}: {} level-0 Fock builds, then DIIS on the target grid{reason}",
+                self.mode, self.coarse
+            )
+        } else {
+            format!(
+                "{}: {} target-grid and {} level-0 Fock builds{reason}",
+                self.mode, self.target, self.coarse
+            )
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Iteration<R = f64> {
     pub iteration: usize,
@@ -149,6 +187,8 @@ pub struct MeanField<R: MolecularReal = f64> {
     pub entropy_energy: R,
     /// Kohn-Sham: the Fermi-Dirac width of the occupations, in Hartree.
     pub smearing_width: Option<R>,
+    /// float32: what was put above the thresholds asked for.
+    pub raised: Raised<R>,
     /// Hartree by which an occupied level lies above an empty one when the Kohn-Sham state
     /// is not aufbau (a near-degenerate frontier off a symmetry axis); `None` when it is.
     pub aufbau_inversion: Option<R>,
@@ -160,6 +200,9 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// Whether `model_orbitals` was put into the point-group-adapted frame rather than the
     /// lab-frame operator gauge (analytic frame response is unavailable for adapted frames).
     pub(super) frame_adapted: bool,
+    /// A degenerate cluster of a supercell's orbitals that no periodic operator separated
+    /// ([`Self::fix_frame`]).
+    pub(super) frame_unresolved: bool,
     model: Mutex<Option<Arc<Model<R>>>>,
     pub kramers_pairing: R,
     pub functional: Option<String>,
@@ -170,6 +213,9 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// The point group the density was projected onto (`ScfOptions::symmetrize`); `None` when the
     /// SCF did not project. The one record of the group, which the run log reports.
     pub projection: Option<ProjectionGroup>,
+    /// The point-group wedge of the integration grid a Kohn-Sham SCF swept (`NAO-AE`, whose
+    /// `symmetrize` projects no density); `None` when every sweep covered the whole grid.
+    pub grid_wedge: Option<crate::atom_centered::groups::GroupSummary>,
     pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference<R>>>,
     /// Implicit continuum solvation summary (present when solved with `solvent=...` on `NAO-AE`).
     pub solvation: Option<mandacaru_periodic::solvation::SolvationState>,
@@ -178,6 +224,16 @@ pub struct MeanField<R: MolecularReal = f64> {
 pub(super) fn density<R: MolecularReal>(c: &Matrix<R>, n: usize) -> Matrix<R> {
     let occupied = c.columns(0, n);
     occupied * occupied.adjoint()
+}
+/// `solve` of the Fock matrix `f` as passed; when the eigensolver refuses it, of its Hermitian
+/// part. A device's products sum in another order than the conjugate element, and the SCF's
+/// extrapolation can carry that rounding past what the eigensolver accepts. A matrix it accepts
+/// is solved unchanged.
+pub(crate) fn solve_fock<R: MolecularReal, T>(
+    f: Matrix<R>,
+    solve: impl Fn(Matrix<R>) -> Result<T>,
+) -> Result<T> {
+    solve(f.clone()).or_else(|_| solve(hermitian(f)))
 }
 pub(super) fn hermitian<R: MolecularReal>(m: Matrix<R>) -> Matrix<R> {
     (&m + m.adjoint()) * Complex::new(R::constant(0.5), R::ZERO)
@@ -227,15 +283,11 @@ pub(super) fn jk<R: MolecularReal>(
         base, correction, ..
     } = eri
     {
-        let (j, k) = jk(base, m, d);
-        let (mut j, mut k) = (widened_complex(&j), widened_complex(&k));
-        let wide = widened_complex(d);
+        let (mut j, mut k) = jk(base, m, d);
         for (weight, factor) in correction.iter() {
-            let charge = factor.trace_with(&wide);
-            factor.add_scaled(&mut j, charge * weight);
-            factor.add_conjugate(&wide, &mut k, C64::new(weight, 0.));
+            R::add_pair_jk(factor, weight, d, &mut j, &mut k);
         }
-        return (narrowed_complex(&j), narrowed_complex(&k));
+        return (j, k);
     }
     let mut j = Matrix::<R>::zeros(m, m);
     let mut k = Matrix::<R>::zeros(m, m);
@@ -483,6 +535,31 @@ impl<R: MolecularReal> Diis<R> {
     /// newest of the window of 8.
     fn record(&mut self, f: &[Matrix<R>], d: &[Matrix<R>]) {
         let errors: Vec<_> = f.iter().zip(d).map(|(f, d)| f * d - d * f).collect();
+        self.push(f, errors);
+    }
+    /// The Pulay combination of the stored values of any fixed-point iteration: `values` is the
+    /// newest iterate, `errors` its distance from a solution (the amplitude equations use the
+    /// change of the sweep); the newest iterate itself when the window gives no weights.
+    pub(super) fn mix(&mut self, values: &[Matrix<R>], errors: Vec<Matrix<R>>) -> Vec<Matrix<R>> {
+        self.push(values, errors);
+        let Some(weights) = self.weights() else {
+            return values.to_vec();
+        };
+        (0..values.len())
+            .map(|block| {
+                self.focks
+                    .iter()
+                    .zip(&weights)
+                    .map(|(f, w)| &f[block] * Complex::new(*w, R::ZERO))
+                    .fold(
+                        Matrix::<R>::zeros(values[block].nrows(), values[block].ncols()),
+                        |a, b| a + b,
+                    )
+            })
+            .collect()
+    }
+    /// Store an iterate and its error as the newest of the window of 8.
+    fn push(&mut self, f: &[Matrix<R>], errors: Vec<Matrix<R>>) {
         self.errors.push(errors);
         self.focks.push(f.to_vec());
         if self.focks.len() > 8 {
@@ -741,6 +818,32 @@ fn non_aufbau<R: MolecularReal>(
         .larger(R::SCF_ENERGY_ULPS * R::EPS * high.mag().larger(low.mag()));
     (high > low + margin).then_some((i, a))
 }
+/// A converged determinant that a level shift holds above an empty level: the orbitals its
+/// `density` spans are put first (levels along), since every response takes the first `n` columns
+/// as the occupied ones. Returns by how much the highest occupied level lies above the lowest
+/// empty one; `None`, with nothing moved, for an aufbau state.
+fn occupied_first<R: MolecularReal>(
+    c: &mut Matrix<R>,
+    levels: &mut [R],
+    density: &Matrix<R>,
+    n: usize,
+) -> Option<R> {
+    let held = density * &*c;
+    let (occupied, empty): (Vec<usize>, Vec<usize>) =
+        (0..c.ncols()).partition(|&k| c.column(k).dotc(&held.column(k)).re > R::constant(0.5));
+    if occupied.len() != n || occupied.iter().copied().eq(0..n) {
+        return None;
+    }
+    let inversion = levels[*occupied.last()?] - levels[*empty.first()?];
+    let order: Vec<usize> = occupied.into_iter().chain(empty).collect();
+    let (columns, values) = (c.clone(), levels.to_vec());
+    for (to, &from) in order.iter().enumerate() {
+        c.set_column(to, &columns.column(from));
+        levels[to] = values[from];
+    }
+    Some(inversion)
+}
+
 /// The SCF from the orbitals `c`. The first `settle` iterations take the level-shifted Fock
 /// without DIIS ([`SETTLE_SHIFT`]; a restart off a saddle); DIIS then starts from an empty history.
 /// With a `projector` every density the Fock matrix is built from is first projected onto the
@@ -810,6 +913,14 @@ fn iterate<R: MolecularReal>(
         }
         // The energy the scalar cannot resolve at this size (zero in float64).
         let unresolved = resolved_energy * current.mag();
+        // A commutator of matrices whose elements carry core energies has their rounding: for a
+        // heavy atom in float32 the residual floor is a quarter of the energy's, above the fixed
+        // one from about 130 Ha of total energy on. float64 keeps the threshold as it was.
+        let residual_tolerance = if std::mem::size_of::<R>() == 4 {
+            integrals.residual_threshold(tolerance, current)
+        } else {
+            residual_tolerance
+        };
         let settling = iteration <= settle;
         if settling {
             shift = R::constant(SETTLE_SHIFT);
@@ -898,6 +1009,15 @@ fn iterate<R: MolecularReal>(
             c[spin] = canonical;
         }
     }
+    let mut aufbau_inversion: Option<R> = None;
+    if method == SpinRep::Unrestricted && converged {
+        for (spin, (c, levels)) in c.iter_mut().zip(&mut energies).enumerate() {
+            if let Some(inversion) = occupied_first(c, levels, &d[spin], occupations[spin]) {
+                aufbau_inversion =
+                    Some(aufbau_inversion.map_or(inversion, |a| a.larger(inversion)));
+            }
+        }
+    }
     let candidate = Candidate {
         energy: final_energy,
         converged,
@@ -907,7 +1027,7 @@ fn iterate<R: MolecularReal>(
         energies,
         unstable_pair,
         occupations: None,
-        aufbau_inversion: None,
+        aufbau_inversion,
         entropy: R::ZERO,
     };
     if let Some(session) = session {
@@ -942,6 +1062,38 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// Those of the scalar `R`, and those of float32 when the orbital samples (and so every
     /// density, potential and Poisson solve built from them) are stored in float32 under a wider
     /// arithmetic; zero for float64 samples in float64.
+    /// The residual threshold of a float32 SCF at an energy of this size: the one asked for,
+    /// the fixed floor, or a quarter of the energy's floor (the rounding of a commutator of
+    /// matrices that carry core energies), whichever is largest.
+    pub(crate) fn residual_threshold(&self, asked: R, energy: R) -> R {
+        let (residual, per_energy) = self.scf_resolution();
+        asked
+            .larger(residual)
+            .larger(R::constant(0.25) * (per_energy * energy.mag()))
+    }
+
+    /// The residual threshold of a Kohn-Sham SCF at an energy of this size: the one asked for
+    /// or the fixed floor, and in float32 also one rounding unit of the energy (the orbital
+    /// gradient of a Fock matrix with core energies carries noise of a fraction of that unit:
+    /// 6e-5 to 9e-5 Ha at the 2584 Ha of HBr, against a fixed floor of 3e-5).
+    pub(crate) fn kohn_sham_threshold(&self, asked: R, energy: R) -> R {
+        let floor = asked.larger(self.scf_resolution().0);
+        if std::mem::size_of::<R>() != 4 {
+            return floor;
+        }
+        floor.larger(R::EPS * energy.mag())
+    }
+
+    /// `(asked, used)` when the float32 threshold is above the one asked for.
+    pub(crate) fn raised_residual(&self, tolerance: f64, energy: R) -> Option<(R, R)> {
+        if std::mem::size_of::<R>() != 4 {
+            return None;
+        }
+        let asked = R::constant(tolerance);
+        let used = self.residual_threshold(asked, energy);
+        (used > asked).then_some((asked, used))
+    }
+
     pub(crate) fn scf_resolution(&self) -> (R, R) {
         let own = (R::SCF_RESIDUAL_FLOOR, R::SCF_ENERGY_ULPS * R::EPS);
         match self.precision() {
@@ -958,13 +1110,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
 }
 mod checkpoint;
-mod driver;
 mod convert;
+mod driver;
 mod stability;
 mod symmetrize;
 use stability::{
-    follow_instabilities, lowest_mode, second_order_descent, HESSIAN_TOLERANCE, SETTLE_ITERATIONS,
-    SETTLE_SHIFT,
+    follow_instabilities, lowest_mode, second_order_descent, shifted_descent, HESSIAN_TOLERANCE,
+    SETTLE_ITERATIONS, SETTLE_SHIFT,
 };
 pub use stability::{OrbitalHessian, DENSE_HESSIAN_LIMIT, STABILITY_TOLERANCE};
 pub(crate) use symmetrize::DensityProjector;
@@ -1186,10 +1338,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             aufbau_inversion: best.aufbau_inversion,
             entropy_energy: best.entropy,
             smearing_width: None,
+            raised: Raised {
+                residual: match xc {
+                    None => self.raised_residual(options.tolerance, best.energy),
+                    Some(_) => {
+                        let asked = R::constant(options.tolerance);
+                        let used = self.kohn_sham_threshold(asked, best.energy);
+                        (std::mem::size_of::<R>() == 4 && used > asked).then_some((asked, used))
+                    }
+                },
+                multigrid: None,
+            },
             natural_occupations,
             model_orbitals,
             frame_error: None,
             frame_adapted: false,
+            frame_unresolved: false,
             model: Mutex::new(None),
             kramers_pairing,
             functional: xc.map(|v| v.0.to_string()),
@@ -1198,6 +1362,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             hubbard_energy: hubbard.as_ref().map(|v| v.0),
             hubbard: hubbard.map(|v| v.1),
             projection: projector.map(|projector| projector.record()),
+            grid_wedge: xc.and_then(|_| self.atomic.as_ref()?.swept_group()),
             periodic_reference: None,
             solvation: self.solvent.as_ref().and_then(|s| s.last_state()),
             _memory: workspace,
@@ -1253,6 +1418,45 @@ impl<R: MolecularReal> MeanField<R> {
     }
 }
 impl<R: MolecularReal> MeanField<R> {
+    /// The lines of `[SCF SETUP]` for the thresholds float32 raised (none in float64).
+    pub fn raised_labels(&self) -> Vec<(&'static str, String)> {
+        let line = |(asked, used): (R, R), unit: &str, reason: &str| {
+            format!(
+                "requested {:.1e}{unit}, used {:.1e}{unit} ({reason})",
+                asked.report(),
+                used.report()
+            )
+        };
+        // Smeared (Kohn-Sham) occupations only: the shells that share one occupation.
+        let window = self.smearing_width.and_then(|_| {
+            let mut levels = self.energies.iter().flatten().copied();
+            let first = levels.next()?;
+            let deepest = levels.fold(first, |a, b| if b < a { b } else { a });
+            let used = super::occupation::degeneracy_window(deepest);
+            let asked = R::constant(super::occupation::DEGENERACY_WINDOW);
+            let reason = "float32: levels closer than 16 rounding units of the deepest one \
+                          share their occupation";
+            (used > asked).then(|| {
+                (
+                    "float32_degeneracy_window",
+                    line((asked, used), " Ha", reason),
+                )
+            })
+        });
+        let residual = self.raised.residual.map(|pair| {
+            let reason = "float32 floor: what the SCF residual resolves";
+            ("float32_scf_residual", line(pair, "", reason))
+        });
+        let multigrid = self
+            .raised
+            .multigrid
+            .map(|note| ("multigrid_scf", note.line()));
+        window
+            .into_iter()
+            .chain(residual)
+            .chain(multigrid)
+            .collect()
+    }
     /// How the state occupies its orbitals, as the run log writes it: `aufbau` (every
     /// occupation 0 or 1), `fractional (Fermi-Dirac, width W Ha, -TS X Ha)` (a Kohn-Sham state
     /// with a degenerate or nearly degenerate frontier), or `not aufbau (inversion X Ha)` when

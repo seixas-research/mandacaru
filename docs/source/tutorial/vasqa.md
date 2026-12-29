@@ -369,8 +369,8 @@ six geometries kept their transfer (overlaps 0.971 to 1.000) and the relaxation
 converged in 7 steps.
 
 Run relaxations and dynamics in the PAW-LCAO basis: its forces are the ones to
-trust. All-electron bases such as HAO leave the compact core functions unresolved
-at practical grid spacings.
+trust. Bases integrated on the uniform grid, such as the Gaussian families, leave the compact
+core functions unresolved at practical grid spacings.
 
 ```python
 from ase import Atoms

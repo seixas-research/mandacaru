@@ -70,7 +70,7 @@ pub(super) fn screened_channels<'a, R: MolecularReal>(
     // The table reaches the farthest grid point of any atom, as the setup's own
     // (per atom) does; one spline per distinct shape. Convexity of Euclidean distance
     // guarantees the maximum occurs at one of the eight grid corners.
-    let mut largest = 0f64;
+    let mut largest = R::ZERO;
     let [nx, ny, nz] = integrals.grid.index.shape();
     for ix in [0, nx.saturating_sub(1)] {
         for iy in [0, ny.saturating_sub(1)] {
@@ -78,10 +78,11 @@ pub(super) fn screened_channels<'a, R: MolecularReal>(
                 let k = (ix * ny + iy) * nz + iz;
                 let point = integrals.grid.point(k);
                 for center in positions {
-                    largest = largest.max(distance(
-                        std::array::from_fn(|i| point[i] - center[i]),
-                        [0.; 3],
-                    ));
+                    let far = distance(
+                        std::array::from_fn(|i| R::constant(point[i] - center[i])),
+                        [R::ZERO; 3],
+                    );
+                    largest = nalgebra::RealField::max(largest, far);
                 }
             }
         }
@@ -95,7 +96,7 @@ pub(super) fn screened_channels<'a, R: MolecularReal>(
                 // The table and its curvature are formed in the scalar of the calculation.
                 let spline = Arc::new(long_range_shape_spline_in::<R>(
                     &integrals.context,
-                    largest,
+                    largest.report(),
                     channel.radius,
                     channel.l,
                     omega,

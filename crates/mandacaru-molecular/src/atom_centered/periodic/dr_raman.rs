@@ -23,13 +23,13 @@
 use super::driver::{solve_filed, Held, Problem};
 use super::lattice::{self, Cell};
 use super::phonon_dispersion::{
-    phonon_dispersion_and_epc, ForceConstantModel, PhononDispersionRequest, RealSpaceEpc,
+    phonon_dispersion_and_epc_in, ForceConstantModel, PhononDispersionRequest, RealSpaceEpc,
     AMU_TO_ME, HA_TO_CM1,
 };
 use super::solid::Solid;
 use crate::atom_centered::grid::Level;
 use crate::invalid;
-use crate::real::MolecularReal;
+use crate::real::{ordered_sum, MolecularReal};
 use mandacaru_math::{linalg::eigen, Context, Geometry, LengthUnit, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
@@ -48,7 +48,10 @@ pub enum DefectModel {
     /// in the Löwdin orthonormal frame (activates intervalley D and intravalley D' peaks).
     OnSite { strength_ha: f64, atom: usize },
     /// Screened Coulomb impurity $V_0 / (|\mathbf{q}| + q_{\text{TF}})$ in the Löwdin frame.
-    ScreenedCoulomb { strength_ha: f64, q_tf_bohr_inv: f64 },
+    ScreenedCoulomb {
+        strength_ha: f64,
+        q_tf_bohr_inv: f64,
+    },
 }
 
 /// Request parameters for Double-Resonance Raman spectroscopy.
@@ -91,6 +94,8 @@ pub struct DoubleResonanceRequest {
     pub band_window_ev: f64,
     /// Minimum phonon frequency (cm^-1) included in DR scattering (filters acoustic $\omega \to 0$, default `100.0`).
     pub min_phonon_cm1: f64,
+    /// The Cartesian directions (0, 1, 2) of the phonon displacements; `None` is all three.
+    pub displacement_directions: Option<Vec<usize>>,
 }
 
 impl Default for DoubleResonanceRequest {
@@ -117,35 +122,36 @@ impl Default for DoubleResonanceRequest {
             },
             band_window_ev: 4.5,
             min_phonon_cm1: 100.0,
+            displacement_directions: None,
         }
     }
 }
 
 /// Spectrum for a single laser excitation energy $E_L$.
 #[derive(Clone, Debug)]
-pub struct DoubleResonanceSpectrum {
+pub struct DoubleResonanceSpectrum<R: MolecularReal = f64> {
     pub laser_energy_ev: f64,
-    pub raman_shift_cm1: Vec<f64>,
-    pub intensity_first_order: Vec<f64>,
-    pub intensity_defect: Vec<f64>,
-    pub intensity_two_phonon: Vec<f64>,
-    pub intensity_total: Vec<f64>,
+    pub raman_shift_cm1: Vec<R>,
+    pub intensity_first_order: Vec<R>,
+    pub intensity_defect: Vec<R>,
+    pub intensity_two_phonon: Vec<R>,
+    pub intensity_total: Vec<R>,
 }
 
 /// Complete Double-Resonance Raman result across one or more laser energies.
 #[derive(Clone, Debug)]
-pub struct DoubleResonanceResult {
-    pub fermi_ev: f64,
+pub struct DoubleResonanceResult<R: MolecularReal = f64> {
+    pub fermi_ev: R,
     pub dense_kmesh: [usize; 3],
     pub q_mesh: [usize; 3],
     pub supercell: [usize; 3],
-    pub gamma_phonons_cm1: Vec<f64>,
-    pub spectra: Vec<DoubleResonanceSpectrum>,
+    pub gamma_phonons_cm1: Vec<R>,
+    pub spectra: Vec<DoubleResonanceSpectrum<R>>,
     /// Phonon dispersion model retained for optional follow-up queries.
-    pub phonon_model: ForceConstantModel,
+    pub phonon_model: ForceConstantModel<R>,
 }
 
-impl DoubleResonanceResult {
+impl<R: MolecularReal> DoubleResonanceResult<R> {
     pub fn to_txt(&self) -> String {
         let mut out = String::from("[DOUBLE-RESONANCE RAMAN]\n");
         out.push_str(&format!(
@@ -159,20 +165,23 @@ impl DoubleResonanceResult {
             self.q_mesh[0],
             self.q_mesh[1],
             self.q_mesh[2],
-            self.fermi_ev,
+            self.fermi_ev.report(),
         ));
         let gam: Vec<String> = self
             .gamma_phonons_cm1
             .iter()
-            .map(|w| format!("{w:.1}"))
+            .map(|w| format!("{:.1}", w.report()))
             .collect();
         out.push_str(&format!("gamma_phonons_cm1: [{}]\n", gam.join(", ")));
         for sp in &self.spectra {
-            let peak_of = |vals: &[f64]| -> (f64, f64) {
+            // The text block prints numbers; nothing is computed from them.
+            let peak_of = |vals: &[R]| -> (f64, f64) {
                 vals.iter()
                     .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map_or((0.0, 0.0), |(i, &v)| (sp.raman_shift_cm1[i], v))
+                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                    .map_or((0.0, 0.0), |(i, &v)| {
+                        (sp.raman_shift_cm1[i].report(), v.report())
+                    })
             };
             let (p1, i1) = peak_of(&sp.intensity_first_order);
             let (pd, id) = peak_of(&sp.intensity_defect);
@@ -188,42 +197,48 @@ impl DoubleResonanceResult {
 
 /// Real-space NAO tight-binding Fourier interpolator for `(F(k), S(k), P_alpha(k))`.
 #[derive(Clone, Debug)]
-pub struct NaoTightBindingInterpolator {
+pub struct NaoTightBindingInterpolator<R: MolecularReal = f64> {
     pub m: usize,
     pub r_vectors: Vec<[i32; 3]>,
-    pub f_r: Vec<DMatrix<Complex<f64>>>,
-    pub s_r: Vec<DMatrix<Complex<f64>>>,
-    pub p_r: Vec<[DMatrix<Complex<f64>>; 3]>,
+    pub f_r: Vec<DMatrix<Complex<R>>>,
+    pub s_r: Vec<DMatrix<Complex<R>>>,
+    pub p_r: Vec<[DMatrix<Complex<R>>; 3]>,
 }
 
 /// Diagonalized Bloch state at one dense k-point.
 #[derive(Clone, Debug)]
-pub struct BlochKData {
+pub struct BlochKData<R: MolecularReal = f64> {
     pub k_frac: [f64; 3],
-    pub energies: Vec<f64>,
+    pub energies: Vec<R>,
     /// AO-frame eigenvectors `C(k)` (`C^+ S C = I`).
-    pub coeffs: DMatrix<Complex<f64>>,
+    pub coeffs: DMatrix<Complex<R>>,
     /// Löwdin-frame eigenvectors `U(k) = S^{1/2}(k) C(k)` (`U^+ U = I`, for defect matrix elements).
-    pub lowdin_coeffs: DMatrix<Complex<f64>>,
+    pub lowdin_coeffs: DMatrix<Complex<R>>,
     /// Raw Hermitian AO momentum matrices `P_alpha(k)`.
-    pub p_ao: [DMatrix<Complex<f64>>; 3],
+    pub p_ao: [DMatrix<Complex<R>>; 3],
     /// Band-frame momentum matrix elements `<psi_{m,k}| p_alpha |psi_{n,k}>`.
-    pub p_band: [DMatrix<Complex<f64>>; 3],
+    pub p_band: [DMatrix<Complex<R>>; 3],
 }
 
-impl NaoTightBindingInterpolator {
+impl<R: MolecularReal> NaoTightBindingInterpolator<R> {
     /// Build real-space `(F(R), S(R), P(R))` by exact inverse Fourier transform from an unreduced
     /// coarse mesh `mesh = [n0, n1, n2]`.
     pub fn from_coarse_mesh(
         mesh: [usize; 3],
         cell: [[f64; 3]; 3],
         k_fracs: &[[f64; 3]],
-        data: &[(DMatrix<Complex<f64>>, DMatrix<Complex<f64>>, [DMatrix<Complex<f64>>; 3])],
+        data: &[(
+            DMatrix<Complex<R>>,
+            DMatrix<Complex<R>>,
+            [DMatrix<Complex<R>>; 3],
+        )],
     ) -> Result<Self> {
         let [n0, n1, n2] = mesh;
         let nk = k_fracs.len();
         if nk != n0 * n1 * n2 || data.len() != nk {
-            return Err(invalid("coarse mesh k-point count mismatch in NAO interpolator"));
+            return Err(invalid(
+                "coarse mesh k-point count mismatch in NAO interpolator",
+            ));
         }
         let m = data[0].0.nrows();
         // Build minimum-image R vectors of the coarse Born-von Karman supercell
@@ -232,7 +247,7 @@ impl NaoTightBindingInterpolator {
             for j in 0..n1 {
                 for k in 0..n2 {
                     let mut best = [i as i32, j as i32, k as i32];
-                    let mut best_d2 = f64::INFINITY;
+                    let mut best_d2 = R::constant(f64::INFINITY);
                     for s0 in -1i32..=1 {
                         for s1 in -1i32..=1 {
                             for s2 in -1i32..=1 {
@@ -241,14 +256,13 @@ impl NaoTightBindingInterpolator {
                                     j as i32 + s1 * n1 as i32,
                                     k as i32 + s2 * n2 as i32,
                                 ];
-                                let d2: f64 = (0..3)
-                                    .map(|x| {
-                                        let v = cand[0] as f64 * cell[0][x]
-                                            + cand[1] as f64 * cell[1][x]
-                                            + cand[2] as f64 * cell[2][x];
-                                        v * v
-                                    })
-                                    .sum();
+                                let d2: R = ordered_sum((0..3).map(|x| {
+                                    let n = cand.map(|n| R::constant(f64::from(n)));
+                                    let v = n[0] * R::constant(cell[0][x])
+                                        + n[1] * R::constant(cell[1][x])
+                                        + n[2] * R::constant(cell[2][x]);
+                                    v * v
+                                }));
                                 if d2 < best_d2 {
                                     best_d2 = d2;
                                     best = cand;
@@ -260,18 +274,16 @@ impl NaoTightBindingInterpolator {
                 }
             }
         }
-        let inv_nk = 1.0 / nk as f64;
-        let mut f_r = vec![DMatrix::<Complex<f64>>::zeros(m, m); nk];
-        let mut s_r = vec![DMatrix::<Complex<f64>>::zeros(m, m); nk];
-        let mut p_r: Vec<[DMatrix<Complex<f64>>; 3]> = (0..nk)
-            .map(|_| std::array::from_fn(|_| DMatrix::<Complex<f64>>::zeros(m, m)))
+        let inv_nk = R::ONE / R::constant(nk as f64);
+        let mut f_r = vec![DMatrix::<Complex<R>>::zeros(m, m); nk];
+        let mut s_r = vec![DMatrix::<Complex<R>>::zeros(m, m); nk];
+        let mut p_r: Vec<[DMatrix<Complex<R>>; 3]> = (0..nk)
+            .map(|_| std::array::from_fn(|_| DMatrix::<Complex<R>>::zeros(m, m)))
             .collect();
 
         for (ir, &rv) in r_vectors.iter().enumerate() {
             for (ik, &kf) in k_fracs.iter().enumerate() {
-                let angle = -2.0
-                    * PI
-                    * (kf[0] * rv[0] as f64 + kf[1] * rv[1] as f64 + kf[2] * rv[2] as f64);
+                let angle = R::constant(-2.0 * PI) * turns(kf, rv);
                 let ph = Complex::new(angle.cos(), angle.sin()) * inv_nk;
                 f_r[ir] += &data[ik].0 * ph;
                 s_r[ir] += &data[ik].1 * ph;
@@ -290,15 +302,13 @@ impl NaoTightBindingInterpolator {
     }
 
     /// Evaluate and diagonalize the interpolated Bloch problem at fractional wavevector `k_frac`.
-    pub fn evaluate_k(&self, k_frac: [f64; 3]) -> Result<BlochKData> {
+    pub fn evaluate_k(&self, k_frac: [f64; 3]) -> Result<BlochKData<R>> {
         let m = self.m;
-        let mut fk = DMatrix::<Complex<f64>>::zeros(m, m);
-        let mut sk = DMatrix::<Complex<f64>>::zeros(m, m);
-        let mut pk: [DMatrix<Complex<f64>>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
+        let mut fk = DMatrix::<Complex<R>>::zeros(m, m);
+        let mut sk = DMatrix::<Complex<R>>::zeros(m, m);
+        let mut pk: [DMatrix<Complex<R>>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
         for (ir, &rv) in self.r_vectors.iter().enumerate() {
-            let angle = 2.0
-                * PI
-                * (k_frac[0] * rv[0] as f64 + k_frac[1] * rv[1] as f64 + k_frac[2] * rv[2] as f64);
+            let angle = R::constant(2.0 * PI) * turns(k_frac, rv);
             let ph = Complex::new(angle.cos(), angle.sin());
             fk += &self.f_r[ir] * ph;
             sk += &self.s_r[ir] * ph;
@@ -306,22 +316,24 @@ impl NaoTightBindingInterpolator {
                 pk[ax] += &self.p_r[ir][ax] * ph;
             }
         }
-        let fk = (&fk + fk.adjoint()) * Complex::new(0.5, 0.0);
-        let sk = (&sk + sk.adjoint()) * Complex::new(0.5, 0.0);
+        let fk = (&fk + fk.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
+        let sk = (&sk + sk.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         for p in &mut pk {
-            *p = (&*p + p.adjoint()) * Complex::new(0.5, 0.0);
+            *p = (&*p + p.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         }
         let (s_vals, s_vecs) = eigen(sk)?;
+        // Below this an overlap eigenvalue is rounding (the second bound is zero in float64).
+        let floor = R::constant(1e-10).larger(R::TOLERANCE_UNIT);
         let inv_root = DMatrix::from_fn(m, m, |i, j| {
             if i == j {
-                Complex::new(1.0 / s_vals[i].max(1e-10).sqrt(), 0.0)
+                Complex::new(R::ONE / s_vals[i].larger(floor).sqrt(), R::ZERO)
             } else {
                 Complex::default()
             }
         });
         let root = DMatrix::from_fn(m, m, |i, j| {
             if i == j {
-                Complex::new(s_vals[i].max(1e-10).sqrt(), 0.0)
+                Complex::new(s_vals[i].larger(floor).sqrt(), R::ZERO)
             } else {
                 Complex::default()
             }
@@ -329,11 +341,11 @@ impl NaoTightBindingInterpolator {
         let x = &s_vecs * inv_root * s_vecs.adjoint();
         let sh = &s_vecs * root * s_vecs.adjoint();
         let f_ortho = &x.adjoint() * &fk * &x;
-        let f_ortho = (&f_ortho + f_ortho.adjoint()) * Complex::new(0.5, 0.0);
+        let f_ortho = (&f_ortho + f_ortho.adjoint()) * Complex::new(R::constant(0.5), R::ZERO);
         let (energies, vecs) = eigen(f_ortho)?;
         let coeffs = &x * &vecs;
         let lowdin_coeffs = &sh * &coeffs;
-        let p_band: [DMatrix<Complex<f64>>; 3] =
+        let p_band: [DMatrix<Complex<R>>; 3] =
             std::array::from_fn(|ax| coeffs.adjoint() * &pk[ax] * &coeffs);
         Ok(BlochKData {
             k_frac,
@@ -349,15 +361,15 @@ impl NaoTightBindingInterpolator {
 /// Evaluate exact gauge-covariant Cartesian electron–phonon coupling matrix
 /// $g^{\kappa\alpha}_{mn}(\mathbf{k}, \mathbf{q})$ over the active band slice `bands`
 /// (with exact moving-orbital asymmetric Pulay correction!).
-pub fn cartesian_epc_matrix(
-    epc: &RealSpaceEpc,
-    k_data: &BlochKData,
-    kq_data: &BlochKData,
+pub fn cartesian_epc_matrix<R: MolecularReal>(
+    epc: &RealSpaceEpc<R>,
+    k_data: &BlochKData<R>,
+    kq_data: &BlochKData<R>,
     q_frac: [f64; 3],
     kappa: usize,
     alpha: usize,
     bands: &[usize],
-) -> DMatrix<Complex<f64>> {
+) -> DMatrix<Complex<R>> {
     let nb = bands.len();
     let m = epc.m_prim;
     let df_bloch = epc.bloch_dfock(kappa, alpha, k_data.k_frac, q_frac);
@@ -370,8 +382,8 @@ pub fn cartesian_epc_matrix(
     // 2. Exact moving-basis asymmetric Pulay correction:
     //    - eps_{n, k} * sum_{mu in kappa, nu} C_{mu m}(k+q)^* (i P_alpha(k)_{mu, nu}) C_{nu n}(k)
     //    - eps_{m, k+q} * sum_{mu, nu in kappa} C_{mu m}(k+q)^* (-i P_alpha(k+q)_{mu, nu}) C_{nu n}(k)
-    let i_pos = Complex::new(0.0, 1.0);
-    let i_neg = Complex::new(0.0, -1.0);
+    let i_pos = Complex::new(R::ZERO, R::ONE);
+    let i_neg = Complex::new(R::ZERO, -R::ONE);
     let p_k_ck = &k_data.p_ao[alpha] * &c_k;
     let c_kq_p_kq = c_kq.adjoint() * &kq_data.p_ao[alpha];
 
@@ -387,7 +399,8 @@ pub fn cartesian_epc_matrix(
                     t2 += c_kq_p_kq[(mi, mu)] * c_k[(mu, ni)];
                 }
             }
-            g[(mi, ni)] -= Complex::new(en, 0.0) * i_pos * t1 + Complex::new(em, 0.0) * i_neg * t2;
+            g[(mi, ni)] -=
+                Complex::new(en, R::ZERO) * i_pos * t1 + Complex::new(em, R::ZERO) * i_neg * t2;
         }
     }
     g
@@ -395,23 +408,24 @@ pub fn cartesian_epc_matrix(
 
 /// Evaluate mode-resolved electron–phonon coupling matrix $g^\nu_{mn}(\mathbf{k}, \mathbf{q})$
 /// (Hartree) from Cartesian $g^{\kappa\alpha}$ and phonon eigenvector $e^\nu_{\kappa\alpha}(\mathbf{q})$.
-pub fn mode_epc_matrix(
-    cart_epc: &[DMatrix<Complex<f64>>],
-    masses_amu: &[f64],
-    omega_ha: f64,
-    eigvec: &nalgebra::DVectorView<'_, Complex<f64>>,
-) -> DMatrix<Complex<f64>> {
+pub fn mode_epc_matrix<R: MolecularReal>(
+    cart_epc: &[DMatrix<Complex<R>>],
+    masses_amu: &[R],
+    omega_ha: R,
+    eigvec: &nalgebra::DVectorView<'_, Complex<R>>,
+) -> DMatrix<Complex<R>> {
     let nb = cart_epc[0].nrows();
-    let mut g = DMatrix::<Complex<f64>>::zeros(nb, nb);
-    if omega_ha <= 1e-10 {
+    let mut g = DMatrix::<Complex<R>>::zeros(nb, nb);
+    if omega_ha <= R::constant(1e-10) {
         return g;
     }
     let n_prim = masses_amu.len();
     for kappa in 0..n_prim {
-        let pref = 1.0 / (2.0 * masses_amu[kappa] * AMU_TO_ME * omega_ha).sqrt();
+        let pref = R::ONE
+            / (R::constant(2.0) * masses_amu[kappa] * R::constant(AMU_TO_ME) * omega_ha).sqrt();
         for alpha in 0..3 {
             let coeff = eigvec[3 * kappa + alpha] * pref;
-            if coeff.norm_sqr() > 1e-30 {
+            if coeff.norm_sqr() > R::constant(1e-30) {
                 g += &cart_epc[3 * kappa + alpha] * coeff;
             }
         }
@@ -421,20 +435,21 @@ pub fn mode_epc_matrix(
 
 /// Evaluate elastic defect scattering matrix element $V^{\text{def}}_{mn}(\mathbf{k}, \mathbf{q})$
 /// over the active band slice `bands` in the gauge-covariant Löwdin frame.
-pub fn defect_matrix(
+pub fn defect_matrix<R: MolecularReal>(
     defect: &DefectModel,
     function_atom: &[usize],
-    k_data: &BlochKData,
-    kq_data: &BlochKData,
-    q_cart_norm: f64,
+    k_data: &BlochKData<R>,
+    kq_data: &BlochKData<R>,
+    q_cart_norm: R,
     bands: &[usize],
-) -> DMatrix<Complex<f64>> {
+) -> DMatrix<Complex<R>> {
     let nb = bands.len();
     let m = function_atom.len();
     match *defect {
         DefectModel::None => DMatrix::zeros(nb, nb),
         DefectModel::OnSite { strength_ha, atom } => {
-            let mut mat = DMatrix::<Complex<f64>>::zeros(nb, nb);
+            let mut mat = DMatrix::<Complex<R>>::zeros(nb, nb);
+            let strength = R::constant(strength_ha);
             for mi in 0..nb {
                 for ni in 0..nb {
                     let mut sum = Complex::default();
@@ -444,7 +459,7 @@ pub fn defect_matrix(
                                 * k_data.lowdin_coeffs[(mu, bands[ni])];
                         }
                     }
-                    mat[(mi, ni)] = sum * strength_ha;
+                    mat[(mi, ni)] = sum * strength;
                 }
             }
             mat
@@ -453,27 +468,28 @@ pub fn defect_matrix(
             strength_ha,
             q_tf_bohr_inv,
         } => {
-            let scale = strength_ha / (q_cart_norm + q_tf_bohr_inv.max(1e-6));
+            let scale = R::constant(strength_ha)
+                / (q_cart_norm + R::constant(q_tf_bohr_inv).larger(R::constant(1e-6)));
             let u_k = DMatrix::from_fn(m, nb, |mu, j| k_data.lowdin_coeffs[(mu, bands[j])]);
             let u_kq = DMatrix::from_fn(m, nb, |mu, j| kq_data.lowdin_coeffs[(mu, bands[j])]);
-            (u_kq.adjoint() * u_k) * Complex::new(scale, 0.0)
+            (u_kq.adjoint() * u_k) * Complex::new(scale, R::ZERO)
         }
     }
 }
 
 /// Bose–Einstein phonon emission factor $n_B(\omega) + 1 = 1 / (1 - e^{-\omega / k_B T})$.
 #[inline]
-fn bose_stokes(omega_ha: f64, temp_k: f64) -> f64 {
-    if temp_k <= 1e-6 || omega_ha <= 0.0 {
-        return 1.0;
+fn bose_stokes<R: MolecularReal>(omega_ha: R, temp_k: R) -> R {
+    if temp_k <= R::constant(1e-6) || omega_ha <= R::ZERO {
+        return R::ONE;
     }
-    let x = omega_ha / (KB_HA_PER_K * temp_k);
-    if x > 50.0 {
-        1.0
-    } else if x < 1e-6 {
-        1.0 / x
+    let x = omega_ha / (R::constant(KB_HA_PER_K) * temp_k);
+    if x > R::constant(50.0) {
+        R::ONE
+    } else if x < R::constant(1e-6) {
+        R::ONE / x
     } else {
-        1.0 / (1.0 - (-x).exp())
+        R::ONE / (R::ONE - (-x).exp())
     }
 }
 
@@ -490,41 +506,41 @@ fn bose_stokes(omega_ha: f64, temp_k: f64) -> f64 {
 /// * `g2_k`: vertex 2 matrix `M2(k, -q)` (`[n_k]` of `nb x nb`, scattering `k -> k-q`).
 /// * `g1_kmq`: vertex 1 matrix `M1(k-q, +q)` (`[n_k]` of `nb x nb`, scattering `k-q -> k`).
 #[allow(clippy::too_many_arguments)]
-pub fn khd_fourth_order_amplitude(
-    e_l_ha: f64,
-    gamma_ha: f64,
-    omega1_ha: f64,
-    omega2_ha: f64,
+pub fn khd_fourth_order_amplitude<R: MolecularReal>(
+    e_l_ha: R,
+    gamma_ha: R,
+    omega1_ha: R,
+    omega2_ha: R,
     v_idx: &[usize],
     c_idx: &[usize],
-    e_k: &[Vec<f64>],
-    d_in: &[DMatrix<Complex<f64>>],
-    d_out: &[DMatrix<Complex<f64>>],
+    e_k: &[Vec<R>],
+    d_in: &[DMatrix<Complex<R>>],
+    d_out: &[DMatrix<Complex<R>>],
     k_plus_q: &[usize],
     k_minus_q: &[usize],
-    g1_k: &[DMatrix<Complex<f64>>],
-    g2_kq: &[DMatrix<Complex<f64>>],
-    g2_k: &[DMatrix<Complex<f64>>],
-    g1_kmq: &[DMatrix<Complex<f64>>],
-) -> Complex<f64> {
+    g1_k: &[DMatrix<Complex<R>>],
+    g2_kq: &[DMatrix<Complex<R>>],
+    g2_k: &[DMatrix<Complex<R>>],
+    g1_kmq: &[DMatrix<Complex<R>>],
+) -> Complex<R> {
     let nk = e_k.len();
-    let inv_nk = 1.0 / nk as f64;
-    let ig = Complex::new(0.0, gamma_ha);
-    let e1 = Complex::new(e_l_ha, 0.0);
-    let e2_a = Complex::new(e_l_ha - omega1_ha, 0.0); // ordering A: 1 first, then 2
-    let e2_b = Complex::new(e_l_ha - omega2_ha, 0.0); // ordering B: 2 first, then 1
-    let e3 = Complex::new(e_l_ha - omega1_ha - omega2_ha, 0.0);
+    let inv_nk = R::ONE / R::constant(nk as f64);
+    let ig = Complex::new(R::ZERO, gamma_ha);
+    let e1 = Complex::new(e_l_ha, R::ZERO);
+    let e2_a = Complex::new(e_l_ha - omega1_ha, R::ZERO); // ordering A: 1 first, then 2
+    let e2_b = Complex::new(e_l_ha - omega2_ha, R::ZERO); // ordering B: 2 first, then 1
+    let e3 = Complex::new(e_l_ha - omega1_ha - omega2_ha, R::ZERO);
 
     // Helper for one time ordering (vertex A at +q with e2, vertex B at -q)
     let one_ordering = |ik: usize,
                         ikp: usize,
                         ikm: usize,
-                        e2: Complex<f64>,
-                        ga_k: &DMatrix<Complex<f64>>,
-                        gb_kp: &DMatrix<Complex<f64>>,
-                        gb_k: &DMatrix<Complex<f64>>,
-                        ga_km: &DMatrix<Complex<f64>>|
-     -> Complex<f64> {
+                        e2: Complex<R>,
+                        ga_k: &DMatrix<Complex<R>>,
+                        gb_kp: &DMatrix<Complex<R>>,
+                        gb_k: &DMatrix<Complex<R>>,
+                        ga_km: &DMatrix<Complex<R>>|
+     -> Complex<R> {
         let ek = &e_k[ik];
         let ekp = &e_k[ikp];
         let ekm = &e_k[ikm];
@@ -538,13 +554,13 @@ pub fn khd_fourth_order_amplitude(
         for &v in v_idx {
             let ev = ek[v];
             for &c1 in c_idx {
-                let d1 = e1 - Complex::new(ek[c1] - ev, 0.0) - ig;
+                let d1 = e1 - Complex::new(ek[c1] - ev, R::ZERO) - ig;
                 let term1 = din_k[(c1, v)] / d1;
                 for &c2 in c_idx {
-                    let d2 = e2 - Complex::new(ekp[c2] - ev, 0.0) - ig;
+                    let d2 = e2 - Complex::new(ekp[c2] - ev, R::ZERO) - ig;
                     let term12 = term1 * ga_k[(c2, c1)] / d2;
                     for &c3 in c_idx {
-                        let d3 = e3 - Complex::new(ek[c3] - ev, 0.0) - ig;
+                        let d3 = e3 - Complex::new(ek[c3] - ev, R::ZERO) - ig;
                         amp += dout_k[(v, c3)] * gb_kp[(c3, c2)] * term12 / d3;
                     }
                 }
@@ -555,13 +571,13 @@ pub fn khd_fourth_order_amplitude(
         for &c in c_idx {
             let ec = ek[c];
             for &v1 in v_idx {
-                let d1 = e1 - Complex::new(ec - ek[v1], 0.0) - ig;
+                let d1 = e1 - Complex::new(ec - ek[v1], R::ZERO) - ig;
                 let term1 = din_k[(c, v1)] / d1;
                 for &v2 in v_idx {
-                    let d2 = e2 - Complex::new(ec - ekm[v2], 0.0) - ig;
+                    let d2 = e2 - Complex::new(ec - ekm[v2], R::ZERO) - ig;
                     let term12 = term1 * ga_km[(v1, v2)] / d2;
                     for &v3 in v_idx {
-                        let d3 = e3 - Complex::new(ec - ek[v3], 0.0) - ig;
+                        let d3 = e3 - Complex::new(ec - ek[v3], R::ZERO) - ig;
                         amp += dout_k[(v3, c)] * gb_k[(v2, v3)] * term12 / d3;
                     }
                 }
@@ -571,13 +587,13 @@ pub fn khd_fourth_order_amplitude(
         // 3. eh diagram (-): e scatters A(k->k+q), then h scatters B(k+q->k), recombine at k+q
         for &v1 in v_idx {
             for &c1 in c_idx {
-                let d1 = e1 - Complex::new(ek[c1] - ek[v1], 0.0) - ig;
+                let d1 = e1 - Complex::new(ek[c1] - ek[v1], R::ZERO) - ig;
                 let term1 = din_k[(c1, v1)] / d1;
                 for &c2 in c_idx {
-                    let d2 = e2 - Complex::new(ekp[c2] - ek[v1], 0.0) - ig;
+                    let d2 = e2 - Complex::new(ekp[c2] - ek[v1], R::ZERO) - ig;
                     let term12 = term1 * ga_k[(c2, c1)] / d2;
                     for &v2 in v_idx {
-                        let d3 = e3 - Complex::new(ekp[c2] - ekp[v2], 0.0) - ig;
+                        let d3 = e3 - Complex::new(ekp[c2] - ekp[v2], R::ZERO) - ig;
                         amp -= dout_kp[(v2, c2)] * gb_kp[(v1, v2)] * term12 / d3;
                     }
                 }
@@ -587,13 +603,13 @@ pub fn khd_fourth_order_amplitude(
         // 4. he diagram (-): h scatters A(k-q->k), then e scatters B(k->k-q), recombine at k-q
         for &v1 in v_idx {
             for &c1 in c_idx {
-                let d1 = e1 - Complex::new(ek[c1] - ek[v1], 0.0) - ig;
+                let d1 = e1 - Complex::new(ek[c1] - ek[v1], R::ZERO) - ig;
                 let term1 = din_k[(c1, v1)] / d1;
                 for &v2 in v_idx {
-                    let d2 = e2 - Complex::new(ek[c1] - ekm[v2], 0.0) - ig;
+                    let d2 = e2 - Complex::new(ek[c1] - ekm[v2], R::ZERO) - ig;
                     let term12 = term1 * ga_km[(v1, v2)] / d2;
                     for &c2 in c_idx {
-                        let d3 = e3 - Complex::new(ekm[c2] - ekm[v2], 0.0) - ig;
+                        let d3 = e3 - Complex::new(ekm[c2] - ekm[v2], R::ZERO) - ig;
                         amp -= dout_km[(v2, c2)] * gb_k[(c2, c1)] * term12 / d3;
                     }
                 }
@@ -607,31 +623,49 @@ pub fn khd_fourth_order_amplitude(
         let ikp = k_plus_q[ik];
         let ikm = k_minus_q[ik];
         // Time ordering A: (1 at +q) then (2 at -q)
-        sum += one_ordering(ik, ikp, ikm, e2_a, &g1_k[ik], &g2_kq[ik], &g2_k[ik], &g1_kmq[ik]);
+        sum += one_ordering(
+            ik,
+            ikp,
+            ikm,
+            e2_a,
+            &g1_k[ik],
+            &g2_kq[ik],
+            &g2_k[ik],
+            &g1_kmq[ik],
+        );
         // Time ordering B: (2 at -q) then (1 at +q)
-        sum += one_ordering(ik, ikm, ikp, e2_b, &g2_k[ik], &g1_kmq[ik], &g1_k[ik], &g2_kq[ik]);
+        sum += one_ordering(
+            ik,
+            ikm,
+            ikp,
+            e2_b,
+            &g2_k[ik],
+            &g1_kmq[ik],
+            &g1_k[ik],
+            &g2_kq[ik],
+        );
     }
     sum * inv_nk
 }
 
 /// First-order resonant Raman 3rd-order KHD amplitude at $\mathbf{q} = 0$ (e.g., graphene G band).
 #[allow(clippy::too_many_arguments)]
-fn khd_first_order_amplitude(
-    e_l_ha: f64,
-    gamma_ha: f64,
-    omega_ha: f64,
+fn khd_first_order_amplitude<R: MolecularReal>(
+    e_l_ha: R,
+    gamma_ha: R,
+    omega_ha: R,
     v_idx: &[usize],
     c_idx: &[usize],
-    e_k: &[Vec<f64>],
-    d_in: &[DMatrix<Complex<f64>>],
-    d_out: &[DMatrix<Complex<f64>>],
-    g_k: &[DMatrix<Complex<f64>>],
-) -> Complex<f64> {
+    e_k: &[Vec<R>],
+    d_in: &[DMatrix<Complex<R>>],
+    d_out: &[DMatrix<Complex<R>>],
+    g_k: &[DMatrix<Complex<R>>],
+) -> Complex<R> {
     let nk = e_k.len();
-    let inv_nk = 1.0 / nk as f64;
-    let ig = Complex::new(0.0, gamma_ha);
-    let e1 = Complex::new(e_l_ha, 0.0);
-    let e2 = Complex::new(e_l_ha - omega_ha, 0.0);
+    let inv_nk = R::ONE / R::constant(nk as f64);
+    let ig = Complex::new(R::ZERO, gamma_ha);
+    let e1 = Complex::new(e_l_ha, R::ZERO);
+    let e2 = Complex::new(e_l_ha - omega_ha, R::ZERO);
     let mut sum = Complex::default();
     for ik in 0..nk {
         let ek = &e_k[ik];
@@ -641,10 +675,10 @@ fn khd_first_order_amplitude(
         // Electron scattering (+)
         for &v in v_idx {
             for &c1 in c_idx {
-                let d1 = e1 - Complex::new(ek[c1] - ek[v], 0.0) - ig;
+                let d1 = e1 - Complex::new(ek[c1] - ek[v], R::ZERO) - ig;
                 let t1 = din[(c1, v)] / d1;
                 for &c2 in c_idx {
-                    let d2 = e2 - Complex::new(ek[c2] - ek[v], 0.0) - ig;
+                    let d2 = e2 - Complex::new(ek[c2] - ek[v], R::ZERO) - ig;
                     sum += dout[(v, c2)] * gk[(c2, c1)] * t1 / d2;
                 }
             }
@@ -652,10 +686,10 @@ fn khd_first_order_amplitude(
         // Hole scattering (-)
         for &c in c_idx {
             for &v1 in v_idx {
-                let d1 = e1 - Complex::new(ek[c] - ek[v1], 0.0) - ig;
+                let d1 = e1 - Complex::new(ek[c] - ek[v1], R::ZERO) - ig;
                 let t1 = din[(c, v1)] / d1;
                 for &v2 in v_idx {
-                    let d2 = e2 - Complex::new(ek[c] - ek[v2], 0.0) - ig;
+                    let d2 = e2 - Complex::new(ek[c] - ek[v2], R::ZERO) - ig;
                     sum -= dout[(v2, c)] * gk[(v1, v2)] * t1 / d2;
                 }
             }
@@ -666,9 +700,16 @@ fn khd_first_order_amplitude(
 
 /// Lorentzian broadening profile (normalized to unit area in cm^-1).
 #[inline]
-fn lorentzian(dx: f64, fwhm: f64) -> f64 {
-    let g = 0.5 * fwhm;
-    (g / PI) / (dx * dx + g * g)
+fn lorentzian<R: MolecularReal>(dx: R, fwhm: R) -> R {
+    let g = R::constant(0.5) * fwhm;
+    (g / R::constant(PI)) / (dx * dx + g * g)
+}
+
+/// `k . r` in turns for a fractional wavevector and a lattice vector.
+fn turns<R: MolecularReal>(k: [f64; 3], r: [i32; 3]) -> R {
+    let k = k.map(R::constant);
+    let r = r.map(|n| R::constant(f64::from(n)));
+    k[0] * r[0] + k[1] * r[1] + k[2] * r[2]
 }
 
 /// End-to-end Double-Resonance Raman calculation for a periodic `NAO-AE` crystal!
@@ -676,7 +717,8 @@ pub fn double_resonance_raman<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
     request: &DoubleResonanceRequest,
-) -> Result<DoubleResonanceResult> {
+) -> Result<DoubleResonanceResult<R>> {
+    problem.require_periodic("double-resonance Raman")?;
     if request.laser_energies_ev.is_empty() {
         return Err(invalid("laser_energies_ev must be non-empty"));
     }
@@ -697,9 +739,11 @@ pub fn double_resonance_raman<R: MolecularReal>(
     prim_prob.options.symmetry = false;
     let (prim_out, prim_held) = solve_filed::<R>(ctx, &prim_prob, false)?;
     if !prim_out.converged {
-        return Err(invalid("primitive-cell SCF for double-resonance Raman did not converge"));
+        return Err(invalid(
+            "primitive-cell SCF for double-resonance Raman did not converge",
+        ));
     }
-    let fermi_ha = prim_out.fermi;
+    let fermi_ha = R::constant(prim_out.fermi);
 
     // 2. Build NAO real-space tight-binding interpolator on `coarse_kmesh`
     let (coarse_basis, coarse_solid, prim_state) = match prim_held {
@@ -744,25 +788,11 @@ pub fn double_resonance_raman<R: MolecularReal>(
     };
     let coarse_raw = coarse_solid.ao_fock_overlap_momentum(&prim_state)?;
     let coarse_kfracs: Vec<[f64; 3]> = coarse_solid.kpoints.iter().map(|kp| kp.fraction).collect();
-    let coarse_f64: Vec<(
-        DMatrix<Complex<f64>>,
-        DMatrix<Complex<f64>>,
-        [DMatrix<Complex<f64>>; 3],
-    )> = coarse_raw
-        .into_iter()
-        .map(|(f, s, p)| {
-            (
-                f.map(|z| Complex::new(z.re.report(), z.im.report())),
-                s.map(|z| Complex::new(z.re.report(), z.im.report())),
-                p.map(|mat| mat.map(|z| Complex::new(z.re.report(), z.im.report()))),
-            )
-        })
-        .collect();
     let interp = NaoTightBindingInterpolator::from_coarse_mesh(
         request.coarse_kmesh,
         problem.cell,
         &coarse_kfracs,
-        &coarse_f64,
+        &coarse_raw,
     )?;
     drop(coarse_basis);
     drop(coarse_solid);
@@ -776,8 +806,9 @@ pub fn double_resonance_raman<R: MolecularReal>(
         impose_asr: true,
         masses_amu: None,
         extract_epc: true,
+        directions: request.displacement_directions.clone(),
     };
-    let (phonon_model, epc_opt) = phonon_dispersion_and_epc::<R>(ctx, problem, &ph_req)?;
+    let (phonon_model, epc_opt) = phonon_dispersion_and_epc_in::<R, R>(ctx, problem, &ph_req)?;
     let epc = epc_opt.expect("extract_epc = true");
 
     // 4. Interpolate electronic states on the dense Brillouin-zone k-mesh
@@ -796,7 +827,7 @@ pub fn double_resonance_raman<R: MolecularReal>(
             })
         })
         .collect();
-    let bloch_k: Vec<BlochKData> = k_list
+    let bloch_k: Vec<BlochKData<R>> = k_list
         .par_iter()
         .map(|&kf| interp.evaluate_k(kf))
         .collect::<Result<Vec<_>>>()?;
@@ -804,17 +835,17 @@ pub fn double_resonance_raman<R: MolecularReal>(
     // Select active bands within `band_window_ev` of Fermi level (always including at least
     // highest occupied and lowest unoccupied band, e.g., pi and pi* in graphene!).
     let m_prim = interp.m;
-    let n_occ_half = ((problem.numbers.iter().map(|&z| z as f64).sum::<f64>()
-        - problem.options.charge)
-        * 0.5)
-        .round() as usize;
-    let win_ha = request.band_window_ev / HA_TO_EV;
+    let electrons: R = ordered_sum(problem.numbers.iter().map(|&z| R::constant(f64::from(z))));
+    let n_occ_half = ((electrons - R::constant(problem.options.charge)) * R::constant(0.5))
+        .round()
+        .report() as usize;
+    let win_ha = R::constant(request.band_window_ev) / R::constant(HA_TO_EV);
     let mut active_bands: Vec<usize> = (0..m_prim)
         .filter(|&b| {
             let min_dist = bloch_k
                 .iter()
                 .map(|bk| (bk.energies[b] - fermi_ha).abs())
-                .fold(f64::INFINITY, f64::min);
+                .fold(R::constant(f64::INFINITY), |a, b| if b < a { b } else { a });
             min_dist <= win_ha
         })
         .collect();
@@ -826,28 +857,29 @@ pub fn double_resonance_raman<R: MolecularReal>(
     }
     active_bands.sort_unstable();
     let nb = active_bands.len();
-    let v_idx: Vec<usize> = (0..nb)
-        .filter(|&i| active_bands[i] < n_occ_half)
-        .collect();
-    let c_idx: Vec<usize> = (0..nb)
-        .filter(|&i| active_bands[i] >= n_occ_half)
-        .collect();
+    let v_idx: Vec<usize> = (0..nb).filter(|&i| active_bands[i] < n_occ_half).collect();
+    let c_idx: Vec<usize> = (0..nb).filter(|&i| active_bands[i] >= n_occ_half).collect();
     if v_idx.is_empty() || c_idx.is_empty() {
-        return Err(invalid("active band window contains no valence or no conduction bands"));
+        return Err(invalid(
+            "active band window contains no valence or no conduction bands",
+        ));
     }
 
     // Normalize light polarizations and precompute polarized band-frame dipole matrices
-    let norm_vec = |v: [f64; 3]| -> [f64; 3] {
-        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+    let norm_vec = |v: [f64; 3]| -> [R; 3] {
+        let v = v.map(R::constant);
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+            .sqrt()
+            .larger(R::constant(1e-12));
         [v[0] / n, v[1] / n, v[2] / n]
     };
     let pin = norm_vec(request.pol_in);
     let pout = norm_vec(request.pol_out);
-    let e_k: Vec<Vec<f64>> = bloch_k
+    let e_k: Vec<Vec<R>> = bloch_k
         .iter()
         .map(|bk| active_bands.iter().map(|&b| bk.energies[b]).collect())
         .collect();
-    let d_in: Vec<DMatrix<Complex<f64>>> = bloch_k
+    let d_in: Vec<DMatrix<Complex<R>>> = bloch_k
         .iter()
         .map(|bk| {
             DMatrix::from_fn(nb, nb, |i, j| {
@@ -858,7 +890,7 @@ pub fn double_resonance_raman<R: MolecularReal>(
             })
         })
         .collect();
-    let d_out: Vec<DMatrix<Complex<f64>>> = bloch_k
+    let d_out: Vec<DMatrix<Complex<R>>> = bloch_k
         .iter()
         .map(|bk| {
             DMatrix::from_fn(nb, nb, |i, j| {
@@ -872,34 +904,41 @@ pub fn double_resonance_raman<R: MolecularReal>(
 
     // Prepare Raman shift grid and output spectra per laser energy
     let (r_min, r_max, r_n) = request.raman_grid;
-    let raman_shift_cm1: Vec<f64> = if r_n <= 1 {
+    let (r_min, r_max) = (R::constant(r_min), R::constant(r_max));
+    let raman_shift_cm1: Vec<R> = if r_n <= 1 {
         vec![r_min]
     } else {
         (0..r_n)
-            .map(|i| r_min + (r_max - r_min) * (i as f64) / ((r_n - 1) as f64))
+            .map(|i| {
+                r_min + (r_max - r_min) * R::constant(i as f64) / R::constant((r_n - 1) as f64)
+            })
             .collect()
     };
     let n_lasers = request.laser_energies_ev.len();
-    let laser_ha: Vec<f64> = request
+    let laser_ha: Vec<R> = request
         .laser_energies_ev
         .iter()
-        .map(|&e| e / HA_TO_EV)
+        .map(|&e| R::constant(e) / R::constant(HA_TO_EV))
         .collect();
-    let gamma_ha = request.electronic_broadening_ev / HA_TO_EV;
-    let fwhm = request.raman_fwhm_cm1;
-    let min_w_ha = request.min_phonon_cm1 / HA_TO_CM1;
+    let gamma_ha = R::constant(request.electronic_broadening_ev) / R::constant(HA_TO_EV);
+    let fwhm = R::constant(request.raman_fwhm_cm1);
+    let min_w_ha = R::constant(request.min_phonon_cm1) / R::constant(HA_TO_CM1);
+    let temperature = R::constant(request.temperature_k);
+    let ha_to_cm1 = R::constant(HA_TO_CM1);
+    // The window of shifts a mode can broaden into.
+    let margin = R::constant(5.0) * fwhm;
     let n_modes = 3 * epc.n_prim;
     let cell_obj = Cell::new(problem.cell)?;
 
-    let mut int_1st = vec![vec![0.0f64; r_n]; n_lasers];
-    let mut int_def = vec![vec![0.0f64; r_n]; n_lasers];
-    let mut int_2ph = vec![vec![0.0f64; r_n]; n_lasers];
+    let mut int_1st = vec![vec![R::ZERO; r_n]; n_lasers];
+    let mut int_def = vec![vec![R::ZERO; r_n]; n_lasers];
+    let mut int_2ph = vec![vec![R::ZERO; r_n]; n_lasers];
 
     // 5. First-order resonant Raman at q = 0 (3rd-order KHD -> graphene G band!)
     let (gamma_ha_freqs, gamma_vecs) = phonon_model.dynamical_matrix([0.0, 0.0, 0.0])?;
-    let gamma_phonons_cm1: Vec<f64> = gamma_ha_freqs.iter().map(|&w| w * HA_TO_CM1).collect();
+    let gamma_phonons_cm1: Vec<R> = gamma_ha_freqs.iter().map(|&w| w * ha_to_cm1).collect();
     if request.include_first_order {
-        let cart_gamma: Vec<Vec<DMatrix<Complex<f64>>>> = (0..n_k)
+        let cart_gamma: Vec<Vec<DMatrix<Complex<R>>>> = (0..n_k)
             .into_par_iter()
             .map(|ik| {
                 let mut per_ka = Vec::with_capacity(n_modes);
@@ -924,10 +963,10 @@ pub fn double_resonance_raman<R: MolecularReal>(
             if w_ha < min_w_ha {
                 continue;
             }
-            let w_cm1 = w_ha * HA_TO_CM1;
-            let bose = bose_stokes(w_ha, request.temperature_k);
+            let w_cm1 = w_ha * ha_to_cm1;
+            let bose = bose_stokes(w_ha, temperature);
             let eig = gamma_vecs.column(nu);
-            let g_k: Vec<DMatrix<Complex<f64>>> = (0..n_k)
+            let g_k: Vec<DMatrix<Complex<R>>> = (0..n_k)
                 .map(|ik| mode_epc_matrix(&cart_gamma[ik], &phonon_model.masses_amu, w_ha, &eig))
                 .collect();
             for il in 0..n_lasers {
@@ -956,14 +995,15 @@ pub fn double_resonance_raman<R: MolecularReal>(
     let step0 = nk0 / nq0;
     let step1 = nk1 / nq1;
     let step2 = nk2 / nq2;
-    let inv_nq = 1.0 / n_q as f64;
+    let inv_nq = R::ONE / R::constant(n_q as f64);
     let q_indices: Vec<[usize; 3]> = (0..nq0)
         .flat_map(|i| (0..nq1).flat_map(move |j| (0..nq2).map(move |k| [i, j, k])))
         .collect();
 
     let has_defect = !matches!(request.defect, DefectModel::None);
     if request.include_two_phonon || has_defect {
-        let per_q_results: Result<Vec<(Vec<Vec<f64>>, Vec<Vec<f64>>)>> = q_indices
+        #[allow(clippy::type_complexity)]
+        let per_q_results: Result<Vec<(Vec<Vec<R>>, Vec<Vec<R>>)>> = q_indices
             .par_iter()
             .map(|&[iq0, iq1, iq2]| {
                 ctx.check_cancelled()?;
@@ -1000,8 +1040,8 @@ pub fn double_resonance_raman<R: MolecularReal>(
 
                 // Precompute Cartesian EPC matrices g^{kappa,alpha}(k, +q) and g^{kappa,alpha}(k, -q)
                 // once for this q-point!
-                let mut cart_pq: Vec<Vec<DMatrix<Complex<f64>>>> = Vec::with_capacity(n_k);
-                let mut cart_mq: Vec<Vec<DMatrix<Complex<f64>>>> = Vec::with_capacity(n_k);
+                let mut cart_pq: Vec<Vec<DMatrix<Complex<R>>>> = Vec::with_capacity(n_k);
+                let mut cart_mq: Vec<Vec<DMatrix<Complex<R>>>> = Vec::with_capacity(n_k);
                 for ik in 0..n_k {
                     let mut pq_k = Vec::with_capacity(n_modes);
                     let mut mq_k = Vec::with_capacity(n_modes);
@@ -1032,15 +1072,20 @@ pub fn double_resonance_raman<R: MolecularReal>(
                 }
 
                 // Mode-resolved EPC matrices g^nu(k, +q) and g^mu(k, -q)
-                let mut g_pq: Vec<Vec<DMatrix<Complex<f64>>>> = Vec::with_capacity(n_modes);
-                let mut g_mq: Vec<Vec<DMatrix<Complex<f64>>>> = Vec::with_capacity(n_modes);
+                let mut g_pq: Vec<Vec<DMatrix<Complex<R>>>> = Vec::with_capacity(n_modes);
+                let mut g_mq: Vec<Vec<DMatrix<Complex<R>>>> = Vec::with_capacity(n_modes);
                 for nu in 0..n_modes {
                     let eq = v_q.column(nu);
                     let emq = v_mq.column(nu);
                     g_pq.push(
                         (0..n_k)
                             .map(|ik| {
-                                mode_epc_matrix(&cart_pq[ik], &phonon_model.masses_amu, w_q[nu], &eq)
+                                mode_epc_matrix(
+                                    &cart_pq[ik],
+                                    &phonon_model.masses_amu,
+                                    w_q[nu],
+                                    &eq,
+                                )
                             })
                             .collect(),
                     );
@@ -1058,8 +1103,8 @@ pub fn double_resonance_raman<R: MolecularReal>(
                     );
                 }
 
-                let mut local_def = vec![vec![0.0f64; r_n]; n_lasers];
-                let mut local_2ph = vec![vec![0.0f64; r_n]; n_lasers];
+                let mut local_def = vec![vec![R::ZERO; r_n]; n_lasers];
+                let mut local_2ph = vec![vec![R::ZERO; r_n]; n_lasers];
 
                 // A. Two-phonon DR Raman: pairs (nu at +q, mu at -q)
                 if request.include_two_phonon {
@@ -1068,20 +1113,20 @@ pub fn double_resonance_raman<R: MolecularReal>(
                         if w1 < min_w_ha {
                             continue;
                         }
-                        let b1 = bose_stokes(w1, request.temperature_k);
-                        let g1_kmq: Vec<DMatrix<Complex<f64>>> =
+                        let b1 = bose_stokes(w1, temperature);
+                        let g1_kmq: Vec<DMatrix<Complex<R>>> =
                             (0..n_k).map(|ik| g_pq[nu][k_minus[ik]].clone()).collect();
                         for mu in 0..n_modes {
                             let w2 = w_mq[mu];
                             if w2 < min_w_ha {
                                 continue;
                             }
-                            let b2 = bose_stokes(w2, request.temperature_k);
-                            let shift_cm1 = (w1 + w2) * HA_TO_CM1;
-                            if shift_cm1 < r_min - 5.0 * fwhm || shift_cm1 > r_max + 5.0 * fwhm {
+                            let b2 = bose_stokes(w2, temperature);
+                            let shift_cm1 = (w1 + w2) * ha_to_cm1;
+                            if shift_cm1 < r_min - margin || shift_cm1 > r_max + margin {
                                 continue;
                             }
-                            let g2_kq: Vec<DMatrix<Complex<f64>>> =
+                            let g2_kq: Vec<DMatrix<Complex<R>>> =
                                 (0..n_k).map(|ik| g_mq[mu][k_plus[ik]].clone()).collect();
                             for il in 0..n_lasers {
                                 let amp = khd_fourth_order_amplitude(
@@ -1102,7 +1147,7 @@ pub fn double_resonance_raman<R: MolecularReal>(
                                     &g1_kmq,
                                 );
                                 // Factor 0.5 accounts for symmetric (+q, -q) double counting
-                                let weight = 0.5 * inv_nq * b1 * b2 * amp.norm_sqr();
+                                let weight = R::constant(0.5) * inv_nq * b1 * b2 * amp.norm_sqr();
                                 for (ir, &rs) in raman_shift_cm1.iter().enumerate() {
                                     local_2ph[il][ir] += weight * lorentzian(rs - shift_cm1, fwhm);
                                 }
@@ -1113,16 +1158,23 @@ pub fn double_resonance_raman<R: MolecularReal>(
 
                 // B. One-phonon defect-assisted DR Raman (phonon nu at +q, elastic defect at -q)
                 if has_defect {
-                    let q_cart: [f64; 3] = std::array::from_fn(|x| {
-                        let qf = q_frac.map(|v| if v > 0.5 { v - 1.0 } else { v });
-                        qf[0] * cell_obj.b[0][x]
-                            + qf[1] * cell_obj.b[1][x]
-                            + qf[2] * cell_obj.b[2][x]
+                    let q_cart: [R; 3] = std::array::from_fn(|x| {
+                        let qf = q_frac.map(|v| {
+                            let v = R::constant(v);
+                            if v > R::constant(0.5) {
+                                v - R::ONE
+                            } else {
+                                v
+                            }
+                        });
+                        qf[0] * R::constant(cell_obj.b[0][x])
+                            + qf[1] * R::constant(cell_obj.b[1][x])
+                            + qf[2] * R::constant(cell_obj.b[2][x])
                     });
                     let q_norm =
                         (q_cart[0] * q_cart[0] + q_cart[1] * q_cart[1] + q_cart[2] * q_cart[2])
                             .sqrt();
-                    let v_def_k: Vec<DMatrix<Complex<f64>>> = (0..n_k)
+                    let v_def_k: Vec<DMatrix<Complex<R>>> = (0..n_k)
                         .map(|ik| {
                             defect_matrix(
                                 &request.defect,
@@ -1134,26 +1186,26 @@ pub fn double_resonance_raman<R: MolecularReal>(
                             )
                         })
                         .collect();
-                    let v_def_kq: Vec<DMatrix<Complex<f64>>> =
+                    let v_def_kq: Vec<DMatrix<Complex<R>>> =
                         (0..n_k).map(|ik| v_def_k[k_plus[ik]].clone()).collect();
                     for nu in 0..n_modes {
                         let w1 = w_q[nu];
                         if w1 < min_w_ha {
                             continue;
                         }
-                        let shift_cm1 = w1 * HA_TO_CM1;
-                        if shift_cm1 < r_min - 5.0 * fwhm || shift_cm1 > r_max + 5.0 * fwhm {
+                        let shift_cm1 = w1 * ha_to_cm1;
+                        if shift_cm1 < r_min - margin || shift_cm1 > r_max + margin {
                             continue;
                         }
-                        let b1 = bose_stokes(w1, request.temperature_k);
-                        let g1_kmq: Vec<DMatrix<Complex<f64>>> =
+                        let b1 = bose_stokes(w1, temperature);
+                        let g1_kmq: Vec<DMatrix<Complex<R>>> =
                             (0..n_k).map(|ik| g_pq[nu][k_minus[ik]].clone()).collect();
                         for il in 0..n_lasers {
                             let amp = khd_fourth_order_amplitude(
                                 laser_ha[il],
                                 gamma_ha,
                                 w1,
-                                0.0,
+                                R::ZERO,
                                 &v_idx,
                                 &c_idx,
                                 &e_k,
@@ -1188,9 +1240,9 @@ pub fn double_resonance_raman<R: MolecularReal>(
         }
     }
 
-    let spectra: Vec<DoubleResonanceSpectrum> = (0..n_lasers)
+    let spectra: Vec<DoubleResonanceSpectrum<R>> = (0..n_lasers)
         .map(|il| {
-            let total: Vec<f64> = (0..r_n)
+            let total: Vec<R> = (0..r_n)
                 .map(|ir| int_1st[il][ir] + int_def[il][ir] + int_2ph[il][ir])
                 .collect();
             DoubleResonanceSpectrum {
@@ -1205,7 +1257,7 @@ pub fn double_resonance_raman<R: MolecularReal>(
         .collect();
 
     Ok(DoubleResonanceResult {
-        fermi_ev: fermi_ha * HA_TO_EV,
+        fermi_ev: fermi_ha * R::constant(HA_TO_EV),
         dense_kmesh: request.dense_kmesh,
         q_mesh: request.q_mesh,
         supercell: request.supercell,

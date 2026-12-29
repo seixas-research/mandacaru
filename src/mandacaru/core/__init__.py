@@ -21,12 +21,9 @@ _EXPORTS = {
     'prepare_state': ('.checkpoint', 'prepare_state'),
     'electric_dipole_potential': ('.dipole', 'electric_dipole_potential'),
     'electric_field_vector': ('.dipole', 'electric_field_vector'),
-    'spatial_rdms': ('.mpc', 'spatial_rdms'),
-    'FiniteSizeCorrection': ('.mpc', 'FiniteSizeCorrection'),
-    'TruncatedCoulombSolver': ('.mpc', 'TruncatedCoulombSolver'),
-    'PeriodicPoissonSolver': ('.mpc', 'PeriodicPoissonSolver'),
-    'CCMHCorrection': ('.ccmh', 'CCMHCorrection'),
-    'KZKCorrection': ('.kzk', 'KZKCorrection'),
+    'FiniteSizeCorrection': ('.finite_size', 'FiniteSizeCorrection'),
+    'CCMHCorrection': ('.finite_size', 'CCMHCorrection'),
+    'KZKCorrection': ('.finite_size', 'KZKCorrection'),
 }
 __all__ = list(_EXPORTS)
 

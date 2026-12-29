@@ -40,11 +40,16 @@ impl<R: MolecularReal> MeanField<R> {
             occupations: rows(&self.occupations),
             entropy_energy: to(self.entropy_energy),
             smearing_width: self.smearing_width.map(to),
+            raised: Raised {
+                residual: self.raised.residual.map(|(a, b)| (to(a), to(b))),
+                multigrid: self.raised.multigrid,
+            },
             aufbau_inversion: self.aufbau_inversion.map(to),
             natural_occupations: self.natural_occupations.iter().map(|&v| to(v)).collect(),
             model_orbitals: matrix(&self.model_orbitals),
             frame_error: self.frame_error.clone(),
             frame_adapted: self.frame_adapted,
+            frame_unresolved: self.frame_unresolved,
             model: Mutex::new(None),
             kramers_pairing: to(self.kramers_pairing),
             functional: self.functional.clone(),
@@ -53,6 +58,7 @@ impl<R: MolecularReal> MeanField<R> {
             hubbard_energy: self.hubbard_energy.map(to),
             hubbard: self.hubbard.clone(),
             projection: self.projection.clone(),
+            grid_wedge: self.grid_wedge.clone(),
             // The crystal reference of a supercell is of the scalar of its setup: the
             // integrals of a supercell are not carried to another scalar, so no state is.
             periodic_reference: None,

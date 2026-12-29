@@ -43,7 +43,7 @@ def chain(a=2.0):
 def solved(method="vqe", size=(2, 1, 1), seed=None):
     atoms = chain()
     extra = {} if seed is None else {"seed": seed}
-    atoms.calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.35,
+    atoms.calc = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.35,
                            mapping="jordan_wigner", kpts={"size": size, "gamma": True},
                            optimizer=SLSQP, trace=False, **REAL, **extra)
     atoms.get_potential_energy()
@@ -68,22 +68,17 @@ class TestTheSupercellHamiltonian:
         assert grid.shape[0] == 12
 
     @pytest.mark.parametrize("method", ["vqe", "adapt-vqe"])
-    def test_the_two_cell_energy_is_pinned(self, method):
-        """Measured 2026-11-10: -13.382786723210 eV per cell for both solvers, the exact
-        ground state of the band-limited supercell Hamiltonian. It was -12.422242881249 on
-        the point-sampled Hamiltonian, which reproduced the removed periodic engine and depended
-        on where the atom sat on the grid.
-        """
-        energy = solved(method).get_potential_energy()
-        assert energy == pytest.approx(-13.382786723210, abs=1e-7)
-
-    def test_the_variational_energy_is_the_exact_ground_state_at_four_qubits(self):
-        calc = solved().calc
+    def test_the_variational_energy_is_the_exact_ground_state_at_four_qubits(self, method):
+        calc = solved(method).calc
         assert calc.results["energy"] == pytest.approx(exact_per_cell(calc, 2, 2), abs=1e-8)
 
     def test_it_is_not_the_isolated_cluster(self):
-        """The lattice sums differ from the box: the isolated cluster gave -12.0319 eV per cell."""
-        assert abs(solved().get_potential_energy() - -12.031915584357828) > 0.3
+        """The lattice sums differ from the box: the isolated two-atom cluster of the same
+        geometry is far from the energy per cell."""
+        cluster = Atoms("H2", positions=[[1.0, 5.0, 5.0], [3.0, 5.0, 5.0]], cell=np.diag([14.0, 10.0, 10.0]))
+        cluster.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.35, mapping="jordan_wigner",
+                                 optimizer=SLSQP, trace=False)
+        assert abs(solved().get_potential_energy() - cluster.get_potential_energy() / 2) > 0.3
 
 
 class TestTheOptionChecks:
@@ -99,7 +94,7 @@ class TestTheOptionChecks:
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=np.diag([2.0, 6, 6]),
                       pbc=[True, False, False])
         atoms.set_initial_magnetic_moments([[0.0, 0.0, 1.0], [1.0, 0.0, 0.0]])
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, trace=False, **REAL)
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.4, trace=False, **REAL)
         with pytest.raises(NotImplementedError, match="noncollinear initial moments"):
             atoms.get_potential_energy()
 
@@ -108,7 +103,7 @@ class TestTheOptionChecks:
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=np.diag([2.0, 6, 6]),
                       pbc=[True, False, False])
         extra = {"seed": 0} if method in ("vasqa", "valsqa") else {}
-        atoms.calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.4, trace=False,
+        atoms.calc = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.4, trace=False,
                                **REAL, **extra)
         atoms.get_potential_energy()
         assert np.allclose(atoms.calc.kpoints, [[0, 0, 0]])
@@ -119,7 +114,7 @@ class TestTheOptionChecks:
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         extra = {"max_steps": 16, "max_length": 4, "seed": 2} if method in ("vasqa", "valsqa") else {}
-        calc_k = Mandacaru(method=method, basis="HAO", grid_spacing=0.45, kpts=GAMMA2,
+        calc_k = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.45, kpts=GAMMA2,
                            optimizer=SLSQP, trace=False, **extra)
         assert calc_k._crystal_orbitals == "k-space"
         atoms.calc = calc_k
@@ -128,7 +123,7 @@ class TestTheOptionChecks:
         assert np.allclose(spectral.sum_rule, 1.0, atol=1e-10)
 
         atoms_real = atoms.copy()
-        atoms_real.calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.45, kpts=GAMMA2,
+        atoms_real.calc = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.45, kpts=GAMMA2,
                                     optimizer=SLSQP, trace=False, **REAL, **extra)
         e_real = atoms_real.get_potential_energy()
         assert len(calc_k.problem.pool_labels) < len(atoms_real.calc.problem.pool_labels)
@@ -140,7 +135,7 @@ class TestTheOptionChecks:
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         atoms.calc = Mandacaru(
             method="vasqa",
-            basis="HAO",
+            basis="STO-3G",
             grid_spacing=0.45,
             kpts=GAMMA2,
             active_space={"orbitals": 3, "frozen": [0], "symmetry": True},
@@ -160,7 +155,7 @@ class TestTheOptionChecks:
 
     def test_crystal_orbitals_is_refused_on_a_molecule(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6, 6, 6])
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", trace=False, **REAL)
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", trace=False, **REAL)
         with pytest.raises(ValueError, match="crystal_orbitals applies to a crystal"):
             atoms.get_potential_energy()
 
@@ -171,21 +166,21 @@ class TestTheOptionChecks:
 
     def test_a_shifted_mesh_is_refused(self):
         atoms = chain()
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35, kpts=(2, 1, 1),
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.35, kpts=(2, 1, 1),
                                trace=False, **REAL)
         with pytest.raises(ValueError, match="Gamma"):
             atoms.get_potential_energy()
 
     def test_an_odd_monkhorst_pack_mesh_contains_gamma(self):
         atoms = chain()
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35, kpts=(3, 1, 1),
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.35, kpts=(3, 1, 1),
                                trace=False, **REAL)
         atoms.get_potential_energy()
         assert len(atoms.calc.kpoints) == 3
 
     def test_a_float32_supercell_runs_and_its_difference_from_float64_is_reported(self):
         atoms = chain()
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35, precision="float32",
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.35, precision="float32",
                                mapping="jordan_wigner", kpts={"size": (2, 1, 1), "gamma": True},
                                optimizer=SLSQP, trace=False, **REAL)
         energy = atoms.get_potential_energy()
@@ -207,13 +202,13 @@ class TestTheOptionChecks:
     def test_unsupported_supercell_options_raise(self, options, error, match):
         atoms = chain()
         atoms.calc = Mandacaru(method="vqe", kpts=GAMMA2, trace=False, **REAL,
-                               **{"basis": "HAO", **options})
+                               **{"basis": "STO-3G", **options})
         with pytest.raises(error, match=match):
             atoms.get_potential_energy()
 
     def test_a_mesh_along_the_vacuum_is_refused(self):
         atoms = chain()
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.35,
                                kpts={"size": (2, 2, 1), "gamma": True}, trace=False, **REAL)
         with pytest.raises(ValueError, match="not periodic"):
             atoms.get_potential_energy()
@@ -221,7 +216,7 @@ class TestTheOptionChecks:
     def test_a_charged_cell_runs_cleanly(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=np.diag([2.0, 6, 6]),
                       pbc=[True, False, False])
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4, charge=1,
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.4, charge=1,
                                trace=False, **REAL)
         energy = atoms.get_potential_energy()
         assert np.isfinite(energy)
@@ -229,25 +224,21 @@ class TestTheOptionChecks:
     @pytest.mark.parametrize("method", ["subspace-vqe", "subspace-adapt-vqe"])
     def test_a_method_without_a_periodic_form_is_refused_on_a_crystal(self, method):
         atoms = chain()
-        atoms.calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.35, trace=False)
+        atoms.calc = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.35, trace=False)
         with pytest.raises(ValueError, match="no periodic form"):
             atoms.get_potential_energy()
 
 
 class TestTheArchitectureSearches:
     """VASQA and VALSQA on the same supercell: the Markov chain over ansatz architectures, and
-    the chain with a learned proposal. Measured 2026-11-10 on seeds 0-4: every run of both
-    methods reaches the exact ground state of the 2-cell (4 qubits) and the 3-cell (6 qubits)
-    chain; at 4 cells (8 qubits, fermionic pool) all ten runs give -11.26294664 eV per cell, a
-    spread of 1.8e-15 eV. Re-measured on the band-limited Hamiltonian (2026-11-10): VASQA seeds
-    0-4 give -12.382599787021714 eV per cell at 4 cells, spread 1e-15 eV."""
+    the chain with a learned proposal. Every run reaches the exact ground state of the 2-cell
+    (4 qubits) and the 3-cell (6 qubits) chain."""
 
     @pytest.mark.parametrize("method", ["vasqa", "valsqa"])
     @pytest.mark.parametrize("seed", [0, 3])
     def test_the_two_cell_chain_reaches_the_exact_ground_state(self, method, seed):
         calc = solved(method, seed=seed).calc
         assert calc.results["energy"] == pytest.approx(exact_per_cell(calc, 2, 2), abs=1e-8)
-        assert calc.results["energy"] == pytest.approx(-13.382786723210, abs=1e-7)
 
     @pytest.mark.parametrize("method", ["vasqa", "valsqa"])
     def test_the_three_cell_chain_reaches_the_exact_ground_state(self, method):
@@ -276,7 +267,7 @@ class TestTheArchitectureSearches:
         ProposalModel(json.dumps(value)).save(store / "proposal_model.npz")
         monkeypatch.setenv("MANDACARU_PROPOSAL_DATA", str(store))
         atoms = chain()
-        atoms.calc = Mandacaru(method="valsqa", basis="HAO", grid_spacing=0.35, seed=2,
+        atoms.calc = Mandacaru(method="valsqa", basis="STO-3G", grid_spacing=0.35, seed=2,
                                mapping="jordan_wigner", kpts=GAMMA2, optimizer=SLSQP,
                                record=False, trace=False, **REAL)
         energy = atoms.get_potential_energy()
@@ -285,7 +276,7 @@ class TestTheArchitectureSearches:
 
     def test_subspace_vasqa_solves_crystal_and_excited_spectral_function(self):
         atoms = chain()
-        atoms.calc = Mandacaru(method="subspace-vasqa", basis="HAO", grid_spacing=0.35,
+        atoms.calc = Mandacaru(method="subspace-vasqa", basis="STO-3G", grid_spacing=0.35,
                                mapping="jordan_wigner", kpts=GAMMA2, num_states=2,
                                weights=[0.7, 0.3], max_steps=12, max_length=4, seed=5,
                                trace=False, **REAL)
@@ -301,7 +292,7 @@ class TestTheArchitectureSearches:
     def test_vasqa_checkpoint_resumes_identically(self, tmp_path):
         atoms = chain()
         ckpt = tmp_path / "vasqa_ckpt.json"
-        common = dict(method="vasqa", basis="HAO", grid_spacing=0.35, mapping="jordan_wigner",
+        common = dict(method="vasqa", basis="STO-3G", grid_spacing=0.35, mapping="jordan_wigner",
                       kpts=GAMMA2, optimizer=SLSQP, max_length=4, temperature=0.25, seed=7,
                       trace=False, **REAL)
         c_full = Mandacaru(max_steps=6, **common)
@@ -319,7 +310,7 @@ class TestTheArchitectureSearches:
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         with Mandacaru(
             method="vasqa",
-            basis="HAO",
+            basis="STO-3G",
             grid_spacing=0.45,
             mapping="jordan_wigner",
             kpts=GAMMA2,
@@ -349,7 +340,7 @@ class TestTheArchitectureSearches:
         with Mandacaru(
             method="vqe",
             atoms=atoms,
-            basis="HAO",
+            basis="STO-3G",
             grid_spacing=0.45,
             kpts=GAMMA2,
             active_space={"method": "mp2", "orbitals": 3},
@@ -452,7 +443,7 @@ class TestTheSpectralFunction:
 
     def test_an_active_space_is_refused(self):
         atoms = chain()
-        atoms.calc = Mandacaru(method="vqe", basis={"name": "HAO", "virtual_orbitals": 1},
+        atoms.calc = Mandacaru(method="vqe", basis="6-31G",
                                grid_spacing=0.35, kpts=GAMMA2, optimizer=SLSQP,
                                active_space={"orbitals": 2}, trace=False, **REAL)
         atoms.get_potential_energy()
@@ -462,59 +453,96 @@ class TestTheSpectralFunction:
 
 def lih_chain(active, **options):
     """LiH chain (a = 3.2 A, H off the axis) on three k-points: its +-k states are exactly
-    degenerate pairs (a Li 1s pair and a sigma pair occupied, the lowest virtual pair at orbitals
-    6 and 7), and a periodic grid has no deterministic frame for them."""
+    degenerate pairs (a Li 1s pair and a sigma pair occupied, a virtual pair at orbitals
+    7 and 8), which the supercell's periodic-operator frame fixes."""
     atoms = Atoms("LiH", positions=[[0.0, 0.0, 0.0], [1.45, 0.05, 0.0]],
                   cell=np.diag([3.2, 6.0, 6.0]), pbc=[True, False, False])
     options = {"grid_spacing": 0.3, **options}
-    atoms.calc = Mandacaru(method="vqe", basis="HAO",
+    atoms.calc = Mandacaru(method="vqe", basis="STO-3G",
                            kpts={"size": (3, 1, 1), "gamma": True}, active_space=active,
                            optimizer=SLSQP, parallelization={"threads": 1}, **REAL, **options)
     return atoms
 
 
-#: The three occupied sigma orbitals and one member of the degenerate virtual pair.
-SPLIT = {"orbitals": 4, "frozen": [0, 1, 2]}
-#: The same with the whole pair.
-WHOLE = {"orbitals": 5, "frozen": [0, 1, 2]}
+#: The three occupied sigma orbitals frozen, the virtuals up to one member of a degenerate pair.
+SPLIT = {"orbitals": 5, "frozen": [0, 1, 2]}
+#: The same stopping before that pair.
+WHOLE = {"orbitals": 4, "frozen": [0, 1, 2]}
 
 
 class TestADegenerateGroupSplitByTheActiveSpace:
-    """The split-group guard (``MeanField::split_groups``): a force is
-    refused by name, an energy run warns in the ``[ACTIVE SPACE]`` block. Before the guard the
-    finite-difference force of ``SPLIT`` was not a derivative: net force (-0.0162, 0.0144,
-    0.0018) eV/A, the H y component 0.01503, 0.01094, 0.00380 eV/A at 0.53, 2 and 4 mA, and a
-    nonzero z force across the mirror plane z = 0."""
+    """A cut through a degenerate group of a Gaussian supercell is fixed by the frame, so the
+    finite-difference force is a derivative of the energy. Without the frame the force of
+    ``SPLIT`` had a net value (-0.0162, 0.0144, 0.0018) eV/A and a z force across the mirror
+    plane z = 0."""
 
-    def test_the_energy_run_warns_in_the_active_space_block_and_the_force_is_refused_by_name(
-            self, tmp_path):
-        from mandacaru.utils.logging import parse_output
-
+    def test_a_split_group_runs_and_its_force_sums_to_zero(self, tmp_path):
         log = tmp_path / "split.log"
-        atoms = lih_chain(SPLIT, trace=False, txt=str(log))
-        atoms.get_potential_energy()
-        warning = parse_output(str(log))["active_space"]["warning"]
-        assert "splits 1 exactly degenerate orbital group" in warning
-        # The fourth active orbital is one member of the virtual +-k pair (orbitals 6 and 7).
-        assert "orbital energy" in warning and "active [6] deleted [7]" in warning
-        with pytest.raises(NotImplementedError,
-                           match="splits 1 exactly degenerate orbital group"):
-            atoms.get_forces()
+        atoms = lih_chain(SPLIT, trace=False, txt=str(log), grid_spacing=0.4)
+        forces = atoms.get_forces()
+        assert np.abs(forces.sum(axis=0)).max() < 1e-7
+        assert abs(forces[1, 2]) < 1e-7
+        assert "warning" not in parse_output(str(log))["active_space"]
 
     def test_a_whole_group_runs_and_its_force_sums_to_zero(self, tmp_path):
         """The LiH chain's hydrogen (1.45 A from the lithium, inside the bond's minimum) is
         pushed away along the chain axis (a sign-and-size check on the coarser grid 0.4), there is no force across the mirror plane z = 0, and
-        the net force vanishes. (Measured 2026-11-12 by finite differences: 2.95 eV/A.)"""
+        the net force vanishes."""
         from mandacaru.utils.logging import parse_output
 
         log = tmp_path / "whole.log"
         atoms = lih_chain(WHOLE, trace=False, txt=str(log), grid_spacing=0.4)
         forces = atoms.get_forces()
         assert np.abs(forces.sum(axis=0)).max() < 1e-7
-        # A sanity check of the sign and size (2.95 eV/A at grid_spacing 0.3 by finite differences).
+        # A sanity check of the sign and size.
         assert 1.0 < forces[1, 0] < 5.0
         assert abs(forces[1, 2]) < 1e-7
         assert "warning" not in parse_output(str(log))["active_space"]
+
+
+def tilted_h2(shift=0, reverse=False, **options):
+    """H2 off every axis in an orthorhombic cell, moved by ``shift`` lattice vectors."""
+    atoms = Atoms("H2", positions=[[0.3, 1.9, 2.0], [0.9, 2.8, 2.3]],
+                  cell=np.diag([2.4, 4.2, 4.4]), pbc=True)
+    atoms.positions += shift * atoms.cell.array[0]
+    if reverse:
+        atoms = atoms[::-1]
+    options.setdefault("optimizer", {"method": "BFGS", "maxiter": 2000, "tol": 1e-9})
+    atoms.calc = Mandacaru(kpts={"size": (3, 1, 1), "gamma": True}, trace=False, **options)
+    return atoms
+
+
+class TestTheFrameOfADegenerateCut:
+    """A cut through the degenerate +-k levels of a supercell takes the same orbitals however
+    the crystal is written down."""
+
+    @pytest.mark.parametrize("orbitals, precision, within", [
+        ("real-space", "float64", 1e-7), ("real-space", "float32", 1e-4),
+        ("k-space", "float64", 1e-7)])
+    def test_a_gaussian_cut_does_not_move_under_a_lattice_shift(self, orbitals, precision, within):
+        options = dict(method="vqe", basis="STO-3G", grid_spacing=0.4, precision=precision,
+                       crystal_orbitals=orbitals, active_space={"orbitals": 3, "frozen": [0, 1]})
+        if precision == "float32":
+            options["optimizer"] = {"method": "BFGS", "maxiter": 2000, "tol": 1e-4}
+        first, second = (tilted_h2(shift, **options).get_potential_energy() for shift in (0, -2))
+        assert abs(second - first) < within
+
+    def test_a_spin_orbit_cut_does_not_depend_on_the_atom_order(self):
+        options = dict(method="adapt-vqe", max_iterations=2, grid_spacing=0.41,
+                       basis={"name": "PAW-LCAO", "size": "SZ"}, paw_dataset="lda-fr",
+                       active_space={"orbitals": 4, "frozen": [0, 1]}, **REAL)
+        first, second = tilted_h2(**options), tilted_h2(reverse=True, **options)
+        assert abs(first.get_potential_energy() - second.get_potential_energy()) < 1e-6
+        np.testing.assert_allclose(first.get_forces(), second.get_forces()[::-1], atol=1e-5)
+
+    def test_the_force_of_a_charged_supercell_restores_a_compressed_bond(self):
+        atoms = Atoms("H2", positions=[[0.5, 2.1, 2.2], [1.1, 2.1, 2.2]],
+                      cell=np.diag([2.4, 4.2, 4.4]), pbc=True)
+        atoms.calc = Mandacaru(method="adapt-vqe", max_iterations=2, charge=1, grid_spacing=0.41,
+                               basis={"name": "PAW-LCAO", "size": "SZ"},
+                               kpts={"size": (2, 1, 1), "gamma": True}, trace=False, **REAL)
+        forces = atoms.get_forces()
+        assert forces[0, 0] < -1.0 and forces[1, 0] > 1.0
 
 
 def paw_h2_chain(method="vqe", size=(2, 1, 1), **options):
@@ -526,6 +554,20 @@ def paw_h2_chain(method="vqe", size=(2, 1, 1), **options):
                            mapping="jordan_wigner", kpts={"size": size, "gamma": True},
                            optimizer=SLSQP, trace=False, **REAL, **options)
     return atoms
+
+
+def turned_reversed_and_shifted(atoms):
+    """The same crystal turned about (1, 2, 3), its atoms in reverse order and shifted by a
+    lattice vector; with the rotation matrix (a force ``F`` of the copy is ``F @ turn`` in the
+    original's axes)."""
+    axis = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+    cross = np.array([[0, -axis[2], axis[1]], [axis[2], 0, -axis[0]], [-axis[1], axis[0], 0]])
+    turn = np.eye(3) + np.sin(0.7) * cross + (1 - np.cos(0.7)) * cross @ cross
+    moved = atoms[::-1]
+    moved.positions += moved.cell.array[0]
+    moved.set_cell(moved.cell.array @ turn.T, scale_atoms=False)
+    moved.positions = moved.positions @ turn.T
+    return moved, turn
 
 
 _PAW_LOGS = tempfile.TemporaryDirectory(prefix="paw_solved_")
@@ -541,6 +583,22 @@ def paw_solved(method="vqe"):
     atoms = paw_h2_chain(method, txt=paw_log(method))
     atoms.get_potential_energy()
     return atoms
+
+
+class TestAChargedSupercellWhoseScfStartsOnASaddle:
+    """A charged cell off every symmetry: the unrestricted reference first converges onto a saddle,
+    and the descent off it must reach a minimum for the force to exist."""
+
+    def test_the_reference_converges_and_the_force_restores_the_compressed_bond(self):
+        atoms = Atoms("H2", positions=[[0.57, 2.02, 1.63], [1.21, 2.29, 2.08]],
+                      cell=[[2.9, -0.25, 0.15], [-0.3, 3.9, 0.2], [0.2, -0.1, 3.7]], pbc=True)
+        atoms.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.33,
+                               kpts={"size": (2, 1, 1), "gamma": True}, charge=1, crystal_orbitals="real-space",
+                               optimizer={"method": "BFGS", "maxiter": 2000, "tol": 1e-8}, trace=False)
+        forces = atoms.get_forces()
+        bond = atoms.positions[1] - atoms.positions[0]
+        np.testing.assert_allclose(forces.sum(axis=0), 0.0, atol=1e-3)
+        assert forces[1] @ bond > 0 > forces[0] @ bond
 
 
 class TestThePawLcaoSupercell:
@@ -610,16 +668,49 @@ class TestThePawLcaoSupercell:
         assert "supercell: 2 x 1 x 1" in basis
         assert "basis_functions: 4" in basis
 
-    def test_an_active_space_that_cuts_a_degenerate_pair_is_refused_for_forces(self):
-        """S4-7: the split-group guard on a +-k cut of the PAW supercell (LiH, three cells)."""
-        atoms = Atoms("LiH", positions=[[0.0, 0.0, 0.0], [1.6, 0.05, 0.0]],
-                      cell=np.diag([3.2, 6.0, 6.0]), pbc=[True, False, False])
-        atoms.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"}, grid_spacing=0.25,
-                               kpts={"size": (3, 1, 1), "gamma": True},
-                               active_space={"orbitals": 3, "frozen": [0, 1]},
-                               optimizer=SLSQP, trace=False, **REAL)
-        with pytest.raises(NotImplementedError, match="exactly degenerate orbital group"):
-            atoms.get_forces()
+    def test_an_active_space_that_cuts_a_degenerate_pair_is_fixed_by_the_frame(self):
+        """S4-7: a +-k cut of the PAW supercell (an H2 chain on three cells; the active space
+        starts at the second member of the occupied pair). The supercell's periodic frame
+        chooses the orbitals inside each degenerate pair, so the cut model's energy belongs to
+        the crystal (it follows a rigid rotation, a reordering of the atoms and a lattice
+        translation), and the model has an analytic force whose sum over the two atoms vanishes
+        up to the egg box."""
+        def attach(atoms):
+            atoms.calc = Mandacaru(method="vqe", basis={"name": "PAW-LCAO", "size": "SZ"},
+                                   grid_spacing=0.5, kpts=(3, 1, 1),
+                                   active_space={"orbitals": 3, "frozen": [0, 1]},
+                                   optimizer=SLSQP, trace=False, **REAL)
+            return atoms
+
+        atoms = Atoms("H2", positions=[[0.3, 1.9, 2.0], [0.9, 2.8, 2.3]],
+                      cell=np.diag([2.4, 4.2, 4.4]), pbc=True)
+        first = attach(atoms.copy())
+        energy, forces = first.get_potential_energy(), first.get_forces()
+        levels = first.calc.native_reference.snapshot()["energies"][0]
+        assert levels[2] - levels[1] < 1e-8
+        moved = attach(turned_reversed_and_shifted(atoms)[0])
+        assert moved.get_potential_energy() == pytest.approx(energy, abs=1e-6)
+        assert np.abs(forces.sum(axis=0)).max() < 5e-3
+        assert np.abs(forces).max() > 1e-2
+
+    def test_a_truncated_ansatz_on_degenerate_supercell_orbitals_belongs_to_the_crystal(self):
+        """An H2 chain on three cells: its +-k orbitals are exactly degenerate, and two ADAPT
+        operators act on particular ones. The periodic frame picks them from the crystal itself,
+        so a rotated, reordered and shifted copy has the same energy and forces (12 meV apart
+        before the frame)."""
+        def solve(atoms):
+            atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "PAW-LCAO", "size": "SZ"},
+                                   grid_spacing=0.41, kpts=(3, 1, 1), max_iterations=2,
+                                   trace=False, **REAL)
+            return atoms.get_potential_energy(), atoms.get_forces()
+
+        atoms = Atoms("H2", positions=[[0.3, 1.9, 2.0], [0.9, 2.8, 2.3]],
+                      cell=np.diag([2.4, 4.2, 4.4]), pbc=True)
+        energy, forces = solve(atoms.copy())
+        moved, turn = turned_reversed_and_shifted(atoms)
+        moved_energy, moved_forces = solve(moved)
+        assert moved_energy == pytest.approx(energy, abs=1e-6)
+        assert np.allclose(moved_forces[::-1] @ turn, forces, atol=1e-5)
 
     @pytest.mark.parametrize("case", ["LiH (3,1,1)", "Si 2x1x1 SZ"])
     def test_the_supercell_run_streams_its_pair_densities(self, case):
@@ -659,17 +750,17 @@ class TestThePawLcaoSupercell:
         assert peak < 2 << 30
         assert peak < crystal.calc.context.memory_peak_bytes + stored
 
-    def test_the_hao_supercell_orders_the_bond_force_the_same_way(self):
-        """S4-4, a report: PAW-LCAO (``lda-sr``) and HAO differ by dataset and basis, so only the
-        sign of the bond force of the H2 chain is gated; the two forces are printed."""
+    def test_the_gaussian_supercell_orders_the_bond_force_the_same_way(self):
+        """S4-4, a report: PAW-LCAO (``lda-sr``) and a Gaussian basis differ by dataset and basis,
+        so only the sign of the bond force of the H2 chain is gated; the two forces are printed."""
         paw = paw_solved().get_forces()
         atoms = paw_h2_chain()
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.2,
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.2,
                                mapping="jordan_wigner", kpts=GAMMA2, optimizer=SLSQP,
                                trace=False, **REAL)
-        hao = atoms.get_forces()
-        print(f"H2 chain bond force F_x(H 1): PAW-LCAO {paw[1][0]:+.6f}, HAO {hao[1][0]:+.6f} eV/A")
-        assert (paw[1][0] > 0) == (hao[1][0] > 0)
+        gaussian = atoms.get_forces()
+        print(f"H2 chain bond force F_x(H 1): PAW-LCAO {paw[1][0]:+.6f}, STO-3G {gaussian[1][0]:+.6f} eV/A")
+        assert (paw[1][0] > 0) == (gaussian[1][0] > 0)
 
     def test_exact_circuit_device_forces_match_analytic_state_vector(self):
         """Stage 6c: exact (noiseless) circuit execution on a PAW-LCAO supercell computes
@@ -700,15 +791,15 @@ class TestThePawLcaoSupercell:
         assert np.allclose(f_dev, f_sv, atol=1e-6)
         assert np.abs(f_dev.sum(axis=0)).max() < 1e-3
 
-    def test_circuit_forces_are_refused_for_hao_and_supported_for_kspace_paw(self):
-        """HAO circuit forces (finite differences need state vectors) remain refused, while PAW
-        k-space circuit forces run and match the state-vector analytic force."""
-        hao = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
-                    cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
-        hao.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.4,
-                             execute_circuits=True, trace=False, **REAL)
-        with pytest.raises(NotImplementedError, match="HAO or Gaussian"):
-            hao.get_forces()
+    def test_circuit_forces_are_refused_for_gaussian_and_supported_for_kspace_paw(self):
+        """Gaussian circuit forces (finite differences need state vectors) remain refused, while
+        PAW k-space circuit forces run and match the state-vector analytic force."""
+        gaussian = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+                         cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
+        gaussian.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.4,
+                                  execute_circuits=True, trace=False, **REAL)
+        with pytest.raises(NotImplementedError, match="Gaussian basis need the state vector"):
+            gaussian.get_forces()
 
         paw_k = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([3.0, 6.0, 6.0]), pbc=[True, False, False])
@@ -849,7 +940,7 @@ class TestCrystalSymmetryIntegration:
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         extra = {"max_steps": 40, "max_length": 6, "seed": 2} if method in ("vasqa", "valsqa") else {}
-        calc = Mandacaru(method=method, basis="HAO", grid_spacing=0.45,
+        calc = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.45,
                          kpts=GAMMA2, optimizer=SLSQP, trace=False, **extra)
         atoms.calc = calc
         energy = atoms.get_potential_energy()
@@ -872,7 +963,7 @@ class TestCrystalSymmetryIntegration:
     def test_k_space_crystal_symmetry_composes_with_z2_tapering(self, method):
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
-        calc_tap = Mandacaru(method=method, basis="HAO", grid_spacing=0.45,
+        calc_tap = Mandacaru(method=method, basis="STO-3G", grid_spacing=0.45,
                              kpts=GAMMA2, taper=True, optimizer=SLSQP, trace=False)
         atoms.calc = calc_tap
         e_tap = atoms.get_potential_energy()
@@ -880,7 +971,7 @@ class TestCrystalSymmetryIntegration:
         assert calc_tap.problem.num_qubits < 8
 
         atoms_ref = atoms.copy()
-        atoms_ref.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.45,
+        atoms_ref.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.45,
                                    kpts=GAMMA2, optimizer=SLSQP, trace=False)
         e_ref = atoms_ref.get_potential_energy()
         assert e_tap == pytest.approx(e_ref, abs=1e-5)
@@ -889,7 +980,7 @@ class TestCrystalSymmetryIntegration:
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         atoms.calc = Mandacaru(method="vqe", ansatz={"name": "hva", "layers": 2},
-                               basis="HAO", grid_spacing=0.45, kpts=GAMMA2,
+                               basis="STO-3G", grid_spacing=0.45, kpts=GAMMA2,
                                optimizer=SLSQP, trace=False)
         e_hva = atoms.get_potential_energy()
         assert np.isfinite(e_hva)
@@ -976,7 +1067,7 @@ class TestCorrelatedBandStructure:
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
         atoms.calc = Mandacaru(
             method="adapt-vqe",
-            basis={"name": "HAO", "virtual_orbitals": 0},
+            basis="STO-3G",
             grid_spacing=0.45,
             kpts=GAMMA2,
             crystal_orbitals="k-space",
@@ -1016,7 +1107,7 @@ class TestKSpaceTapering:
         for mesh, active in [((2, 1, 1), None), ((4, 1, 1), {"orbitals": 4, "method": "energy"})]:
             c_plain = Mandacaru(
                 method="vqe",
-                basis={"name": "HAO", "virtual_orbitals": 0},
+                basis="STO-3G",
                 grid_spacing=0.35,
                 kpts={"size": mesh, "gamma": True},
                 crystal_orbitals="k-space",
@@ -1029,7 +1120,7 @@ class TestKSpaceTapering:
 
             c_taper = Mandacaru(
                 method="vqe",
-                basis={"name": "HAO", "virtual_orbitals": 0},
+                basis="STO-3G",
                 grid_spacing=0.35,
                 kpts={"size": mesh, "gamma": True},
                 crystal_orbitals="k-space",
@@ -1093,12 +1184,23 @@ class TestPawSupercellStress:
         assert dev_atoms.calc.result.stress_details["density_matrices"] == "measured on the device"
         assert np.allclose(dev_stress, sv_stress, atol=1e-6)
 
-    def test_hao_crystal_still_refuses_stress_before_work(self):
+    def test_a_hartree_fock_crystal_under_compression_has_a_positive_pressure(self):
+        atoms = Atoms("H2", positions=[[1.0, 1.5, 1.5], [1.5, 1.5, 1.5]], cell=[3.0] * 3, pbc=True)
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "PAW-LCAO", "size": "SZ", "filter_cutoff": 200},
+                               grid_spacing=0.3, kpts={"size": (2, 1, 1), "gamma": True}, trace=False)
+        stress = atoms.get_stress(voigt=False)
+        assert np.all(np.isfinite(stress))
+        np.testing.assert_allclose(stress, stress.T, atol=1e-10)
+        # A bond of 0.5 A along x, against 0.74: the crystal pushes back along x.
+        assert stress[0, 0] < -0.1 and -np.trace(stress) / 3 > 0
+        assert abs(stress[1, 1] - stress[2, 2]) < 1e-8
+
+    def test_gaussian_crystal_still_refuses_stress_before_work(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]],
                       cell=np.diag([3.0, 4.0, 4.0]), pbc=True)
         atoms.calc = Mandacaru(
             method="vqe",
-            basis={"name": "HAO", "virtual_orbitals": 0},
+            basis="STO-3G",
             grid_spacing=0.35,
             kpts={"size": (2, 1, 1), "gamma": True},
             trace=False,

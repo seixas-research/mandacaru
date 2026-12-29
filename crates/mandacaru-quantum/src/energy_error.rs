@@ -23,18 +23,19 @@ use std::collections::HashMap;
 pub const MAX_PRODUCTS: usize = 20_000;
 
 /// One basis of the plan: the rotations to append, its strings `(Z mask, c_i)` and products
-/// `(Z mask, sum of c_i c_j over the ordered pairs i != j giving it)`.
-pub struct Basis {
+/// `(Z mask, sum of c_i c_j over the ordered pairs i != j giving it)`. The coefficients are the
+/// run's scalar; the rotation angles are the device's circuit parameters.
+pub struct Basis<R = f64> {
     pub tail: Vec<(String, f64)>,
-    pub strings: Vec<(u64, f64)>,
-    pub products: Vec<(u64, f64)>,
+    pub strings: Vec<(u64, R)>,
+    pub products: Vec<(u64, R)>,
 }
 
 /// The energy's measurement with its error: a constant and the rotated bases.
-pub struct Plan {
+pub struct Plan<R = f64> {
     pub n: usize,
-    pub constant: f64,
-    pub bases: Vec<Basis>,
+    pub constant: R,
+    pub bases: Vec<Basis<R>>,
     /// Why this plan reports no standard error (`None` when it does): a basis past the limit.
     pub unavailable: Option<String>,
 }
@@ -49,11 +50,11 @@ fn label(n: usize, z: u64) -> String {
 }
 
 /// The distinct products of `strings` and their summed weights, or `None` past [`MAX_PRODUCTS`].
-fn products(strings: &[(u64, f64)]) -> Option<Vec<(u64, f64)>> {
-    let mut sums: HashMap<u64, f64> = HashMap::new();
+fn products<R: Scalar>(strings: &[(u64, R)]) -> Option<Vec<(u64, R)>> {
+    let mut sums: HashMap<u64, R> = HashMap::new();
     for (a, &(zi, ci)) in strings.iter().enumerate() {
         for &(zj, cj) in &strings[a + 1..] {
-            *sums.entry(zi ^ zj).or_default() += 2. * ci * cj;
+            *sums.entry(zi ^ zj).or_insert(R::ZERO) += R::constant(2.) * ci * cj;
             if sums.len() > MAX_PRODUCTS {
                 return None;
             }
@@ -74,7 +75,7 @@ fn over_limit(strings: usize) -> String {
 
 /// Every basis's products, or none with the reason when one basis is past the limit: an error
 /// that misses one basis's covariance is not an error estimate.
-fn all_products(bases: &mut [Basis]) -> Option<String> {
+fn all_products<R: Scalar>(bases: &mut [Basis<R>]) -> Option<String> {
     let mut found = Vec::with_capacity(bases.len());
     for basis in bases.iter() {
         match products(&basis.strings) {
@@ -93,23 +94,23 @@ fn all_products(bases: &mut [Basis]) -> Option<String> {
     None
 }
 
-impl Plan {
+impl<R: Scalar> Plan<R> {
     /// The plan of `hamiltonian` measured in its qubit-wise commuting bases
     /// (`measurement::qwc`, the grouping the measurement cost already counts).
-    pub fn commuting<T: Scalar>(ctx: &Context, hamiltonian: &Operator<T>) -> Result<Self> {
+    pub fn commuting(ctx: &Context, hamiltonian: &Operator<R>) -> Result<Self> {
         if !hamiltonian.is_hermitian() {
             return Err(Error::Invalid(
                 "a measured Hamiltonian must be Hermitian".into(),
             ));
         }
         let n = hamiltonian.n;
-        let mut constant = 0.;
-        let terms: Vec<&Term<T>> = hamiltonian
+        let mut constant = R::ZERO;
+        let terms: Vec<&Term<R>> = hamiltonian
             .terms
             .iter()
             .filter(|t| {
                 if (t.x, t.z) == (0, 0) {
-                    constant += t.coefficient.re.report();
+                    constant += t.coefficient.re;
                     false
                 } else {
                     true
@@ -134,9 +135,9 @@ impl Plan {
                     _ => {}
                 }
             }
-            let strings: Vec<(u64, f64)> = members
+            let strings: Vec<(u64, R)> = members
                 .iter()
-                .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re.report()))
+                .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re))
                 .collect();
             let products = Vec::new();
             bases.push(Basis {
@@ -157,12 +158,12 @@ impl Plan {
     /// The plan of a factorized measurement: each basis is a rotation and an observable (diagonal
     /// in the standard case, or split into QWC groups when tapering conjugated a non-commuting
     /// rotation back into the observable).
-    pub fn factorized<T: Scalar>(
+    pub fn factorized(
         ctx: &Context,
-        plan: &super::factorized_measurement::FactorizedMeasurement<T>,
+        plan: &super::factorized_measurement::FactorizedMeasurement<R>,
     ) -> Result<Self> {
         let mut bases = Vec::with_capacity(plan.bases.len());
-        let mut constant = plan.constant.report();
+        let mut constant = plan.constant;
         let mut n = 0;
         for basis in &plan.bases {
             n = basis.observable.n;
@@ -174,9 +175,9 @@ impl Plan {
                     break;
                 }
                 if t.z == 0 {
-                    constant += t.coefficient.re.report();
+                    constant += t.coefficient.re;
                 } else {
-                    strings.push((t.z, t.coefficient.re.report()));
+                    strings.push((t.z, t.coefficient.re));
                 }
             }
             if !has_x {
@@ -189,7 +190,7 @@ impl Plan {
                 let mut terms = Vec::new();
                 for t in &basis.observable.terms {
                     if (t.x, t.z) == (0, 0) {
-                        constant += t.coefficient.re.report();
+                        constant += t.coefficient.re;
                     } else {
                         terms.push(t);
                     }
@@ -214,9 +215,9 @@ impl Plan {
                             _ => {}
                         }
                     }
-                    let strings: Vec<(u64, f64)> = members
+                    let strings: Vec<(u64, R)> = members
                         .iter()
-                        .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re.report()))
+                        .map(|&i| (terms[i].x | terms[i].z, terms[i].coefficient.re))
                         .collect();
                     bases.push(Basis {
                         tail,
@@ -267,12 +268,13 @@ impl Plan {
     /// `(E, sigma_E)` from each basis's read values (in [`Self::observables`] order) and the
     /// shots each basis counted: the nominal number of a plain read, fewer for a basis whose
     /// shots symmetry verification discarded (`shots[b]` divides the variance of basis `b`).
+    /// The sums run in `R`; each value and count the device reports is rounded once into it.
     pub fn energy(
         &self,
         positions: &[(Vec<String>, Vec<usize>, Vec<usize>)],
         values: &[Vec<f64>],
         shots: &[f64],
-    ) -> Result<(f64, Option<f64>)> {
+    ) -> Result<(R, Option<R>)> {
         if values.len() != self.bases.len()
             || shots.len() != self.bases.len()
             || shots.iter().any(|&s| !(s > 0.))
@@ -281,25 +283,24 @@ impl Plan {
                 "the energy error needs shots and one reading per basis".into(),
             ));
         }
-        let (mut energy, mut variance) = (self.constant, 0.);
+        // Sums from -0, as `Sum` of floats starts.
+        let dot = |terms: &[(u64, R)], at: &[usize], read: &[f64]| {
+            terms.iter().zip(at).fold(-R::ZERO, |sum, (&(_, c), &k)| {
+                sum + c * R::constant(read[k])
+            })
+        };
+        let (mut energy, mut variance) = (self.constant, R::ZERO);
         for (((basis, (_, strings, products)), read), &counted) in
             self.bases.iter().zip(positions).zip(values).zip(shots)
         {
-            let part: f64 = basis
+            let part = dot(&basis.strings, strings, read);
+            let square = basis
                 .strings
                 .iter()
-                .zip(strings)
-                .map(|(&(_, c), &k)| c * read[k])
-                .sum();
-            let square: f64 = basis.strings.iter().map(|&(_, c)| c * c).sum::<f64>()
-                + basis
-                    .products
-                    .iter()
-                    .zip(products)
-                    .map(|(&(_, w), &k)| w * read[k])
-                    .sum::<f64>();
+                .fold(-R::ZERO, |sum, &(_, c)| sum + c * c)
+                + dot(&basis.products, products, read);
             energy += part;
-            variance += (square - part * part).max(0.) / counted;
+            variance += (square - part * part).max(R::ZERO) / R::constant(counted);
         }
         Ok((energy, self.unavailable.is_none().then(|| variance.sqrt())))
     }

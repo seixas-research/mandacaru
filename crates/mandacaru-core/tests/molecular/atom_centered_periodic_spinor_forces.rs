@@ -39,9 +39,10 @@ fn spinor_forces_equal_the_restricted_ones(functional: &str, mesh: [usize; 3]) {
     spinor.cell = [[5., 0., 0.], [0., 5., 0.], [0., 0., 5.]];
     spinor.positions = vec![[2.5, 2.5, 1.6], [2.5, 2.5, 3.4]];
     spinor.options.tolerance = 1e-8;
-    if functional == "pbe0" || functional == "hse06" || functional.contains("rvv10") {
-        // The exact exchange solves one Poisson problem per pair of bands and rVV10 a pair sum
-        // over the points: the smallest size.
+    if matches!(functional, "pbe0" | "hse06" | "r2scan") || functional.contains("rvv10") {
+        // The exact exchange solves one Poisson problem per pair of bands, rVV10 a pair sum over
+        // the points and the meta-GGA a kinetic-energy density and its potential per gradient
+        // component: the smallest size.
         spinor.spec = spec(0, "none");
     }
     if functional.contains("rvv10") {

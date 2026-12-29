@@ -11,12 +11,13 @@
 //! radius is the dataset's Bessel expansion, outside it the all-electron wave.
 use super::{
     core_exchange::{FrozenCore, StoredShell},
+    data::dual_pseudo_wave_in,
     invalid,
     onecenter::Basis,
     pair_tables::{ChannelView, SpeciesView},
     record::PawDataset,
 };
-use mandacaru_math::{kernels, product, radial::integrate, Context, Result};
+use mandacaru_math::{product, radial::integrate_in, storage::Precision, Context, Real, Result};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
@@ -44,6 +45,19 @@ impl SpeciesTables {
     /// The waves of `dataset` in `basis` (`Raw`: `B^-1` applied to the dual waves, the
     /// reference density `B^T D B`; `Dual`: the stored waves themselves).
     pub fn from_record(ctx: &Context, dataset: &PawDataset, basis: Basis) -> Result<Self> {
+        Self::from_record_in::<f64>(ctx, dataset, basis)
+    }
+
+    /// [`Self::from_record`] with the smooth waves, the projector basis change, the reference
+    /// density, the core charge and the core states formed in the scalar `R` from the record's
+    /// numbers, each rounded once, and stored widened. At `f64` it is `from_record`.
+    pub fn from_record_in<R: Real>(
+        ctx: &Context,
+        dataset: &PawDataset,
+        basis: Basis,
+    ) -> Result<Self> {
+        let narrow =
+            |values: &[f64]| -> Vec<R> { values.iter().map(|v| R::constant(*v)).collect() };
         let r = dataset.r.as_slice();
         let n = r.len();
         let waves: usize = dataset.channels.values().map(|c| c.ae_waves.len()).sum();
@@ -64,7 +78,8 @@ impl SpeciesTables {
                     "the channel l = {l} of the dataset has inconsistent wave tables"
                 )));
             }
-            let b = DMatrix::from_row_slice(refs, refs, channel.vanderbilt.data());
+            let b = DMatrix::from_row_slice(refs, refs, channel.vanderbilt.data())
+                .map(|x| R::constant(x));
             let transform = match basis {
                 Basis::Raw => b
                     .clone()
@@ -77,27 +92,37 @@ impl SpeciesTables {
                 .iter()
                 .map(|w| w.as_slice().to_vec())
                 .collect();
-            let mut ps = vec![vec![0.; n]; refs];
+            // At float32 the record's stored smooth waves, as `Species::from_dataset_in`.
+            let stored = R::PRECISION == Precision::Float32
+                && channel.pseudo_waves.iter().all(|w| w.as_slice().len() == n);
+            let mut ps = Vec::with_capacity(refs);
             for i in 0..refs {
-                let q = channel.wavevectors[i].data();
-                let c = channel.wave_coefficients[i].data();
-                if q.len() != c.len() || ae[i].len() != n {
+                if ae[i].len() != n {
                     return Err(invalid("PAW Bessel expansion dimensions disagree"));
                 }
-                let j = kernels::bessel(ctx, l as i32, r, q)?;
-                for k in 0..n {
-                    ps[i][k] = if r[k] <= channel.r_cut {
-                        (0..c.len())
-                            .map(|z| c[z] * j.as_slice()[k * c.len() + z])
-                            .sum()
-                    } else {
-                        ae[i][k]
-                    };
-                }
+                ps.push(if stored {
+                    channel.pseudo_waves[i]
+                        .as_slice()
+                        .iter()
+                        .map(|x| R::constant(*x).report())
+                        .collect()
+                } else {
+                    dual_pseudo_wave_in::<R>(
+                        ctx,
+                        l,
+                        r,
+                        channel.r_cut,
+                        &ae[i],
+                        channel.wavevectors[i].data(),
+                        channel.wave_coefficients[i].data(),
+                    )?
+                });
             }
             let diagonal = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
                 refs,
-                occupations.iter().map(|o| o / (2 * l + 1) as f64),
+                occupations
+                    .iter()
+                    .map(|o| R::constant(*o) / R::constant((2 * l + 1) as f64)),
             ));
             let reference = match basis {
                 Basis::Raw => b.transpose() * diagonal * &b,
@@ -107,7 +132,12 @@ impl SpeciesTables {
                 (0..refs)
                     .map(|i| {
                         (0..n)
-                            .map(|k| (0..refs).map(|j| transform[(i, j)] * waves[j][k]).sum())
+                            .map(|k| {
+                                (0..refs)
+                                    .map(|j| transform[(i, j)] * R::constant(waves[j][k]))
+                                    .fold(-R::ZERO, |sum, term| sum + term)
+                                    .report()
+                            })
                             .collect()
                     })
                     .collect()
@@ -115,13 +145,19 @@ impl SpeciesTables {
             if basis == Basis::Raw {
                 ae = mix(&ae);
                 ps = mix(&ps);
+            } else {
+                // Each stored number rounded once to `R`, as the mixed waves are.
+                ae = ae
+                    .iter()
+                    .map(|w| w.iter().map(|x| R::constant(*x).report()).collect())
+                    .collect();
             }
             channels.push(ChannelTables {
                 l,
                 radius: channel.r_cut,
                 ae,
                 ps,
-                reference,
+                reference: reference.map(|x| x.report()),
             });
         }
         if channels.is_empty() || !(dataset.compensation_radius > 0.) {
@@ -148,13 +184,17 @@ impl SpeciesTables {
         if core_slice.len() != n {
             return Err(invalid("the core density does not match the radial grid"));
         }
-        let core_charge = integrate(
-            r,
-            &r.iter()
+        let nodes = narrow(r);
+        let four_pi = R::constant(4.) * R::constant(PI);
+        let core_charge = integrate_in::<R>(
+            &nodes,
+            &nodes
+                .iter()
                 .zip(core_slice)
-                .map(|(rk, nc)| 4. * PI * rk * rk * nc)
+                .map(|(&rk, &nc)| four_pi * rk * rk * R::constant(nc))
                 .collect::<Vec<_>>(),
-        )?;
+        )?
+        .report();
         let (core_density, frozen_core) = if core_charge > 1e-6 {
             let stored: Vec<StoredShell<'_>> = dataset
                 .core_states
@@ -174,8 +214,9 @@ impl SpeciesTables {
                 })
                 .collect();
             let electrons = dataset.atomic_number as f64 - dataset.valence_charge;
-            let core = FrozenCore::from_states(&dataset.symbol, r, core_slice, electrons, &stored)
-                .map_err(invalid)?;
+            let core =
+                FrozenCore::from_states_in::<R>(&dataset.symbol, r, core_slice, electrons, &stored)
+                    .map_err(invalid)?;
             if !core.is_closed() {
                 return Err(invalid(format!(
                     "{}: screened core-valence exchange requires closed core subshells",

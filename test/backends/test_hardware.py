@@ -29,8 +29,8 @@ class TestDeviceRegistry:
                       cell=[5.0] * 3)
         atoms.center()
         log = str(tmp_path / "output.txt")
-        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis="HAO",
-                               grid_spacing=0.5, max_iterations=1, txt=log,
+        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+                               max_iterations=1, txt=log,
                                trace=False)
         atoms.get_potential_energy()
         assert parse_output(log)["setup"]["device"] == "AER_simulator"

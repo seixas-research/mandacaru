@@ -24,7 +24,7 @@ from mandacaru import Mandacaru
 from mandacaru.utils.logging import parse_output
 
 H2 = dict(symbols="H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0, 6.0, 6.0])
-OPTIONS = dict(basis="HAO", grid_spacing=0.35, trace=False, atomic_units=True)
+OPTIONS = dict(basis={"name": "NAO-AE", "size": "SZ"}, trace=False, atomic_units=True)
 
 
 @pytest.fixture(scope="module")

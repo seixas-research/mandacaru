@@ -4,24 +4,28 @@
 //! converged-state functional ([`super::super::gradient::derivatives_of`]) fed by a pseudo-state
 //! whose bands are the eigenvectors of one symmetric matrix of the atomic-orbital basis.
 use super::{Matrix, Solid, State};
-use crate::integrals::{packed_len, pair, unpack_pair, Eri, DEFAULT_CHOLESKY_TOLERANCE_HA};
+use crate::cholesky_force::truncation_response;
+use crate::double_factorized::{pair_eri, DoubleFactorized};
+use crate::integrals::unpack_pair;
 use crate::variational_gradient::{closed_shell, cphf};
 use crate::{atom_centered::periodic::gradient, invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
-use mandacaru_math::{Context, Result};
+use mandacaru_math::{product, Context, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
 impl<R: MolecularReal> Solid<R> {
     /// The pseudo-state of the symmetric matrix `x` (real, atomic-orbital basis): its eigenvectors
     /// are the bands, its eigenvalues the occupations and every field of the state is zero.
-    pub(super) fn pseudo_state(&self, x: &DMatrix<R>) -> State<R> {
+    pub(super) fn pseudo_state(&self, x: &DMatrix<R>) -> Result<State<R>> {
         let (m, n) = (self.m(), self.grid.len());
-        let eigen = ((x + x.transpose()) * R::constant(0.5)).symmetric_eigen();
-        let coefficients: Matrix<R> = eigen.eigenvectors.map(|v| Complex::new(v, R::ZERO));
-        State {
+        let (eigenvalues, eigenvectors) = mandacaru_math::linalg::checked_lower_symmetric(
+            (x + x.transpose()) * R::constant(0.5),
+        )?;
+        let coefficients: Matrix<R> = eigenvectors.map(|v| Complex::new(v, R::ZERO));
+        Ok(State {
             coefficients: vec![coefficients],
-            occupations: vec![eigen.eigenvalues.iter().copied().collect()],
+            occupations: vec![eigenvalues.iter().copied().collect()],
             eigenvalues: vec![vec![R::ZERO; m]],
             hartree: vec![R::ZERO; n],
             scalar: vec![vec![R::ZERO; n]],
@@ -37,7 +41,7 @@ impl<R: MolecularReal> Solid<R> {
             exchange_omega: 0.,
             degeneracy: 1.,
             solvation: None,
-        }
+        })
     }
 
     /// The forces (Hartree/Bohr, minus the gradient) on the atoms of a variational state at
@@ -57,6 +61,20 @@ impl<R: MolecularReal> Solid<R> {
         weighted: &DMatrix<R>,
         forms: &[(R, DMatrix<R>)],
         madelung_electrons: Option<f64>,
+    ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
+        self.variational_forces_with(basis, one, weighted, forms, madelung_electrons, vec![])
+    }
+
+    /// [`Self::variational_forces`] with further passes of the sweep (a functional on a grid, the
+    /// exact exchange of a density), after the forms.
+    pub(super) fn variational_forces_with(
+        &self,
+        basis: &Basis,
+        one: &DMatrix<R>,
+        weighted: &DMatrix<R>,
+        forms: &[(R, DMatrix<R>)],
+        madelung_electrons: Option<f64>,
+        extra: Vec<(State<R>, gradient::Part)>,
     ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
         if self.kpoints.len() != 1 {
             return Err(invalid(
@@ -91,7 +109,7 @@ impl<R: MolecularReal> Solid<R> {
         let no_charges = vec![0.; self.charges.len()];
         // One sweep of the grid for all the passes (see `derivatives_core`).
         let mut states: Vec<(State<R>, gradient::Part)> =
-            vec![(self.pseudo_state(one), gradient::Part::OneBody)];
+            vec![(self.pseudo_state(one)?, gradient::Part::OneBody)];
         if stress {
             // The nuclear attraction of the density of `gamma`: the Ewald structure terms that
             // couple the electrons to the nuclei (the whole-functional virial less its
@@ -103,12 +121,31 @@ impl<R: MolecularReal> Solid<R> {
             add(&mut explicit, without, -1.);
         }
         // The overlap pass: the bands of `W` with unit occupations and `W`'s eigenvalues.
-        let mut overlap = self.pseudo_state(weighted);
+        let mut overlap = self.pseudo_state(weighted)?;
         overlap.eigenvalues = vec![overlap.occupations[0].clone()];
         overlap.occupations = vec![vec![R::ONE; self.m()]];
         states.push((overlap, gradient::Part::Overlap));
-        for (lambda, x) in forms {
-            let mut state = self.pseudo_state(x);
+        // With fitted integrals the forms are the fit's: their terms are built here and the
+        // passes only carry their bands.
+        let mut given = vec![];
+        let grid_forms = if self.fit_coulomb {
+            let pseudo = forms
+                .iter()
+                .map(|(_, x)| self.pseudo_state(x))
+                .collect::<Result<Vec<_>>>()?;
+            given = vec![None, None];
+            given.extend(
+                self.fitted_form_terms(forms, &pseudo, stress)?
+                    .into_iter()
+                    .map(Some),
+            );
+            states.extend(pseudo.into_iter().map(|s| (s, gradient::Part::Field)));
+            &[]
+        } else {
+            forms
+        };
+        for (lambda, x) in grid_forms {
+            let mut state = self.pseudo_state(x)?;
             let rho: Vec<R> = density(&state);
             if stress {
                 // `lambda/2 (rho|rho)`: the electron-electron Ewald terms of the form.
@@ -129,22 +166,26 @@ impl<R: MolecularReal> Solid<R> {
             state.adjoint_density = rho.iter().map(|r| *r * *lambda).collect();
             states.push((state, gradient::Part::Hartree));
         }
+        states.extend(extra);
         let passes: Vec<(&State<R>, gradient::Part)> =
             states.iter().map(|(s, p)| (s, *p)).collect();
-        let (forces, sigma) = gradient::derivatives_core(
+        let explicit_virial = stress.then(|| {
+            // The nuclear repulsion and the Madelung constant of the reference energy.
+            let enn = gradient::nuclear_repulsion_virial(self, &self.grid);
+            let (_, vm) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
+            let n = madelung_electrons.unwrap_or(0.);
+            std::array::from_fn(|i| {
+                std::array::from_fn(|j| explicit[i][j] + enn[i][j] + n * vm[i][j])
+            })
+        });
+        let (forces, sigma) = gradient::derivatives_sweep_given(
             self,
             &passes,
             basis,
             stress,
-            stress.then(|| {
-                // The nuclear repulsion and the Madelung constant of the reference energy.
-                let enn = gradient::nuclear_repulsion_virial(self, &self.grid);
-                let (_, vm) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
-                let n = madelung_electrons.unwrap_or(0.);
-                std::array::from_fn(|i| {
-                    std::array::from_fn(|j| explicit[i][j] + enn[i][j] + n * vm[i][j])
-                })
-            }),
+            explicit_virial,
+            !self.fit_coulomb,
+            given,
         )?;
         debug_assert_eq!(total.len(), atoms);
         for (t, f) in total.iter_mut().zip(forces) {
@@ -162,7 +203,9 @@ impl<R: MolecularReal> Solid<R> {
     /// orbitals (one coupled-perturbed solve), turned into the density matrices of the atomic
     /// orbitals and differentiated by [`Self::variational_forces`]. Returns the forces, the
     /// energy of the relaxed densities (to compare with the state's), and the stationarity of the
-    /// reference.
+    /// reference. A double-factorized model (`factorized`) adds the response of its truncated
+    /// leaves to the two-body density.
+    #[allow(clippy::too_many_arguments)]
     pub fn relaxed_variational_forces(
         &self,
         ctx: &Context,
@@ -170,6 +213,7 @@ impl<R: MolecularReal> Solid<R> {
         state: &State<R>,
         orbitals: (&[usize], &[usize]),
         densities: (&[R], &[R]),
+        factorized: Option<&DoubleFactorized<R>>,
         stress: bool,
     ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R)> {
         if self.kpoints.len() != 1 || state.channels != 1 {
@@ -185,8 +229,8 @@ impl<R: MolecularReal> Solid<R> {
                 "the variational force of a NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
             ));
         }
-        let mut c = state.coefficients[0].clone();
-        super::real_phase(&mut c);
+        // The orbitals of the model, whose densities these are.
+        let c = self.model_orbitals(state)?;
         let imag_tol = if std::mem::size_of::<R>() == 4 {
             1e-5
         } else {
@@ -200,17 +244,27 @@ impl<R: MolecularReal> Solid<R> {
         let h_ao = (&self.kinetic[0] + &self.nuclear[0]).map(|z| z.re);
         let one = c.transpose() * h_ao * &c;
         let two = self.pair_tensor(ctx, &c_complex)?;
-        let size = packed_len(packed_len(m)?)?;
-        let mut values = ctx.allocate::<R>(size)?;
-        for a in 0..packed_len(m)? {
-            let (p, r) = unpack_pair(a);
-            for b in 0..=a {
-                let (q, s) = unpack_pair(b);
-                values.as_mut_slice()[pair(a, b)] =
-                    two.as_slice()[((p * m + q) * m + r) * m + s].re;
+        // `(pr|qs) = <pq|rs>`.
+        let integral = |p: usize, r: usize, q: usize, s: usize| {
+            two.as_slice()[((p * m + q) * m + r) * m + s].re
+        };
+        let eri = pair_eri(ctx, m, integral)?;
+        // The two-body density the integrals are differentiated with, and what the model's energy
+        // adds to the dense one at the solver's density.
+        let (active_two, offset) = match factorized {
+            None => (std::borrow::Cow::Borrowed(densities.1), R::ZERO),
+            Some(factorized) => {
+                let active = orbitals.1;
+                let (density, offset) = factorized_density(
+                    ctx,
+                    factorized,
+                    active.len(),
+                    |p, r, q, s| integral(active[p], active[r], active[q], active[s]),
+                    densities.1,
+                )?;
+                (std::borrow::Cow::Owned(density), offset)
             }
-        }
-        let eri = Eri::Packed { m, values }.cholesky(ctx, DEFAULT_CHOLESKY_TOLERANCE_HA / 10.)?;
+        };
         let (vm, _) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
         let nuclear = R::constant(self.es.nuclear_repulsion + vm * count as f64 / 2.);
         let identity = DMatrix::<R>::identity(m, m);
@@ -227,7 +281,7 @@ impl<R: MolecularReal> Solid<R> {
                 active: orbitals.1,
                 rotation: None,
                 active_one: densities.0,
-                active_two: densities.1,
+                active_two: &active_two,
                 matrix_free_above: cphf::MATRIX_FREE_ABOVE,
             },
         )?;
@@ -236,7 +290,11 @@ impl<R: MolecularReal> Solid<R> {
         } else {
             1e-10
         };
-        if relaxed.cluster.iter().any(|v| v.mag() > R::constant(cluster_tol)) {
+        if relaxed
+            .cluster
+            .iter()
+            .any(|v| v.mag() > R::constant(cluster_tol))
+        {
             return Err(invalid(
                 "the variational force of a crystal state that mixes exactly degenerate orbitals is not built",
             ));
@@ -256,6 +314,72 @@ impl<R: MolecularReal> Solid<R> {
             &forms,
             stress.then_some(count as f64),
         )?;
-        Ok((forces, sigma, relaxed.energy, relaxed.stationarity))
+        Ok((forces, sigma, relaxed.energy + offset, relaxed.stationarity))
     }
+}
+
+/// The two-body density `Gamma'` (`n^4`, `Gamma_{pqrs}` of `<pq|rs>`) whose contraction with a
+/// change of the integrals is the change of the energy of the double-factorized model
+/// `factorized` at the density `density` over its `n` active orbitals with integrals
+/// `integral(p, r, q, s) = (pr|qs)`: the density plus the pivot adjoint of the Cholesky
+/// factorization of the tensor at the truncated leaves ([`truncation_response`]; fixed pivots and
+/// kept sets). Also returns `E_model - E_dense(Gamma')`, so that the relaxed energy of `Gamma'`
+/// plus it is the energy of the model.
+pub(super) fn factorized_density<R: MolecularReal>(
+    ctx: &Context,
+    factorized: &DoubleFactorized<R>,
+    n: usize,
+    integral: impl Fn(usize, usize, usize, usize) -> R,
+    density: &[R],
+) -> Result<(Vec<R>, R)> {
+    let eri = pair_eri(ctx, n, &integral)?;
+    let identity = DMatrix::<R>::identity(n, n);
+    let response = truncation_response(ctx, &eri, factorized, &identity, density)?;
+    let n2 = n * n;
+    let _memory = ctx.reserve(product(&[n2, n2, 2 * std::mem::size_of::<R>()])?)?;
+    // `dE = <Z, dW[:, S]> - <C, dW[S, S]>`, `W` the pair matrix `(ak|bd)` and `S` the pivots.
+    let pivots: Vec<usize> = response
+        .plan
+        .pivots
+        .iter()
+        .map(|&s| {
+            let (p, r) = unpack_pair(s);
+            p * n + r
+        })
+        .collect();
+    let mut delta = DMatrix::<R>::zeros(n2, n2);
+    for (s, &column) in pivots.iter().enumerate() {
+        for x in 0..n2 {
+            delta[(x, column)] += response.z[(x, s)];
+        }
+        for (t, &other) in pivots.iter().enumerate() {
+            delta[(column, other)] -= response.c[(s, t)];
+        }
+    }
+    // Averaged over the eight permutations under which the integrals are invariant.
+    let eighth = R::constant(0.125);
+    let mut out = density.to_vec();
+    let mut added = R::ZERO;
+    for a in 0..n {
+        for k in 0..n {
+            for b in 0..n {
+                for d in 0..n {
+                    let mut sum = R::ZERO;
+                    for (x, y) in [
+                        (a * n + k, b * n + d),
+                        (k * n + a, b * n + d),
+                        (a * n + k, d * n + b),
+                        (k * n + a, d * n + b),
+                    ] {
+                        sum += delta[(x, y)] + delta[(y, x)];
+                    }
+                    let value = sum * eighth;
+                    // `(ak|bd) = <ab|kd>`; the energy is `1/2 sum Gamma <..>`.
+                    out[((a * n + b) * n + k) * n + d] += value + value;
+                    added += value * integral(a, k, b, d);
+                }
+            }
+        }
+    }
+    Ok((out, response.energy - added))
 }

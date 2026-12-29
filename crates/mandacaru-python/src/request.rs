@@ -727,7 +727,7 @@ impl PySession {
         crate::arrays::array(py, &[w.len()], w)
     }
 
-    /// Raises, before any run, when the crystal force of the HAO supercell (central differences
+    /// Raises, before any run, when the crystal force of a Gaussian supercell (central differences
     /// of full calculations) cannot be taken: an architecture search, or a Hamiltonian supplied
     /// by an option of `supplied` (`hamiltonian`, `load_hamiltonian`, `native_model`), is
     /// refused by name (`session::periodic_quantum::refuse_finite_difference`).
@@ -1254,20 +1254,6 @@ impl PySession {
         value: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         crate::excitations::excited_state_options(py, value)
-    }
-
-    /// Evaluates the rotated orbital density for KZK finite-size corrections.
-    #[staticmethod]
-    #[pyo3(signature = (context, psi, x, v, d))]
-    fn rotated_density<'py>(
-        context: PyRef<'_, crate::PyContext>,
-        py: Python<'py>,
-        psi: numpy::PyReadonlyArray2<'py, f64>,
-        x: Option<numpy::PyReadonlyArray2<'py, f64>>,
-        v: Option<numpy::PyReadonlyArray2<'py, num_complex::Complex64>>,
-        d: numpy::PyReadonlyArray2<'py, f64>,
-    ) -> PyResult<crate::arrays::Array<'py, f64>> {
-        crate::finite_size::rotated_density(context, py, psi, x, v, d)
     }
 
     /// Linear-response excitations of a converged molecular reference.

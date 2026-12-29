@@ -673,11 +673,241 @@ fn the_spinor_roots_of_a_closed_shell_carry_double_group_labels() {
     assert_eq!(symmetry.labels.len(), found.energies.len());
     for (j, label) in symmetry.labels.iter().enumerate() {
         assert!(
-            label.contains("E1/2") && symmetry.impurity[j] < 1e-6,
+            // An excitation is a product of two spinors: a single-group irrep of the subgroup.
+            ["A", "B"].contains(&label.as_str()) && symmetry.impurity[j] < 1e-6,
             "root {j}: {label} impurity {:e}",
             symmetry.impurity[j]
         );
     }
     let counted: usize = symmetry.transitions.iter().map(|(_, n)| n).sum();
     assert!(counted > 0, "{counted}");
+}
+
+/// `(energy in Hartree, irrep)` of each root.
+type Roots = Vec<(f64, String)>;
+
+/// The Tamm-Dancoff roots of `numbers` (positions in Angstrom, turned by `turn`) with spin-orbit
+/// (NAO-AE SZ) on the reference `reference` (`"hf"` or `"lda"`), and, with `rotations` (the
+/// irreps of a spin triplet), the prediction of the spin-free roots: each singlet keeps its
+/// spatial irrep, and each triplet splits into its spatial irrep times those three.
+fn excitation_irreps(
+    numbers: &[u8],
+    angstrom: &[[f64; 3]],
+    electrons: [usize; 2],
+    turn: nalgebra::Rotation3<f64>,
+    level: u8,
+    (reference, count): (&str, usize),
+    rotations: Option<[&str; 3]>,
+) -> (Roots, Roots) {
+    use mandacaru_molecular::excitations::{excitations, Approximation, Request, Spin};
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let positions: Vec<[f64; 3]> = angstrom
+        .iter()
+        .map(|p| {
+            let q = turn * nalgebra::Vector3::from(*p) / 0.529177210903;
+            [q.x + 7.5, q.y + 7.5, q.z + 7.5]
+        })
+        .collect();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        max_iterations: 150,
+        ..Default::default()
+    };
+    // One set of scalar-relativistic integrals: spin-orbit enters the spinor routes only.
+    let integrals = molecule(&ctx, numbers, positions.clone(), "scalar", (1, 0, level));
+    // No spin asked: the spinor reference; else the closed-shell one.
+    let roots = |spin: Option<Spin>, count: usize| -> Roots {
+        let state = match (reference, spin) {
+            ("hf", None) => integrals.mean_field("ghf", electrons, &options),
+            ("hf", Some(_)) => integrals.mean_field("rhf", electrons, &options),
+            (name, None) => integrals.spinor_kohn_sham(name, electrons[0] + electrons[1], &options),
+            (name, Some(_)) => integrals.kohn_sham(name, electrons, false, &options),
+        }
+        .unwrap();
+        assert!(state.converged);
+        let mut request = Request::new(count);
+        request.approximation = Approximation::TammDancoff;
+        request.spin = spin;
+        request.tolerance = 1e-7;
+        let found = excitations(&integrals, &state, &request).unwrap();
+        let symmetry = &found.symmetry;
+        assert!(symmetry.labeled(), "{}", symmetry.summary());
+        assert!(symmetry.impurity.iter().all(|&i| i < 1e-6), "{symmetry:?}");
+        found
+            .energies
+            .iter()
+            .copied()
+            .zip(symmetry.labels.iter().cloned())
+            .collect()
+    };
+    let spinor = roots(None, count);
+    let Some(rotations) = rotations else {
+        return (spinor, vec![]);
+    };
+    let mut predicted = vec![];
+    // The irrep of a product in a group of one generator: `B x B = A`, `A'' x A'' = A'`.
+    let odd = |name: &str| name.starts_with('B') || name.ends_with("''");
+    for (energy, label) in roots(Some(Spin::Singlet), 4) {
+        predicted.push((energy, odd(&label)));
+    }
+    for (energy, label) in roots(Some(Spin::Triplet), 4) {
+        for rotation in rotations {
+            predicted.push((energy, odd(&label) != odd(rotation)));
+        }
+    }
+    predicted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let [even_name, odd_name] = [rotations[0], rotations[2]];
+    let predicted = predicted
+        .into_iter()
+        .map(|(e, is_odd)| (e, if is_odd { odd_name } else { even_name }.to_string()))
+        .collect();
+    (spinor, predicted)
+}
+
+/// Each root with spin-orbit lies at a predicted level (within the spin-orbit splitting, 0.1 eV)
+/// and each complete cluster of predicted levels holds the predicted irreps.
+fn assert_character_table(name: &str, spinor: &Roots, predicted: &Roots) {
+    let width = 0.1 / 27.211386245988;
+    for ((e, label), (p, expected)) in spinor.iter().zip(predicted) {
+        println!("{name}: {e:.6} Ha {label:4} predicted {p:.6} {expected}");
+    }
+    let mut first = 0;
+    while first < spinor.len() {
+        let mut last = first + 1;
+        while predicted[last].0 - predicted[last - 1].0 < width {
+            last += 1;
+        }
+        if last > spinor.len() {
+            break;
+        }
+        let sorted = |roots: &Roots| {
+            let mut labels: Vec<String> = roots[first..last].iter().map(|r| r.1.clone()).collect();
+            labels.sort();
+            labels
+        };
+        assert_eq!(
+            sorted(spinor),
+            sorted(predicted),
+            "{name}: roots {first}..{last}"
+        );
+        for k in first..last {
+            assert!(
+                (spinor[k].0 - predicted[k].0).abs() < width,
+                "{name}: root {k}"
+            );
+        }
+        first = last;
+    }
+    assert!(first >= 6, "{name}: only {first} roots were compared");
+}
+
+/// The irreps of two orientations are the same, level by level.
+fn assert_same_labels(name: &str, a: &Roots, b: &Roots) {
+    let labels = |r: &Roots| r.iter().map(|r| r.1.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(a), labels(b), "{name}");
+}
+
+const WATER: [[f64; 3]; 3] = [[0., 0., 0.119], [0., 0.763, -0.477], [0., -0.763, -0.477]];
+const HOF: [[f64; 3]; 3] = [[0., 0., 0.], [0.966, 0., 0.], [-0.1765, 1.4310, 0.]];
+const STRETCHED_WATER: [[f64; 3]; 3] = [[0., 0., 0.119], [0., 0.763, -0.477], [0., -0.95, -0.627]];
+
+/// A turn by 120 degrees about (1,1,1) permutes the axes (a symmetry of the atom grids), and a
+/// turn about (1,2,3) is generic.
+fn turns() -> [nalgebra::Rotation3<f64>; 2] {
+    let about = |axis: [f64; 3], degrees: f64| {
+        nalgebra::Rotation3::from_axis_angle(
+            &nalgebra::Unit::new_normalize(nalgebra::Vector3::from(axis)),
+            degrees.to_radians(),
+        )
+    };
+    [about([1., 1., 1.], 120.), about([1., 2., 3.], 31.7)]
+}
+
+/// Water with spin-orbit: the excitation irreps of `C2`, the spin triplet as `A + 2 B`, in the
+/// molecule as built and with its axes permuted.
+#[test]
+fn water_excitations_carry_the_irreps_of_c2_in_a_permuted_frame() {
+    let identity = nalgebra::Rotation3::identity();
+    let [as_built, turned] = [identity, turns()[0]].map(|turn| {
+        let (spinor, predicted) = excitation_irreps(
+            &[8, 1, 1],
+            &WATER,
+            [5, 5],
+            turn,
+            0,
+            ("hf", 8),
+            Some(["A", "B", "B"]),
+        );
+        assert_character_table("H2O", &spinor, &predicted);
+        spinor
+    });
+    assert_same_labels("H2O permuted", &as_built, &turned);
+}
+
+/// A generic turn breaks the invariance of the coarse atom grids, so both orientations are on the
+/// finest one; the labels as built are the character table's.
+#[test]
+fn water_excitations_carry_the_irreps_of_c2_in_a_generic_frame() {
+    let identity = nalgebra::Rotation3::identity();
+    let (as_built, predicted) = excitation_irreps(
+        &[8, 1, 1],
+        &WATER,
+        [5, 5],
+        identity,
+        2,
+        ("hf", 8),
+        Some(["A", "B", "B"]),
+    );
+    assert_character_table("H2O", &as_built, &predicted);
+    let (turned, _) = excitation_irreps(&[8, 1, 1], &WATER, [5, 5], turns()[1], 2, ("hf", 8), None);
+    assert_same_labels("H2O generic", &as_built, &turned);
+}
+
+/// HOF with spin-orbit: the excitation irreps of `Cs`, the spin triplet as `A' + 2 A''`. On an
+/// LDA reference: restricted Hartree-Fock of HOF is below the spinor one only by breaking time
+/// reversal (0.47 mHa), so its singlets and triplets are not the spinor roots.
+#[test]
+fn hof_excitations_carry_the_irreps_of_cs_in_a_permuted_frame() {
+    let identity = nalgebra::Rotation3::identity();
+    let [as_built, turned] = [identity, turns()[0]].map(|turn| {
+        let (spinor, predicted) = excitation_irreps(
+            &[8, 1, 9],
+            &HOF,
+            [9, 9],
+            turn,
+            0,
+            ("lda", 8),
+            Some(["A'", "A''", "A''"]),
+        );
+        assert_character_table("HOF", &spinor, &predicted);
+        spinor
+    });
+    assert_same_labels("HOF permuted", &as_built, &turned);
+}
+
+/// `Cs` in a generic frame, on water with one bond stretched (HOF on the finest atom grids is
+/// beyond the time limit of a test, and its Hartree-Fock state breaks the mirror there).
+#[test]
+fn stretched_water_excitations_carry_the_irreps_of_cs_in_a_generic_frame() {
+    let identity = nalgebra::Rotation3::identity();
+    let (as_built, predicted) = excitation_irreps(
+        &[8, 1, 1],
+        &STRETCHED_WATER,
+        [5, 5],
+        identity,
+        2,
+        ("hf", 8),
+        Some(["A'", "A''", "A''"]),
+    );
+    assert_character_table("stretched H2O", &as_built, &predicted);
+    let (turned, _) = excitation_irreps(
+        &[8, 1, 1],
+        &STRETCHED_WATER,
+        [5, 5],
+        turns()[1],
+        2,
+        ("hf", 8),
+        None,
+    );
+    assert_same_labels("stretched H2O generic", &as_built, &turned);
 }

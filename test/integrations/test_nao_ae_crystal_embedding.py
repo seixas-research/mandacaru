@@ -2,6 +2,7 @@
 the whole crystal, and with the Hartree-Fock functional as the environment the embedded energy is the
 Hartree-Fock energy of the whole crystal (the Huzinaga projector is exact there)."""
 
+import numpy as np
 import pytest
 from ase import Atoms
 
@@ -78,3 +79,75 @@ def test_manby_miller_and_spade_on_nao_ae_crystal():
     assert diag_mm["space_orbitals"] == 1
     huz.calc.close()
     mm.calc.close()
+
+
+def stretched_in_helium(precision="float64", two_body=None, hubbard_u=None, solvent=None, **embedding):
+    """A hydrogen molecule stretched to 1.1 Angstrom and a helium atom in a small cell; by default
+    the molecule is the active subsystem."""
+    atoms = Atoms("H2He", positions=[[1.3, 1.3, 0.4], [1.3, 1.3, 1.5], [1.3, 1.3, 2.85]],
+                  cell=[2.6, 2.6, 3.8], pbc=True)
+    atoms.calc = Mandacaru(method="vqe", grid_spacing=0.6, basis={**BASIS, "points": 30}, kpts=(1, 1, 1),
+                           precision=precision, trace=False, two_body=two_body, hubbard_u=hubbard_u, solvent=solvent,
+                           embedding={"active_atoms": [0, 1], "xc": "lda", **embedding})
+    return atoms
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_the_solvated_force_of_an_embedded_crystal_pulls_a_stretched_pair_together(precision):
+    """Water lowers the embedded energy of this crowded cell (by little: the solvent barely
+    enters it), and the stretched molecule is still pulled together by a force that does not push
+    the whole cell."""
+    vacuum = stretched_in_helium(precision).get_potential_energy()
+    atoms = stretched_in_helium(precision, solvent="water")
+    assert vacuum - atoms.get_potential_energy() > 2e-4
+    forces = atoms.get_forces()
+    assert forces[0, 2] > 0.5 and forces[1, 2] < -0.5
+    assert np.abs(forces.sum(axis=0)).max() < (5e-2 if precision == "float64" else 1e-1)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_hubbard_u_on_the_environment_of_an_embedded_crystal(precision):
+    """The stretched hydrogen molecule is the environment (helium is active): U on its 1s shells
+    raises the energy, and its atoms are still pulled together."""
+    options = dict(precision=precision, active_atoms=[2])
+    plain = stretched_in_helium(**options).get_potential_energy()
+    atoms = stretched_in_helium(hubbard_u={"H": {"l": "s", "U": 4.0}}, **options)
+    assert atoms.get_potential_energy() > plain + 0.1
+    forces = atoms.get_forces()
+    assert atoms.calc.result.embedding["environment_orbitals"] == 1
+    assert forces[0, 2] > 0.5 and forces[1, 2] < -0.5
+    assert np.abs(forces.sum(axis=0)).max() < (1e-3 if precision == "float64" else 5e-2)
+
+
+@pytest.mark.parametrize(("localization", "precision", "fit"),
+                         [("pipek-mezey", "float64", None), ("spade", "float32", "ri-v"),
+                          ("pipek-mezey", "float64", "ri-lvl")])
+def test_the_force_of_an_embedded_crystal_pushes_a_compressed_pair_apart(localization, precision, fit):
+    atoms = Atoms("He2", positions=[[1.3, 1.3, 1.0], [1.3, 1.3, 2.3]], cell=[2.6, 2.6, 4.2], pbc=True)
+    two_body = {"method": fit, "extra": [[0, 1.0], [1, 1.0]]} if fit else None
+    atoms.calc = Mandacaru(method="vqe", grid_spacing=0.6, kpts=(1, 1, 1), precision=precision, trace=False,
+                           basis={**BASIS, "points": 30, "onset": 2.5, "width": 1.5}, two_body=two_body,
+                           embedding={"active_atoms": [0], "xc": "lda", "localization": localization})
+    forces = atoms.get_forces()
+    assert atoms.calc.result.embedding["environment_orbitals"] == 1
+    assert forces[0, 2] < -0.5 and forces[1, 2] > 0.5
+    assert np.abs(forces.sum(axis=0)).max() < (1e-3 if precision == "float64" else 5e-2)
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_the_local_fit_keeps_the_energy_of_a_semilocal_environment(precision):
+    """The local fit of the Coulomb term is a small error of the integrals, also when the
+    environment functional has no exact exchange."""
+    fitted = stretched_in_helium(precision, two_body={"method": "ri-lvl", "extra": [[0, 1.0], [1, 1.0]]})
+    exact = stretched_in_helium(precision).get_potential_energy()
+    assert abs(fitted.get_potential_energy() - exact) < 0.05
+
+
+@pytest.mark.parametrize(("fit", "precision"), [("ri-v", "float64"), ("ri-lvl", "float32")])
+def test_a_fitted_embedding_with_every_atom_active_equals_the_plain_fitted_run(fit, precision):
+    options = dict(method="vqe", precision=precision,
+                   two_body={"method": fit, "extra": [[0, 1.0], [0, 2.0], [1, 1.0], [2, 2.0]]})
+    plain = crystal("H", 2.5, 4.0, **options).get_potential_energy()
+    atoms = crystal("H", 2.5, 4.0, embedding={"active_atoms": [0, 1]}, **options)
+    assert abs(atoms.get_potential_energy() - plain) < (1e-4 if precision == "float64" else 2e-2)
+    assert atoms.calc.result._raw["embedding"]["environment_orbitals"] == 0

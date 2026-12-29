@@ -92,7 +92,7 @@ def test_a_core_state_the_dataset_lacks_is_refused(co):
 
 def test_a_quantum_method_has_no_spectrum(datasets):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
-    atoms.calc = Mandacaru(method="vqe", basis="HAO")
+    atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"})
     with pytest.raises(Exception, match="get_xas"):
         atoms.calc.get_xas([1.0])
 

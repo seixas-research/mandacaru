@@ -1,0 +1,70 @@
+\chapter{Forces and geometry optimization}
+\label{ch:forces}
+
+\opt{atoms.get\_forces()} returns the negative gradient of the total energy in
+eV/\AA, so any ASE optimizer or dynamics object can drive the calculator. Forces
+of a molecule require the default \opt{kinetic="spectral"}.
+
+\section{Which basis}
+
+\begin{description}
+  \item[PAW-LCAO] The model for forces: they are the exact derivative of the
+    discretized energy. It needs the datasets (Section~\ref{sec:paw}).
+  \item[NAO-AE] Integrated on atom-centered grids that follow the atoms, with
+    analytic forces on molecules and crystals; no stress for an isolated
+    molecule.
+  \item[Gaussian recipes] Do not use them for geometry work: the uniform grid
+    cannot resolve the nuclear cusp.
+\end{description}
+
+\begin{mdwarn}
+A converged optimizer is not evidence that the model binds. Scan the energy
+along the bond before you relax, and converge \opt{grid\_spacing}.
+\end{mdwarn}
+
+\section{A relaxation}
+
+\begin{python}
+from ase import Atoms
+from ase.optimize import BFGS
+from mandacaru import Mandacaru
+
+atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.85]], cell=[6, 6, 6])
+atoms.center()
+atoms.calc = Mandacaru(method="rhf",
+                       basis="NAO-AE",
+                       grid_spacing=0.25, txt="relax.log")
+optimizer = BFGS(atoms, logfile="-")
+optimizer.run(fmax=0.05, steps=30)
+atoms.calc.write_optimization_summary(atoms, fmax=0.05, optimizer=optimizer)
+print(f"bond length: {atoms.get_distance(0, 1):.3f} A")
+atoms.calc.close()
+\end{python}
+\begin{runoutput}
+      Step     Time          Energy          fmax
+BFGS:    0 15:04:18      -30.626274        3.086640
+BFGS:    1 15:04:23      -30.803768        0.714766
+BFGS:    2 15:04:27      -30.809704        0.296881
+BFGS:    3 15:04:31      -30.810780        0.018258
+bond length: 0.743 A
+\end{runoutput}
+
+With \opt{txt=} each force evaluation appends its forces to the run log. The
+call to \opt{write\_optimization\_summary} closes the log with the history and
+ASE's verdict.
+
+\section{Forces of a variational state}
+
+\opt{vqe} and \opt{adapt-vqe} give analytic forces on PAW-LCAO and NAO-AE, with
+conditions listed in the online guide, including the orbital response. The same
+BFGS loop then relaxes a geometry on the variational state. On a circuit device
+the force is taken on measured density matrices and carries a statistical error.
+Variational forces on the Gaussian bases raise \opt{NotImplementedError} for a
+molecule.
+
+\section{Keeping the symmetry}
+
+Round-off can make a relaxation drift out of its symmetry group.
+\opt{calc.symmetry\_constraint()} returns an ASE constraint that keeps it; attach
+it with \opt{atoms.set\_constraint(...)} after the calculator. It works with a
+PAW-LCAO or NAO-AE basis and raises when the structure has no symmetry to keep.

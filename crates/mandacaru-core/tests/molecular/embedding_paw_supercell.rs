@@ -247,6 +247,29 @@ fn embedding_paw_supercell_active_hamiltonian_offset_does_not_depend_on_the_cell
     assert_eq!(ctx.memory_used(), 0);
 }
 
+/// The float64 offset of the active Hamiltonian of the first cell of the three-cell chain from
+/// the chain's Kohn-Sham energy (Hartree).
+fn active_offset(ctx: &Context) -> f64 {
+    let integrals = chain(ctx, 3);
+    let state = integrals.kohn_sham("lda", [3, 3], false, &tight()).unwrap();
+    let embedding = integrals
+        .embed(&state, &EmbeddingOptions::atoms(vec![0, 1]))
+        .unwrap();
+    let embedded = embedding.solve_embedded(&integrals, &tight()).unwrap();
+    let built = embedding
+        .hamiltonian(
+            &integrals,
+            &embedded,
+            &ActiveOptions {
+                frozen: 0,
+                active_orbitals: None,
+                buffer: None,
+            },
+        )
+        .unwrap();
+    built.report.reference_energy - (state.electronic_energy + integrals.nuclear)
+}
+
 /// float32 runs the crystal of the supercell in float32 and recovers the whole chain to its own
 /// accuracy, against the float64 energy.
 #[test]
@@ -288,11 +311,18 @@ fn embedding_paw_supercell_float32_recovers_the_whole_chain() {
                 },
             )
             .unwrap();
-        // The float64 value of the same offset is 0.0136 Ha (three cells, 0.013583), with the image
-        // terms and the spheres' exact one-center terms in the model.
+        // The offset is a property of the model and the basis: the float64 route of the same chain
+        // gives it (0.016804 Ha with the default basis of 2026-12-22; 0.013581 Ha with the 0.1 eV
+        // energy shift before it), and float32 follows it to its own accuracy.
         let offset = built.report.reference_energy - whole;
-        eprintln!("float32 PAW supercell chain: active offset {offset:.6} Ha");
-        assert!((offset - 0.0136).abs() < 3e-3, "{offset:e}");
+        let reference = active_offset(&ctx);
+        eprintln!(
+            "float32 PAW supercell chain: active offset {offset:.6} Ha, float64 {reference:.6} Ha"
+        );
+        assert!(
+            (f64::from(offset) - reference).abs() < 2e-4,
+            "{offset:e} against {reference:e}"
+        );
     }
     assert_eq!(ctx.memory_used(), 0);
 }

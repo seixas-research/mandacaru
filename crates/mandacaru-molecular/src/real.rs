@@ -4,8 +4,55 @@ use crate::MolecularIntegrals;
 use mandacaru_math::{kernels, smearing::Erfc, storage::Precision, storage::Sample};
 use mandacaru_math::{Buffer, Context, Result, SpatialGrid};
 use mandacaru_models::grid_xc::GridReal;
+use mandacaru_paw::pair_leaves::PairFactor;
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::sync::Arc;
+
+/// The pair-correction contractions of complex matrices in the scalar of the run.
+pub trait ComplexPairs: Sized {
+    /// `left^H L right`.
+    fn pair_block(
+        factor: PairFactor<'_>,
+        left: &DMatrix<Complex<Self>>,
+        right: &DMatrix<Complex<Self>>,
+    ) -> DMatrix<Complex<Self>>;
+    /// `j += w tr(d L) L` and `k += w L d L`.
+    fn add_pair_jk(
+        factor: PairFactor<'_>,
+        weight: f64,
+        d: &DMatrix<Complex<Self>>,
+        j: &mut DMatrix<Complex<Self>>,
+        k: &mut DMatrix<Complex<Self>>,
+    );
+}
+macro_rules! complex_pairs {
+    ($scalar:ty) => {
+        impl ComplexPairs for $scalar {
+            fn pair_block(
+                factor: PairFactor<'_>,
+                left: &DMatrix<Complex<Self>>,
+                right: &DMatrix<Complex<Self>>,
+            ) -> DMatrix<Complex<Self>> {
+                factor.block(left, right)
+            }
+            fn add_pair_jk(
+                factor: PairFactor<'_>,
+                weight: f64,
+                d: &DMatrix<Complex<Self>>,
+                j: &mut DMatrix<Complex<Self>>,
+                k: &mut DMatrix<Complex<Self>>,
+            ) {
+                let weight = <$scalar as mandacaru_math::gemm::Real>::constant(weight);
+                let charge = factor.trace_with(d);
+                factor.add_scaled(j, charge * weight);
+                factor.add_conjugate(d, k, Complex::new(weight, 0.));
+            }
+        }
+    };
+}
+complex_pairs!(f64);
+complex_pairs!(f32);
 
 /// The sum of `values` in order from a negative zero, the way `Iterator::sum` adds floats: the
 /// float64 sums keep their bits, and the same expression runs at every scalar.
@@ -26,6 +73,7 @@ pub trait MolecularReal:
     + mandacaru_algebra::Scalar
     + mandacaru_communications::Wire
     + mandacaru_paw::pair_leaves::Element
+    + ComplexPairs
     + crate::sphere_terms::SphereScalar
     + mandacaru_periodic::real::PeriodicReal
 {
@@ -145,13 +193,12 @@ pub trait MolecularReal:
         prepared: &crate::periodic::paw::PreparedSupercell<Self>,
         densities: &crate::variational_gradient::FixedDensities<Self>,
     ) -> Result<crate::forces::Gradient<Self>>;
-    /// The strain derivative of fixed raw-AO densities on a PAW-LCAO supercell (the stress is
-    /// reported in float64, a Python-float interface; its sums are formed in the scalar).
+    /// The strain derivative of fixed raw-AO densities on a PAW-LCAO supercell.
     fn supercell_fixed_density_stress(
         integrals: &MolecularIntegrals<Self>,
         prepared: &crate::periodic::paw::PreparedSupercell<Self>,
         densities: &crate::variational_gradient::FixedDensities<Self>,
-    ) -> Result<crate::periodic::paw::SupercellStress>;
+    ) -> Result<crate::periodic::paw::SupercellStress<Self>>;
     /// The gradient of a spin-orbit supercell's relaxed densities (`spin_orbit` the complex
     /// raw-AO density operator).
     fn supercell_spinor_gradient(
@@ -164,12 +211,12 @@ pub trait MolecularReal:
         integrals: &MolecularIntegrals<Self>,
         densities: &crate::variational_gradient::FixedDensities<Self>,
         spin_orbit: &DMatrix<num_complex::Complex<Self>>,
-    ) -> Result<crate::periodic::paw::SupercellStress>;
+    ) -> Result<crate::periodic::paw::SupercellStress<Self>>;
     /// The pair-side strain contraction of a PAW-LCAO supercell (checks made by the caller).
     fn supercell_pair_stress(
         integrals: &MolecularIntegrals<Self>,
         action: &crate::cholesky_force::PairAction<'_, Self>,
-    ) -> Result<([[f64; 3]; 3], DMatrix<Self>)>;
+    ) -> Result<([[Self; 3]; 3], DMatrix<Self>)>;
     /// The gradient of a PAW-LCAO supercell state, contracted by the supercell's engine in the
     /// scalar of the calculation.
     fn routed_gradient(
@@ -177,12 +224,11 @@ pub trait MolecularReal:
         state: &crate::MeanField<Self>,
     ) -> Result<crate::forces::Gradient<Self>>;
     /// The analytic crystal stress of a converged determinant on a PAW-LCAO supercell
-    /// (`MolecularIntegrals::stress`): its sums are formed in the scalar of the calculation, and it
-    /// is reported as the float64 type of a Python-float interface.
+    /// (`MolecularIntegrals::stress`), in the scalar of the calculation.
     fn supercell_stress(
         integrals: &MolecularIntegrals<Self>,
         state: &crate::MeanField<Self>,
-    ) -> Result<crate::periodic::paw::SupercellStress>;
+    ) -> Result<crate::periodic::paw::SupercellStress<Self>>;
     /// The collinear Kohn-Sham state of a PAW-LCAO supercell, solved by the crystal engine in the
     /// scalar of the calculation.
     fn supercell_kohn_sham(
@@ -227,10 +273,6 @@ pub trait MolecularReal:
         options: &crate::ScfOptions,
         smearing: (&str, f64),
     ) -> Result<crate::MeanField<Self>>;
-    /// TEMPORARY (the bridge, deleted with it): the Cholesky factors of a screened hybrid's
-    /// coulomb base, built in float32 for a float32 molecule held in the float64 type, as the
-    /// factors of this scalar (float64 keeps the float32 factors under its own interface).
-    fn bridged_eri(eri: crate::integrals::Eri<f32>) -> Result<crate::integrals::Eri<Self>>;
     /// The finite-difference Laplacian of a real field on the grid, in this scalar.
     fn finite_difference_laplacian(
         ctx: &Context,
@@ -321,7 +363,7 @@ macro_rules! supercell_hooks {
             integrals: &MolecularIntegrals<Self>,
             prepared: &crate::periodic::paw::PreparedSupercell<Self>,
             densities: &crate::variational_gradient::FixedDensities<Self>,
-        ) -> Result<crate::periodic::paw::SupercellStress> {
+        ) -> Result<crate::periodic::paw::SupercellStress<Self>> {
             crate::periodic::paw::fixed_density_stress_prepared(integrals, prepared, densities)
         }
         fn supercell_spinor_gradient(
@@ -335,13 +377,13 @@ macro_rules! supercell_hooks {
             integrals: &MolecularIntegrals<Self>,
             densities: &crate::variational_gradient::FixedDensities<Self>,
             spin_orbit: &DMatrix<num_complex::Complex<Self>>,
-        ) -> Result<crate::periodic::paw::SupercellStress> {
+        ) -> Result<crate::periodic::paw::SupercellStress<Self>> {
             crate::periodic::paw::spinor_fixed_density_stress(integrals, densities, spin_orbit)
         }
         fn supercell_pair_stress(
             integrals: &MolecularIntegrals<Self>,
             action: &crate::cholesky_force::PairAction<'_, Self>,
-        ) -> Result<([[f64; 3]; 3], DMatrix<Self>)> {
+        ) -> Result<([[Self; 3]; 3], DMatrix<Self>)> {
             integrals.pair_action_stress_core(action)
         }
         fn routed_gradient(
@@ -353,7 +395,7 @@ macro_rules! supercell_hooks {
         fn supercell_stress(
             integrals: &MolecularIntegrals<Self>,
             state: &crate::MeanField<Self>,
-        ) -> Result<crate::periodic::paw::SupercellStress> {
+        ) -> Result<crate::periodic::paw::SupercellStress<Self>> {
             integrals.stress(state)
         }
         fn supercell_kohn_sham(
@@ -453,9 +495,6 @@ impl MolecularReal for f64 {
         integrals.at_geometry(geometry)
     }
     supercell_hooks!();
-    fn bridged_eri(eri: crate::integrals::Eri<f32>) -> Result<crate::integrals::Eri<Self>> {
-        eri.into_float64()
-    }
     fn pair_trace(factor: mandacaru_paw::pair_leaves::PairFactor<'_>, d: &DMatrix<Self>) -> Self {
         factor.trace_with(d)
     }
@@ -517,9 +556,6 @@ impl MolecularReal for f32 {
         integrals.at_geometry(geometry)
     }
     supercell_hooks!();
-    fn bridged_eri(eri: crate::integrals::Eri<f32>) -> Result<crate::integrals::Eri<Self>> {
-        Ok(eri)
-    }
     fn pair_trace(factor: mandacaru_paw::pair_leaves::PairFactor<'_>, d: &DMatrix<Self>) -> Self {
         factor.trace_with(d)
     }

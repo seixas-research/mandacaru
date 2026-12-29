@@ -55,13 +55,13 @@ pub struct Gradient<R: MolecularReal = f64> {
 }
 
 /// Analytic crystal stress of a variational state on a PAW-LCAO supercell.
-pub struct Stress {
+pub struct Stress<R: MolecularReal = f64> {
     /// Voigt 6-vector `[xx, yy, zz, yz, xz, xy]` in Hartree / Bohr^3.
-    pub sigma: [f64; 6],
+    pub sigma: [R; 6],
     /// Unsymmetrized `dE_cell / d eps_ab` in Hartree.
-    pub gradient: [[f64; 3]; 3],
+    pub gradient: [[R; 3]; 3],
     /// Primitive cell volume in Bohr^3.
-    pub volume: f64,
+    pub volume: R,
     pub stationarity: Stationarity,
     pub energy: f64,
     pub scheme: &'static str,
@@ -225,7 +225,7 @@ fn real<R: MolecularReal>(values: &[Complex<R>], what: &str) -> Result<Vec<R>> {
 
 /// The Hamiltonians with an analytic variational force, by [`MolecularIntegrals::kind`]: a PAW-LCAO
 /// molecule and a PAW-LCAO supercell (with or without spin-orbit coupling), and an NAO-AE molecule;
-/// the HAO basis has none.
+/// a Gaussian recipe has none.
 fn require_analytic_forces<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> Result<()> {
     use mandacaru_molecular::periodic::paw::HamiltonianKind;
     match integrals.kind() {
@@ -238,8 +238,8 @@ fn require_analytic_forces<R: MolecularReal>(integrals: &MolecularIntegrals<R>) 
         // `spinor_fixed_density_gradient`).
         HamiltonianKind::PawSupercell => Ok(()),
         _ => Err(mandacaru_math::Error::Unsupported(
-            "variational forces are analytic on PAW-LCAO and NAO-AE only; the HAO basis has none: \
-             use basis=\"PAW-LCAO\" or basis=\"NAO-AE\""
+            "variational forces are analytic on PAW-LCAO and NAO-AE only; the Gaussian bases have \
+             none: use basis=\"PAW-LCAO\" or basis=\"NAO-AE\""
                 .into(),
         )),
     }
@@ -271,15 +271,6 @@ fn validate_response_setup<R: MolecularReal>(
     let supercell =
         integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
     model.require_factorized_force(supercell)?;
-    if integrals.atomic.is_some()
-        && (model.factorized.is_some() || model.spinor_factorized.is_some())
-    {
-        return Err(mandacaru_math::Error::Unsupported(
-            "analytic variational forces for NAO-AE with double-factorized two-body integrals \
-             are not built: use exact dense/Cholesky two-body integrals for NAO-AE forces"
-                .into(),
-        ));
-    }
     if supercell {
         mandacaru_molecular::periodic::paw::require_gap(reference)?;
     }
@@ -540,21 +531,19 @@ fn explicit_gradient<R: MolecularReal>(
         }
     }
     if let Some(density) = relaxed.spin_orbit.as_ref().filter(|_| !supercell) {
-        if integrals.atomic.is_some() {
-            return Err(mandacaru_math::Error::Unsupported(
-                "analytic variational forces for spin-orbit NAO-AE molecules are not built"
-                    .into(),
-            ));
-        }
-        let setup = integrals
-            .paw_setup
-            .as_ref()
-            .ok_or_else(|| invalid("the analytic variational force needs a PAW-LCAO setup"))?;
-        let values: Vec<R> = setup
-            .spin_orbit_gradient(&integrals.context, integrals.geometry.positions(), density)?
-            .into_iter()
-            .flatten()
-            .collect();
+        let values: Vec<R> = if integrals.atomic.is_some() {
+            integrals.atomic_spin_orbit_gradient(density)?
+        } else {
+            let setup = integrals
+                .paw_setup
+                .as_ref()
+                .ok_or_else(|| invalid("the analytic variational force needs a PAW-LCAO setup"))?;
+            setup
+                .spin_orbit_gradient(&integrals.context, integrals.geometry.positions(), density)?
+                .into_iter()
+                .flatten()
+                .collect()
+        };
         let mut buffer = integrals.context.allocate::<R>(values.len())?;
         for ((total, kept), value) in analytic
             .total
@@ -580,7 +569,7 @@ fn explicit_stress<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     relaxed: &mut variational_gradient::VariationalDensities<R>,
     prepared: &mut PreparedForce<R>,
-) -> Result<mandacaru_molecular::periodic::paw::SupercellStress> {
+) -> Result<mandacaru_molecular::periodic::paw::SupercellStress<R>> {
     if integrals.kind() != mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell {
         return Err(mandacaru_math::Error::Unsupported(
             "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
@@ -624,7 +613,7 @@ fn explicit_stress<R: MolecularReal>(
         }
         stress.sigma = std::array::from_fn(|a| {
             std::array::from_fn(|b| {
-                0.5 * (stress.gradient[a][b] + stress.gradient[b][a]) / stress.volume
+                R::constant(0.5) * (stress.gradient[a][b] + stress.gradient[b][a]) / stress.volume
             })
         });
     }
@@ -777,6 +766,7 @@ fn relax_analytic_densities<R: MolecularReal>(
                                 bloch,
                                 &model.orbital_indices,
                                 &masked_h2,
+                                false,
                             )?;
                         let u_full = reference.model_orbitals.adjoint() * bloch;
                         let u_act = Matrix::<R>::from_fn(u_full.nrows(), m, |r, c| {
@@ -840,6 +830,7 @@ fn relax_analytic_densities<R: MolecularReal>(
                     df,
                     &c_act,
                     &active_two,
+                    false,
                 )?;
                 let u_act = reference.model_orbitals.map(|v| v.re).tr_mul(&c_act);
                 Some((resp, u_act))
@@ -936,7 +927,7 @@ fn finish_analytic_stress<R: MolecularReal>(
     reference: &MeanField<R>,
     model: &Model<R>,
     density: AnalyticDensity<'_, R>,
-) -> Result<Stress> {
+) -> Result<Stress<R>> {
     let mut relaxed = relax_analytic_densities(integrals, reference, model, &density)?;
     let stress = explicit_stress(integrals, &mut relaxed, &mut PreparedForce::default())?;
     Ok(Stress {
@@ -1084,7 +1075,7 @@ fn prepare_variational_core<R: MolecularReal>(
 }
 
 /// The analytic gradient (Hartree per Bohr) of the state `state` of `problem`, built on
-/// `model` of `reference`. PAW-LCAO and NAO-AE; the HAO basis raises by name.
+/// `model` of `reference`. PAW-LCAO and NAO-AE; a Gaussian basis raises by name.
 pub fn gradient<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     reference: &MeanField<R>,
@@ -1141,10 +1132,10 @@ pub fn crystal_gradient<R: MolecularReal>(
     state: &[Complex<R>],
     options: &Options<'_, R>,
     stress: bool,
+    embedding: Option<&mandacaru_molecular::embedding::EmbeddingSpec>,
 ) -> Result<CrystalGradient> {
-    if model.spinor
-        || model.orbital_rotation.is_some()
-        || model.factorized.is_some()
+    if model.orbital_rotation.is_some()
+        || (model.spinor && model.factorized.is_some())
         || model.bloch_orbitals.is_some()
         || model.frame_adapted
     {
@@ -1168,6 +1159,28 @@ pub fn crystal_gradient<R: MolecularReal>(
     ctx.run(|| {
         let prep = prepare_variational_core(ctx, model, problem, state, options, (false, energy))?;
         let m = prep.m;
+        if model.spinor {
+            // The Hermitian parts of the spinor densities.
+            let one: Vec<Complex<R>> = (0..m * m)
+                .map(|k| (prep.t1[k] + prep.t1[(k % m) * m + k / m].conj()) * R::constant(0.5))
+                .collect();
+            let two: Vec<Complex<R>> = (0..m.pow(4))
+                .map(|k| {
+                    let (p, q, r, s) = (k / (m * m * m), (k / (m * m)) % m, (k / m) % m, k % m);
+                    (prep.t2[k] + prep.t2[((r * m + s) * m + p) * m + q].conj()) * R::constant(0.5)
+                })
+                .collect();
+            let (forces, sigma, relaxed, reference) =
+                mandacaru_molecular::atom_centered::periodic::driver::quantum_spinor_forces::<R>(
+                    ctx,
+                    crystal,
+                    (&model.frozen_indices, &model.orbital_indices),
+                    (&one, &two),
+                    model.spinor_factorized.as_deref(),
+                    stress,
+                )?;
+            return finish_crystal(forces, sigma, relaxed, reference, prep);
+        }
         let one = real(
             &(0..m * m)
                 .map(|k| (prep.t1[k] + prep.t1[(k % m) * m + k / m].conj()) * R::constant(0.5))
@@ -1183,32 +1196,47 @@ pub fn crystal_gradient<R: MolecularReal>(
                 .collect::<Vec<_>>(),
             "two-body density matrices",
         )?;
-        let (forces, sigma, relaxed, reference) = mandacaru_molecular::atom_centered::periodic::driver::quantum_forces::<R>(
-            ctx,
-            crystal,
-            (&model.frozen_indices, &model.orbital_indices),
-            (&one, &two),
-            stress,
-        )?;
-        let tolerance = match R::precision() {
-            mandacaru_math::storage::Precision::Float64 => R::constant(1e-7),
-            mandacaru_math::storage::Precision::Float32 => R::constant(1e-7)
-                .larger(R::constant(16. * f32::EPSILON as f64) * prep.expected.mag()),
-        };
-        if (relaxed - prep.expected).mag() > tolerance {
-            return Err(invalid(format!(
-                "the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian \
-                 energy (relaxed {relaxed:.10e} vs expected {:.10e})",
-                prep.expected
-            )));
+        let (forces, sigma, relaxed, reference) =
+            mandacaru_molecular::atom_centered::periodic::driver::quantum_forces::<R>(
+                ctx,
+                crystal,
+                (&model.frozen_indices, &model.orbital_indices),
+                (&one, &two),
+                model.factorized.as_deref(),
+                stress,
+                embedding,
+            )?;
+        finish_crystal(forces, sigma, relaxed, reference, prep)
+    })
+}
+
+/// The crystal gradient of the relaxed densities once their energy is that of the state.
+fn finish_crystal<R: MolecularReal>(
+    forces: Vec<[f64; 3]>,
+    sigma: Option<[[f64; 3]; 3]>,
+    relaxed: R,
+    reference: R,
+    prep: PreparedVariational<R>,
+) -> Result<CrystalGradient> {
+    let tolerance = match R::precision() {
+        mandacaru_math::storage::Precision::Float64 => R::constant(1e-7),
+        mandacaru_math::storage::Precision::Float32 => {
+            R::constant(1e-7).larger(R::constant(16. * f32::EPSILON as f64) * prep.expected.mag())
         }
-        Ok(CrystalGradient {
-            forces,
-            stress: sigma,
-            stationarity: prep.stationarity,
-            energy: prep.energy.report(),
-            reference_stationarity: reference.report(),
-        })
+    };
+    if (relaxed - prep.expected).mag() > tolerance {
+        return Err(invalid(format!(
+            "the force RDMs and molecular orbitals do not reconstruct the variational Hamiltonian \
+             energy (relaxed {relaxed:.10e} vs expected {:.10e})",
+            prep.expected
+        )));
+    }
+    Ok(CrystalGradient {
+        forces,
+        stress: sigma,
+        stationarity: prep.stationarity,
+        energy: prep.energy.report(),
+        reference_stationarity: reference.report(),
     })
 }
 
@@ -1220,7 +1248,7 @@ pub fn stress<R: MolecularReal>(
     problem: &QuantumProblem<R>,
     state: &[Complex<R>],
     options: &Options<'_, R>,
-) -> Result<Stress> {
+) -> Result<Stress<R>> {
     if options.internal {
         return Err(mandacaru_math::Error::Unsupported(
             "crystal stress has no internal-coordinate projection (internal=False)".into(),
@@ -1456,7 +1484,7 @@ pub fn subspace_stress<R: MolecularReal>(
     problem: &QuantumProblem<R>,
     eigenstate: &[Complex<R>],
     options: &SubspaceOptions<'_, R>,
-) -> Result<Stress> {
+) -> Result<Stress<R>> {
     if options.internal {
         return Err(mandacaru_math::Error::Unsupported(
             "crystal stress has no internal-coordinate projection (internal=False)".into(),
@@ -1520,12 +1548,12 @@ pub struct DeviceGradient<R: MolecularReal = f64> {
 }
 
 /// The analytic crystal stress of measured density matrices and its statistical error.
-pub struct DeviceStress {
-    pub sigma: [f64; 6],
-    pub error: [f64; 6],
-    pub z_vector_error: [f64; 6],
-    pub gradient: [[f64; 3]; 3],
-    pub volume: f64,
+pub struct DeviceStress<R: MolecularReal = f64> {
+    pub sigma: [R; 6],
+    pub error: [R; 6],
+    pub z_vector_error: [R; 6],
+    pub gradient: [[R; 3]; 3],
+    pub volume: R,
     pub elements: usize,
     pub reference_stationarity: f64,
     pub cphf_residual: f64,
@@ -1587,15 +1615,6 @@ fn check_device_setup<R: MolecularReal>(
     let supercell =
         integrals.kind() == mandacaru_molecular::periodic::paw::HamiltonianKind::PawSupercell;
     model.require_factorized_force(supercell)?;
-    if integrals.atomic.is_some()
-        && (model.factorized.is_some() || model.spinor_factorized.is_some())
-    {
-        return Err(mandacaru_math::Error::Unsupported(
-            "analytic variational forces for NAO-AE with double-factorized two-body integrals \
-             are not built: use exact dense/Cholesky two-body integrals for NAO-AE forces"
-                .into(),
-        ));
-    }
     if supercell {
         mandacaru_molecular::periodic::paw::require_gap(reference)?;
         if internal {
@@ -1943,7 +1962,7 @@ fn relax_device_densities<R: MolecularReal>(
     } else if let Some(c_bloch) = &model.bloch_orbitals {
         let (one_lifted, two_lifted, canonical) =
             lift_bloch_rdms(integrals, reference, model, c_bloch, model.m, one, two)?;
-        variational_gradient::relaxed_densities(
+        variational_gradient::relaxed_densities_lifted(
             integrals,
             reference,
             &canonical,
@@ -2033,7 +2052,7 @@ fn finish_device_stress<R: MolecularReal>(
     reference: &MeanField<R>,
     model: &Model<R>,
     prep: PreparedDevice<'_, R>,
-) -> Result<DeviceStress> {
+) -> Result<DeviceStress<R>> {
     if !prep.supercell {
         return Err(mandacaru_math::Error::Unsupported(
             "analytic crystal stress is only implemented for a PAW-LCAO supercell".into(),
@@ -2045,7 +2064,7 @@ fn finish_device_stress<R: MolecularReal>(
         let mut eval_stress = |one: &[Complex<R>],
                                two: &[Complex<R>]|
          -> Result<(
-            mandacaru_molecular::periodic::paw::SupercellStress,
+            mandacaru_molecular::periodic::paw::SupercellStress<R>,
             variational_gradient::VariationalDensities<R>,
         )> {
             let mut relaxed = relax_device_densities(integrals, reference, model, one, two)?;
@@ -2054,16 +2073,10 @@ fn finish_device_stress<R: MolecularReal>(
         };
         let (stress, relaxed) = eval_stress(&prep.one, &prep.two)?;
         let (variance, z_variance) = propagate_device_error(m, &prep, 6, &mut |one, two| {
-            Ok(eval_stress(one, two)?
-                .0
-                .voigt()
-                .iter()
-                .map(|v| R::constant(*v))
-                .collect())
+            Ok(eval_stress(one, two)?.0.voigt().to_vec())
         })?;
-        let error: [f64; 6] =
-            std::array::from_fn(|i| (variance[i] + z_variance[i]).root().report());
-        let z_vector_error: [f64; 6] = std::array::from_fn(|i| z_variance[i].root().report());
+        let error: [R; 6] = std::array::from_fn(|i| (variance[i] + z_variance[i]).root());
+        let z_vector_error: [R; 6] = std::array::from_fn(|i| z_variance[i].root());
         Ok(DeviceStress {
             sigma: stress.voigt(),
             error,
@@ -2126,7 +2139,7 @@ pub fn device_stress<R: MolecularReal>(
     model: &Model<R>,
     base: &MeasuredDensities<'_, R>,
     correction: Option<&DeviceCorrection<'_, R>>,
-) -> Result<DeviceStress> {
+) -> Result<DeviceStress<R>> {
     let prep = prepare_device(
         integrals,
         reference,
@@ -2147,7 +2160,7 @@ pub fn spinor_device_stress<R: MolecularReal>(
     model: &Model<R>,
     base: &MeasuredSpinorDensities<'_, R>,
     correction: Option<&SpinorDeviceCorrection<'_, R>>,
-) -> Result<DeviceStress> {
+) -> Result<DeviceStress<R>> {
     let prep = prepare_spinor_device(
         integrals,
         reference,

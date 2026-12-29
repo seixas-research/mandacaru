@@ -664,9 +664,27 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
 /// Raises for the options `changed` (given a non-default value) that `method` would ignore, in
 /// the order of [`scoped_options`].
 pub fn refuse_inapplicable(method: &str, changed: &[String]) -> Result<(), RequestError> {
+    // `+U` and an implicit solvent belong to a Kohn-Sham solution: a quantum method takes them
+    // for the environment of an `embedding` (the routes whose environment has none refuse them).
+    let environment = changed.iter().any(|c| c == "embedding");
     let refused: Vec<String> = scoped_options()
         .into_iter()
         .filter(|(name, methods)| !methods.contains(&method) && changed.iter().any(|c| c == name))
+        .filter(|(name, _)| {
+            !([
+                "hubbard_u",
+                "solvent",
+                "solvent_optical_mode",
+                "electrolyte_conc",
+                "ionic_valence",
+                "electrolyte_temperature",
+                "pb_mode",
+                "ion_exclusion_scale",
+            ]
+            .contains(name)
+                && environment
+                && methods::names(|m| m.quantum).contains(&method))
+        })
         .map(|(name, methods)| format!("{name} (for {})", methods.join(", ")))
         .collect();
     if refused.is_empty() {
@@ -822,20 +840,6 @@ pub fn execution(e: Execution) -> Result<bool, RequestError> {
         return Err(RequestError::Value(
             "shots must be a nonnegative integer".into(),
         ));
-    }
-    if opt("precision").as_str() == Some("float32") && e.capability.quantum && execute_circuits {
-        let supplied: Vec<&str> = ["hamiltonian", "load_hamiltonian", "native_model"]
-            .into_iter()
-            .filter(|k| opt(k) != Value::None)
-            .collect();
-        if !supplied.is_empty() {
-            return Err(RequestError::Value(format!(
-                "precision='float32' acts on the sampled orbitals and the state vector; {} on a \
-                 circuit device (shots > 0, a hardware device or execute_circuits=True) builds \
-                 neither, so it has nothing to store in float32: use precision='float64'",
-                supplied.join(", ")
-            )));
-        }
     }
     // A pool with a generator no circuit can run is refused here, before any job is spent (the
     // name is validated by `ansatz`; an unknown one is its to raise).

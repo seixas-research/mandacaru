@@ -98,13 +98,13 @@ pub(super) fn derivative_samples<R: MolecularReal>(
         let r_proj_max = species
             .channels
             .iter()
-            .map(|ch| ch.radius.max(species.local_radius))
-            .fold(0.0f64, f64::max);
+            .map(|ch| R::constant(ch.radius.max(species.local_radius)))
+            .fold(R::ZERO, nalgebra::RealField::max);
         // The points, the rule and the sphere of orbitals of the energy's projections
         // (`project_spheres`): the derivative is taken of what the energy used.
         let center = positions[a].map(R::constant);
         let active_orbitals =
-            super::super::active_orbitals_in(&integrals.basis, center, R::constant(r_proj_max));
+            super::super::active_orbitals_in(&integrals.basis, center, r_proj_max);
         let mut memo = RadialMemo::<R>::default();
         projection_points(
             std::slice::from_ref(&spheres[a][sphere]),

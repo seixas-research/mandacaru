@@ -101,20 +101,23 @@ dynamics](#forces-available) owns the full list; the conditions per family:
   ([their forces](#forces-diffuse)) have conditions of their own. On a circuit device
   (`execute_circuits=True`, `shots > 0`) `vqe` and `adapt-vqe` take the same force
   on the density matrices measured on the device, with a propagated statistical
-  error; `vasqa` and `valsqa` have no force there. `precision="float32"` raises
-  `ValueError`.
+  error; `vasqa` and `valsqa` have no force there. `precision="float32"` is
+  accepted.
 
 **Periodic.** A geometry with a periodic axis (or `load_crystal=`) is solved by
 `dft` (`lda`, `pbe`, `r2scan`, `pbe+rvv10`, `r2scan+rvv10` or `hse06`) and by `vqe`,
 `adapt-vqe`, `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa`. A quantum method
 solves the Born-von Karman supercell
 of the Gamma-centered `kpts` mesh (the Gamma point alone when `kpts` is left out) with
-lattice-summed electrostatics and image-summed HAO, Gaussian or PAW-LCAO orbitals, and reports the
+lattice-summed electrostatics and image-summed Gaussian or PAW-LCAO orbitals (the default `NAO-AE`
+runs on a model of the cell's Hartree-Fock orbitals at Gamma, on a chain or a layer with the Coulomb
+interaction truncated across the vacuum), and reports the
 energy per primitive cell. `crystal_orbitals` is `"k-space"` by default (complex Bloch
 orbitals with momentum-conserving excitations) or `"real-space"` (the real orbitals of the
-supercell). On a PAW-LCAO supercell `get_forces()` is analytic; on an HAO or Gaussian basis it
-is a central finite difference of the energy per cell (`vasqa` and `valsqa` need `seed=`), and is
-refused when the active space splits an exactly degenerate orbital group. A PAW-LCAO supercell with `hubbard_u` or `precision="float32"`, raise. A PAW-LCAO supercell of a
+supercell). On a PAW-LCAO supercell `get_forces()` is analytic; on a Gaussian basis it
+is a central finite difference of the energy per cell (`vasqa` and `valsqa` need `seed=`). A force
+is refused when the active space splits an exactly degenerate orbital group that no frame fixes
+(a model in Bloch or MP2 natural orbitals). A PAW-LCAO supercell with `hubbard_u` raises. A PAW-LCAO supercell of a
 spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) is a spinor model on a generalized
 Hartree-Fock reference with the `spin-orbit-generalized` pool by default for `adapt-vqe` and the
 `spin-orbit` pool for the others; its `get_forces()` is analytic, `band_structure()`, `dos()` and
@@ -171,7 +174,7 @@ reason), and
 crystal, with or without spin-orbit coupling). A molecule on
 a spin-orbit dataset (a spinor reference) propagates with `lda`, `pbe`, `pbe+rvv10`, `r2scan`,
 `r2scan+rvv10` or `hse06` and a density kick; a spin kick and plain `method="ghf"` raise for
-it. Fractional occupations and `precision="float32"` raise, so do
+it. Fractional occupations raise, so do
 a metal or a hybrid crystal, and
 every quantum method raises `ValueError`
 ([Real-time TD-DFT of molecules](../guide/real_time.md)).
@@ -246,23 +249,14 @@ does not hide what the cut ignores: the terms below it that break a symmetry fou
 dropped, counted, and their 1-norm, which bounds the shift of any eigenvalue, is written
 on the run log's `Z2 tapering` line and held in `calc.problem.taper["cut"]`. A run whose
 dropped 1-norm exceeds 1e-6 Hartree is refused by name. H2 goes from 4 qubits to 1.
-Water in the `HAO` basis (frozen oxygen 1s, six active orbitals, aligned with the grid)
-depends on the grid. At a `grid_spacing` of 0.20 Angstrom the restricted Hartree-Fock
-state keeps the C2v symmetry and the register goes from 12 qubits to 8: the two number
-parities plus two spatial Z2s (the two mirrors), with no term dropped. At 0.35 Angstrom
-the state breaks both mirrors and keeps only the twofold axis, and the register goes from
-12 qubits to 9: the two number parities plus one spatial Z2 (the cut drops 788 of the
-1707 Pauli terms, with a 1-norm of 5.63e-9 Hartree). On the 0.35 Angstrom
-grid the one-body operators are invariant under both mirrors to 3e-13, while the
-converged Fock matrix is broken by 0.62: the self-consistent state broke a symmetry the
-one-body operators keep (why that grid lets it happen is not established). A spatial Z2
+Water in the `NAO-AE` `SZ` basis (frozen oxygen 1s, six active orbitals) keeps the C2v
+symmetry and the register goes from 12 qubits to 8: the two number parities plus two
+spatial Z2s (the two mirrors), with no term dropped. A spatial Z2
 is found only when the mean-field orbitals carry the symmetry. The sector is the one that holds the reference
 determinant, so the tapered energy equals the untapered Hamiltonian's lowest energy
 within that sector, up to the dropped terms, which shift it by at most their 1-norm. That
 is a property of tapering: the register holds the reference's symmetry sector, not
-necessarily the global ground state. On the 0.20 Angstrom water the lowest state of the
-whole number sector (-39.9118 Ha) lies outside the reference's sector, and the tapered
-register reaches -39.8403 Ha. What changes:
+necessarily the global ground state. What changes:
 
 - The default simulation keeps the number sector: its basis is the image of the number
   sector's determinants in the reference's Z2 sector, so the state vector has the
@@ -316,11 +310,10 @@ combination (`taper=True` is allowed: the restriction is then attached to the ta
 register). The spin-orbit pool is accepted on a spinor model (a spin-orbit dataset); on a
 collinear model it is refused when the solver is built, so the error comes after the mean
 field has run and not in the constructor. And the default `sector=None` never selects it. What it saves depends on what the Hamiltonian
-shows: in the measured case, H2 goes from 4 determinants to 2 and water (`HAO` basis,
-0.35 Angstrom grid) from 225 to 117; the further reduction on larger molecules needs
-orbitals that carry the point-group classes. With the active space's `symmetry` an
-`adapt-vqe` run takes the point characters of its orbitals as labels (water on a 0.20
-Angstrom grid: 225 to 65), and the methods that keep the whole pool do not (below). The
+shows: in the measured case (`NAO-AE` `SZ` basis), H2 goes from 4 determinants to 2 and water
+(frozen oxygen 1s, six active orbitals) from 225 to 65. With the active space's `symmetry` an
+`adapt-vqe` run takes the point characters of its orbitals as labels, and the methods that keep
+the whole pool do not (below). The
 [options reference](#options-reference) has the counts and what the restricted basis does
 not hold.
 
@@ -347,15 +340,14 @@ restricted or unrestricted Hartree-Fock or Kohn-Sham molecule on the real-space 
 its point group at every iteration (an unrestricted state projects each spin density by the
 same operations). It is a constraint, not a noise filter: the projected state is the best state
 inside the group, and where the symmetric state is a saddle of the unconstrained problem it
-lies above the plain one. The 0.35 Angstrom `HAO` water breaks both mirrors in the plain SCF
-(-44.153501 Ha); the symmetrized one reaches -44.137097 Ha, 16.4 mHa higher. On a 0.20
-Angstrom grid, where the plain state is already symmetric, the two agree to 1.4e-14 Ha. A
+lies above the plain one. Where the plain state is already symmetric the two agree (water in the
+`NAO-AE` `SZ` basis: -75.871255 Ha both ways). A
 spin-broken unrestricted state that also breaks the group (stretched H2, alpha on one atom
 and beta on the other) is not refused: its projection is the symmetric, spin-unpolarized
 state, higher in energy, and the plain run keeps the broken one. With the option on, the
 Fock matrix is also diagonalized one irrep at a time, automatically (the irreps of an Abelian
-subgroup of the point group; there is no separate option): on the aligned 0.20 Angstrom `HAO`
-water the blocks have 4, 2, 0 and 1 orbitals, so the diagonalization costs 73 (the sum of the
+subgroup of the point group; there is no separate option): on the `NAO-AE` `SZ` water
+the blocks have 4, 2, 0 and 1 orbitals, so the diagonalization costs 73 (the sum of the
 cubes) against 343 for the whole matrix, a count and not a measured time, and the orbitals come
 out exactly adapted to the group. A group with no half turn, mirror or inversion, or a Fock matrix that
 does not decompose by irrep, is diagonalized whole. The option is off by

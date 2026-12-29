@@ -28,7 +28,8 @@ from mandacaru import Mandacaru
 
 atoms = molecule("H2")
 atoms.center(vacuum=3.0)
-atoms.calc = Mandacaru(method="adapt-vqe", basis="HAO", grid_spacing=0.35)
+atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"},
+                       grid_spacing=0.35)
 atoms.get_potential_energy()
 
 orbitals = atoms.calc.natural_orbitals()

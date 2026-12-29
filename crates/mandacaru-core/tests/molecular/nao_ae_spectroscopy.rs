@@ -1,5 +1,5 @@
 //! Vibrational IR and Raman spectroscopy (including Non-Analytical Correction for Raman & IR):
-//! - Molecular $\text{H}_2\text{O}$ & $\text{CO}$ (`NAO-AE` DFT): verifies vibrational modes,
+//! - Molecular $\text{H}_2\text{O}$ & $\text{LiH}$ (`NAO-AE` DFT): verifies vibrational modes,
 //!   IR intensities, Raman activities & depolarization ratios ($\rho_p \in [0, 3/4]$), and
 //!   Lorentzian/Gaussian broadening.
 //! - Periodic rocksalt $\text{MgO}$ (`NAO-AE` DFT): verifies $\Gamma$-point phonons, IR & Raman
@@ -17,30 +17,31 @@ use mandacaru_molecular::spectroscopy::Broadening;
 use mandacaru_molecular::vibrations::{molecular_ir_raman, MolecularSpectroscopyRequest};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
-#[test]
-fn molecular_nao_ae_h2o_ir_and_co_raman_spectroscopy() {
-    let ctx = Context::new(Some(2), 1024 << 20).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
-    let method = NloMethod::KohnSham {
+const SPEC: &str = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+
+fn lda() -> NloMethod {
+    NloMethod::KohnSham {
         functional: "lda".into(),
         unrestricted: false,
-    };
+    }
+}
 
-    // 1. H2O vibrational modes + IR spectrum (3 modes: bending + 2 stretches).
+#[test]
+fn molecular_nao_ae_h2o_ir_spectroscopy() {
+    let ctx = Context::new(Some(2), 1024 << 20).unwrap();
+    let method = lda();
+
+    // H2O vibrational modes + IR spectrum (3 modes: bending + 2 stretches).
     let h2o = Geometry::new(
         vec![8, 1, 1],
-        vec![
-            [0.0, 0.0, 0.0],
-            [0.0, 1.455, 1.135],
-            [0.0, -1.455, 1.135],
-        ],
+        vec![[0.0, 0.0, 0.0], [0.0, 1.455, 1.135], [0.0, -1.455, 1.135]],
         [[14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [0.0, 0.0, 14.0]],
         [false; 3],
         LengthUnit::Bohr,
     )
     .unwrap();
     let h2o_grid = SpatialGrid::from_geometry(&h2o, [1.5; 3], false, false).unwrap();
-    let h2o_int = MolecularIntegrals::new(&ctx, h2o, h2o_grid, spec, "spectral", None).unwrap();
+    let h2o_int = MolecularIntegrals::new(&ctx, h2o, h2o_grid, SPEC, "spectral", None).unwrap();
     let h2o_req = MolecularSpectroscopyRequest {
         displacement: 0.01,
         compute_raman: false,
@@ -60,7 +61,12 @@ fn molecular_nao_ae_h2o_ir_and_co_raman_spectroscopy() {
         .copied()
         .filter(|&f| f > 200.0)
         .collect();
-    assert_eq!(vib_freqs.len(), 3, "H2O frequencies: {:?}", h2o_res.modes.frequencies_cm1);
+    assert_eq!(
+        vib_freqs.len(),
+        3,
+        "H2O frequencies: {:?}",
+        h2o_res.modes.frequencies_cm1
+    );
     assert!(vib_freqs[0] > 800.0 && vib_freqs[0] < 2500.0);
     assert!(vib_freqs[1] > 2500.0 && vib_freqs[2] > 2500.0);
     let strong_ir = h2o_res
@@ -68,20 +74,30 @@ fn molecular_nao_ae_h2o_ir_and_co_raman_spectroscopy() {
         .iter()
         .filter(|m| m.frequency_cm1 > 200.0 && m.intensity_km_mol > 10.0)
         .count();
-    assert!(strong_ir >= 2, "expected >= 2 strong H2O IR modes: {:?}", h2o_res.ir);
+    assert!(
+        strong_ir >= 2,
+        "expected >= 2 strong H2O IR modes: {:?}",
+        h2o_res.ir
+    );
+}
 
-    // 2. CO vibrational mode + IR + Raman spectrum (fast diatomic: 1 stretch mode, IR & Raman active).
-    let co = Geometry::new(
-        vec![6, 8],
-        vec![[0.0, 0.0, 0.0], [0.0, 0.0, 2.132]],
+#[test]
+fn molecular_nao_ae_lih_raman_spectroscopy() {
+    let ctx = Context::new(Some(2), 1024 << 20).unwrap();
+    let method = lda();
+
+    // LiH vibrational mode + IR + Raman spectrum (polar diatomic: 1 stretch mode, both active).
+    let lih = Geometry::new(
+        vec![3, 1],
+        vec![[0.0, 0.0, 0.0], [0.0, 0.0, 3.015]],
         [[14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [0.0, 0.0, 14.0]],
         [false; 3],
         LengthUnit::Bohr,
     )
     .unwrap();
-    let co_grid = SpatialGrid::from_geometry(&co, [1.5; 3], false, false).unwrap();
-    let co_int = MolecularIntegrals::new(&ctx, co, co_grid, spec, "spectral", None).unwrap();
-    let co_req = MolecularSpectroscopyRequest {
+    let lih_grid = SpatialGrid::from_geometry(&lih, [1.5; 3], false, false).unwrap();
+    let lih_int = MolecularIntegrals::new(&ctx, lih, lih_grid, SPEC, "spectral", None).unwrap();
+    let lih_req = MolecularSpectroscopyRequest {
         displacement: 0.01,
         field_step: 0.002,
         compute_raman: true,
@@ -93,30 +109,48 @@ fn molecular_nao_ae_h2o_ir_and_co_raman_spectroscopy() {
         },
         ..Default::default()
     };
-    let co_res = molecular_ir_raman(&co_int, &method, [7, 7], &co_req).unwrap();
-    // 6 DOFs: 5 rigid (3 trans + 2 rot for linear CO) + 1 stretch (~2000-2600 cm^-1).
-    let co_vib: Vec<_> = co_res
+    let lih_res = molecular_ir_raman(&lih_int, &method, [2, 2], &lih_req).unwrap();
+    // 6 DOFs: 5 rigid (3 trans + 2 rot for linear LiH) + 1 stretch (~1400 cm^-1).
+    let lih_vib: Vec<_> = lih_res
         .raman
         .as_ref()
         .unwrap()
         .iter()
         .filter(|m| m.frequency_cm1 > 500.0)
         .collect();
-    assert_eq!(co_vib.len(), 1, "CO modes: {:?}", co_res.modes.frequencies_cm1);
-    let stretch = co_vib[0];
+    assert_eq!(
+        lih_vib.len(),
+        1,
+        "LiH modes: {:?}",
+        lih_res.modes.frequencies_cm1
+    );
+    let stretch = lih_vib[0];
     assert!(
-        stretch.frequency_cm1 > 1500.0 && stretch.frequency_cm1 < 3000.0,
-        "CO stretch frequency: {} cm^-1",
+        stretch.frequency_cm1 > 900.0 && stretch.frequency_cm1 < 2500.0,
+        "LiH stretch frequency: {} cm^-1",
         stretch.frequency_cm1
     );
-    assert!(stretch.activity_ang4_amu > 1.0, "CO Raman activity: {:?}", stretch);
-    assert!(stretch.depolarization_polarized >= 0.0 && stretch.depolarization_polarized <= 0.75 + 1e-10);
-    assert!(stretch.depolarization_natural >= 0.0 && stretch.depolarization_natural <= 6.0 / 7.0 + 1e-10);
+    assert!(
+        stretch.activity_ang4_amu > 1.0,
+        "LiH Raman activity: {:?}",
+        stretch
+    );
+    assert!(
+        stretch.depolarization_polarized >= 0.0 && stretch.depolarization_polarized <= 0.75 + 1e-10
+    );
+    assert!(
+        stretch.depolarization_natural >= 0.0
+            && stretch.depolarization_natural <= 6.0 / 7.0 + 1e-10
+    );
 
     // Lorentzian and Gaussian broadened spectra.
     let grid_cm1: Vec<f64> = (0..100).map(|i| i as f64 * 40.0).collect();
-    let ir_lor = co_res.ir_spectrum(&grid_cm1, 20.0, Broadening::Lorentzian).unwrap();
-    let ram_gau = co_res.raman_spectrum(&grid_cm1, 20.0, Broadening::Gaussian).unwrap();
+    let ir_lor = lih_res
+        .ir_spectrum(&grid_cm1, 20.0, Broadening::Lorentzian)
+        .unwrap();
+    let ram_gau = lih_res
+        .raman_spectrum(&grid_cm1, 20.0, Broadening::Gaussian)
+        .unwrap();
     assert!(ir_lor.iter().all(|&v| v.is_finite() && v >= 0.0));
     assert!(ram_gau.iter().all(|&v| v.is_finite() && v >= 0.0));
     assert!(ir_lor.iter().copied().fold(0.0, f64::max) > 0.0);

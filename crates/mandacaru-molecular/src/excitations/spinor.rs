@@ -29,6 +29,9 @@ use super::{
     invalid, properties, response::view, Approximation, Channel, Excitations, Operator, Request,
     Spin, Transition,
 };
+use crate::atom_centered::{
+    kernel::SpinorXcKernel, nonlocal_kernel::NonlocalResponse, spinor_meta::SpinorMetaXc,
+};
 use crate::real::MolecularReal;
 use crate::{
     multipoles::gradient_integrals, multipoles::position_integrals, spinor_dft, MeanField,
@@ -44,6 +47,7 @@ use nalgebra::{DMatrix, RealField};
 use num_complex::Complex;
 
 pub mod atomic_gradient;
+pub(in crate::excitations) mod blocks;
 pub mod gradient;
 
 const BLOCK: usize = 2048;
@@ -175,6 +179,9 @@ pub(super) fn per_type<R: MolecularReal>(wide: f64, narrow: f64) -> R {
 /// The paired operators of a spinor reference, on `(Re k, Im k)`.
 pub struct Spinor<'a, R: MolecularReal = f64> {
     integrals: &'a MolecularIntegrals<R>,
+    /// The finer engine of a meta-GGA's transition densities ([`Self::transition`]; `None`: the
+    /// SCF's).
+    fine: Option<std::sync::Arc<crate::atom_centered::Engine<R>>>,
     m: usize,
     o: usize,
     v: usize,
@@ -263,12 +270,27 @@ enum Exchange<R: MolecularReal = f64> {
     HartreeFock(std::sync::Arc<crate::integrals::Eri<R>>),
     /// A screened hybrid: `-fraction` of the short-range exchange of the four spin blocks of the
     /// change on the screened factors, and, on PAW-LCAO, the spheres' polarization kernel of the
-    /// short-range semilocal exchange the hybrid replaces (at a Kramers-unpolarized reference).
+    /// short-range semilocal exchange the hybrid replaces.
     Screened {
         eri: std::sync::Arc<crate::integrals::Eri<R>>,
         fraction: R,
-        spheres: Option<crate::paw::SphereKernels<R>>,
+        spheres: Option<Box<ScreenedSpheres<R>>>,
     },
+}
+
+/// The spheres of a screened hybrid at a PAW-LCAO reference: the reference's Pauli components
+/// (`m x m`, orthonormal frame) and the kernel of the polarization there.
+struct ScreenedSpheres<R: MolecularReal> {
+    ground: [DMatrix<R>; 4],
+    kernel: SphereResponse<R>,
+    terms: crate::paw::SpinTerms,
+}
+
+enum SphereResponse<R: MolecularReal> {
+    /// A Kramers-unpolarized reference: the collinear kernel along each magnetization axis.
+    Unpolarized(crate::paw::SphereKernels<R>),
+    /// A magnetized reference: the kernel of the noncollinear functional of the four channels.
+    Vector(crate::paw::VectorSphereKernels<R>),
 }
 
 /// `-a sum_st |s><t| (x) K[x_st]` (`2m x 2m`) on the pair factors `eri`, and with `coulomb` the
@@ -375,9 +397,61 @@ pub(super) fn project<R: MolecularReal>(modes: &[Vec<R>], x: &mut [R]) {
     }
 }
 
+/// The Hartree and exchange-correlation change of the Fock matrix (`2m x 2m`, orthonormal frame)
+/// of an all-electron reference under the Hermitian change `x`, on the engine's points: the charge
+/// channel's Hartree matrix, the second derivative of the noncollinear point function (semilocal
+/// or meta-GGA; none freezes it) and the nonlocal correlation.
+pub(super) fn engine_change<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    kernel: Option<&SpinorXcKernel<R>>,
+    meta: Option<&SpinorMetaXc<R>>,
+    nonlocal: Option<&NonlocalResponse<R>>,
+    x: &DMatrix<Complex<R>>,
+) -> Result<DMatrix<Complex<R>>> {
+    let engine = integrals
+        .atomic
+        .as_deref()
+        .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+    engine_change_on(engine, integrals, kernel, meta, nonlocal, x)
+}
+
+/// [`engine_change`] integrated on `engine` (the one `kernel` and `meta` were formed on).
+fn engine_change_on<R: MolecularReal>(
+    engine: &crate::atom_centered::Engine<R>,
+    integrals: &MolecularIntegrals<R>,
+    kernel: Option<&SpinorXcKernel<R>>,
+    meta: Option<&SpinorMetaXc<R>>,
+    nonlocal: Option<&NonlocalResponse<R>>,
+    x: &DMatrix<Complex<R>>,
+) -> Result<DMatrix<Complex<R>>> {
+    let (m, l) = (integrals.m(), &integrals.lowdin);
+    let change: Vec<DMatrix<R>> = (0..4)
+        .map(|a| {
+            let c = noncollinear::component(x, m, a).map(|z| z.re);
+            l * c * l.transpose()
+        })
+        .collect();
+    let mut v = match (kernel, meta) {
+        (Some(kernel), _) => kernel.apply(engine, &change)?,
+        (None, Some(meta)) => meta.apply(engine, &change)?,
+        (None, None) => vec![DMatrix::zeros(m, m); 4],
+    };
+    v[0] += engine.hartree_matrix(&change[0])?;
+    if let Some(nonlocal) = nonlocal {
+        v[0] += nonlocal.apply(&change[0]);
+    }
+    let matrices: Vec<DMatrix<Complex<R>>> = v
+        .iter()
+        .map(|f| (l.transpose() * f * l).map(|y| Complex::new(y, R::ZERO)))
+        .collect();
+    let mut fock = DMatrix::zeros(2 * m, 2 * m);
+    noncollinear::assemble_into(&mut fock, &matrices, m);
+    Ok(fock)
+}
+
 /// The response of the rVV10 nonlocal correlation (`b`, or `None` for a functional without one)
 /// of the reference's charge density `charge` (AO frame) on the coarse rule it is summed on.
-fn engine_nonlocal_response<R: MolecularReal>(
+pub(super) fn engine_nonlocal_response<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     b: Option<f64>,
     charge: &DMatrix<R>,
@@ -402,13 +476,34 @@ fn engine_nonlocal_response<R: MolecularReal>(
 impl<'a, R: MolecularReal> Spinor<'a, R> {
     /// The operator of `reference`, a converged spinor Kohn-Sham state of `integrals`.
     pub fn new(integrals: &'a MolecularIntegrals<R>, reference: &MeanField<R>) -> Result<Self> {
+        Self::on(integrals, reference, None)
+    }
+
+    /// The operator of the eigenvalue problem: a meta-GGA's transition densities are integrated on
+    /// the finer rule of [`super::engine_kernel::transition_engine`]; any other functional's
+    /// operator is [`Self::new`]'s.
+    pub(super) fn transition(
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
+    ) -> Result<Self> {
+        let fine = match reference.functional.as_deref() {
+            Some(name) => super::engine_kernel::transition_engine(integrals, name)?,
+            None => None,
+        };
+        Self::on(integrals, reference, fine)
+    }
+
+    fn on(
+        integrals: &'a MolecularIntegrals<R>,
+        reference: &MeanField<R>,
+        fine: Option<std::sync::Arc<crate::atom_centered::Engine<R>>>,
+    ) -> Result<Self> {
         super::response::check_common(integrals, reference)?;
         let definition = reference
             .functional
             .as_deref()
             .map(mandacaru_models::functional)
             .transpose()?;
-        let unsupported = |what: &str| Err(mandacaru_math::Error::Unsupported(what.into()));
         let m = integrals.m();
         let d = reference
             .densities
@@ -468,102 +563,115 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         let mut meta = None;
         let mut exchange = None;
         if let (Some(definition), Some(name)) = (&definition, reference.functional.as_deref()) {
-            let mut fields = ctx.allocate::<R>(product(&[4, n])?)?;
-            for (a, matrix) in channels.iter().enumerate() {
-                density(
-                    samples.as_slice(),
-                    n,
-                    m,
-                    matrix,
-                    &mut fields.as_mut_slice()[a * n..(a + 1) * n],
-                )?;
-            }
-            let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
-            if let Some(paw) = paw {
-                // The PAW smooth core is held in float64 (`PawKohnSham::core`): rounded once.
-                for k in 0..n {
-                    fields.as_mut_slice()[k] += R::constant(paw.core.as_slice()[k]);
-                }
-            }
-            let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
-                && definition.semilocal.relativistic_exchange();
-            if definition.requires_tau {
-                // The meta-GGA's kernel on the SCF's own fields: the kinetic channels and the
-                // product-rule gradients, the partial core in the charge, optional rVV10, and the
-                // paramagnetic spin-current weights for `Im(X_a)`.
-                let gradients = crate::dft::orbital_gradients(integrals)?;
-                let (tau, slopes) =
-                    spinor_dft::meta_channels(integrals, &channels, &gradients, true)?;
-                let built = SpinorMetaKernel::new_relativistic(
-                    ctx,
-                    &integrals.grid,
-                    fields.as_slice(),
-                    tau.as_slice(),
-                    slopes.as_slice(),
-                    definition.nonlocal_b,
-                    relativistic,
-                )?;
-                let evaluated = mandacaru_models::noncollinear_xc::evaluate_meta_on(
-                    ctx,
-                    &integrals.grid,
-                    &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
-                    (fields.as_slice(), tau.as_slice(), Some(slopes.as_slice())),
-                    name,
-                    (relativistic, false),
-                )?;
-                let grad_samples =
-                    super::meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
-                if let Some(engine) = integrals.atomic.as_deref() {
-                    let l = &integrals.lowdin;
-                    let ao: Vec<DMatrix<R>> =
-                        channels.iter().map(|c| l * c * l.transpose()).collect();
-                    engine_meta = Some(engine.spinor_meta_kernel(&ao)?);
-                    engine_nonlocal =
-                        engine_nonlocal_response(integrals, definition.nonlocal_b, &ao[0])?;
-                }
-                meta = Some(SpinorMeta {
-                    kernel: built,
-                    grad_samples,
-                    fields,
-                    v_tau: evaluated.kinetic,
-                });
-            } else {
-                let built = NoncollinearKernel::new(
-                    ctx,
-                    &integrals.grid,
-                    fields.as_slice(),
-                    name,
-                    relativistic,
-                )?;
-                if let Some(screening) = integrals.screening(name)? {
-                    let spheres = match screening.spin.as_ref() {
-                        Some(terms) if built.unpolarized() => {
-                            let half = &channels[0] * R::constant(0.5);
-                            Some(terms.polarization_kernel(ctx, &half, &half)?)
-                        }
-                        Some(_) => {
-                            return unsupported(
-                                "the spinor response of a screened hybrid at a magnetized reference needs the second variation of the spheres' vector polarization of its short-range exchange, which the reduction layer does not provide; a Kramers-unpolarized reference runs",
-                            );
-                        }
-                        None => None,
-                    };
-                    exchange = Some(Exchange::Screened {
-                        eri: screening.eri.clone(),
-                        fraction: R::constant(screening.fraction),
-                        spheres,
-                    });
-                }
-                kernel = Some(built);
+            if let Some(engine) = fine.as_deref().or(integrals.atomic.as_deref()) {
                 // The atom-centered engine's own second derivative (its points, weights and
-                // multipole map), so the poles do not read `grid_spacing`.
-                if let Some(engine) = integrals.atomic.as_deref() {
-                    let l = &integrals.lowdin;
-                    let ao: Vec<DMatrix<R>> =
-                        channels.iter().map(|c| l * c * l.transpose()).collect();
+                // multipole map): no field is sampled on a uniform grid.
+                let l = &integrals.lowdin;
+                let ao: Vec<DMatrix<R>> = channels.iter().map(|c| l * c * l.transpose()).collect();
+                if definition.requires_tau {
+                    engine_meta = Some(engine.spinor_meta_kernel(&ao)?);
+                } else {
+                    if let Some(screening) = integrals.screening(name)? {
+                        exchange = Some(Exchange::Screened {
+                            eri: screening.eri.clone(),
+                            fraction: R::constant(screening.fraction),
+                            spheres: None,
+                        });
+                    }
                     engine_kernel = Some(engine.spinor_xc_kernel(name, &ao)?);
-                    engine_nonlocal =
-                        engine_nonlocal_response(integrals, definition.nonlocal_b, &ao[0])?;
+                }
+                engine_nonlocal =
+                    engine_nonlocal_response(integrals, definition.nonlocal_b, &ao[0])?;
+            } else {
+                let mut fields = ctx.allocate::<R>(product(&[4, n])?)?;
+                for (a, matrix) in channels.iter().enumerate() {
+                    density(
+                        samples.as_slice(),
+                        n,
+                        m,
+                        matrix,
+                        &mut fields.as_mut_slice()[a * n..(a + 1) * n],
+                    )?;
+                }
+                let paw = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref());
+                if let Some(paw) = paw {
+                    // The PAW smooth core is held in float64 (`PawKohnSham::core`): rounded once.
+                    for k in 0..n {
+                        fields.as_mut_slice()[k] += R::constant(paw.core.as_slice()[k]);
+                    }
+                }
+                let relativistic = paw.is_some_and(|p| p.relativistic_exchange)
+                    && definition.semilocal.relativistic_exchange();
+                if definition.requires_tau {
+                    // The meta-GGA's kernel on the SCF's own fields: the kinetic channels and the
+                    // product-rule gradients, the partial core in the charge, optional rVV10, and the
+                    // paramagnetic spin-current weights for `Im(X_a)`.
+                    let gradients = crate::dft::orbital_gradients(integrals)?;
+                    let (tau, slopes) =
+                        spinor_dft::meta_channels(integrals, &channels, &gradients, true)?;
+                    let built = SpinorMetaKernel::new_relativistic(
+                        ctx,
+                        &integrals.grid,
+                        fields.as_slice(),
+                        tau.as_slice(),
+                        slopes.as_slice(),
+                        definition.nonlocal_b,
+                        relativistic,
+                    )?;
+                    let evaluated = mandacaru_models::noncollinear_xc::evaluate_meta_on(
+                        ctx,
+                        &integrals.grid,
+                        &mut mandacaru_models::grid_xc::Stencil(&integrals.grid),
+                        (fields.as_slice(), tau.as_slice(), Some(slopes.as_slice())),
+                        name,
+                        (relativistic, false),
+                    )?;
+                    let grad_samples =
+                        super::meta::gradient_samples(integrals, &DMatrix::identity(m, m))?;
+                    meta = Some(SpinorMeta {
+                        kernel: built,
+                        grad_samples,
+                        fields,
+                        v_tau: evaluated.kinetic,
+                    });
+                } else {
+                    let built = NoncollinearKernel::new(
+                        ctx,
+                        &integrals.grid,
+                        fields.as_slice(),
+                        name,
+                        relativistic,
+                    )?;
+                    if let Some(screening) = integrals.screening(name)? {
+                        let spheres = match screening.spin {
+                            Some(terms) => {
+                                let ground: [DMatrix<R>; 4] =
+                                    std::array::from_fn(|a| channels[a].clone());
+                                let kernel = if built.unpolarized() {
+                                    let half = &channels[0] * R::constant(0.5);
+                                    SphereResponse::Unpolarized(
+                                        terms.polarization_kernel(ctx, &half, &half)?,
+                                    )
+                                } else {
+                                    SphereResponse::Vector(
+                                        terms.vector_polarization_kernel(ctx, &ground)?,
+                                    )
+                                };
+                                Some(ScreenedSpheres {
+                                    ground,
+                                    kernel,
+                                    terms,
+                                })
+                            }
+                            None => None,
+                        };
+                        exchange = Some(Exchange::Screened {
+                            eri: screening.eri.clone(),
+                            fraction: R::constant(screening.fraction),
+                            spheres: spheres.map(Box::new),
+                        });
+                    }
+                    kernel = Some(built);
                 }
             }
         } else {
@@ -608,6 +716,7 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         };
         Ok(Self {
             integrals,
+            fine,
             m,
             o,
             v,
@@ -743,6 +852,46 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
     fn column(&self, k: &DMatrix<Complex<R>>) -> Vec<R> {
         real_column(k)
     }
+    /// The amplitudes of `block` with their empty spinors turned by each Pauli matrix (three
+    /// columns per column). A spin-flip root and the spin-conserving one of the same orbitals do
+    /// not couple for a collinear magnetization, and the flip's orbital-energy difference can be
+    /// far above the lowest ones while the kernel brings its root below them: a search started on
+    /// the lowest differences alone never reaches it (H2+ with PBE returned its second state as
+    /// the first below four requested states). The partners put the flips of those differences in
+    /// the start.
+    fn spin_partners(&self, block: &DMatrix<R>) -> DMatrix<R> {
+        let (m, o, v) = (self.m, self.o, self.v);
+        let cv = self.orbitals.columns(o, v);
+        let (one, i) = (Complex::new(R::ONE, R::ZERO), Complex::<R>::i());
+        let zero = Complex::new(R::ZERO, R::ZERO);
+        let turns: Vec<DMatrix<Complex<R>>> = [
+            [zero, one, one, zero],
+            [zero, -i, i, zero],
+            [one, zero, zero, -one],
+        ]
+        .into_iter()
+        .map(|[uu, ud, du, dd]| {
+            let mut pauli = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
+            for p in 0..m {
+                pauli[(p, p)] = uu;
+                pauli[(p, m + p)] = ud;
+                pauli[(m + p, p)] = du;
+                pauli[(m + p, m + p)] = dd;
+            }
+            (cv.adjoint() * pauli * cv).transpose()
+        })
+        .collect();
+        let mut out = DMatrix::zeros(block.nrows(), 3 * block.ncols());
+        for c in 0..block.ncols() {
+            let column: Vec<R> = block.column(c).iter().copied().collect();
+            let k = self.amplitudes(&column);
+            for (axis, turn) in turns.iter().enumerate() {
+                let turned = self.column(&(&k * turn));
+                out.set_column(3 * c + axis, &nalgebra::DVector::from_vec(turned));
+            }
+        }
+        out
+    }
     /// The occupied spinor count.
     pub fn occupied(&self) -> usize {
         self.o
@@ -800,22 +949,6 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         noncollinear::assemble_into(&mut fock, &matrices, m);
         Ok(fock)
     }
-    /// Whether the reference is Kramers-unpolarized (its magnetization is roundoff).
-    pub(super) fn unpolarized(&self) -> Result<bool> {
-        if let Some(kernel) = &self.kernel {
-            Ok(kernel.unpolarized())
-        } else if let Some(meta) = &self.meta {
-            Ok(meta.kernel.unpolarized())
-        } else {
-            let co = self.orbitals.columns(0, self.o);
-            let d = co * co.adjoint();
-            Ok((1..4).all(|a| {
-                noncollinear::component(&d, self.m, a).map(|z| z.re).amax()
-                    < per_type::<R>(1e-11, 1e-5)
-            }))
-        }
-    }
-
     /// Contracts four Pauli-channel meta-GGA potentials `(v, k, flux)` into channel matrices
     /// (`4 x m x m`, complex with zero imaginary part).
     fn meta_channel_matrices(
@@ -905,32 +1038,19 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             return Ok(None);
         }
         let integrals = self.integrals;
-        let engine = integrals
-            .atomic
+        let engine = self
+            .fine
             .as_deref()
+            .or(integrals.atomic.as_deref())
             .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
-        let (m, l) = (self.m, &integrals.lowdin);
-        let change: Vec<DMatrix<R>> = (0..4)
-            .map(|a| {
-                let c = noncollinear::component(x, m, a).map(|z| z.re);
-                l * c * l.transpose()
-            })
-            .collect();
-        let mut v = match (&self.engine_kernel, &self.engine_meta) {
-            (Some(kernel), _) => kernel.apply(engine, &change)?,
-            (None, Some(meta)) => meta.apply(engine, &change)?,
-            (None, None) => return Ok(None),
-        };
-        v[0] += engine.hartree_matrix(&change[0])?;
-        if let Some(nonlocal) = &self.engine_nonlocal {
-            v[0] += nonlocal.1.apply(&change[0]);
-        }
-        let matrices: Vec<DMatrix<Complex<R>>> = v
-            .iter()
-            .map(|f| (l.transpose() * f * l).map(|y| Complex::new(y, R::ZERO)))
-            .collect();
-        let mut fock = DMatrix::zeros(2 * m, 2 * m);
-        noncollinear::assemble_into(&mut fock, &matrices, m);
+        let fock = engine_change_on(
+            engine,
+            integrals,
+            self.engine_kernel.as_ref(),
+            self.engine_meta.as_ref(),
+            self.engine_nonlocal.as_ref().map(|n| &n.1),
+            x,
+        )?;
         Ok(Some((
             fock,
             spinor_dft::ChannelPotentials {
@@ -950,7 +1070,11 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         let (integrals, m) = (self.integrals, self.m);
         let ctx = &integrals.context;
         let n = integrals.grid.index.points();
-        if self.kernel.is_none() && self.meta.is_none() {
+        if self.kernel.is_none()
+            && self.meta.is_none()
+            && self.engine_kernel.is_none()
+            && self.engine_meta.is_none()
+        {
             // Two-component Hartree-Fock: the Coulomb and exchange of the pair factors.
             return match &self.exchange {
                 Some(Exchange::HartreeFock(eri)) => Ok((
@@ -1221,6 +1345,9 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
         if let Some((_, second)) = self.sphere_focks(t, true)? {
             fock += second;
         }
+        if let Some(second) = self.sphere_second(t)? {
+            fock += second;
+        }
         Ok((fock, spinor_dft::ChannelPotentials { v: sec, meta: None }))
     }
 
@@ -1305,13 +1432,21 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
     /// directions share one kernel (the collinear one along each axis).
     fn sphere_change(
         &self,
-        kernels: &crate::paw::SphereKernels<R>,
+        spheres: &ScreenedSpheres<R>,
         x: &DMatrix<Complex<R>>,
     ) -> Result<DMatrix<Complex<R>>> {
         let m = self.m;
         let c: Vec<DMatrix<R>> = (0..4)
             .map(|a| noncollinear::component(x, m, a).map(|z| z.re))
             .collect();
+        let kernels = match &spheres.kernel {
+            SphereResponse::Unpolarized(kernels) => kernels,
+            SphereResponse::Vector(kernels) => {
+                let change: [DMatrix<R>; 4] = std::array::from_fn(|a| c[a].clone());
+                let channels = kernels.apply(&self.integrals.context, &change)?;
+                return Ok(self.spinor_operator(&channels));
+            }
+        };
         let half = |matrix: &DMatrix<R>| matrix * R::constant(0.5);
         let [up, down] =
             kernels.apply(&(half(&c[0]) + half(&c[3])), &(half(&c[0]) - half(&c[3])))?;
@@ -1325,13 +1460,43 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             let [up, down] = kernels.apply(&half(&c[a]), &-half(&c[a]))?;
             channels[a] = half(&(&up - &down));
         }
+        let channels: [DMatrix<R>; 4] = std::array::from_fn(|a| channels[a].clone());
+        Ok(self.spinor_operator(&channels))
+    }
+    /// `sum_a sigma_a x V_a` of four real channel matrices.
+    fn spinor_operator(&self, channels: &[DMatrix<R>; 4]) -> DMatrix<Complex<R>> {
+        let m = self.m;
         let mut out = DMatrix::zeros(2 * m, 2 * m);
         let complex: Vec<DMatrix<Complex<R>>> = channels
             .iter()
             .map(|v| v.map(|y| Complex::new(y, R::ZERO)))
             .collect();
         noncollinear::assemble_into(&mut out, &complex, m);
-        Ok(out)
+        out
+    }
+    /// `-fraction` times half the second change of the spheres' polarization operators of a
+    /// screened hybrid along the Hermitian `t` (`None` without spheres), the third derivative
+    /// that the excited-state Z-vector needs.
+    fn sphere_second(&self, t: &DMatrix<Complex<R>>) -> Result<Option<DMatrix<Complex<R>>>> {
+        let Some(Exchange::Screened {
+            fraction,
+            spheres: Some(spheres),
+            ..
+        }) = &self.exchange
+        else {
+            return Ok(None);
+        };
+        let m = self.m;
+        let change: [DMatrix<R>; 4] =
+            std::array::from_fn(|a| noncollinear::component(t, m, a).map(|z| z.re));
+        let channels = spheres.terms.vector_polarization_second_change(
+            &self.integrals.context,
+            &spheres.ground,
+            &change,
+        )?;
+        Ok(Some(
+            self.spinor_operator(&channels) * Complex::new(-*fraction, R::ZERO),
+        ))
     }
     /// `Delta k + G(k)` (`plus`) or `Delta k - i G(i k)` on the columns of `block`.
     /// `A + B`, `A - B` or `A` (`plus`, `minus`, both) on the columns of `block`, on the
@@ -1398,6 +1563,48 @@ impl<R: MolecularReal> Operator<R> for Spinor<'_, R> {
     fn spin(&self) -> Spin {
         Spin::Spinor
     }
+    /// The unit vectors of the `count` lowest orbital-energy differences and their spin partners
+    /// ([`Spinor::spin_partners`]).
+    fn starts(&self, count: usize) -> Option<DMatrix<R>> {
+        let size = self.dimension();
+        let mut order: Vec<usize> = (0..size).collect();
+        order.sort_by(|&a, &b| self.delta[a].total_order(self.delta[b]).then(a.cmp(&b)));
+        let mut units = DMatrix::zeros(size, count.min(size));
+        for (column, &row) in order.iter().take(count).enumerate() {
+            units[(row, column)] = R::ONE;
+        }
+        let partners = self.spin_partners(&units);
+        Some(orthonormal_starts(&units, &partners))
+    }
+}
+
+/// `units` (orthonormal) followed by what `partners` adds to their span.
+pub(super) fn orthonormal_starts<R: MolecularReal>(
+    units: &DMatrix<R>,
+    partners: &DMatrix<R>,
+) -> DMatrix<R> {
+    let small = per_type::<R>(1e-6, 1e-3);
+    let mut basis: Vec<nalgebra::DVector<R>> =
+        units.column_iter().map(|c| c.into_owned()).collect();
+    for candidate in partners.column_iter() {
+        let mut t = candidate.into_owned();
+        let norm = t.norm();
+        if !(norm > small) {
+            continue;
+        }
+        t /= norm;
+        for _ in 0..2 {
+            for c in &basis {
+                let overlap = c.dot(&t);
+                t -= c * overlap;
+            }
+        }
+        let remaining = t.norm();
+        if remaining > small {
+            basis.push(t / remaining);
+        }
+    }
+    DMatrix::from_columns(&basis)
 }
 
 /// `n(r) = sum_pq x_pq phi_p(r) phi_q(r)` of a real symmetric matrix of the orthonormal functions.
@@ -1455,8 +1662,18 @@ pub const DENSE_CASIDA: usize = 3000;
 fn dense_casida<R: MolecularReal>(
     op: &Spinor<'_, R>,
     request: &Request,
+    blocked: Option<&blocks::Blocked<'_, R, Spinor<'_, R>>>,
 ) -> Result<(super::Solved<R>, usize)> {
     use super::Operator;
+    // `A + B` or `A - B` on columns in the turned spinors of `blocked` (the canonical ones
+    // without it), and the spin turns in the same amplitudes.
+    let bare = |x: &DMatrix<R>, plus: bool, minus: bool| -> Result<DMatrix<R>> {
+        match blocked {
+            Some(b) => b.apply(x, |y| op.bare(y, plus, minus)),
+            None => op.bare(x, plus, minus),
+        }
+    };
+    let rotations = turns_in(op, blocked);
     let n = op.dimension();
     if n > DENSE_CASIDA {
         return Err(mandacaru_math::Error::Unsupported(format!(
@@ -1467,10 +1684,10 @@ fn dense_casida<R: MolecularReal>(
     let _memory = op.integrals.context.reserve(product(&[n, n, 8, 8])?)?;
     let identity = DMatrix::<R>::identity(n, n);
     let symmetric = |m: DMatrix<R>| (&m + m.transpose()) * R::constant(0.5);
-    let sum = symmetric(op.bare(&identity, true, false)?);
-    let difference = symmetric(op.bare(&identity, false, true)?);
+    let sum = symmetric(bare(&identity, true, false)?);
+    let difference = symmetric(bare(&identity, false, true)?);
     let mut complement = identity.clone();
-    for mode in &op.rotations {
+    for mode in &rotations {
         let v = nalgebra::DVector::from_column_slice(mode);
         complement -= &v * v.transpose();
     }
@@ -1504,9 +1721,16 @@ fn dense_casida<R: MolecularReal>(
             super::remedy(Spin::Spinor)
         )));
     }
-    let physical: Vec<usize> = (0..squares.len())
-        .filter(|&i| squares[i] > zero_square::<R>() * largest)
-        .collect();
+    // A kernel with a few very stiff amplitudes (r2SCAN on a one-orbital minority channel reaches
+    // `omega^2 = 6e8 Ha^2`) must not raise the threshold to the physical roots: it stays below a
+    // tenth of the smallest orbital-energy difference, squared.
+    let gap = op
+        .delta()
+        .iter()
+        .fold(largest, |a, d| RealField::min(a, d.mag()));
+    let cap = gap * gap * R::constant(1e-2);
+    let zero = RealField::min(zero_square::<R>() * largest, cap);
+    let physical: Vec<usize> = (0..squares.len()).filter(|&i| squares[i] > zero).collect();
     // The roots left at zero are the partners of the turns: at most one per turn.
     if squares.len() - physical.len() > op.rotations.len() {
         return Err(mandacaru_math::Error::Kernel(format!(
@@ -1546,12 +1770,30 @@ fn dense_casida<R: MolecularReal>(
             minus: DMatrix::from_columns(&minus[..take]),
             residuals: residuals[..take].to_vec(),
             iterations: 0,
-            applications: 2 * n,
+            applications: 2 * blocked.map_or(n, blocks::Blocked::largest),
             products: 0,
             work: super::GridWork::default(),
         },
         count,
     ))
+}
+
+/// The spin turns of `op` in the amplitudes of the turned spinors of `blocked`.
+fn turns_in<R: MolecularReal>(
+    op: &Spinor<'_, R>,
+    blocked: Option<&blocks::Blocked<'_, R, Spinor<'_, R>>>,
+) -> Vec<Vec<R>> {
+    match blocked {
+        Some(b) => op
+            .rotations
+            .iter()
+            .map(|mode| {
+                let column = DMatrix::from_column_slice(mode.len(), 1, mode);
+                b.adapted(&column).iter().copied().collect()
+            })
+            .collect(),
+        None => op.rotations.clone(),
+    }
 }
 
 /// The roots [`dense_casida`] keeps: `omega^2` above this fraction of the largest (the turns'
@@ -1576,10 +1818,12 @@ fn zero_square<R: MolecularReal>() -> R {
 fn subspace_casida<R: MolecularReal>(
     op: &Spinor<'_, R>,
     request: &Request,
+    blocked: Option<&blocks::Blocked<'_, R, Spinor<'_, R>>>,
 ) -> Result<(super::Solved<R>, usize)> {
     use super::Operator;
     use nalgebra::DVector;
     let n = op.dimension();
+    let rotations = turns_in(op, blocked);
     let free = n.saturating_sub(op.rotations.len());
     let track = (request.num_states + 3).min(free);
     if track == 0 {
@@ -1591,7 +1835,7 @@ fn subspace_casida<R: MolecularReal>(
         .fold(R::ZERO, |a, d| RealField::max(a, d.mag()));
     let zero = zero_square::<R>() * largest_gap * largest_gap;
     let limit = (8 * track).max(64).min(free);
-    let out_of_turns = |x: &mut DVector<R>| project(&op.rotations, x.as_mut_slice());
+    let out_of_turns = |x: &mut DVector<R>| project(&rotations, x.as_mut_slice());
     // Orthonormal columns appended to `basis` (twice orthogonalized, out of `N`).
     let grow = |basis: &mut Vec<DVector<R>>, candidates: Vec<DVector<R>>| -> usize {
         let before = basis.len();
@@ -1616,20 +1860,25 @@ fn subspace_casida<R: MolecularReal>(
         }
         basis.len() - before
     };
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&a, &b| diagonal[a].total_order(diagonal[b]).then(a.cmp(&b)));
     let mut basis = Vec::new();
-    grow(
-        &mut basis,
-        order
-            .iter()
-            .take((2 * track).max(track + 4).min(n))
-            .map(|&i| DVector::from_fn(n, |r, _| if r == i { R::ONE } else { R::ZERO }))
+    let count = (2 * track).max(track + 4).min(n);
+    let initial = match blocked {
+        Some(b) => b
+            .starts_of(count)
+            .column_iter()
+            .map(|c| c.into_owned())
             .collect(),
-    );
+        None => op.starts(count).map_or_else(Vec::new, |v| {
+            v.column_iter().map(|c| c.into_owned()).collect()
+        }),
+    };
+    grow(&mut basis, initial);
     let apply = |columns: &[DVector<R>], plus: bool| -> Result<Vec<DVector<R>>> {
         let block = DMatrix::from_columns(columns);
-        let out = op.bare(&block, plus, !plus)?;
+        let out = match blocked {
+            Some(b) => b.apply(&block, |y| op.bare(y, plus, !plus))?,
+            None => op.bare(&block, plus, !plus)?,
+        };
         Ok(out.column_iter().map(|c| c.into_owned()).collect())
     };
     let mut sums = apply(&basis, true)?;
@@ -1785,10 +2034,10 @@ pub fn subspace_casida_roots<R: MolecularReal>(
     reference: &MeanField<R>,
     request: &Request,
 ) -> Result<(Vec<R>, Vec<R>, usize)> {
-    let operator = Spinor::new(integrals, reference)?;
+    let operator = Spinor::transition(integrals, reference)?;
     let mut doubled = request.clone();
     doubled.num_states = 2 * request.num_states;
-    let (solved, _) = subspace_casida(&operator, &doubled)?;
+    let (solved, _) = subspace_casida(&operator, &doubled, None)?;
     Ok((solved.values, solved.residuals, solved.iterations))
 }
 
@@ -1810,7 +2059,7 @@ pub(super) fn spinor_excitations<R: MolecularReal>(
             "a spinor reference mixes the spins: leave spin unset",
         ));
     }
-    let operator = Spinor::new(integrals, reference)?;
+    let operator = Spinor::transition(integrals, reference)?;
     // Where both spins flip (or the magnetization is noncollinear), `A + B` and `A - B` have
     // different zero modes; Davidson on the complement of `N` in both did not converge at a
     // displaced geometry (H3), so Casida is solved densely
@@ -1833,13 +2082,48 @@ pub(super) fn spinor_excitations<R: MolecularReal>(
     // Each state is a pair of real roots, `k` and `i k`.
     let mut doubled = request.clone();
     doubled.num_states = 2 * request.num_states;
-    let (solved, count) = if dense && operator.dimension() > DENSE_CASIDA {
-        subspace_casida(&operator, &doubled)?
-    } else if dense {
-        dense_casida(&operator, &doubled)?
-    } else {
-        super::roots(&operator, &doubled)?
+    // The operator applied by double-group irrep where the molecule allows it: the amplitudes of
+    // the search are those of the turned spinors, turned back below.
+    let parts: &[(bool, bool)] = match request.approximation {
+        Approximation::TammDancoff => &[(true, true)],
+        Approximation::Casida => &[(true, false), (false, true)],
     };
+    let (blocked, not_blocked) = match request.irrep_blocks {
+        super::Blocking::Auto => match blocks::Blocked::new(&operator, parts)? {
+            Ok(blocked) => (Some(blocked), None),
+            Err(reason) => (None, Some(reason)),
+        },
+        super::Blocking::Off => (None, Some("irrep blocking is off".into())),
+    };
+    let solve = |blocked: Option<&blocks::Blocked<'_, R, Spinor<'_, R>>>| {
+        if dense && operator.dimension() > DENSE_CASIDA {
+            subspace_casida(&operator, &doubled, blocked)
+        } else if dense {
+            dense_casida(&operator, &doubled, blocked)
+        } else {
+            match blocked {
+                Some(blocked) => super::roots(blocked, &doubled),
+                None => super::roots(&operator, &doubled),
+            }
+        }
+    };
+    // A search inside exactly separated blocks can find its preconditioned corrections already in
+    // its subspace where the mixed one did not: the whole operator is solved then, with the reason.
+    let ((mut solved, count), blocked, not_blocked) = match blocked {
+        Some(b) => match solve(Some(&b)) {
+            Ok(found) => (found, Some(b), not_blocked),
+            Err(error) => (
+                solve(None)?,
+                None,
+                Some(format!("the search by irrep failed ({error})")),
+            ),
+        },
+        None => (solve(None)?, None, not_blocked),
+    };
+    if let Some(blocked) = &blocked {
+        solved.plus = blocked.canonical(&solved.plus);
+        solved.minus = blocked.canonical(&solved.minus);
+    }
     let (m, o, v) = (operator.m, operator.o, operator.v);
     let (co, cv) = (
         operator.orbitals.columns(0, o),
@@ -2035,6 +2319,13 @@ pub(super) fn spinor_excitations<R: MolecularReal>(
         }
     }
     out.symmetry = adapted.symmetry;
+    match &blocked {
+        Some(blocked) => {
+            out.symmetry.blocked = true;
+            out.symmetry.leakage = Some(blocked.leakage.report());
+        }
+        None => out.symmetry.reason = out.symmetry.reason.take().or(not_blocked),
+    }
     // Each state is two real roots (its amplitude and `i` times it). At float32 a state whose
     // symmetry keeps it out of the starting subspace is reached from rounding, and Davidson may
     // converge one of its two roots only: the root still is the whole state (its partner is the

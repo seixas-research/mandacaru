@@ -21,6 +21,7 @@ pub mod irreps;
 pub mod kramers_frame;
 pub mod ldos;
 pub mod local_correlation;
+mod multigrid;
 pub mod multipoles;
 pub mod nlo;
 pub mod normal_modes;

@@ -533,6 +533,26 @@ pub(super) fn check_common<R: MolecularReal>(
 }
 
 impl<'a, R: MolecularReal> Response<'a, R> {
+    /// The kernel of the eigenvalue problem: a meta-GGA's transition densities are integrated on
+    /// the finer rule of [`super::engine_kernel::EngineKernel::transition`]. The operator built
+    /// without it is the orbital Hessian of the SCF, which the Z-vector solves with.
+    pub(super) fn refine_kernel(
+        &mut self,
+        integrals: &crate::MolecularIntegrals<R>,
+        reference: &crate::MeanField<R>,
+    ) -> mandacaru_math::Result<()> {
+        let (Some(_), Some(name)) = (&self.engine, reference.functional.as_deref()) else {
+            return Ok(());
+        };
+        let densities = std::slice::from_ref(&reference.densities[0]);
+        if let Some(fine) =
+            super::engine_kernel::EngineKernel::transition(integrals, name, densities)?
+        {
+            self.engine = Some(fine);
+        }
+        Ok(())
+    }
+
     /// The operator of `reference` (a converged closed-shell RHF or restricted Kohn-Sham state of
     /// `integrals`) for `spin` and `coupling`.
     pub fn new(
@@ -1394,6 +1414,10 @@ pub(super) fn mo_samples<R: MolecularReal>(
     orbitals: &DMatrix<R>,
 ) -> Result<Buffer<R>> {
     let ctx = &integrals.context;
+    // An all-electron reference applies its kernel on the engine's points: nothing to sample.
+    if integrals.atomic.is_some() {
+        return ctx.allocate::<R>(0);
+    }
     let m = integrals.m();
     let n = integrals.grid.index.points();
     let mut out = ctx.allocate::<R>(product(&[n, m])?)?;

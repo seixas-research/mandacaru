@@ -1,25 +1,27 @@
 //! Radial generalized PAW eigenstates on uniform interior nodes.
 use super::invalid;
 use mandacaru_math::{
-    finite, product, separable, separable::Eigenpair, separable::Pencil, Context, Result,
+    finite, gemm::raised_tolerance, product, separable, separable::Eigenpair, separable::Pencil,
+    Context, Real, Result,
 };
+use nalgebra::ComplexField;
 
-pub struct Channel<'a> {
-    pub radii: &'a [f64],
-    pub potential: &'a [f64],
+pub struct Channel<'a, R = f64> {
+    pub radii: &'a [R],
+    pub potential: &'a [R],
     /// Projectors in u(r)=r R(r) form, row-major (rank, nodes).
-    pub projectors: &'a [f64],
-    pub coupling: &'a [f64],
-    pub overlap: &'a [f64],
+    pub projectors: &'a [R],
+    pub coupling: &'a [R],
+    pub overlap: &'a [R],
     pub rank: usize,
 }
 
-pub fn eigenpair(
+pub fn eigenpair<R: Real>(
     ctx: &Context,
-    channel: Channel<'_>,
+    channel: Channel<'_, R>,
     state: usize,
     vectors: bool,
-) -> Result<Eigenpair> {
+) -> Result<Eigenpair<R>> {
     let n = channel.radii.len();
     let rank = channel.rank;
     if n < 2
@@ -32,12 +34,12 @@ pub fn eigenpair(
     }
     finite(channel.radii, "radial PAW nodes")?;
     let radial_step = channel.radii[0];
-    if radial_step <= 0.
-        || channel
-            .radii
-            .iter()
-            .enumerate()
-            .any(|(i, &r)| (r - (i + 1) as f64 * radial_step).abs() > 1e-10 * (1. + r.abs()))
+    let spacing_tolerance = raised_tolerance::<R>(1e-10, 4);
+    if radial_step <= R::ZERO
+        || channel.radii.iter().enumerate().any(|(i, &r)| {
+            (r - R::constant((i + 1) as f64) * radial_step).mag()
+                > spacing_tolerance * (R::ONE + r.mag())
+        })
     {
         return Err(invalid(
             "radial PAW nodes must be uniformly spaced interior nodes starting at radial_step",
@@ -46,14 +48,16 @@ pub fn eigenpair(
     let mut diagonal = ctx.allocate(n)?;
     let mut off = ctx.allocate(n - 1)?;
     let mut u = ctx.allocate(product(&[n, rank])?)?;
+    let square = ComplexField::powi(radial_step, 2);
+    let root = ComplexField::sqrt(radial_step);
     for i in 0..n {
-        diagonal.as_mut_slice()[i] = 1. / radial_step.powi(2) + channel.potential[i];
+        diagonal.as_mut_slice()[i] = R::ONE / square + channel.potential[i];
         for j in 0..rank {
-            u.as_mut_slice()[i * rank + j] = radial_step.sqrt() * channel.projectors[j * n + i];
+            u.as_mut_slice()[i * rank + j] = root * channel.projectors[j * n + i];
         }
     }
-    off.as_mut_slice().fill(-0.5 / radial_step.powi(2));
-    let mut out = separable::eigenpair(
+    off.as_mut_slice().fill(R::constant(-0.5) / square);
+    let mut out = separable::eigenpair_split_in::<R>(
         ctx,
         Pencil {
             diagonal: diagonal.as_slice(),
@@ -63,12 +67,13 @@ pub fn eigenpair(
             metric: channel.overlap,
             rank,
         },
+        channel.potential,
         state,
         vectors,
     )?;
     if let Some(vector) = out.vector.as_mut() {
         for v in vector.as_mut_slice() {
-            *v /= radial_step.sqrt();
+            *v /= root;
         }
     }
     Ok(out)

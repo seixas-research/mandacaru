@@ -18,8 +18,8 @@ use nalgebra::DMatrix;
 
 /// `(hamiltonian, encoding)` of H2 (0.74 Angstrom), LiH (1.595 Angstrom, frozen 1s core, the
 /// bond orbital pair active) or water (frozen oxygen 1s, 6 active orbitals, 4 + 4 electrons)
-/// under `mapping`, from the real-space integrals of the HAO basis, centered on the grid so
-/// that the point-group symmetry is exact on it.
+/// under `mapping`, from the integrals of the minimal numerical orbitals, centered so that the
+/// point-group symmetry is exact on the integration grid.
 fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
     let center = 4.2;
     let (numbers, positions, electrons, frozen, active): (
@@ -71,9 +71,15 @@ fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.35 / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let reference = integrals
         .mean_field(
             "rhf",

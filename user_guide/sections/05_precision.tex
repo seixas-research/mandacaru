@@ -1,0 +1,78 @@
+\chapter{Precision and devices}
+\label{ch:precision}
+
+\section{Precision}
+
+\opt{precision} is \opt{"float64"} (default) or \opt{"float32"}. Any other value
+raises \opt{ValueError}. \opt{"float32"} stores float32 reals and complex64
+complex numbers and runs the arithmetic on them in float32. The online options
+reference describes which arrays are affected.
+
+The methods that run at \opt{float64} run at \opt{float32} too. This includes
+the analytic forces of \opt{vqe} and \opt{adapt-vqe} and a tight optimizer
+\opt{tol}: a tolerance that \opt{float32} cannot reach does not raise. One
+combination is refused: a \opt{load\_hamiltonian} problem on a circuit device
+(for example \opt{shots > 0}), because it holds no array that \opt{float32} could
+store.
+
+\begin{mdwarn}
+\opt{float32} changes the numbers by rounding. A change of data type alone is not
+evidence of a memory saving; measure the peak memory of your own system.
+\end{mdwarn}
+
+\section{CPU and GPU}
+
+\opt{resources=\{"device": True\}} is the default. Kernels that have a device
+route (matrix products, Gram tiles, 3D transforms, Poisson solves, state-vector
+rotations and overlaps) then run on the GPU above a size threshold.
+\opt{False} keeps everything on the host.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lX@{}}
+\toprule
+Platform & Device route \\
+\midrule
+Linux with an NVIDIA GPU (CUDA) & \opt{float32} and \opt{float64} \\
+Apple silicon (Metal) & \opt{float32} only; \opt{float64} runs on the host \\
+No GPU & everything runs on the host \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{python}
+from ase import Atoms
+from mandacaru import Mandacaru
+
+atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
+for precision in ("float64", "float32"):
+    for device in (True, False):
+        atoms.calc = Mandacaru(method="rhf", basis="NAO-AE", grid_spacing=0.35,
+                               precision=precision,
+                               resources={"device": device})
+        energy = atoms.get_potential_energy()
+        print(f"{precision} device={device!s:5s} E = {energy:.6f} eV")
+        print("   ", atoms.calc.context.peaks()["device"][:60])
+        atoms.calc.close()
+\end{python}
+\begin{runoutput}
+float64 device=True  E = -30.810653 eV
+    GPU (NVIDIA GeForce RTX 5060 Ti, CUDA): 22 matrix products,
+float64 device=False E = -30.810653 eV
+    CPU (GPU disabled for this calculation)
+float32 device=True  E = -30.810885 eV
+    GPU (NVIDIA GeForce RTX 5060 Ti, CUDA): 22 matrix products,
+float32 device=False E = -30.810928 eV
+    CPU (GPU disabled for this calculation)
+\end{runoutput}
+
+The \opt{float32} energies differ from \opt{float64} by rounding, and the two
+routes differ from each other too. The script cut the GPU lines at 60
+characters. Do not expect a speedup from a GPU on a system this small. The run
+log's \opt{[PERFORMANCE]} block reports what ran where.
+
+\section{Threads}
+
+\opt{parallelization=\{"threads": 4\}} sets the worker count; a crystal also
+takes \opt{"kpts"} and \opt{"bands"}. Left out, the calculation chooses a layout
+from \opt{MANDACARU\_NUM\_THREADS}, then \opt{OMP\_NUM\_THREADS}, then the
+hardware. Results are bit for bit the same on every layout.

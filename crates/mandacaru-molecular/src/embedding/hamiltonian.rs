@@ -19,12 +19,12 @@
 //!
 //! The Hamiltonian is the Kohn-Sham model's own: its core operator (the frozen atomic one-center
 //! difference of a PAW setup included) and its Coulomb integrals ([`MolecularIntegrals::same_level_eri`]:
-//! the grid factors and the compensation pairs the Fock build's Hartree term has, not the exact
-//! one-center tensor of the Hartree-Fock model, which the Kohn-Sham Hartree term does not hold; a
-//! PAW-LCAO supercell, whose crystal carries the exact sphere Hartree `1/2 (X - X0) DeltaW (X - X0)`,
-//! has the quadratic part `1/2 X DeltaW X` as its one-center pair terms, the linear part in its
-//! one-body operator and the constant in its constant, with the spheres' exchange-correlation
-//! expanded to first order about the empty spheres: [`MolecularIntegrals::paw_supercell_core`],
+//! the grid factors and the compensation pairs the Fock build's Hartree term has, plus the exact
+//! sphere Hartree `1/2 (X - X0) DeltaW (X - X0)` of the PAW spheres, whose quadratic part
+//! `1/2 X DeltaW X` is a set of one-center pair terms, the linear part `-DeltaW X0` in the
+//! one-body operator and `1/2 X0 DeltaW X0` in the constant; a PAW-LCAO supercell does the same
+//! with its crystal's tensor, with the spheres' exchange-correlation expanded to first order about
+//! the empty spheres: [`MolecularIntegrals::paw_supercell_core`],
 //! [`MolecularIntegrals::paw_supercell_constant`]).
 //! The wavefunction and the functional then differ by the exchange-correlation alone, which is what
 //! the embedding replaces, and the Hartree energy that the double-counting term subtracts is the
@@ -41,7 +41,8 @@ use super::Embedding;
 use crate::real::MolecularReal;
 use crate::transform::{self, Model};
 use crate::{invalid, MolecularIntegrals};
-use mandacaru_math::{linalg::eigen, product, Result};
+use mandacaru_math::{linalg::eigen, product, storage::Sample, Result};
+use mandacaru_paw::pair_leaves::PairCorrection;
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
@@ -661,8 +662,8 @@ pub struct SameLevelEnergy<R: MolecularReal> {
 impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The Coulomb integrals of the Hamiltonian of an embedding: those of
     /// [`Self::eri`] with the pair correction of the Kohn-Sham model (the dense compensation
-    /// leaves) in place of the Hartree-Fock model's (those and the atoms' exact one-center
-    /// tensors). An all-electron molecule has one set. A PAW-LCAO supercell keeps its own: the
+    /// leaves and the quadratic part of the spheres' exact Hartree) in place of the Hartree-Fock
+    /// model's. An all-electron molecule has one set. A PAW-LCAO supercell keeps its own: the
     /// pair columns of the crystal's electrostatics and the one-center remainder
     /// `1/2 X DeltaW X` of its spheres.
     pub fn same_level_eri(&self) -> Result<std::sync::Arc<crate::integrals::Eri<R>>> {
@@ -680,15 +681,57 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return Ok(whole);
         };
         match whole.as_ref() {
-            Eri::Augmented { m, base, .. } => Ok(std::sync::Arc::new(Eri::Augmented {
-                m: *m,
-                base: base.clone(),
-                correction: std::sync::Arc::new(ks.pairs.dense_part(self.context.reserve(0)?)),
-            })),
+            Eri::Augmented { m, base, .. } => {
+                let spheres = self.sphere_hartree_leaves();
+                let correction = if spheres.is_empty() {
+                    ks.pairs.dense_part(self.context.reserve(0)?)
+                } else {
+                    let count = ks.pairs.dense().count() + spheres.len();
+                    let memory = self.context.reserve(product(&[count, *m, *m, 8])?)?;
+                    let leaves = ks
+                        .pairs
+                        .dense()
+                        .map(|(w, l)| (w, l.clone()))
+                        .chain(
+                            spheres
+                                .iter()
+                                .map(|(w, g, _)| (w.widen(), g.map(Sample::widen))),
+                        )
+                        .collect();
+                    PairCorrection::dense_only(leaves, memory)
+                };
+                Ok(std::sync::Arc::new(Eri::Augmented {
+                    m: *m,
+                    base: base.clone(),
+                    correction: std::sync::Arc::new(correction),
+                }))
+            }
             _ => Err(invalid(
                 "the Coulomb integrals of a PAW setup carry no pair correction to replace",
             )),
         }
+    }
+
+    /// The pair leaves of the spheres' exact Hartree that a PAW molecule's Kohn-Sham energy holds
+    /// beyond the datasets' linearized one-center terms (none without spheres, and none for a
+    /// PAW-LCAO supercell, whose crystal carries its own).
+    fn sphere_hartree_leaves(&self) -> Vec<(R, DMatrix<R>, R)> {
+        if self.paw_supercell.is_some() {
+            return Vec::new();
+        }
+        self.corrections
+            .as_ref()
+            .and_then(|c| c.spheres.as_ref())
+            .map_or_else(Vec::new, |s| s.hartree_leaves())
+    }
+
+    /// `(1/2) sum_k w_k x0_k^2`: the part of the spheres' exact Hartree that holds no density.
+    fn sphere_constant(&self) -> R {
+        self.sphere_hartree_leaves()
+            .iter()
+            .fold(R::ZERO, |sum, (w, _, x0)| {
+                sum + R::constant(0.5) * *w * *x0 * *x0
+            })
     }
 
     /// The PAW constant of the Kohn-Sham model (zero for an all-electron molecule).
@@ -706,7 +749,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         if self.paw_supercell.is_some() {
             return R::supercell_core(self, functional);
         }
-        Ok(self.kohn_sham_core())
+        let mut core = self.kohn_sham_core();
+        for (w, g, x0) in self.sphere_hartree_leaves() {
+            core -= g.map(|v| Complex::new(v, R::ZERO)) * Complex::new(w * x0, R::ZERO);
+        }
+        Ok(core)
     }
 
     /// What the Hamiltonian of an embedding adds to `nuclear_for(electrons)` to be the model's
@@ -718,7 +765,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         if self.paw_supercell.is_some() {
             return Ok(R::supercell_constant(self, functional)? - self.nuclear_for(electrons));
         }
-        Ok(self.paw_constant())
+        Ok(self.paw_constant() + self.sphere_constant())
     }
 
     /// The energy of `d` (one restricted density, or alpha and beta) in the Hamiltonian of the
@@ -768,7 +815,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             one_body,
             hartree,
             exchange,
-            constant: self.paw_constant(),
+            constant: self.paw_constant() + self.sphere_constant(),
         })
     }
 }

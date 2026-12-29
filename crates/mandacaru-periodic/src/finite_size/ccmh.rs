@@ -16,21 +16,38 @@
 //! The limit $\lim_{k\to 0} S(k)/k^2$ is finite because long-wavelength density fluctuations in a
 //! Coulomb system are suppressed ($S(k) \propto k^2$ at small $k$).
 //!
-//! # Corrections to the Pre-Port Implementation
+//! # Conventions
 //!
-//! 1. **Supercell Total vs Per-Electron**: The omitted potential energy per electron is $\Delta V$.
-//!    The total supercell correction is $N_e \Delta V$ (the pre-port code reported $\Delta V$ directly
-//!    as the supercell total, missing the factor of $N_e$).
-//! 2. **Connected Structure Factor**: For neutral or localized systems, the physical density
-//!    fluctuations are captured by the connected structure factor $S_c(\mathbf{k}) = S(\mathbf{k})
-//!    - \frac{1}{N_e} |\langle \hat{\rho}_\mathbf{k} \rangle|^2$, which strictly vanishes at $k = 0$.
-//! 3. **RDM Index Ordering**: Under native 2-RDM $\Gamma_{pqrs} = \langle a_p^\dagger a_q^\dagger a_s a_r \rangle$,
-//!    the pair contraction with symmetric orbital transforms $M_{pq} = M_{qp}$ is $\Gamma_{prqs}$.
+//! 1. **Supercell total**: the omitted potential energy per electron is $\Delta V$; the total
+//!    supercell correction is $N_e \Delta V$.
+//! 2. **Connected structure factor**: the density fluctuations are $S_c(\mathbf{k}) =
+//!    S(\mathbf{k}) - \frac{1}{N_e} |\langle \hat{\rho}_\mathbf{k} \rangle|^2$, which vanishes at
+//!    $k = 0$.
+//! 3. **RDM index order**: with the 2-RDM $\Gamma_{pqrs} = \langle a_p^\dagger a_q^\dagger a_s a_r
+//!    \rangle$ and $M_{pq} = \langle p | e^{-i \mathbf{k} \cdot \mathbf{r}} | q \rangle$,
+//!    $\langle \hat\rho_k \hat\rho_k^\dagger \rangle = \sum M_{pq} M^*_{sr} \Gamma_{prqs} + \sum
+//!    M_{pq} M^*_{sq} D_{ps}$.
+//!
+//! Only the potential-energy term is corrected. The kinetic term of the same paper is the `k = 0`
+//! term of the sum `sum_k k^2 u(k)^2` over the reciprocal vectors of the supercell that a Jastrow
+//! factor `exp(-sum u(r_ij))` adds to the kinetic energy. The states corrected here (a
+//! determinant or a configuration-interaction state on the orbitals of the cell) have no such
+//! factor: their kinetic energy is the trace `sum_pq h_pq D_pq`, with no lattice sum and no
+//! omitted term, so the kinetic correction is zero by construction.
+//!
+//! # Chains and layers
+//!
+//! With the Coulomb kernel truncated to one or two periodic directions the `k = 0` term is the
+//! interaction of the fluctuating dipoles of the cell with their images ([`dipole_images`]),
+//! with `A = lim S(k) / k^2` a tensor: read at the supercell's reciprocal vectors along the
+//! periodic directions and at small `k` across them ([`LowDimensional`]).
 
-use super::Scope;
+use super::geometry::{cross3, dot3, unit3};
+use super::{lit, FiniteReal, Scope};
 use crate::invalid;
-use mandacaru_math::Result;
-use num_complex::Complex64 as C64;
+use mandacaru_math::{Real, Result};
+use num_complex::Complex;
+use rayon::prelude::*;
 use std::f64::consts::PI;
 
 /// Maximum allowed fractional spread in $S(k)/k^2$ across fitted shells for the extrapolation to be
@@ -42,11 +59,11 @@ pub const DEFAULT_SHELLS: usize = 3;
 
 /// A shell of reciprocal wave vectors with common magnitude $|k|$.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CcmhShell {
+pub struct CcmhShell<R = f64> {
     /// Magnitude $|k|$ in Bohr$^{-1}$.
-    pub k: f64,
+    pub k: R,
     /// Average structure factor $S(k)$ on this shell.
-    pub s: f64,
+    pub s: R,
     /// Number of reciprocal-lattice vectors in this shell.
     pub count: usize,
 }
@@ -152,39 +169,39 @@ impl StructureFactor {
 
 /// The Chiesa-Ceperley-Martin-Holzmann (CCMH) finite-size correction. Energies in Hartree.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Ccmh {
+pub struct Ccmh<R = f64> {
     /// Corrected supercell total: $N_e \Delta V = \frac{2\pi N_e \times \text{limit}}{\Omega}$.
-    pub correction: f64,
+    pub correction: R,
     /// Omitted potential energy per electron: $\Delta V = \frac{2\pi \times \text{limit}}{\Omega}$.
-    pub correction_per_electron: f64,
+    pub correction_per_electron: R,
     /// What the RPA limit would give per electron: $\frac{2\pi \times \text{rpa\_limit}}{\Omega} = \frac{\pi}{\Omega\omega_p}$.
-    pub rpa_correction: f64,
+    pub rpa_correction: R,
     /// Extrapolated limit $\lim_{k\to 0} S(k)/k^2$, Bohr$^2$.
-    pub limit: f64,
+    pub limit: R,
     /// Fractional variation of $S(k)/k^2$ across the fitted shells.
-    pub quadratic_spread: f64,
+    pub quadratic_spread: R,
     /// Whether `quadratic_spread <= QUADRATIC_REGIME_SPREAD`.
     pub reliable: bool,
     /// Random-phase approximation (RPA) limit $1 / (2\omega_p)$.
-    pub rpa_limit: f64,
+    pub rpa_limit: R,
     /// Supercell plasma frequency $\omega_p = \sqrt{4\pi N_e / \Omega}$, Hartree.
-    pub plasma_frequency: f64,
+    pub plasma_frequency: R,
     /// Supercell electron density $n_e = N_e / \Omega$, Bohr$^{-3}$.
-    pub density: f64,
+    pub density: R,
     /// Number of electrons in the supercell.
-    pub n_electrons: f64,
+    pub n_electrons: R,
     /// The supercell scope.
-    pub scope: Scope,
+    pub scope: Scope<R>,
 }
 
-impl Ccmh {
+impl<R: Real> Ccmh<R> {
     /// The CCMH correction per primitive cell.
-    pub fn correction_per_cell(&self) -> f64 {
+    pub fn correction_per_cell(&self) -> R {
         self.scope.per_cell(self.correction)
     }
 
     /// Add the per-cell correction to a variational energy per primitive cell.
-    pub fn corrected_energy_per_cell(&self, energy_per_cell: f64) -> f64 {
+    pub fn corrected_energy_per_cell(&self, energy_per_cell: R) -> R {
         energy_per_cell + self.correction_per_cell()
     }
 }
@@ -193,18 +210,19 @@ impl Ccmh {
 ///
 /// If only 1 shell is supplied, the limit is that shell's ratio $S(k)/k^2$ and the quadratic spread is 0.
 /// For $\ge 2$ shells, a linear least-squares fit $S(k)/k^2 = c + m k^2$ gives intercept $c = \text{limit}$.
-pub fn ccmh_extrapolate(
-    shells: &[CcmhShell],
-    volume: f64,
+pub fn ccmh_extrapolate<R: FiniteReal>(
+    shells: &[CcmhShell<R>],
+    volume: R,
     n_cells: usize,
-    n_electrons: f64,
-) -> Result<Ccmh> {
+    n_electrons: R,
+) -> Result<Ccmh<R>> {
     if shells.is_empty() {
         return Err(invalid("no reciprocal shells to extrapolate CCMH from"));
     }
-    if !n_electrons.is_finite() || n_electrons <= 0.0 {
+    if !n_electrons.is_finite_value() || n_electrons <= R::ZERO {
         return Err(invalid(format!(
-            "number of electrons must be positive and finite, got {n_electrons}"
+            "number of electrons must be positive and finite, got {}",
+            n_electrons.report()
         )));
     }
     let scope = Scope::new(n_cells, volume)?;
@@ -212,10 +230,11 @@ pub fn ccmh_extrapolate(
     let mut ks = Vec::with_capacity(shells.len());
     let mut ratios = Vec::with_capacity(shells.len());
     for s in shells {
-        if !s.k.is_finite() || s.k <= 0.0 || !s.s.is_finite() {
+        if !s.k.is_finite_value() || s.k <= R::ZERO || !s.s.is_finite_value() {
             return Err(invalid(format!(
                 "invalid reciprocal shell k={}, s={}",
-                s.k, s.s
+                s.k.report(),
+                s.s.report()
             )));
         }
         ks.push(s.k);
@@ -223,15 +242,15 @@ pub fn ccmh_extrapolate(
     }
 
     let (limit, spread) = if shells.len() == 1 {
-        (ratios[0], 0.0)
+        (ratios[0], R::ZERO)
     } else {
         // Linear fit y = m * x + c with y = ratio, x = k^2
-        let n = ratios.len() as f64;
-        let mut sum_x = 0.0_f64;
-        let mut sum_y = 0.0_f64;
-        let mut sum_xx = 0.0_f64;
-        let mut sum_xy = 0.0_f64;
-        let (mut min_r, mut max_r) = (f64::INFINITY, f64::NEG_INFINITY);
+        let n: R = lit(ratios.len() as f64);
+        let mut sum_x = R::ZERO;
+        let mut sum_y = R::ZERO;
+        let mut sum_xx = R::ZERO;
+        let mut sum_xy = R::ZERO;
+        let (mut min_r, mut max_r) = (ratios[0], ratios[0]);
 
         for (&k, &r) in ks.iter().zip(ratios.iter()) {
             let x = k * k;
@@ -239,35 +258,40 @@ pub fn ccmh_extrapolate(
             sum_y += r;
             sum_xx += x * x;
             sum_xy += x * r;
-            min_r = min_r.min(r);
-            max_r = max_r.max(r);
+            if r < min_r {
+                min_r = r;
+            }
+            if r > max_r {
+                max_r = r;
+            }
         }
 
         let denom = n * sum_xx - sum_x * sum_x;
-        let intercept = if denom.abs() < 1e-14 {
+        let intercept = if denom.mag() < lit(1e-14) {
             sum_y / n
         } else {
             (sum_y * sum_xx - sum_x * sum_xy) / denom
         };
 
         let mean_r = sum_y / n;
-        let spread = if mean_r.abs() > 0.0 {
-            (max_r - min_r) / mean_r.abs()
+        let spread = if mean_r.mag() > R::ZERO {
+            (max_r - min_r) / mean_r.mag()
         } else {
-            0.0
+            R::ZERO
         };
 
         (intercept, spread)
     };
 
-    let density = n_electrons / volume;
-    let omega_p = (4.0 * PI * density).sqrt();
-    let rpa_limit = 1.0 / (2.0 * omega_p);
+    let omega = volume;
+    let density = n_electrons / omega;
+    let omega_p = (lit::<R>(4.0 * PI) * density).root();
+    let rpa_limit = R::ONE / (lit::<R>(2.0) * omega_p);
 
-    let correction_per_electron = 2.0 * PI * limit / volume;
-    let rpa_correction = 2.0 * PI * rpa_limit / volume;
+    let correction_per_electron = lit::<R>(2.0 * PI) * limit / omega;
+    let rpa_correction = lit::<R>(2.0 * PI) * rpa_limit / omega;
     let correction = n_electrons * correction_per_electron;
-    let reliable = spread <= QUADRATIC_REGIME_SPREAD;
+    let reliable = spread <= lit(QUADRATIC_REGIME_SPREAD);
 
     Ok(Ccmh {
         correction,
@@ -285,234 +309,208 @@ pub fn ccmh_extrapolate(
 }
 
 /// What [`structure_factor`] returns: every G-vector `k` of the box `|i|,|j|,|k| <= limit` but
-/// zero, `S(k)`, `|k|`, `tr D` and `max |M'(0) - 1|` (the orthonormality of the rotated orbitals).
-pub struct StructureFactorGrid {
-    pub kvectors: Vec<f64>,
-    pub values: Vec<f64>,
-    pub magnitudes: Vec<f64>,
-    pub n_electrons: f64,
-    pub overlap_error: f64,
+/// zero, the connected `S_c(k)`, `|k|`, `tr D` and `max |M'(0) - 1|` (the orthonormality of the
+/// rotated orbitals).
+pub struct StructureFactorGrid<R = f64> {
+    pub kvectors: Vec<R>,
+    pub values: Vec<R>,
+    pub magnitudes: Vec<R>,
+    pub n_electrons: R,
+    pub overlap_error: R,
 }
 
-/// `S(k)` of the state `(D, Gamma)` in the orbitals `A` of the real grid functions `psi`
-/// (`(n_ao, points)` row-major on the `shape` grid of volume element `dv`, lattice rows `cell`):
-/// `M_ab(k) = FFT(psi_a psi_b)(k) dv`, `M' = A^dagger M A`, and
-/// `N S(k) = sum M'_pq conj(M'_rs) Gamma_prsq + sum M'_pq conj(M'_qs) D_ps`.
-pub fn structure_factor(
+/// `(S_c(k), tr D)` of the state `(D, Gamma)` for the transforms `M_pq(k) = <p|e^{-ik r}|q>`,
+/// `(n_k, m, m)` row-major in the orbitals of `D` and `Gamma`:
+/// `N S_c = N + sum M_pq conj(M_sr) Gamma_prqs - |sum M_pq D_pq|^2`.
+///
+/// The `N` is the term of each electron with itself, `<sum_j e^{-ik r_j} e^{ik r_j}>`, exact in
+/// any basis (projected on the orbitals it loses every fluctuation outside them), so
+/// `S_c(0) = 0`; only the pairs of distinct electrons come from the state.
+pub fn connected_structure_factor<R: FiniteReal>(
     ctx: &mandacaru_math::Context,
-    psi: &[f64],
-    (shape, dv, cell): ([usize; 3], f64, &[f64]),
-    limit: i64,
-    (a_matrix, a_cols): (&[C64], usize),
-    (d_slice, gamma_slice): (&[f64], &[f64]),
-) -> Result<StructureFactorGrid> {
-    use mandacaru_math::fft::Fft3;
-    use nalgebra::{Matrix3, Vector3};
-    let [nx, ny, nz] = shape;
-    let n_grid = mandacaru_math::product(&shape)?;
-    if n_grid == 0 || psi.len() % n_grid != 0 || cell.len() != 9 || !(0..=16).contains(&limit) {
-        return Err(invalid(
-            "psi must be (n_ao, points of the shape), the cell 3x3, the limit in 0..=16",
-        ));
-    }
-    let n_ao = psi.len() / n_grid;
-    if a_cols == 0
-        || a_matrix.len() != n_ao * a_cols
-        || d_slice.len() != a_cols * a_cols
-        || gamma_slice.len() != a_cols.pow(4)
+    transforms: &[Complex<R>],
+    m: usize,
+    d: &[R],
+    gamma: &[R],
+) -> Result<(Vec<R>, R)> {
+    let mm = mandacaru_math::product(&[m, m])?;
+    if m == 0
+        || transforms.len() % mm != 0
+        || d.len() != mm
+        || gamma.len() != mandacaru_math::product(&[mm, mm])?
     {
         return Err(invalid(
-            "A must be (n_ao, M), D (M, M) and Gamma (M, M, M, M)",
+            "the transforms are (n_k, M, M), D (M, M) and Gamma (M, M, M, M)",
         ));
     }
-    let mut fft = Fft3::new(ctx, [nx, ny, nz])?;
-
-    // Compute reciprocal triples and kvectors
-    let c = cell;
-    let mat = Matrix3::new(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]);
-    let inv_t = mat
-        .try_inverse()
-        .ok_or_else(|| invalid("singular cell matrix"))?
-        .transpose();
-    let b = inv_t * (2.0 * std::f64::consts::PI);
-
-    let mut triples = Vec::new();
-    let mut kvectors_vec = Vec::new();
-
-    for i in -limit..=limit {
-        for j in -limit..=limit {
-            for k in -limit..=limit {
-                if i == 0 && j == 0 && k == 0 {
-                    continue;
-                }
-                triples.push((i, j, k));
-                let m = Vector3::new(i as f64, j as f64, k as f64);
-                let kx = m[0] * b[(0, 0)] + m[1] * b[(1, 0)] + m[2] * b[(2, 0)];
-                let ky = m[0] * b[(0, 1)] + m[1] * b[(1, 1)] + m[2] * b[(2, 1)];
-                let kz = m[0] * b[(0, 2)] + m[1] * b[(1, 2)] + m[2] * b[(2, 2)];
-                kvectors_vec.push(kx);
-                kvectors_vec.push(ky);
-                kvectors_vec.push(kz);
-            }
-        }
+    let n_electrons = (0..m).map(|p| d[p * m + p]).fold(R::ZERO, |a, b| a + b);
+    if !n_electrons.is_finite_value() || n_electrons <= R::ZERO {
+        return Err(invalid("the state holds no electrons"));
     }
-    let n_triples = triples.len();
-    // M and M' over every G-vector plus the zero vector, the pair line and the rotation scratch.
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let values = ctx.run(|| {
+        transforms
+            .par_chunks(mm)
+            .map(|mk| {
+                let mut pairs = R::ZERO;
+                let mut mean = zero;
+                for p in 0..m {
+                    for q in 0..m {
+                        let mpq = mk[p * m + q];
+                        mean += mpq.scale(d[p * m + q]);
+                        for s in 0..m {
+                            for r in 0..m {
+                                pairs += (mpq * mk[s * m + r].conj()).re
+                                    * gamma[((p * m + r) * m + q) * m + s];
+                            }
+                        }
+                    }
+                }
+                R::ONE + (pairs - mean.norm_sqr()) / n_electrons
+            })
+            .collect()
+    });
+    Ok((values, n_electrons))
+}
+
+/// `M'_k = A^dagger M_k A` of the real grid functions `psi` (`(n_ao, points)` row-major on the
+/// `shape` grid of volume element `dv`), `M_ab(n) = FFT(psi_a psi_b)(n) dv`, at the wave vectors
+/// `n` (integer triples), `(n_k, M, M)` row-major.
+pub fn grid_transforms<R: FiniteReal>(
+    ctx: &mandacaru_math::Context,
+    psi: &[R],
+    (shape, dv): ([usize; 3], R),
+    waves: &[[i32; 3]],
+    (a_matrix, a_cols): (&[Complex<R>], usize),
+) -> Result<Vec<Complex<R>>> {
+    use mandacaru_math::fft::Fft3;
+    let n_grid = mandacaru_math::product(&shape)?;
+    if n_grid == 0 || psi.len() % n_grid != 0 {
+        return Err(invalid("psi must be (n_ao, points of the shape)"));
+    }
+    let n_ao = psi.len() / n_grid;
+    if a_cols == 0 || a_matrix.len() != n_ao * a_cols {
+        return Err(invalid("A must be (n_ao, M)"));
+    }
+    let mut fft = Fft3::<R>::new(ctx, shape)?;
+    // M and M' over every wave vector, the pair line and the rotation scratch.
+    let size = std::mem::size_of::<Complex<R>>();
     let _tensors = ctx.reserve(
-        mandacaru_math::product(&[n_triples + 1, n_ao * n_ao + a_cols * a_cols, 16])?
-            .checked_add(mandacaru_math::product(&[n_grid + n_ao * a_cols, 16])?)
+        mandacaru_math::product(&[waves.len(), n_ao * n_ao + a_cols * a_cols, size])?
+            .checked_add(mandacaru_math::product(&[n_grid + n_ao * a_cols, size])?)
             .ok_or(mandacaru_math::Error::Overflow)?,
     )?;
 
-    // M: (n_triples + 1, n_ao, n_ao)
-    let mut m_tensor = vec![C64::new(0.0, 0.0); (n_triples + 1) * n_ao * n_ao];
-    let psi_slice = psi;
-
-    let mut buf = vec![C64::new(0.0, 0.0); n_grid];
-
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let nodes: Vec<usize> = waves
+        .iter()
+        .map(|t| {
+            let w: [usize; 3] =
+                std::array::from_fn(|i| (t[i] as i64).rem_euclid(shape[i] as i64) as usize);
+            (w[0] * shape[1] + w[1]) * shape[2] + w[2]
+        })
+        .collect();
+    let mut m_tensor = vec![zero; waves.len() * n_ao * n_ao];
+    let mut buf = vec![zero; n_grid];
     for a in 0..n_ao {
-        let psi_a = &psi_slice[a * n_grid..(a + 1) * n_grid];
+        let psi_a = &psi[a * n_grid..(a + 1) * n_grid];
         for b in a..n_ao {
-            let psi_b = &psi_slice[b * n_grid..(b + 1) * n_grid];
+            let psi_b = &psi[b * n_grid..(b + 1) * n_grid];
             for idx in 0..n_grid {
-                buf[idx] = C64::new(psi_a[idx] * psi_b[idx], 0.0);
+                buf[idx] = Complex::new(psi_a[idx] * psi_b[idx], R::ZERO);
             }
             fft.transform(&mut buf, false)?;
-            for idx in 0..n_grid {
-                buf[idx] *= dv;
-            }
-
-            let val0 = buf[0];
-            m_tensor[a * n_ao + b] = val0;
-            m_tensor[b * n_ao + a] = val0.conj();
-
-            for (t_idx, &(ti, tj, tk)) in triples.iter().enumerate() {
-                let node_x = (ti.rem_euclid(nx as i64)) as usize;
-                let node_y = (tj.rem_euclid(ny as i64)) as usize;
-                let node_z = (tk.rem_euclid(nz as i64)) as usize;
-                let flat_pos = (node_x * ny + node_y) * nz + node_z;
-
-                let node_neg_x = ((-ti).rem_euclid(nx as i64)) as usize;
-                let node_neg_y = ((-tj).rem_euclid(ny as i64)) as usize;
-                let node_neg_z = ((-tk).rem_euclid(nz as i64)) as usize;
-                let flat_neg = (node_neg_x * ny + node_neg_y) * nz + node_neg_z;
-
-                let val = buf[flat_pos];
-                let val_neg_conj = buf[flat_neg].conj();
-
-                let k_layer = (t_idx + 1) * n_ao * n_ao;
-                m_tensor[k_layer + a * n_ao + b] = val;
-                m_tensor[k_layer + b * n_ao + a] = val_neg_conj;
+            // The pair is real and symmetric in (a, b).
+            for (layer, &node) in nodes.iter().enumerate() {
+                let value = buf[node].scale(dv);
+                m_tensor[(layer * n_ao + a) * n_ao + b] = value;
+                m_tensor[(layer * n_ao + b) * n_ao + a] = value;
             }
         }
     }
 
-    // Rotate M: M'_k = A^\dagger M_k A
-    let a_slice = a_matrix;
-    let mut m_prime = vec![C64::new(0.0, 0.0); (n_triples + 1) * a_cols * a_cols];
-
-    // Precompute for each k
-    let mut temp = vec![C64::new(0.0, 0.0); n_ao * a_cols];
-    for k_idx in 0..=n_triples {
-        let mk = &m_tensor[k_idx * n_ao * n_ao..(k_idx + 1) * n_ao * n_ao];
-        // temp[a, q] = sum_b M[a, b] * A[b, q]
+    let mut m_prime = vec![zero; waves.len() * a_cols * a_cols];
+    let mut temp = vec![zero; n_ao * a_cols];
+    for (mk, out) in m_tensor
+        .chunks(n_ao * n_ao)
+        .zip(m_prime.chunks_mut(a_cols * a_cols))
+    {
         for a in 0..n_ao {
             for q in 0..a_cols {
-                let mut sum = C64::new(0.0, 0.0);
+                let mut sum = zero;
                 for b in 0..n_ao {
-                    let a_bq = C64::new(a_slice[b * a_cols + q].re, a_slice[b * a_cols + q].im);
-                    sum += mk[a * n_ao + b] * a_bq;
+                    sum += mk[a * n_ao + b] * a_matrix[b * a_cols + q];
                 }
                 temp[a * a_cols + q] = sum;
             }
         }
-        // m_prime[k, p, q] = sum_a A^*[a, p] * temp[a, q]
-        let out_k = &mut m_prime[k_idx * a_cols * a_cols..(k_idx + 1) * a_cols * a_cols];
         for p in 0..a_cols {
             for q in 0..a_cols {
-                let mut sum = C64::new(0.0, 0.0);
+                let mut sum = zero;
                 for a in 0..n_ao {
-                    let a_ap_conj =
-                        C64::new(a_slice[a * a_cols + p].re, -a_slice[a * a_cols + p].im);
-                    sum += a_ap_conj * temp[a * a_cols + q];
+                    sum += a_matrix[a * a_cols + p].conj() * temp[a * a_cols + q];
                 }
-                out_k[p * a_cols + q] = sum;
+                out[p * a_cols + q] = sum;
             }
         }
     }
+    Ok(m_prime)
+}
 
-    // Overlap error: max |M'[0, p, q] - delta_{p,q}|
-    let m0 = &m_prime[0..a_cols * a_cols];
-    let mut overlap_error = 0.0_f64;
+/// `S_c(k)` of the state `(D, Gamma)` in the orbitals `A` of the real grid functions `psi` at the
+/// wave vectors of the box `limit` of the lattice rows `cell`: [`grid_transforms`], then
+/// [`connected_structure_factor`].
+pub fn structure_factor<R: FiniteReal>(
+    ctx: &mandacaru_math::Context,
+    psi: &[R],
+    (shape, dv, cell): ([usize; 3], R, &[R]),
+    limit: i64,
+    (a_matrix, a_cols): (&[Complex<R>], usize),
+    (d_slice, gamma_slice): (&[R], &[R]),
+) -> Result<StructureFactorGrid<R>> {
+    if !(0..=16).contains(&limit) {
+        return Err(invalid("the limit must be in 0..=16"));
+    }
+    let cell: &[R; 9] = cell
+        .try_into()
+        .map_err(|_| invalid("the cell must be 3x3"))?;
+    let (triples, wave) = reciprocal_triples(cell, limit)?;
+    // The zero vector first, then every triple.
+    let waves: Vec<[i32; 3]> = std::iter::once([0; 3])
+        .chain(
+            triples
+                .chunks(3)
+                .map(|t| [t[0] as i32, t[1] as i32, t[2] as i32]),
+        )
+        .collect();
+    let m_prime = grid_transforms(ctx, psi, (shape, dv), &waves, (a_matrix, a_cols))?;
+
+    let mut overlap_error = R::ZERO;
     for p in 0..a_cols {
         for q in 0..a_cols {
-            let diff = if p == q {
-                m0[p * a_cols + q] - C64::new(1.0, 0.0)
-            } else {
-                m0[p * a_cols + q]
-            };
-            overlap_error = overlap_error.max(diff.norm());
-        }
-    }
-
-    // Electron count: tr(D)
-    let mut n_electrons = 0.0_f64;
-    for p in 0..a_cols {
-        n_electrons += d_slice[p * a_cols + p];
-    }
-
-    // Values for each k in 1..=n_triples
-    let mut values = Vec::with_capacity(n_triples);
-    for k_idx in 1..=n_triples {
-        let mk = &m_prime[k_idx * a_cols * a_cols..(k_idx + 1) * a_cols * a_cols];
-
-        let mut pair_sum = 0.0_f64;
-        for p in 0..a_cols {
-            for q in 0..a_cols {
-                let mpq = mk[p * a_cols + q];
-                if mpq.norm_sqr() == 0.0 {
-                    continue;
-                }
-                for r in 0..a_cols {
-                    for s in 0..a_cols {
-                        let mrs_conj = mk[r * a_cols + s].conj();
-                        // Python: Gamma[p, r, s, q]
-                        let g_prsq = gamma_slice[((p * a_cols + r) * a_cols + s) * a_cols + q];
-                        pair_sum += (mpq * mrs_conj).re * g_prsq;
-                    }
-                }
+            let mut value = m_prime[p * a_cols + q];
+            if p == q {
+                value.re -= R::ONE;
+            }
+            let error = value.norm_sqr().root();
+            if error > overlap_error {
+                overlap_error = error;
             }
         }
-
-        let mut exch_sum = 0.0_f64;
-        for p in 0..a_cols {
-            for q in 0..a_cols {
-                let mpq = mk[p * a_cols + q];
-                if mpq.norm_sqr() == 0.0 {
-                    continue;
-                }
-                for s in 0..a_cols {
-                    let mqs_conj = mk[q * a_cols + s].conj();
-                    // Python: D[p, s]
-                    let d_ps = d_slice[p * a_cols + s];
-                    exch_sum += (mpq * mqs_conj).re * d_ps;
-                }
-            }
-        }
-
-        values.push((pair_sum + exch_sum) / n_electrons);
     }
 
-    let mut magnitudes = Vec::with_capacity(n_triples);
-    for k in 0..n_triples {
-        let kx = kvectors_vec[k * 3];
-        let ky = kvectors_vec[k * 3 + 1];
-        let kz = kvectors_vec[k * 3 + 2];
-        magnitudes.push((kx * kx + ky * ky + kz * kz).sqrt());
-    }
+    let (values, n_electrons) = connected_structure_factor(
+        ctx,
+        &m_prime[a_cols * a_cols..],
+        a_cols,
+        d_slice,
+        gamma_slice,
+    )?;
+    let magnitudes = wave_magnitudes(&wave);
+    let kvectors = wave;
 
     Ok(StructureFactorGrid {
-        kvectors: kvectors_vec,
+        kvectors,
         values,
         magnitudes,
         n_electrons,
@@ -520,59 +518,293 @@ pub fn structure_factor(
     })
 }
 
-/// The shell means of a structure factor sampled at `magnitudes` (values `values`): the samples
-/// sorted by magnitude, grouped where consecutive magnitudes differ by more than `1e-8` of the
-/// largest (at least 1), each group's mean magnitude and mean value, the first `count` groups.
-pub fn shell_means(magnitudes: &[f64], values: &[f64], count: usize) -> (Vec<f64>, Vec<f64>) {
-    if magnitudes.is_empty() || count == 0 {
-        return (vec![], vec![]);
+/// The multiples of each wave vector that enter the small-`k` fit of a chain or a layer.
+pub const LOW_DIMENSIONAL_MULTIPLES: usize = 2;
+/// The radius of the direct lattice sum of a layer, in lattice vectors.
+const LAYER_REACH: f64 = 40.;
+/// Apery's constant, `zeta(3)`.
+const ZETA_3: f64 = 1.202_056_903_159_594_2;
+
+/// Where the small-`k` limits of a chain or a layer are read: the base wave vectors
+/// `waves` (each sampled at its multiples `1, 2, ..`; across a non-periodic direction the
+/// localized orbitals allow any `k`, and the wave number of the first periodic one is taken, so
+/// that the fits of an isotropic density err alike and its anisotropy is what remains) and the orthonormal `frame` whose first one
+/// (chain) or two (layer) vectors span the periodic lattice.
+#[derive(Clone, Debug)]
+pub struct LowDimensional<R = f64> {
+    pub waves: Vec<[R; 3]>,
+    pub frame: [[R; 3]; 3],
+    pub lattice: Vec<[R; 3]>,
+}
+
+impl<R: FiniteReal> LowDimensional<R> {
+    /// The sampling of a chain (one periodic `lattice` vector) or a layer (two).
+    pub fn new(lattice: &[[R; 3]]) -> Result<Self> {
+        let tau: R = lit(2. * PI);
+        let least_square: R = lit(1e-12);
+        let independent = match lattice {
+            [a] => dot3(*a, *a) > least_square,
+            [a, b] => dot3(cross3(*a, *b), cross3(*a, *b)) > least_square,
+            _ => false,
+        };
+        if !independent {
+            return Err(invalid(
+                "a chain has one periodic lattice vector and a layer two independent ones",
+            ));
+        }
+        let e1 = unit3(lattice[0]);
+        let (e2, e3, mut waves) = if lattice.len() == 1 {
+            let mut axis = [R::ZERO; 3];
+            let least = (0..3).fold(0, |m, i| if e1[i].mag() < e1[m].mag() { i } else { m });
+            axis[least] = R::ONE;
+            let e2 = unit3(cross3(e1, axis));
+            let g = lattice[0].map(|x| tau * x / dot3(lattice[0], lattice[0]));
+            let size = dot3(g, g).root();
+            (e2, cross3(e1, e2), vec![g, e2.map(|x| size * x)])
+        } else {
+            let normal = cross3(lattice[0], lattice[1]);
+            let (a1, a2) = (lattice[0], lattice[1]);
+            let (c1, c2) = (cross3(a2, normal), cross3(normal, a1));
+            let g1 = c1.map(|x| tau * x / dot3(a1, c1));
+            let g2 = c2.map(|x| tau * x / dot3(a2, c2));
+            let g12 = std::array::from_fn(|i| g1[i] + g2[i]);
+            let e3 = unit3(normal);
+            (cross3(e3, e1), e3, vec![g1, g2, g12])
+        };
+        let size = dot3(waves[0], waves[0]).root();
+        waves.push(e3.map(|x| size * x));
+        Ok(Self {
+            waves,
+            frame: [e1, e2, e3],
+            lattice: lattice.to_vec(),
+        })
     }
-    let mut pairs: Vec<(f64, f64)> = magnitudes
+
+    /// The connected dipole fluctuation per electron, `A = lim S(k) / k^2` as a Cartesian tensor,
+    /// from the limits along every entry of [`Self::waves`]. Only the components the images read
+    /// are set: the block of the periodic lattice and the diagonal across it.
+    pub fn tensor(&self, limits: &[R]) -> Result<[[R; 3]; 3]> {
+        if limits.len() != self.waves.len() {
+            return Err(invalid("one limit per wave direction"));
+        }
+        let mut inner = [[R::ZERO; 3]; 3];
+        if self.lattice.len() == 1 {
+            for (i, &limit) in limits.iter().enumerate() {
+                inner[i][i] = limit;
+            }
+        } else {
+            // c_k = u^2 A11 + 2 u v A12 + v^2 A22 along the three in-plane directions.
+            let mut rows = [[R::ZERO; 4]; 3];
+            for (k, row) in rows.iter_mut().enumerate() {
+                let d = unit3(self.waves[k]);
+                let (u, v) = (dot3(d, self.frame[0]), dot3(d, self.frame[1]));
+                *row = [u * u, lit::<R>(2.) * u * v, v * v, limits[k]];
+            }
+            for column in 0..3 {
+                let pivot = (column..3).fold(column, |best, r| {
+                    if rows[r][column].mag() > rows[best][column].mag() {
+                        r
+                    } else {
+                        best
+                    }
+                });
+                rows.swap(column, pivot);
+                let lead = rows[column];
+                for (r, row) in rows.iter_mut().enumerate() {
+                    if r != column {
+                        let factor = row[column] / lead[column];
+                        for c in column..4 {
+                            row[c] -= factor * lead[c];
+                        }
+                    }
+                }
+            }
+            let solved: [R; 3] = std::array::from_fn(|i| rows[i][3] / rows[i][i]);
+            inner[0][0] = solved[0];
+            inner[0][1] = solved[1];
+            inner[1][0] = solved[1];
+            inner[1][1] = solved[2];
+            inner[2][2] = limits[3];
+        }
+        let frame = self.frame;
+        Ok(std::array::from_fn(|x| {
+            std::array::from_fn(|y| {
+                let mut sum = R::ZERO;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        sum += inner[i][j] * frame[i][x] * frame[j][y];
+                    }
+                }
+                sum
+            })
+        }))
+    }
+}
+
+/// The interaction energy per electron of the fluctuating dipoles of a cell with their periodic
+/// images in one or two directions, with the sign of a correction:
+/// `(1/2) sum_{R != 0} [3 R^T A R / R^2 - tr A] / R^3`. A chain sums to `zeta(3) (3 A_par - tr A)
+/// / L^3`; a layer is summed directly with the integral of the rest beyond the radius.
+pub fn dipole_images<R: FiniteReal>(tensor: &[[R; 3]; 3], lattice: &[[R; 3]]) -> Result<R> {
+    let trace = tensor[0][0] + tensor[1][1] + tensor[2][2];
+    let form = |u: [R; 3], v: [R; 3]| {
+        let mut sum = R::ZERO;
+        for i in 0..3 {
+            for j in 0..3 {
+                sum += u[i] * tensor[i][j] * v[j];
+            }
+        }
+        sum
+    };
+    let dot = |u: [R; 3], v: [R; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let three: R = lit(3.);
+    match lattice {
+        [a] => {
+            let a = *a;
+            let length = dot(a, a).root();
+            let along = form(a, a) / dot(a, a);
+            Ok(lit::<R>(ZETA_3) * (three * along - trace) / (length * length * length))
+        }
+        [a, b] => {
+            let normal = cross3(*a, *b);
+            let area = dot3(normal, normal).root();
+            let (aa, bb) = (dot3(*a, *a), dot3(*b, *b));
+            let radius = lit::<R>(LAYER_REACH) * (if aa > bb { aa } else { bb }).root();
+            // |n_i| <= radius |a_j| / area.
+            let n1 = nalgebra::ComplexField::ceil(radius * bb.root() / area).integer();
+            let n2 = nalgebra::ComplexField::ceil(radius * aa.root() / area).integer();
+            let e1 = unit3(*a);
+            let e2 = unit3(cross3(normal, *a));
+            let (a, b) = (*a, *b);
+            let limit = radius;
+            let mut sum = R::ZERO;
+            let mut compensation = R::ZERO;
+            for i in -n1..=n1 {
+                for j in -n2..=n2 {
+                    if i == 0 && j == 0 {
+                        continue;
+                    }
+                    let (x, y): (R, R) = (lit(i as f64), lit(j as f64));
+                    let r: [R; 3] = std::array::from_fn(|k| x * a[k] + y * b[k]);
+                    let r2 = dot(r, r);
+                    let d = r2.root();
+                    if d > limit {
+                        continue;
+                    }
+                    let term = (three * form(r, r) / r2 - trace) / (r2 * d) - compensation;
+                    let next = sum + term;
+                    compensation = (next - sum) - term;
+                    sum = next;
+                }
+            }
+            let in_plane = form(e1, e1) + form(e2, e2);
+            let tail = lit::<R>(2. * PI) / (area * limit)
+                * (lit::<R>(0.5) * in_plane - (trace - in_plane));
+            Ok(lit::<R>(0.5) * (sum + tail))
+        }
+        _ => Err(invalid(
+            "the dipole images of a chain take one lattice vector, of a layer two",
+        )),
+    }
+}
+
+/// The CCMH record of a chain or a layer: `per_electron` from [`dipole_images`], `limit` the
+/// mean `tr A / 3` and `spread` the largest departure from the quadratic regime among the
+/// directions. The density and the plasma frequency are those of the given cell.
+pub fn ccmh_images<R: FiniteReal>(
+    per_electron: R,
+    (limit, spread): (R, R),
+    volume: R,
+    n_cells: usize,
+    n_electrons: R,
+) -> Result<Ccmh<R>> {
+    let scope = Scope::new(n_cells, volume)?;
+    let omega = volume;
+    let density = n_electrons / omega;
+    let omega_p = (lit::<R>(4.0 * PI) * density).root();
+    let rpa_limit = R::ONE / (lit::<R>(2.0) * omega_p);
+    Ok(Ccmh {
+        correction: n_electrons * per_electron,
+        correction_per_electron: per_electron,
+        rpa_correction: lit::<R>(2.0 * PI) * rpa_limit / omega,
+        limit,
+        quadratic_spread: spread,
+        reliable: spread <= lit(QUADRATIC_REGIME_SPREAD),
+        rpa_limit,
+        plasma_frequency: omega_p,
+        density,
+        n_electrons,
+        scope,
+    })
+}
+
+/// `|k|` of the wave vectors `waves` (flat triples).
+pub fn wave_magnitudes<R: FiniteReal>(waves: &[R]) -> Vec<R> {
+    waves
+        .chunks(3)
+        .map(|k| (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]).root())
+        .collect()
+}
+
+/// The shells of a structure factor sampled at `magnitudes` (values `values`): the samples sorted
+/// by magnitude, grouped where consecutive magnitudes differ by more than the rounding of the
+/// scalar (relative to the largest, at least 1), the means of the first `count` groups.
+pub fn reciprocal_shells<R: FiniteReal>(
+    magnitudes: &[R],
+    values: &[R],
+    count: usize,
+) -> Vec<CcmhShell<R>> {
+    let mut pairs: Vec<(R, R)> = magnitudes
         .iter()
         .copied()
         .zip(values.iter().copied())
         .collect();
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let max_k = pairs.last().map(|p| p.0).unwrap_or(1.0);
-    let tol = 1e-8 * max_k.max(1.0);
-    let mut k_means = Vec::new();
-    let mut s_means = Vec::new();
-    let mut current_k_sum = pairs[0].0;
-    let mut current_s_sum = pairs[0].1;
-    let mut current_count = 1usize;
-    let mut prev_k = pairs[0].0;
-    for &(k, s) in &pairs[1..] {
-        if (k - prev_k) > tol {
-            k_means.push(current_k_sum / current_count as f64);
-            s_means.push(current_s_sum / current_count as f64);
-            if k_means.len() >= count {
+    pairs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let Some(&(largest, _)) = pairs.last() else {
+        return vec![];
+    };
+    let relative: R = lit(if std::mem::size_of::<R>() == 4 {
+        1e-5
+    } else {
+        1e-8
+    });
+    let tol = relative * if largest > R::ONE { largest } else { R::ONE };
+    let shell = |k: R, s: R, members: usize| CcmhShell {
+        k: k / lit(members as f64),
+        s: s / lit(members as f64),
+        count: members,
+    };
+    let mut shells = Vec::new();
+    let (mut k_sum, mut s_sum, mut members) = (R::ZERO, R::ZERO, 0usize);
+    let mut previous = pairs[0].0;
+    for (k, s) in pairs {
+        if members > 0 && (k - previous) > tol {
+            if shells.len() >= count {
                 break;
             }
-            current_k_sum = 0.0;
-            current_s_sum = 0.0;
-            current_count = 0;
+            shells.push(shell(k_sum, s_sum, members));
+            (k_sum, s_sum, members) = (R::ZERO, R::ZERO, 0);
         }
-        current_k_sum += k;
-        current_s_sum += s;
-        current_count += 1;
-        prev_k = k;
+        k_sum += k;
+        s_sum += s;
+        members += 1;
+        previous = k;
     }
-    if current_count > 0 && k_means.len() < count {
-        k_means.push(current_k_sum / current_count as f64);
-        s_means.push(current_s_sum / current_count as f64);
+    if members > 0 && shells.len() < count {
+        shells.push(shell(k_sum, s_sum, members));
     }
-    (k_means, s_means)
+    shells
 }
 
 /// The integer triples `(i, j, k)`, every component in `-limit..=limit` but the origin, and their
 /// wave vectors `m^T B` with `B = 2 pi (cell^-1)^T` of the cell rows `cell` (row-major).
-pub fn reciprocal_triples(cell: &[f64; 9], limit: i64) -> Result<(Vec<i64>, Vec<f64>)> {
+pub fn reciprocal_triples<R: FiniteReal>(cell: &[R; 9], limit: i64) -> Result<(Vec<i64>, Vec<R>)> {
     let mat = nalgebra::Matrix3::from_row_slice(cell);
     let inv_t = mat
         .try_inverse()
         .ok_or_else(|| invalid("singular cell matrix"))?
         .transpose();
-    let b = inv_t * (2.0 * std::f64::consts::PI);
+    let b = inv_t * lit::<R>(2.0 * std::f64::consts::PI);
     let mut triples = Vec::new();
     let mut kvectors = Vec::new();
     for i in -limit..=limit {
@@ -582,7 +814,7 @@ pub fn reciprocal_triples(cell: &[f64; 9], limit: i64) -> Result<(Vec<i64>, Vec<
                     continue;
                 }
                 triples.extend([i, j, k]);
-                let m = [i as f64, j as f64, k as f64];
+                let m: [R; 3] = [lit(i as f64), lit(j as f64), lit(k as f64)];
                 for axis in 0..3 {
                     kvectors.push(m[0] * b[(0, axis)] + m[1] * b[(1, axis)] + m[2] * b[(2, axis)]);
                 }

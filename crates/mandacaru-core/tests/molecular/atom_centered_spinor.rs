@@ -466,8 +466,18 @@ fn generalized_hartree_fock_of_the_anion_is_the_unrestricted_energy_and_force() 
     );
 }
 
+/// One functional to a test: the two together ran past a test's time on a loaded machine.
 #[test]
-fn the_float32_hybrid_and_meta_gga_spinor_states_are_the_float64_ones_to_float32_accuracy() {
+fn the_float32_hybrid_spinor_state_is_the_float64_one_to_float32_accuracy() {
+    float32_spinor_state_follows_float64("pbe0");
+}
+
+#[test]
+fn the_float32_meta_gga_spinor_state_is_the_float64_one_to_float32_accuracy() {
+    float32_spinor_state_follows_float64("r2scan");
+}
+
+fn float32_spinor_state_follows_float64(functional: &str) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
     let wide = hydrogen_cation(&ctx);
     let narrow = wide.converted::<f32>().unwrap();
@@ -477,30 +487,28 @@ fn the_float32_hybrid_and_meta_gga_spinor_states_are_the_float64_ones_to_float32
         max_iterations: 150,
         ..Default::default()
     };
-    for functional in ["pbe0", "r2scan"] {
-        let a = wide
-            .spinor_kohn_sham_noncollinear(functional, 1, &tilted, None, &options())
-            .unwrap();
-        let b = narrow
-            .spinor_kohn_sham_noncollinear(functional, 1, &tilted, None, &loose)
-            .unwrap();
-        assert!(a.converged && b.converged, "{functional}");
-        let (f64_force, _) = bond_force(&wide, &a);
-        let g = narrow.gradient(&b).unwrap();
-        let f32_force = f64::from(g.total.as_slice()[5]);
-        println!(
-            "{functional}: float64 E {:.8} F {f64_force:.8}; float32 E {:.8} F {f32_force:.8}",
-            a.electronic_energy, b.electronic_energy
-        );
-        assert!(
-            (f64::from(b.electronic_energy) - a.electronic_energy).abs() < 5e-4,
-            "{functional}: float32 energy {} against float64 {}",
-            b.electronic_energy,
-            a.electronic_energy
-        );
-        assert!(
-            (f32_force - f64_force).abs() < 5e-4,
-            "{functional}: float32 force {f32_force} against float64 {f64_force}"
-        );
-    }
+    let a = wide
+        .spinor_kohn_sham_noncollinear(functional, 1, &tilted, None, &options())
+        .unwrap();
+    let b = narrow
+        .spinor_kohn_sham_noncollinear(functional, 1, &tilted, None, &loose)
+        .unwrap();
+    assert!(a.converged && b.converged, "{functional}");
+    let (f64_force, _) = bond_force(&wide, &a);
+    let g = narrow.gradient(&b).unwrap();
+    let f32_force = f64::from(g.total.as_slice()[5]);
+    println!(
+        "{functional}: float64 E {:.8} F {f64_force:.8}; float32 E {:.8} F {f32_force:.8}",
+        a.electronic_energy, b.electronic_energy
+    );
+    assert!(
+        (f64::from(b.electronic_energy) - a.electronic_energy).abs() < 5e-4,
+        "{functional}: float32 energy {} against float64 {}",
+        b.electronic_energy,
+        a.electronic_energy
+    );
+    assert!(
+        (f32_force - f64_force).abs() < 5e-4,
+        "{functional}: float32 force {f32_force} against float64 {f64_force}"
+    );
 }

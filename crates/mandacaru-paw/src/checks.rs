@@ -234,21 +234,29 @@ pub fn spurious_nodes(
 }
 
 /// Box radius where a wave has decayed to `floor` of its maximum, clipped to `[lo, hi]`.
-pub fn spectrum_extent(r: &[f64], wave: &[f64], floor: f64, lo: f64, hi: f64) -> Result<f64> {
+pub fn spectrum_extent<R: mandacaru_math::Real>(
+    r: &[R],
+    wave: &[R],
+    floor: f64,
+    lo: f64,
+    hi: f64,
+) -> Result<R> {
     if r.is_empty() || wave.len() != r.len() {
         return Err(invalid("extent needs matching radial arrays"));
     }
     let u = r
         .iter()
         .zip(wave)
-        .map(|(r, w)| (w * r).abs())
+        .map(|(&r, &w)| (w * r).mag())
         .collect::<Vec<_>>();
     let peak = (0..u.len()).fold(0, |best, i| if u[i] > u[best] { i } else { best });
+    let floor = R::constant(floor) * u[peak];
+    let (lo, hi) = (R::constant(lo), R::constant(hi));
     let extent = (peak..u.len())
         .rev()
-        .find(|&i| u[i] > floor * u[peak])
+        .find(|&i| u[i] > floor)
         .map_or(hi, |i| r[i]);
-    Ok(extent.clamp(lo, hi))
+    Ok(nalgebra::RealField::clamp(extent, lo, hi))
 }
 
 /// The radius where `|r R(r)|` peaks, the first one on ties.

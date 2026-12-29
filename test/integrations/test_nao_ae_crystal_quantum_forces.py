@@ -45,3 +45,51 @@ def test_the_stress_of_a_compressed_hydrogen_crystal_pulls_the_cell_open_along_t
     # (dE/d eps_zz < 0), the molecule is axial, and no shear appears.
     assert stress[2] < -0.2 and stress[0] > 0.1
     assert abs(stress[0] - stress[1]) < 1e-6 and np.abs(stress[3:]).max() < 1e-6
+
+
+@pytest.mark.parametrize(("fit", "method", "precision"), [("ri-v", "vqe", "float64"),
+                                                          ("ri-lvl", "adapt-vqe", "float32")])
+def test_a_fitted_quantum_method_on_a_crystal_pushes_the_bond_apart(fit, method, precision):
+    atoms = cell_of_h2(method, precision)
+    # A coarse radial grid and few auxiliary functions keep the fit's lattice potentials cheap.
+    atoms.calc = Mandacaru(method=method, grid_spacing=0.5, basis={**BASIS, "points": 200}, kpts=(1, 1, 1),
+                           precision=precision, active_space={"orbitals": 2}, trace=False,
+                           two_body={"method": fit, "extra": [[0, 1.0], [0, 2.0], [1, 1.0], [2, 2.0]]})
+    forces = atoms.get_forces()
+    tolerance = 1e-3 if precision == "float64" else 2e-2
+    assert forces[1, 2] > 0.5 and forces[0, 2] < -0.5
+    assert abs(forces[:, 2].sum()) < tolerance
+    assert np.abs(forces[:, :2]).max() < tolerance
+    stress = atoms.get_stress()
+    assert stress[2] < -0.2 and stress[0] > 0.1
+
+
+def compressed(precision, two_body):
+    # A small cell and a short confinement: two runs of energy, force and stress per test.
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.6]], cell=[2.0] * 3, pbc=True)
+    atoms.center()
+    basis = {**BASIS, "points": 30, "onset": 1.2, "width": 0.8}
+    atoms.calc = Mandacaru(method="vqe", grid_spacing=0.6, basis=basis, kpts=(1, 1, 1),
+                           precision=precision, trace=False, two_body=two_body)
+    return atoms.get_potential_energy(), atoms.get_forces()
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_a_double_factorized_crystal_without_a_fit_is_the_dense_crystal(precision):
+    energy, forces = compressed(precision, None)
+    factorized, pushed = compressed(precision, {"representation": "double-factorized", "truncation": 0.0})
+    energy_tolerance, force_tolerance = (1e-6, 1e-4) if precision == "float64" else (1e-2, 2e-2)
+    assert abs(factorized - energy) < energy_tolerance
+    assert np.abs(pushed - forces).max() < force_tolerance
+    assert pushed[1, 2] > 0.5 and pushed[0, 2] < -0.5
+
+
+@pytest.mark.parametrize(("fit", "precision"), [("ri-v", "float64"), ("ri-lvl", "float32")])
+def test_a_double_factorized_fitted_crystal_is_the_fitted_crystal(fit, precision):
+    two_body = {"method": fit, "extra": [[0, 1.0], [1, 1.0]]}
+    energy, forces = compressed(precision, two_body)
+    factorized, pushed = compressed(precision, {**two_body, "representation": "double-factorized", "truncation": 0.0})
+    energy_tolerance, force_tolerance = (1e-6, 1e-4) if precision == "float64" else (1e-2, 2e-2)
+    assert abs(factorized - energy) < energy_tolerance
+    assert np.abs(pushed - forces).max() < force_tolerance
+    assert pushed[1, 2] > 0.5 and pushed[0, 2] < -0.5

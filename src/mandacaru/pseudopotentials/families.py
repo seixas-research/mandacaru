@@ -309,7 +309,7 @@ def lookup_family(name) -> FamilySpec | None:
     """The :class:`FamilySpec` registered under ``name``, or ``None``.
 
     Case-insensitive, aliases accepted (``"PAW-LCAO"``);
-    anything that is not a registered family name -- ``"HAO"``, ``"cc-pVTZ"``,
+    anything that is not a registered family name -- ``"NAO-AE"``, ``"cc-pVTZ"``,
     a per-element mapping -- gives ``None``.  This is how
     :class:`~mandacaru.Mandacaru` tells a pseudopotential basis from an
     all-electron one.

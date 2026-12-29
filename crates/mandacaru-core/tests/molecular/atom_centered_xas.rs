@@ -144,7 +144,9 @@ fn nao_ae_molecular_n2_breaks_symmetry_for_hch1s() {
         ..ScfOptions::default()
     };
     let state = integrals.kohn_sham("pbe", [7, 7], false, &scf).unwrap();
-    let energies_ha: Vec<f64> = (0..100).map(|i| (375.0 + i as f64 * 0.5) / HA_TO_EV).collect();
+    let energies_ha: Vec<f64> = (0..100)
+        .map(|i| (375.0 + i as f64 * 0.5) / HA_TO_EV)
+        .collect();
     let req = XasRequest {
         absorbing_atom: 0,
         core_hole: CoreHole::parse("hch1s").unwrap(),
@@ -157,22 +159,92 @@ fn nao_ae_molecular_n2_breaks_symmetry_for_hch1s() {
     };
     let res = molecular_xas(&integrals, &state, &req).unwrap();
     assert_eq!(res.element, "N");
-    let max_sigma = res
-        .sigma_iso
-        .iter()
-        .copied()
-        .fold(0.0f64, f64::max);
+    let max_sigma = res.sigma_iso.iter().copied().fold(0.0f64, f64::max);
     assert!(
         max_sigma > 1e-2,
         "N2 K-edge hch1s spectrum should have a strong pi* peak, max={max_sigma}"
     );
 }
 
+/// A float32 molecule's XAS, ground state and with the constrained core-hole SCF, follows the
+/// float64 one: the carbon K edge of CO.
+#[test]
+fn nao_ae_molecular_float32_xas_follows_float64() {
+    use mandacaru_math::storage::Precision;
+    let ctx = Context::new(Some(2), 1 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![6, 8],
+        vec![[0.0, 0.0, 0.0], [0.0, 0.0, 2.132]],
+        [[14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [0.0, 0.0, 14.0]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
+    let spec = nao_ae_spec(0, 0, "scalar");
+    let wide = MolecularIntegrals::<f64>::new(
+        &ctx,
+        geometry.clone(),
+        grid.clone(),
+        &spec,
+        "spectral",
+        None,
+    )
+    .unwrap();
+    let basis = mandacaru_basis::Basis::build(&ctx, &geometry, &spec).unwrap();
+    let samples = basis.sample(&ctx, &grid, Precision::Float32).unwrap();
+    let narrow = MolecularIntegrals::<f32>::build(
+        &ctx,
+        (geometry, grid, basis),
+        samples,
+        ("spectral", None),
+    )
+    .unwrap();
+    let scf = ScfOptions {
+        tolerance: 1e-7,
+        max_iterations: 80,
+        ..ScfOptions::default()
+    };
+    let state64 = wide.kohn_sham("lda", [7, 7], false, &scf).unwrap();
+    let state32 = narrow.kohn_sham("lda", [7, 7], false, &scf).unwrap();
+    assert!(state64.converged && state32.converged);
+    for hole in ["gs1s", "hch1s"] {
+        let request = XasRequest {
+            absorbing_atom: 0,
+            core_hole: CoreHole::parse(hole).unwrap(),
+            energies_ha: (0..80)
+                .map(|i| (260.0 + i as f64 * 0.75) / HA_TO_EV)
+                .collect(),
+            broadening: Broadening::Lorentzian {
+                fwhm: 1.0 / HA_TO_EV,
+            },
+            dscf_onset_ha: None,
+            polarization: Some([0.0, 0.0, 1.0]),
+        };
+        let a = molecular_xas(&wide, &state64, &request).unwrap();
+        let b = molecular_xas(&narrow, &state32, &request).unwrap();
+        println!(
+            "{hole}: core {:.6} against {:.6}, lumo {:.6} against {:.6}",
+            b.core_energy_ha, a.core_energy_ha, b.lumo_ha, a.lumo_ha
+        );
+        assert!((a.core_energy_ha - b.core_energy_ha).abs() < 2e-3);
+        assert!((a.lumo_ha - b.lumo_ha).abs() < 2e-3);
+        let total = |v: &[f64]| v.iter().sum::<f64>();
+        assert!((total(&a.sigma_iso) - total(&b.sigma_iso)).abs() < 2e-2 * total(&a.sigma_iso));
+        // Every number of the float32 run is a float32.
+        assert_eq!(b.core_energy_ha, f64::from(b.core_energy_ha as f32));
+    }
+}
+
 #[test]
 fn nao_ae_periodic_si_k_edge_and_spinor_l23_splitting() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let a = 10.26; // Bohr (~5.43 A)
-    let cell = [[0.0, 0.5 * a, 0.5 * a], [0.5 * a, 0.0, 0.5 * a], [0.5 * a, 0.5 * a, 0.0]];
+    let cell = [
+        [0.0, 0.5 * a, 0.5 * a],
+        [0.5 * a, 0.0, 0.5 * a],
+        [0.5 * a, 0.5 * a, 0.0],
+    ];
     let positions = vec![[0.0, 0.0, 0.0], [0.25 * a, 0.25 * a, 0.25 * a]];
 
     // 1. Collinear Si K-edge (hch1s)
@@ -226,7 +298,9 @@ fn nao_ae_periodic_si_k_edge_and_spinor_l23_splitting() {
     let req_l = XasRequest {
         absorbing_atom: 0,
         core_hole: CoreHole::parse("gs2p").unwrap(),
-        energies_ha: (0..80).map(|i| (85.0 + i as f64 * 0.5) / HA_TO_EV).collect(),
+        energies_ha: (0..80)
+            .map(|i| (85.0 + i as f64 * 0.5) / HA_TO_EV)
+            .collect(),
         broadening: Broadening::Gaussian {
             fwhm: 0.4 / HA_TO_EV,
         },
@@ -240,7 +314,10 @@ fn nao_ae_periodic_si_k_edge_and_spinor_l23_splitting() {
     let mut unique_bands: std::collections::BTreeMap<usize, Vec<f64>> = Default::default();
     for t in &xas_l.transitions {
         if t.osc_iso > 1e-8 {
-            unique_bands.entry(t.band).or_default().push(t.energy_ha * HA_TO_EV);
+            unique_bands
+                .entry(t.band)
+                .or_default()
+                .push(t.energy_ha * HA_TO_EV);
         }
     }
     let has_soc_split = unique_bands.values().any(|es| {

@@ -23,6 +23,9 @@ pub mod forms;
 pub mod kernels;
 mod open_shell;
 mod spinor;
+pub(crate) use spinor::{
+    embed_active_state, orbital_response, pair_density_forms, Response, Tensors,
+};
 
 pub use forms::{two_body_forms, Form};
 pub use spinor::{relaxed_spinor_densities, relaxed_spinor_densities_with_bloch_truncation};
@@ -42,7 +45,7 @@ pub struct FixedDensities<R: MolecularReal = f64> {
     pub two: Vec<Form<R>>,
     /// The explicit derivative (three per atom) of the deterministic frame of exactly degenerate
     /// clusters a model cuts: the motion of its lab-frame operators (`frame::frame_response`).
-    pub cluster_frame: Option<Vec<R>>,
+    pub cluster_frame: Option<super::frame::ClusterFrame<R>>,
 }
 
 /// The spin-summed density matrices over `T = frozen + active` (the `frozen` doubly occupied
@@ -207,14 +210,14 @@ pub(super) fn sym<R: MolecularReal>(x: &DMatrix<R>) -> DMatrix<R> {
 
 pub(super) struct BoysResponse<R: MolecularReal = f64> {
     pub g_mo: DMatrix<R>,
-    pub pulay: DMatrix<R>,
     pub ao_gradient: Vec<R>,
 }
 
 /// Adjoint of Boys localization (`dU_boys / dR` via the `P x P` Boys Hessian, `P = n(n-1)/2`):
 /// given `g_kappa[(i, j)] = dL / d(kappa_{ij})` for `i < j`, returns the MO orbital-response
-/// contribution `g_mo`, the Lowdin `S^{-1/2}` overlap Pulay matrix `pulay` (added to
-/// `densities.weighted`), and the explicit AO dipole-matrix derivative `ao_gradient`.
+/// contribution `g_mo` (an orbital gradient like any other: the orbitals' orthonormality under
+/// the overlap derivative acts on it too) and the explicit AO dipole-matrix derivative
+/// `ao_gradient`.
 pub(super) fn boys_response<R: MolecularReal>(
     integrals: &super::MolecularIntegrals<R>,
     c_frame: &DMatrix<R>,
@@ -231,7 +234,6 @@ pub(super) fn boys_response<R: MolecularReal>(
     if n <= 1 {
         return Ok(BoysResponse {
             g_mo: DMatrix::zeros(m, m),
-            pulay: DMatrix::zeros(m, m),
             ao_gradient: vec![R::ZERO; 3 * atoms],
         });
     }
@@ -247,7 +249,6 @@ pub(super) fn boys_response<R: MolecularReal>(
     if rhs.amax() == R::ZERO {
         return Ok(BoysResponse {
             g_mo: DMatrix::zeros(m, m),
-            pulay: DMatrix::zeros(m, m),
             ao_gradient: vec![R::ZERO; 3 * atoms],
         });
     }
@@ -272,13 +273,9 @@ pub(super) fn boys_response<R: MolecularReal>(
         .solve(&rhs)
         .ok_or_else(|| invalid("Boys localization Hessian is singular"))?;
     let mut g_mo = DMatrix::<R>::zeros(m, m);
-    let mut b_ortho: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     let mut b_raw: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     let a_corr = &integrals.lowdin * DMatrix::from_fn(m, n, |p, i| c_frame[(p, correlated[i])]);
-    let c_corr = DMatrix::from_fn(m, n, |p, i| c_frame[(p, correlated[i])]);
-    let mut r_ortho: [DMatrix<R>; 3] = std::array::from_fn(|_| DMatrix::zeros(m, m));
     for axis in 0..3 {
-        r_ortho[axis] = c_frame * &position[axis] * c_frame.transpose();
         let la = &centers[axis];
         let mut m_a = DMatrix::<R>::zeros(n, n);
         for (p, &(i, j)) in pairs.iter().enumerate() {
@@ -291,7 +288,6 @@ pub(super) fn boys_response<R: MolecularReal>(
             m_a[(i, i)] -= diag;
         }
         let b_a = rotation * m_a * rotation.transpose();
-        b_ortho[axis] = &c_corr * &b_a * c_corr.transpose();
         b_raw[axis] = &a_corr * &b_a * a_corr.transpose();
         for (ii, &ci) in correlated.iter().enumerate() {
             for (jj, &cj) in correlated.iter().enumerate() {
@@ -304,37 +300,31 @@ pub(super) fn boys_response<R: MolecularReal>(
             }
         }
     }
-    // Lowdin S^{-1/2} derivative: 2 sum_a tr((S^{1/2} R_{a,ortho} B_{a,ortho}) d(S^{-1/2})).
-    let s = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    let (values, u) = mandacaru_math::linalg::real_eigen((&s + s.transpose()) * R::constant(0.5))?;
-    let root: Vec<R> = values.iter().map(|x| x.root()).collect();
-    let mut w_mat = DMatrix::<R>::zeros(m, m);
-    for axis in 0..3 {
-        w_mat += u.transpose() * (&r_ortho[axis] * &b_ortho[axis]) * &u;
-    }
-    let prime = DMatrix::from_fn(m, m, |i, j| {
-        -(root[i] * w_mat[(i, j)] + root[j] * w_mat[(j, i)])
-            / (root[i] * root[j] * (root[i] + root[j]))
-    });
-    let pulay = &u * prime * u.transpose();
     // Explicit AO basis derivative: -2 sum_{mu in A, nu} sum_a B_{a,raw}[mu,nu] sum_g r_a (grad_dir chi_mu) chi_nu dv.
     // The basis functions and the grid points are float64 geometry tables, rounded once to `R`.
     let mut ao_gradient = vec![R::ZERO; 3 * atoms];
-    let g_pts = integrals.grid.index.points();
-    let dv = R::constant(integrals.grid.index.dv());
+    let g_pts = integrals.quadrature_points();
+    let dv = integrals.quadrature_measure();
+    // The engine's own orbitals and gradients for an all-electron basis, the basis functions
+    // evaluated at the grid points otherwise.
+    let engine = integrals.atomic.as_deref();
     for start in (0..g_pts).step_by(4096) {
         let size = (g_pts - start).min(4096);
         let mut chi = DMatrix::<R>::zeros(size, m);
         for k in 0..size {
-            let pt = integrals.grid.point(start + k);
+            let pt = integrals.quadrature_point(start + k);
             for mu in 0..m {
-                chi[(k, mu)] = R::constant(integrals.basis.orbitals[mu].evaluate(pt));
+                chi[(k, mu)] = match engine {
+                    Some(e) => e.phi[(mu, start + k)],
+                    None => R::constant(integrals.basis.orbitals[mu].evaluate(pt)),
+                };
             }
         }
-        let mut r_chi_b: [DMatrix<R>; 3] = std::array::from_fn(|axis| {
+        let r_chi_b: [DMatrix<R>; 3] = std::array::from_fn(|axis| {
             let mut weighted = DMatrix::<R>::zeros(size, m);
             for k in 0..size {
-                let ra = R::constant(integrals.grid.point(start + k)[axis]);
+                let ra = R::constant(integrals.quadrature_point(start + k)[axis]);
+                let dv = dv * integrals.quadrature_weight(start + k);
                 for nu in 0..m {
                     weighted[(k, nu)] = chi[(k, nu)] * ra * dv;
                 }
@@ -342,26 +332,24 @@ pub(super) fn boys_response<R: MolecularReal>(
             weighted * &b_raw[axis]
         });
         for k in 0..size {
-            let pt = integrals.grid.point(start + k);
+            let pt = integrals.quadrature_point(start + k);
             for mu in 0..m {
                 let atom = integrals.basis.orbitals[mu].atom;
-                let grad = integrals.basis.orbitals[mu].gradient(pt);
+                let grad: [R; 3] = match engine {
+                    Some(e) => std::array::from_fn(|a| e.dphi[a][(mu, start + k)]),
+                    None => integrals.basis.orbitals[mu].gradient(pt).map(R::constant),
+                };
                 let mut weight_r = R::ZERO;
                 for axis in 0..3 {
                     weight_r += r_chi_b[axis][(k, mu)];
                 }
                 for dir in 0..3 {
-                    ao_gradient[atom * 3 + dir] -= two * R::constant(grad[dir]) * weight_r;
+                    ao_gradient[atom * 3 + dir] -= two * grad[dir] * weight_r;
                 }
             }
         }
-        let _ = &mut r_chi_b;
     }
-    Ok(BoysResponse {
-        g_mo,
-        pulay,
-        ao_gradient,
-    })
+    Ok(BoysResponse { g_mo, ao_gradient })
 }
 
 /// The density matrices, frames and labels the analytic gradient consumes.
@@ -425,8 +413,8 @@ pub fn relaxed_densities<R: MolecularReal>(
     active_one: &[R],
     active_two: &[R],
 ) -> Result<VariationalDensities<R>> {
-    relaxed_densities_with_bloch_truncation(
-        integrals, reference, model, active_one, active_two, None,
+    relaxed_in(
+        integrals, reference, model, active_one, active_two, None, true,
     )
 }
 
@@ -439,6 +427,42 @@ pub fn relaxed_densities_with_bloch_truncation<R: MolecularReal>(
     active_one: &[R],
     active_two: &[R],
     bloch_truncation: Option<(super::cholesky_force::Truncation<R>, DMatrix<R>)>,
+) -> Result<VariationalDensities<R>> {
+    relaxed_in(
+        integrals,
+        reference,
+        model,
+        active_one,
+        active_two,
+        bloch_truncation,
+        false,
+    )
+}
+
+/// [`relaxed_densities`] of a state whose densities were lifted into the reference's canonical
+/// orbitals from another basis (a crystal's Bloch orbitals): the state is defined in that basis, so
+/// the canonical frame is only its representation and its motion adds nothing.
+pub fn relaxed_densities_lifted<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    reference: &super::MeanField<R>,
+    model: &super::transform::Model<R>,
+    active_one: &[R],
+    active_two: &[R],
+) -> Result<VariationalDensities<R>> {
+    relaxed_in(
+        integrals, reference, model, active_one, active_two, None, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relaxed_in<R: MolecularReal>(
+    integrals: &super::MolecularIntegrals<R>,
+    reference: &super::MeanField<R>,
+    model: &super::transform::Model<R>,
+    active_one: &[R],
+    active_two: &[R],
+    bloch_truncation: Option<(super::cholesky_force::Truncation<R>, DMatrix<R>)>,
+    own_frame: bool,
 ) -> Result<VariationalDensities<R>> {
     if reference.functional.is_some()
         && integrals.kind() == super::periodic::paw::HamiltonianKind::PawSupercell
@@ -455,7 +479,7 @@ pub fn relaxed_densities_with_bloch_truncation<R: MolecularReal>(
             integrals.require_hartree_fock_core()?;
         }
         open_shell::relax(
-            integrals, reference, model, active_one, active_two, truncated,
+            integrals, reference, model, active_one, active_two, truncated, own_frame,
         )
     } else {
         closed(
@@ -466,6 +490,7 @@ pub fn relaxed_densities_with_bloch_truncation<R: MolecularReal>(
             active_two,
             truncated,
             bloch_truncation,
+            own_frame,
         )
     }
 }
@@ -478,6 +503,7 @@ fn closed<R: MolecularReal>(
     active_two: &[R],
     truncated: Option<&super::double_factorized::DoubleFactorized<R>>,
     bloch_truncation: Option<(super::cholesky_force::Truncation<R>, DMatrix<R>)>,
+    own_frame: bool,
 ) -> Result<VariationalDensities<R>> {
     let unsupported = |what: &str| {
         mandacaru_math::Error::Unsupported(format!(
@@ -534,7 +560,7 @@ fn closed<R: MolecularReal>(
         &closed_shell::ClosedShell {
             eri: &eri,
             one: &one,
-            nuclear: integrals.nuclear,
+            nuclear: integrals.nuclear_for(reference.particles[0] + reference.particles[1]),
             orbitals: &c,
             energies: &reference.energies[0],
             occupied: o,
@@ -563,6 +589,10 @@ fn closed<R: MolecularReal>(
             .then_some((integrals, reference)),
         integrals.paw_supercell.as_ref().map(|s| s.columns.as_ref()),
         bloch_truncation,
+        integrals.fitted(),
+        // The deterministic frame of a supercell's degenerate clusters moves with the geometry
+        // (a molecule's closed-shell clusters keep the parallel-transport response).
+        (own_frame && integrals.paw_supercell.is_some()).then_some((integrals, reference)),
     )?;
     // The explicit densities at fixed raw-AO coefficients A = lowdin C.
     let a = &integrals.lowdin * &c;
@@ -570,20 +600,21 @@ fn closed<R: MolecularReal>(
         let frame = &integrals.lowdin * &truncation.orbitals;
         truncation.into_action(frame)
     });
-    let boys_pulay = relaxed.boys_pulay.take();
     let boys_gradient = relaxed.boys_gradient.take();
     let kohn_sham_gradient = relaxed.kohn_sham_gradient.take();
-    let mut weighted = -(&a * sym(&relaxed.sigma) * a.transpose()
-        + lowdin_gauge(integrals, &c, &relaxed.cluster)?);
-    if let Some(pulay) = boys_pulay {
-        weighted += pulay;
+    let mut sigma_ao =
+        &a * sym(&relaxed.sigma) * a.transpose() + lowdin_gauge(integrals, &c, &relaxed.cluster)?;
+    if let Some(response) = &relaxed.frame {
+        // The added off-cluster rotations are orthonormal-frame ones: their Lowdin part.
+        sigma_ao -= lowdin_gauge(integrals, &c, &response.antisymmetric)?;
+        sigma_ao += &response.overlap;
     }
     let densities = FixedDensities {
         one: &a * sym(&relaxed.gamma) * a.transpose(),
-        weighted,
+        weighted: -sigma_ao,
         frame: a,
         two: relaxed.forms,
-        cluster_frame: None,
+        cluster_frame: relaxed.frame.map(|response| response.explicit),
     };
     Ok(VariationalDensities {
         densities,
@@ -604,7 +635,7 @@ fn closed<R: MolecularReal>(
 /// the antisymmetric part of `S^{1/2} dS^{-1/2}`, a function of the overlap derivative alone.
 /// `gradient` holds `G_pq - G_qp` on the cluster pairs (zero elsewhere); the result is the matrix
 /// `M` (raw atomic-orbital basis) of the contribution `sum M_mn dS_mn`.
-pub(super) fn lowdin_gauge<R: MolecularReal>(
+pub(crate) fn lowdin_gauge<R: MolecularReal>(
     integrals: &super::MolecularIntegrals<R>,
     v: &DMatrix<R>,
     gradient: &DMatrix<R>,

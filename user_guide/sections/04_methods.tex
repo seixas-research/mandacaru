@@ -1,0 +1,151 @@
+\chapter{Methods}
+\label{ch:methods}
+
+The \opt{method} string selects the calculation, and
+\opt{Mandacaru(method=...)} is the way to reach every algorithm.
+
+\begin{center}
+\begin{tabularx}{\textwidth}{@{}lXcc@{}}
+\toprule
+\opt{method} & What it is & Forces & Periodic \\
+\midrule
+\opt{rhf}, \opt{uhf} & restricted and unrestricted Hartree--Fock & yes & no \\
+\opt{ghf} & generalized (spinor) Hartree--Fock & yes & no \\
+\opt{dft} & Kohn--Sham density functional theory & yes & yes \\
+\opt{vqe} & variational quantum eigensolver, fixed ansatz & yes & yes \\
+\opt{adapt-vqe} & the ansatz grows from an operator pool (default) & yes & yes \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A ``yes'' is necessary, not sufficient: Chapter~\ref{ch:forces} and the online
+methods table state the conditions. Further methods, for excited states and
+architecture search, are listed in that table.
+
+\section{Hartree--Fock}
+
+\opt{rhf} needs equal numbers of alpha and beta electrons; an open-shell system
+raises \opt{ValueError}. Use \opt{uhf} there; its spin populations come from the
+electron count and the initial magnetic moments of the atoms.
+
+\section{Density functional theory}
+
+\opt{xc} selects the functional. It is used by \opt{method="dft"} only, and any
+other method given an \opt{xc} raises. The default is \opt{"lda"}; others
+include \opt{"pbe"}, \opt{"r2scan"}, \opt{"hse06"}, \opt{"pbe+rvv10"} and
+\opt{"r2scan+rvv10"}. The engine's registry, printed in the online methods page,
+lists all names and what each supports.
+
+\begin{python}
+from ase.build import molecule
+from mandacaru import Mandacaru
+
+atoms = molecule("H2O")
+atoms.center(vacuum=3.0)
+atoms.calc = Mandacaru(method="dft", xc="pbe",
+                       basis={"name": "NAO-AE", "size": "SZ"},
+                       grid_spacing=0.25)
+print(f"E(PBE) = {atoms.get_potential_energy():.4f} eV")
+atoms.calc.close()
+\end{python}
+\begin{runoutput}
+E(PBE) = -2073.9455 eV
+\end{runoutput}
+
+\section{VQE}
+
+A quantum method starts from a Hartree--Fock reference, builds the qubit
+Hamiltonian and runs the variational solver. \opt{vqe} uses a fixed UCCSD ansatz
+unless you ask for \opt{ansatz=\{"name": "hva", ...\}}.
+
+\begin{python}
+from ase import Atoms
+from mandacaru import Mandacaru
+
+atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
+atoms.calc = Mandacaru(method="vqe",
+                       basis={"name": "NAO-AE", "size": "SZ"},
+                       grid_spacing=0.35,
+                       mapping="parity_reduced",
+                       optimizer={"method": "SLSQP", "maxiter": 200, "tol": 1e-10},
+                       txt="h2_vqe.log")
+energy = atoms.get_potential_energy()
+result = atoms.calc.result
+print(f"qubits: {atoms.calc.n_qubits}")
+print(f"Hartree-Fock: {result.reference_energy:.6f} eV")
+print(f"VQE:          {energy:.6f} eV")
+atoms.calc.close()
+\end{python}
+\begin{runoutput}
+qubits: 2
+Hartree-Fock: -28.552364 eV
+VQE:          -28.928470 eV
+\end{runoutput}
+
+\opt{mapping} is \opt{"jordan\_wigner"} (default), \opt{"parity"},
+\opt{"bravyi\_kitaev"} or \opt{"parity\_reduced"}, which removes two qubits.
+
+\section{ADAPT-VQE}
+
+ADAPT-VQE appends, one growth step at a time, the operator of the pool with the
+largest energy gradient.
+
+\begin{python}
+from ase import Atoms
+from mandacaru import Mandacaru
+
+atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
+atoms.calc = Mandacaru(method="adapt-vqe",
+                       basis={"name": "NAO-AE", "size": "SZ"},
+                       grid_spacing=0.35,
+                       convergence={"gradient": 1e-3, "energy": 1e-3},
+                       max_iterations=10,
+                       txt="h2_adapt.log")
+energy = atoms.get_potential_energy()
+result = atoms.calc.result
+print(f"qubits: {atoms.calc.n_qubits}")
+print(f"ADAPT-VQE: {energy:.6f} eV")
+print(f"operators: {result.num_operators}, stopped: {result.timings['termination']}")
+atoms.calc.close()
+\end{python}
+\begin{runoutput}
+qubits: 4
+ADAPT-VQE: -28.928470 eV
+operators: 1, stopped: pool gradients converged
+\end{runoutput}
+
+\begin{description}
+  \item[\opt{pool}] \opt{"ceo"} (default), \opt{"fermionic"}, \opt{"singlet"}
+    (closed shell, state vector only), \opt{"qubit"}, \opt{"qeb"},
+    \opt{"ceo-ovp"}, \opt{"spin-orbit"}, \opt{"spin-orbit-generalized"}. The
+    default on a spin-orbit dataset is \opt{"spin-orbit-generalized"}.
+  \item[\opt{convergence}] Largest pool gradient (Ha, default $10^{-3}$) and
+    energy tolerance (eV, default $10^{-3}$).
+  \item[\opt{max\_iterations}] Limit on growth steps, default 50.
+  \item[\opt{active\_space}] Reduces the register, for example
+    \opt{\{"method": "mp2", "orbitals": 6\}}.
+  \item[\opt{taper}] \opt{True} removes the qubits of the Z$_2$ symmetries.
+\end{description}
+
+\section{The classical optimizer}
+
+\opt{optimizer} is a name or a dictionary:
+
+\begin{python}
+optimizer={"method": "SLSQP", "maxiter": 2000, "tol": 1e-12}
+\end{python}
+
+The methods are exactly \opt{SPSA}, \opt{COBYLA}, \opt{Nelder-Mead},
+\opt{SLSQP}, \opt{BFGS}, \opt{L-BFGS} and \opt{CG}. The keys are \opt{method},
+\opt{maxiter}, \opt{maxfev}, \opt{tol} and \opt{track\_best}; any other key
+raises. The default is \opt{SLSQP}; with \opt{shots > 0} it is \opt{SPSA}
+(Chapter~\ref{ch:hardware}). Note that \opt{max\_iterations} limits ADAPT growth
+and \opt{maxiter} limits the optimizer.
+
+\section{Excited states}
+
+After a converged mean-field or DFT calculation, \opt{get\_excitations()} and
+\opt{get\_real\_time()} compute excitations and real-time propagation where the
+reference supports them; \opt{energy\_levels()} is the route of \opt{vqe}. The
+supported references are narrower than the ground-state ones: check the list of
+what is not yet available (Chapter~\ref{ch:reference}) first.

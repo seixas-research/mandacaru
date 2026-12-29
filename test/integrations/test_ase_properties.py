@@ -175,7 +175,8 @@ def test_the_dos_route_returns_the_axis_it_is_given_and_builds_one_without(cryst
 def test_a_polar_molecule_has_its_dipole_moment_and_a_crystal_raises(crystal):
     """``get_dipole_moment`` of LiH (PAW-LCAO DZP, LDA): along the bond, from H to Li
     (Li+ H-), unchanged by a rigid translation of the neutral molecule to the grid's
-    egg-box level, and the same in e Bohr with ``atomic_units=True``. A crystal raises."""
+    egg-box level. An ASE property stays in e Angstrom with ``atomic_units=True``; the result's
+    reference gives it in e Bohr. A crystal raises."""
     def lithium_hydride(**options):
         atoms = Atoms("LiH", positions=[[0, 0, 0], [0, 0, 1.6]], cell=[6, 6, 6])
         atoms.center()
@@ -189,8 +190,10 @@ def test_a_polar_molecule_has_its_dipole_moment_and_a_crystal_raises(crystal):
     assert moment[2] < -0.5 and max(abs(moment[0]), abs(moment[1])) < 1e-3 * abs(moment[2])
     atoms.positions += [0.4, -0.3, 0.2]
     assert np.allclose(atoms.get_dipole_moment(), moment, atol=1e-2 * abs(moment[2]))
-    atomic = lithium_hydride(atomic_units=True).get_dipole_moment()
-    assert np.allclose(atomic * 0.529177210903, moment, rtol=1e-9, atol=1e-12)
+    atomic = lithium_hydride(atomic_units=True)
+    assert np.allclose(atomic.get_dipole_moment(), moment, rtol=1e-9, atol=1e-12)
+    in_bohr = atomic.calc.result.reference.dipole_moment(atomic_units=True)
+    assert np.allclose(in_bohr * 0.529177210903, moment, rtol=1e-9, atol=1e-12)
     with pytest.raises(NotImplementedError, match="get_polarization"):
         crystal.calc.get_dipole_moment()
 
@@ -206,7 +209,7 @@ def test_ase_get_charges_and_get_magnetic_moments(crystal):
     # Spin-unpolarized closed-shell molecule: zero magnetic moments.
     h2 = Atoms("H2", positions=[[0, 0, -0.37], [0, 0, 0.37]], cell=[6.0, 6.0, 6.0])
     h2.center()
-    h2.calc = Mandacaru(method="dft", xc="lda", basis="HAO", grid_spacing=0.35, trace=False)
+    h2.calc = Mandacaru(method="dft", xc="lda", basis={"name": "NAO-AE", "size": "SZ"}, trace=False)
     h2.get_potential_energy()
     assert np.allclose(h2.get_magnetic_moments(), 0.0, atol=1e-12)
     assert np.allclose(h2.get_charges(), h2.calc.get_partial_charges("bader"))
@@ -215,11 +218,13 @@ def test_ase_get_charges_and_get_magnetic_moments(crystal):
     o2 = Atoms("O2", positions=[[0, 0, -0.6], [0, 0, 0.6]], cell=[6.0, 6.0, 7.0])
     o2.center()
     o2.set_initial_magnetic_moments([1.0, 1.0])
-    o2.calc = Mandacaru(method="dft", xc="lda", basis="HAO", grid_spacing=0.35, spin=True, trace=False)
+    o2.calc = Mandacaru(method="dft", xc="lda", basis={"name": "NAO-AE", "size": "SZ"},
+                        grid_spacing=0.2, spin=True, trace=False)
     o2.get_potential_energy()
     m_o2 = o2.get_magnetic_moments()
     assert m_o2.shape == (2,)
-    assert np.isclose(m_o2.sum(), 2.0, atol=1e-2)
+    # The moments are sampled on the uniform grid, which does not resolve the O core exactly.
+    assert np.isclose(m_o2.sum(), 2.0, atol=3e-2)
     assert np.allclose(m_o2[0], m_o2[1], atol=1e-2)
 
     # Spinor molecule: noncollinear moment vectors give per-atom moments (H2+ sums to 1.0).
@@ -263,17 +268,18 @@ def test_tetrahedron_scf_matches_low_temperature_fermi_dirac():
 def test_set_applies_validated_options_and_the_next_calculation_uses_them():
     """``calc.set`` validates as the constructor does, applies the option and resets the results:
     the next energy is the one of a calculator built with the new option, never the old result."""
-    def hydrogen(spacing):
+    def hydrogen(size):
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=spacing, trace=False)
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": size}, trace=False)
         return atoms
-    atoms = hydrogen(0.35)
+    atoms = hydrogen("SZ")
     before = atoms.get_potential_energy()
-    changed = atoms.calc.set(grid_spacing=0.25)
-    assert changed == {"grid_spacing": 0.25} and atoms.calc.results == {}
+    finer = {"name": "NAO-AE", "size": "DZ"}
+    changed = atoms.calc.set(basis=finer)
+    assert changed == {"basis": finer} and atoms.calc.results == {}
     after = atoms.get_potential_energy()
-    assert after == pytest.approx(hydrogen(0.25).get_potential_energy(), abs=1e-9)
-    assert abs(after - before) > 1e-6, "the new grid must give another energy"
+    assert after == pytest.approx(hydrogen("DZ").get_potential_energy(), abs=1e-9)
+    assert after < before - 1e-6, "the larger basis must lower the Hartree-Fock energy"
     # A refused change leaves the calculator and its result as they were.
     with pytest.raises(TypeError, match="bogus"):
         atoms.calc.set(bogus=1)

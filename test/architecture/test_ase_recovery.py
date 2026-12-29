@@ -9,6 +9,9 @@ import pytest
 
 from mandacaru import Mandacaru, _native
 
+# One all-electron orbital per H: two spatial orbitals, four qubits.
+BASIS = {"name": "NAO-AE", "size": "SZ"}
+
 
 def h2():
     return Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5] * 3)
@@ -17,7 +20,7 @@ def h2():
 def test_primary_calculator_is_ase_and_preserves_cache_and_native_ownership():
     atoms = h2()
     with Mandacaru(
-        method="dft", xc="pbe", atoms=atoms, grid_spacing=0.5, parallelization={"threads": 1}
+        method="dft", xc="pbe", atoms=atoms, basis=BASIS, parallelization={"threads": 1}
     ) as calc:
         assert isinstance(calc, Calculator) and atoms.calc is calc
         energy = atoms.get_potential_energy()
@@ -43,7 +46,7 @@ def test_primary_calculator_is_ase_and_preserves_cache_and_native_ownership():
 def test_failed_geometry_does_not_return_previous_energy():
     atoms = h2()
     with Mandacaru(
-        method="rhf", atoms=atoms, grid_spacing=0.5, parallelization={"threads": 1}
+        method="rhf", atoms=atoms, basis=BASIS, parallelization={"threads": 1}
     ) as calc:
         old = atoms.get_potential_energy()
         atoms.positions[1] = atoms.positions[0]
@@ -60,7 +63,7 @@ def test_ase_hamiltonian_export_reload_and_direct_quantum_handoff(tmp_path, exte
     atoms = h2()
     path = tmp_path / ("h2." + extension)
     with Mandacaru(
-        method="rhf", atoms=atoms, grid_spacing=0.5, parallelization={"threads": 1}
+        method="rhf", atoms=atoms, basis=BASIS, parallelization={"threads": 1}
     ) as calc:
         reference = atoms.get_potential_energy()
         assert calc.result.scf.n_occupied == 1
@@ -93,7 +96,7 @@ def test_quantum_state_solver_view_and_checkpoint_have_the_same_physical_state(p
         method="adapt-vqe",
         pool=pool,
         atoms=atoms,
-        grid_spacing=0.5,
+        basis=BASIS,
         parallelization={"threads": 1},
     ) as calc:
         atoms.get_potential_energy()
@@ -116,7 +119,7 @@ def test_quantum_state_solver_view_and_checkpoint_have_the_same_physical_state(p
 def test_molecular_ase_spectrum_and_native_dos_conserve_the_state_count():
     atoms = h2()
     with Mandacaru(
-        method="rhf", atoms=atoms, grid_spacing=0.5, parallelization={"threads": 1}
+        method="rhf", atoms=atoms, basis=BASIS, parallelization={"threads": 1}
     ) as calc:
         atoms.get_potential_energy()
         assert calc.get_number_of_spins() == 1
@@ -131,7 +134,7 @@ def test_molecular_ase_spectrum_and_native_dos_conserve_the_state_count():
 def test_ghf_ase_levels_are_singly_occupied_spinors():
     atoms = h2()
     with Mandacaru(
-        method="ghf", atoms=atoms, grid_spacing=0.5, parallelization={"threads": 1}
+        method="ghf", atoms=atoms, basis=BASIS, parallelization={"threads": 1}
     ) as calc:
         atoms.get_potential_energy()
         levels = calc.get_eigenvalues()

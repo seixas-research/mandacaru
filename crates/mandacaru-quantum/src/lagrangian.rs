@@ -1275,11 +1275,12 @@ impl<T: Scalar> QuantumProblem<T> {
 /// `(p, q, c)` of `hessian` (both triangles listed). The energies of one batch are independent
 /// (distinct circuits, independent shots), so these give the covariance of `z` exactly to first
 /// order: `Cov(z) = M diag(sigma_e^2) M^T`, `M = dz/dE`.
+/// Every number is the run's scalar `T`.
 #[derive(Clone, Debug, Default)]
-pub struct MeasuredEnergy {
-    pub error: f64,
-    pub gradient: Vec<(usize, f64)>,
-    pub hessian: Vec<(usize, usize, f64)>,
+pub struct MeasuredEnergy<T = f64> {
+    pub error: T,
+    pub gradient: Vec<(usize, T)>,
+    pub hessian: Vec<(usize, usize, T)>,
 }
 
 /// A measured Hessian eigenvalue must lie this many of its own standard errors from zero.
@@ -1301,91 +1302,101 @@ pub const CURVATURE_SIGNIFICANCE: f64 = 5.;
 /// eigenvalue within [`CURVATURE_SIGNIFICANCE`] of its error raises by name with both numbers, of
 /// either sign; a negative curvature beyond it (the optimization did not reach a minimum) raises
 /// in the solve. `z_covariance` is `Cov(z)` from the energies' errors (`None` on an exact device).
-pub struct MeasuredZ {
-    pub gradient_norm: f64,
-    pub solution: Option<symmetric_solve::Solution>,
+pub struct MeasuredZ<T: Scalar = f64> {
+    pub gradient_norm: T,
+    pub solution: Option<symmetric_solve::Solution<T>>,
     /// `sigma(lambda_i)`, in the solution's eigenvalue order (empty without a solution).
-    pub curvature_errors: Vec<f64>,
-    pub z_covariance: Option<DMatrix<f64>>,
+    pub curvature_errors: Vec<T>,
+    pub z_covariance: Option<DMatrix<T>>,
     /// `|z|` (zero without a solution).
-    pub z_norm: f64,
+    pub z_norm: T,
     /// On a sampled device with a solution: the error of the lowest eigenvalue, and the smallest
     /// `|lambda_i| / sigma(lambda_i)` over the eigenvalues with an error (`None` otherwise).
-    pub lowest_curvature_error: Option<f64>,
-    pub curvature_significance: Option<f64>,
+    pub lowest_curvature_error: Option<T>,
+    pub curvature_significance: Option<T>,
 }
 
 /// `out += dH_e x`.
-fn add_hessian_action(energy: &MeasuredEnergy, x: &[f64], out: &mut [f64]) {
+fn add_hessian_action<T: Scalar>(energy: &MeasuredEnergy<T>, x: &[T], out: &mut [T]) {
     for &(p, q, c) in &energy.hessian {
         out[p] += c * x[q];
     }
 }
 
-pub fn measured_z(
-    gradient: &[f64],
-    hessian: &DMatrix<f64>,
-    energies: &[MeasuredEnergy],
+pub fn measured_z<T: Scalar>(
+    gradient: &[T],
+    hessian: &DMatrix<T>,
+    energies: &[MeasuredEnergy<T>],
     options: &Options,
-) -> Result<MeasuredZ> {
+) -> Result<MeasuredZ<T>> {
     let n = gradient.len();
     let gradient_norm = norm(gradient);
-    if !gradient_norm.is_finite() || hessian.shape() != (n, n) {
+    if !gradient_norm.is_finite_value() || hessian.shape() != (n, n) {
         return Err(invalid(
             "the measured gradient and Hessian must be finite and of one size",
         ));
     }
     if energies.iter().any(|e| {
-        !(e.error >= 0.)
-            || e.gradient.iter().any(|&(i, c)| i >= n || !c.is_finite())
+        !(e.error >= T::ZERO)
+            || e.gradient
+                .iter()
+                .any(|&(i, c)| i >= n || !c.is_finite_value())
             || e.hessian
                 .iter()
-                .any(|&(p, q, c)| p >= n || q >= n || !c.is_finite())
+                .any(|&(p, q, c)| p >= n || q >= n || !c.is_finite_value())
     }) {
         return Err(invalid(
             "a measured energy's error and dependences must be finite and within the parameters",
         ));
     }
-    if gradient_norm <= options.floor {
+    if gradient_norm <= raised_tolerance::<T>(options.floor, 32) {
         return Ok(MeasuredZ {
             gradient_norm,
             solution: None,
             curvature_errors: vec![],
             z_covariance: None,
-            z_norm: 0.,
+            z_norm: T::ZERO,
             lowest_curvature_error: None,
             curvature_significance: None,
         });
     }
-    let sampled = energies.iter().any(|e| e.error > 0.);
-    let mut curvature_errors = vec![0.; n];
+    let sampled = energies.iter().any(|e| e.error > T::ZERO);
+    let mut curvature_errors = vec![T::ZERO; n];
     if sampled {
         // Checked before the solve, so a noise-swamped eigenvalue that came out negative is
         // reported as what it is, not as a negative curvature.
-        let symmetric = (hessian + hessian.transpose()) * 0.5;
+        let symmetric = (hessian + hessian.transpose()) * T::constant(0.5);
         let (values, vectors) = mandacaru_math::linalg::real_eigen(symmetric)?;
+        let significance = T::constant(CURVATURE_SIGNIFICANCE);
         for (i, error) in curvature_errors.iter_mut().enumerate() {
             let v = vectors.column(i);
+            // Sums from -0, as `Sum` of floats starts.
             *error = energies
                 .iter()
-                .filter(|e| e.error > 0.)
-                .map(|e| {
-                    let d: f64 = e.hessian.iter().map(|&(p, q, c)| c * v[p] * v[q]).sum();
-                    (d * e.error).powi(2)
+                .filter(|e| e.error > T::ZERO)
+                .fold(-T::ZERO, |total, e| {
+                    let d = e
+                        .hessian
+                        .iter()
+                        .fold(-T::ZERO, |d, &(p, q, c)| d + c * v[p] * v[q]);
+                    let term = d * e.error;
+                    total + term * term
                 })
-                .sum::<f64>()
-                .sqrt();
-            if *error > 0. && values[i].abs() < CURVATURE_SIGNIFICANCE * *error {
+                .root();
+            if *error > T::ZERO && values[i].mag() < significance * *error {
                 return Err(invalid(format!(
                     "the measured parameter Hessian has the curvature {:.3e} Ha with a shot-noise standard \
                      error of {:.3e} Ha (eigenvalue {} of {n}), within {CURVATURE_SIGNIFICANCE} standard \
                      errors of zero: the device force's Z-vector correction along that direction would be \
-                     set by shot noise (|g| = {gradient_norm:.3e}). Raise shots by at least a factor {:.1} \
+                     set by shot noise (|g| = {:.3e}). Raise shots by at least a factor {:.1} \
                      (the error falls as 1/sqrt(shots)), or optimize closer to the minimum",
-                    values[i],
-                    *error,
+                    values[i].report(),
+                    error.report(),
                     i + 1,
-                    (CURVATURE_SIGNIFICANCE * *error / values[i].abs().max(f64::MIN_POSITIVE)).powi(2).min(1e12),
+                    gradient_norm.report(),
+                    (CURVATURE_SIGNIFICANCE * error.report() / values[i].report().abs().max(f64::MIN_POSITIVE))
+                        .powi(2)
+                        .min(1e12),
                 )));
             }
         }
@@ -1393,13 +1404,15 @@ pub fn measured_z(
     let solution = symmetric_solve::solve(hessian, gradient, &options.solver).map_err(|e| {
         invalid(format!(
             "the measured parameter Hessian cannot be inverted for the device force's Z-vector correction \
-             (|g| = {gradient_norm:.3e}): {e}"
+             (|g| = {:.3e}): {e}",
+            gradient_norm.report()
         ))
     })?;
-    if !(norm(&solution.x) > 0.) {
+    if !(norm(&solution.x) > T::ZERO) {
         return Err(invalid(format!(
-            "every direction of the measured parameter Hessian lies below its cutoff {:.3e} (|g| = {gradient_norm:.3e})",
-            solution.cutoff
+            "every direction of the measured parameter Hessian lies below its cutoff {:.3e} (|g| = {:.3e})",
+            solution.cutoff.report(),
+            gradient_norm.report()
         )));
     }
     let z_covariance = sampled.then(|| covariance(&solution, gradient, energies));
@@ -1410,9 +1423,12 @@ pub fn measured_z(
             .eigenvalues
             .iter()
             .zip(&curvature_errors)
-            .filter(|(_, e)| **e > 0.)
-            .map(|(v, e)| v.abs() / e)
-            .fold(f64::INFINITY, f64::min)
+            .filter(|(_, e)| **e > T::ZERO)
+            .map(|(&v, &e)| v.mag() / e)
+            .fold(
+                T::constant(f64::INFINITY),
+                |low, x| if x < low { x } else { low },
+            )
     });
     Ok(MeasuredZ {
         gradient_norm,
@@ -1430,53 +1446,53 @@ pub fn measured_z(
 /// Pereyra, SIAM J. Numer. Anal. 10, 413 (1973)): `dz = H^+ (dg - dH z) + H^+ H^+ dH P g +
 /// P dH H^+ z`, `P` the projector on the dropped directions (both last terms vanish when none is
 /// dropped).
-fn covariance(
-    solution: &symmetric_solve::Solution,
-    gradient: &[f64],
-    energies: &[MeasuredEnergy],
-) -> DMatrix<f64> {
+fn covariance<T: Scalar>(
+    solution: &symmetric_solve::Solution<T>,
+    gradient: &[T],
+    energies: &[MeasuredEnergy<T>],
+) -> DMatrix<T> {
     let n = gradient.len();
     let v = &solution.vectors;
-    let mut pseudo = DMatrix::<f64>::zeros(n, n);
-    let mut dropped = DMatrix::<f64>::zeros(n, n);
+    let mut pseudo = DMatrix::<T>::zeros(n, n);
+    let mut dropped = DMatrix::<T>::zeros(n, n);
     for (i, &value) in solution.eigenvalues.iter().enumerate() {
         let column = v.column(i);
-        if value.abs() <= solution.cutoff {
+        if value.mag() <= solution.cutoff {
             dropped += column * column.transpose();
         } else {
             pseudo += column * column.transpose() / value;
         }
     }
     let z = &solution.x;
-    let rest: Option<(Vec<f64>, Vec<f64>)> = (solution.dropped > 0).then(|| {
+    let rest: Option<(Vec<T>, Vec<T>)> = (solution.dropped > 0).then(|| {
         let g = nalgebra::DVector::from_column_slice(gradient);
         let r = &dropped * &g;
         let y = &pseudo * nalgebra::DVector::from_column_slice(z);
         (r.iter().copied().collect(), y.iter().copied().collect())
     });
-    let mut out = DMatrix::<f64>::zeros(n, n);
-    let mut u = vec![0.; n];
-    for energy in energies.iter().filter(|e| e.error > 0.) {
-        u.iter_mut().for_each(|x| *x = 0.);
+    let mut out = DMatrix::<T>::zeros(n, n);
+    let mut u = vec![T::ZERO; n];
+    for energy in energies.iter().filter(|e| e.error > T::ZERO) {
+        u.iter_mut().for_each(|x| *x = T::ZERO);
         for &(i, c) in &energy.gradient {
             u[i] += c;
         }
-        let mut action = vec![0.; n];
+        let mut action = vec![T::ZERO; n];
         add_hessian_action(energy, z, &mut action);
-        for (a, b) in u.iter_mut().zip(&action) {
+        for (a, &b) in u.iter_mut().zip(&action) {
             *a -= b;
         }
         let mut dz = &pseudo * nalgebra::DVector::from_column_slice(&u);
         if let Some((r, y)) = &rest {
-            let mut on_r = vec![0.; n];
+            let mut on_r = vec![T::ZERO; n];
             add_hessian_action(energy, r, &mut on_r);
             let on_r = nalgebra::DVector::from_column_slice(&on_r);
             dz += &pseudo * (&pseudo * on_r);
-            let mut on_y = vec![0.; n];
+            let mut on_y = vec![T::ZERO; n];
             add_hessian_action(energy, y, &mut on_y);
             dz += &dropped * nalgebra::DVector::from_column_slice(&on_y);
         }
-        out.ger(energy.error * energy.error, &dz, &dz, 1.);
+        out.ger(energy.error * energy.error, &dz, &dz, T::constant(1.));
     }
     out
 }

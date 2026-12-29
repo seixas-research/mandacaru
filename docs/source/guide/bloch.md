@@ -17,11 +17,17 @@ from mandacaru import Mandacaru
 
 chain = Atoms("H", positions=[[0, 0, 0]], cell=[2.0, 10.0, 10.0], pbc=[True, False, False])
 chain.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space",
-                       basis="HAO", grid_spacing=0.35,
+                       basis="STO-3G", grid_spacing=0.35,
                        kpts={"size": (2, 1, 1), "gamma": True},
                        optimizer={"method": "SLSQP", "maxiter": 1000, "tol": 1e-12})
-energy = chain.get_potential_energy()      # -13.3828 eV per cell
+energy = chain.get_potential_energy()      # -13.3745 eV per cell
 ```
+
+The default `NAO-AE` basis runs the same calls on a chain, a layer or a bulk crystal: its quantum
+methods run on a model of the Hartree-Fock orbitals of the supercell at Gamma, and `bands()`,
+`band_weights()` and the spectral function unfold that solution as described below. The Coulomb
+interaction of a chain or a layer is truncated across its vacuum
+([the NAO-AE guide](nao_ae.md)).
 
 The supercell Hamiltonian is a crystal's, built in Rust from the primitive cell:
 
@@ -38,7 +44,7 @@ The supercell Hamiltonian is a crystal's, built in Rust from the primitive cell:
   interaction with its own periodic images;
 - the kinetic energy is the spectral operator, periodic on the cell.
 
-A PAW-LCAO supercell (the HAO supercell has no per-k blocks) forms the crystal's blocks at each mesh
+A PAW-LCAO supercell (the Gaussian supercell has no per-k blocks) forms the crystal's blocks at each mesh
 point: the Bloch samples, the overlap, the projections, the Lowdin matrix and the bare one-body
 operator. For a scalar crystal without initial magnetic moments it forms them at one point of each
 `{k, -k}` pair and at every point that is its own partner, and takes the partner's blocks as the
@@ -84,7 +90,8 @@ cell:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | energy | -25.205 | -28.058 | -28.755 | -29.339 | -29.805 | -29.984 | -30.094 | -30.168 |
 
-The kernel is periodic along all three lattice vectors. A chain or a slab is therefore a crystal of
+On a Gaussian basis the kernel is periodic along all three lattice vectors (a `NAO-AE` crystal
+truncates it across the vacuum of a chain or a layer). There a chain or a slab is a crystal of
 chains or slabs separated by the cell's vacuum, which the cell vectors along the non-periodic
 directions set (`cell=[a, 10, 10]` above). Neutral images interact through multipoles only; a
 slab with a dipole would need a two-dimensionally truncated kernel, which is not implemented.
@@ -129,7 +136,7 @@ On a molecule the option is refused.
 | --- | --- |
 | `kpts` | Gamma-centered: `{"size": (n1, n2, n3), "gamma": True}`, or an all-odd bare triple; the Gamma point when left out. A shifted mesh is not a supercell and raises. A size above 1 along a non-periodic lattice vector raises. |
 | `crystal_orbitals` | `"k-space"` (the default) or `"real-space"`. Any other value raises `ValueError`. |
-| `basis` | `"HAO"`, a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). On a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
+| `basis` | `"NAO-AE"` (the default; a chain, a layer or a bulk, see above), a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). On a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
@@ -147,31 +154,45 @@ Z-vector correction folded back to the primitive cell; circuit runs under
 `crystal_orbitals="k-space"` raise `NotImplementedError` naming `real-space`, and with a
 double-factorized `two_body` it raises `NotImplementedError` when the model drops pairs, or under
 `crystal_orbitals="k-space"` at every truncation: the supercell's factors have
-no derivative, [the forces guide](#forces-factorized)). On an HAO or Gaussian basis it is a
+no derivative, [the forces guide](#forces-factorized)). On a Gaussian basis it is a
 central finite difference of the energy per cell (a 1e-3 Bohr step; each displaced energy is a
-full calculation with the same options, run by the engine), which the rest of this paragraph and the next describe;
-the numbers are those of the HAO H2 chain. A circuit run (shots, a device) raises on HAO or
+full calculation with the same options, run by the engine), which the rest of this paragraph and the next describe.
+A circuit run (shots, a device) raises on
 Gaussian bases, because their finite differences need deterministic state-vector energies. Displacing a primitive atom moves all its images, so the
 derivative of the energy per cell is the force on that atom. The energy is translation
-invariant, so the forces sum to zero (1e-10 eV/A on the H2 chain), and smooth in the positions
-(the bond derivative is -5.03257, -5.03272 and -5.03333 eV/A at steps of 1, 2 and 4 mA). Their error is the grid convergence of the band-limited
-basis: the bond derivative of the H2 chain is -5.155, -5.033, -5.321, -5.153, -5.036 and
--5.056 eV/A at `grid_spacing` 0.25, 0.2, 0.15, 0.125, 0.1 and 0.075 A, so a force is good to
-about 0.3 eV/A at 0.25 A and to about 0.02 eV/A below 0.1 A. The finite-difference route
+invariant, so the forces sum to zero, and smooth in the positions. Their error is the grid
+convergence of the band-limited basis, so converge `grid_spacing` before using them. The
+finite-difference route
 refuses `vasqa`, `valsqa` and their subspace forms with `NotImplementedError` (each displaced
 energy would be a separate search, so the difference is not a derivative), and a Hamiltonian
 supplied by `hamiltonian=`, `load_hamiltonian=` or `native_model=` (no displacement moves it).
 
-**A finite-difference force with an active space that splits a degenerate orbital group is
-refused.** Translation symmetry makes exactly degenerate orbitals generic on a supercell (the
-`+-k` pairs of a mesh), and inside such a group no deterministic frame fixes the orbitals on a
-periodic grid: the eigensolver
-returns whichever combination the round-off of that geometry gives. An active space that freezes or
-keeps some members of a group and deletes the others (the orbitals of a group within 1e-8 in
-orbital energy, or in natural occupation for an unrestricted or MP2-ranked selection) therefore has
-an energy that depends on that choice, and its finite differences are not a derivative: the force
-of such a LiH chain did not sum to zero, and its components changed with the step. Before any
-displaced calculation, `get_forces()` raises `NotImplementedError` naming the group (its label, its
+**The degenerate orbitals of a supercell have a deterministic frame.** Translation
+symmetry makes exactly degenerate orbitals generic on a supercell (the `+-k` pairs of a mesh),
+and a truncated ansatz or a cut active space acts on particular ones. With
+`crystal_orbitals="real-space"` each degenerate group is put into the frame of fixed
+lattice-periodic operators, built in the crystal's own coordinates (fractions of the supercell
+vectors, measured from the phase of the nuclear-charge structure factor). The energy and the
+forces therefore do not change under a rigid rotation, a lattice translation, a reordering of
+the atoms or another thread count, and the analytic force and stress include the motion of the
+frame. An active space may then cut a group. This covers Gaussian and PAW-LCAO supercells with
+restricted or unrestricted references, and the spinor reference of a PAW-LCAO supercell (groups
+of more than one Kramers pair are split by the same operators); a group that no operator
+separates stays the eigensolver's. A model in MP2 natural orbitals, or in Bloch orbitals, still
+has its force refused when it cuts a group. With the default `crystal_orbitals="k-space"`, where a
+selection by orbital energy cuts a level shared by several momenta, its members are taken in
+momentum order, so the energy is the same on every run. A force along a displacement that lifts a
+point-group degeneracy is not defined for a truncated ansatz (the energy has a kink there); the
+`+-k` degeneracy is kept by every displacement of the primitive atoms. A selection by orbital
+energy still jumps where two different levels cross.
+
+**A force with an active space that splits a degenerate group the frame does not fix is
+refused** (a model in Bloch or MP2 natural orbitals, or a group no operator separates). The
+orbitals inside such a group are whatever the round-off of that geometry gives, so an active space
+that freezes or keeps some members of a group and deletes the others (the orbitals of a group
+within 1e-8 in orbital energy, or in natural occupation for an unrestricted or MP2-ranked
+selection) is not differentiated. `get_forces()` raises `NotImplementedError` naming the group (its
+label, its
 value and which of its orbitals are frozen, active and deleted) and the remedy: choose an active
 space that keeps each group whole. The energy run still works and says so in the run log, in a
 `warning` line of the `[ACTIVE SPACE]` block ([run log](../reference/run_log.md)). A molecule keeps
@@ -188,10 +209,16 @@ as a group when the selection cuts among them.
 
 **Stress** is analytic on a PAW-LCAO supercell (it differentiates the supercell energy per
 primitive cell at the crystal's pins for collinear RHF/UHF, spinor GHF, and variational/device
-states, matching `get_stress()` in eV/Å³). On the HAO or Gaussian basis, stress raises
+states, matching `get_stress()` in eV/Å³). The basis filter and the ion width follow the grid
+spacing unless they are set, and the stress includes their change with the cell, so it is the
+slope of the energy of a new calculation on the strained cell **at fixed grid node counts**. The
+node counts are `cell length / grid_spacing` rounded to integers; where one of them changes the
+energy jumps (2.9 meV for LiH at `grid_spacing=0.35` when 14 nodes become 15), so compare
+energies of an `E(V)` scan with the node counts in view. On a cell whose axes tie for the largest
+spacing the energy has a kink there, and the stress shares the term equally between those axes.
+On a Gaussian basis, stress raises
 `NotImplementedError`: a strain moves the grid's wavevectors against the band limit, so the set of
-plane waves kept changes and the energy jumps (6 to 30 meV per cell in the second difference under
-a 1 percent uniaxial strain of the H2 chain).
+plane waves kept changes and the energy jumps.
 
 (bloch-spin-orbit)=
 **A spin-orbit crystal.** A PAW-LCAO dataset with a spin-orbit term (`paw_dataset="lda-fr"` or
@@ -268,7 +295,9 @@ chain.calc.kpoints                       # (nk, 3) fractional coordinates
 returns an ASE `BandStructure`. With `correlated=False` (the default), it unfolds the
 supercell's Hartree-Fock reference onto the primitive cell (each Fock matrix element assigned to
 the nearest supercell image of its pair): at the mesh points this is the supercell spectrum
-exactly, between them an interpolation whose error falls as the supercell grows. With
+exactly, between them an interpolation whose error falls as the supercell grows. A `NAO-AE`
+crystal interpolates the Fock matrix of the Löwdin-orthonormalized orbitals, so a supercell
+shorter than the orbitals reach still has bands at every k-point. With
 `correlated=True`, the quasiparticle shift $\Delta\varepsilon_{n\sigma}(\mathbf{k}_{\text{mesh}}) =
 E^{\text{QP}}_{n\sigma}(\mathbf{k}_{\text{mesh}}) - \varepsilon^{\text{MF}}_{n\sigma}(\mathbf{k}_{\text{mesh}})$
 from `get_spectral_function()` is Fourier-interpolated over the minimum-image Wigner-Seitz
@@ -493,7 +522,7 @@ it are both resolved, and the relative L1 difference of their spectral functions
 warns. A variational state of a degenerate frontier shell can break the point group (a
 restricted reference fills one of two degenerate levels); the state of the 2 x 2 x 1 hydrogen
 square lattice of `examples/spectral_function/02` does not: its X and Y spectral functions differ
-by 3e-9 (relative L1), well below the tolerance. Without `irreducible` every row is an exact Lehmann
+by 8e-10 (relative L1), well below the tolerance. Without `irreducible` every row is an exact Lehmann
 spectrum of the state at its own mesh point.
 
 The spectral function is checked against the tight-binding square lattice (a 3 x 3 torus, where
@@ -517,10 +546,10 @@ time reversal, `A(Rk) = A(k)` and `A(-k) = A(k)`
   `finite_size_correction()` run, see
   [the spin-orbit crystal](#bloch-spin-orbit) (`subspace-vasqa` and `subspace-valsqa` raise on a
   spinor model with their default pool and need `pool="spin-orbit-generalized"`);
-- stress on HAO/Gaussian (`NotImplementedError` due to the band-limit cutoff; PAW-LCAO supercell
+- stress on a Gaussian basis (`NotImplementedError` due to the band-limit cutoff; PAW-LCAO supercell
   stress is analytic, including circuit/shot-based device stress under
   `crystal_orbitals="real-space"`, but not with a truncated double-factorized `two_body`) and
-  analytic forces on HAO/Gaussian (their forces are finite differences; PAW-LCAO supercell forces
+  analytic forces on a Gaussian basis (its forces are finite differences; PAW-LCAO supercell forces
   are analytic, but not with a double-factorized `two_body` that drops pairs);
 - `band_structure(correlated=True)` on a structure that is not a periodic quantum supercell
   (`NotImplementedError`), and the correlated spectral function and bands of a shot-based run

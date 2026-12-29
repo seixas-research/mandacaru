@@ -66,6 +66,12 @@ struct FrozenHartree<R: MolecularReal> {
     reference_densities: Vec<Matrix<R>>,
     reference_focks: Vec<Matrix<R>>,
     reference_energy: R,
+    /// The uniform grid's Hartree solve; an all-electron basis takes the Hartree matrix of the
+    /// density's change from its atom-centered engine instead.
+    grid: Option<FrozenGrid<R>>,
+}
+
+struct FrozenGrid<R: MolecularReal> {
     reference_rho: Buffer<R>,
     poisson: Poisson<R>,
     scratch: (Buffer<Complex<R>>, Buffer<Complex<R>>),
@@ -232,12 +238,17 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
                     reference_densities: densities.to_vec(),
                     reference_focks: focks.to_vec(),
                     reference_energy: energy,
-                    reference_rho: charge_density(integrals, densities, spinor)?,
-                    poisson: Poisson::isolated(ctx, &integrals.grid)?,
-                    scratch: (
-                        ctx.allocate::<Complex<R>>(n)?,
-                        ctx.allocate::<Complex<R>>(n)?,
-                    ),
+                    grid: match integrals.atomic {
+                        Some(_) => None,
+                        None => Some(FrozenGrid {
+                            reference_rho: charge_density(integrals, densities, spinor)?,
+                            poisson: Poisson::isolated(ctx, &integrals.grid)?,
+                            scratch: (
+                                ctx.allocate::<Complex<R>>(n)?,
+                                ctx.allocate::<Complex<R>>(n)?,
+                            ),
+                        }),
+                    },
                 })
             };
         match kernel {
@@ -310,21 +321,6 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
         };
         if let Some(frozen) = &mut self.frozen_hartree {
             let spinor = matches!(self.theory, Theory::SpinorKohnSham { .. });
-            let rho_now = charge_density(integrals, densities, spinor)?;
-            let n = integrals.grid.index.points();
-            let (source, solved) = (&mut frozen.scratch.0, &mut frozen.scratch.1);
-            for k in 0..n {
-                source.as_mut_slice()[k] = Complex::new(
-                    rho_now.as_slice()[k] - frozen.reference_rho.as_slice()[k],
-                    R::ZERO,
-                );
-            }
-            frozen
-                .poisson
-                .solve_into(source.as_slice(), solved.as_mut_slice())?;
-            let hartree: Vec<R> = solved.as_slice().iter().map(|z| z.re).collect();
-            let mut delta_j =
-                spinor_dft::local_matrix(integrals, &hartree)?.map(|x| Complex::new(x, R::ZERO));
             let two = R::constant(2.);
             let delta_charge = if spinor {
                 let d = &densities[0] - &frozen.reference_densities[0];
@@ -336,6 +332,34 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
                     - &frozen.reference_densities[1])
                     .map(|z| z.re)
             };
+            let mut delta_j = match frozen.grid.as_mut() {
+                Some(grid) => {
+                    let rho_now = charge_density(integrals, densities, spinor)?;
+                    let n = integrals.grid.index.points();
+                    let (source, solved) = (&mut grid.scratch.0, &mut grid.scratch.1);
+                    for k in 0..n {
+                        source.as_mut_slice()[k] = Complex::new(
+                            rho_now.as_slice()[k] - grid.reference_rho.as_slice()[k],
+                            R::ZERO,
+                        );
+                    }
+                    grid.poisson
+                        .solve_into(source.as_slice(), solved.as_mut_slice())?;
+                    let hartree: Vec<R> = solved.as_slice().iter().map(|z| z.re).collect();
+                    spinor_dft::local_matrix(integrals, &hartree)?
+                }
+                None => {
+                    let engine = integrals.atomic.as_deref().ok_or_else(|| {
+                        mandacaru_math::Error::Invalid(
+                            "the integrals carry no atom-centered engine".into(),
+                        )
+                    })?;
+                    let l = &integrals.lowdin;
+                    let ao = l * &delta_charge * l.transpose();
+                    l.transpose() * engine.hartree_matrix(&ao)? * l
+                }
+            }
+            .map(|x| Complex::new(x, R::ZERO));
             // The spheres' Hartree term: the pair factors are tables of the dataset, borrowed at
             // float64 and rounded once at float32 inside each contraction.
             if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {

@@ -15,15 +15,15 @@ use mandacaru_math::{
 };
 use mandacaru_paw::atom_terms;
 pub use mandacaru_paw::data::Arrays;
+use mandacaru_paw::pair_tables::harmonic;
 use mandacaru_paw::screened_atom::ScreenedAtom;
 use mandacaru_paw::{data::count, data::table, data::Species};
 use mandacaru_paw::{multipole::shape_at, multipole::shape_potential_at_in};
 use mandacaru_paw::{pair_leaves::Leaf, pair_leaves::PairCorrection};
-use mandacaru_paw::{pair_tables::angular_rule, pair_tables::harmonic};
 use nalgebra::DMatrix;
 use pieces::{sphere_pieces, PieceBytes, SphereNodes, SPHERE_PIECES};
 pub use response_terms::{XcSphere, XcSpheres};
-pub use screened::{Screened, SphereKernels, SpinTerms};
+pub use screened::{Screened, SphereKernels, SpinTerms, VectorSphereKernels};
 use std::{collections::BTreeMap, f64::consts::PI, sync::Arc};
 
 /// The quadrature rules `[radial, polar, azimuthal]` of the spheres around an atom, shared by
@@ -405,10 +405,16 @@ fn spin_orbit_spheres(
 /// whatever the width: the local radius, the start of the tail, the compensation radius, the
 /// projector radius of every channel and the radius of the partial core. A panel edge on each keeps the nodes from sliding across
 /// one as the width moves the outer radius (the energy would ripple in the grid spacing).
-fn local_sphere(species: &Species, sigma: f64) -> (f64, Vec<f64>) {
+fn local_sphere<R: Real>(species: &Species, sigma: f64) -> (f64, Vec<f64>) {
+    // The tail is searched in the scalar of the calculation; the radii of the rule are the
+    // quadrature's description (rounded once where the rule reads them).
+    let charge = R::constant(species.charge);
     let tail = (0..7701)
         .map(|k| 0.3 + 7.7 * k as f64 / 7700.)
-        .rfind(|&r| (species.local(r) + species.charge / r).abs() > 1e-5)
+        .rfind(|&r| {
+            let r = R::constant(r);
+            (species.local_in(r) + charge / r).mag() > R::constant(1e-5)
+        })
         .map_or(0., |r| r + 0.01);
     let mut edges = vec![species.local_radius, tail, species.compensation_radius];
     edges.extend(species.channels.iter().map(|channel| channel.radius));
@@ -467,8 +473,12 @@ impl Setup {
     }
 
     /// The box diagnostic of the diffuse functions on `grid`: the check that they fit the cell.
-    pub fn diffuse_box(&self, grid: &SpatialGrid, cuts: &[Vec<f64>]) -> Result<DiffuseBox> {
-        let dv = grid.index.dv();
+    pub fn diffuse_box<R: Real>(
+        &self,
+        grid: &SpatialGrid,
+        cuts: &[Vec<f64>],
+    ) -> Result<DiffuseBox> {
+        let dv = R::constant(grid.index.dv());
         let points = grid.index.points();
         let mut ratios = Vec::with_capacity(self.diffuse.len());
         for &i in &self.diffuse {
@@ -476,16 +486,25 @@ impl Setup {
             let mandacaru_basis::Radial::Tabulated(table) = &orbital.radial else {
                 return Err(invalid("a diffuse function is a tabulated radial shell"));
             };
-            let radial =
-                mandacaru_basis::pao::radial_norm(table.knots.as_slice(), table.values.as_slice());
-            let sampled: f64 = (0..points)
-                .map(|k| {
-                    let v = orbital.evaluate(grid.point(k));
-                    v * v
-                })
-                .sum::<f64>()
-                * dv;
-            ratios.push((i, orbital.atom, sampled / radial));
+            // Both norms in the scalar of the calculation (float64: the routine it always was).
+            let (knots, values) = (table.knots.as_slice(), table.values.as_slice());
+            let radial = if R::PRECISION == Precision::Float64 {
+                R::constant(mandacaru_basis::pao::radial_norm(knots, values))
+            } else {
+                let nodes: Vec<R> = knots.iter().map(|&r| R::constant(r)).collect();
+                let density: Vec<R> = nodes
+                    .iter()
+                    .zip(values)
+                    .map(|(&r, &v)| R::constant(v) * R::constant(v) * r * r)
+                    .collect();
+                mandacaru_math::radial::integrate_in::<R>(&nodes, &density)?
+            };
+            let mut memo = RadialMemo::<R>::default();
+            let sampled = (0..points).fold(-R::ZERO, |sum, k| {
+                let v = orbital.evaluate_with_in(grid.point(k).map(R::constant), &mut memo);
+                sum + v * v
+            }) * dv;
+            ratios.push((i, orbital.atom, (sampled / radial).report()));
         }
         let atoms: std::collections::BTreeSet<usize> = ratios.iter().map(|r| r.1).collect();
         let step = grid.step;
@@ -537,19 +556,19 @@ impl Setup {
     /// `G = <grad chi_mu | p>`, so `d tr(D h) = 2 Re tr(D dC K C^+)`. The change of the orthonormal
     /// frame (the overlap) is the overlap term's, with `W` built from the Fock that holds `h^SO`.
     /// Per-atom PAW on-site augmentation electron count $\Delta Q_A = \operatorname{Tr}(C_A D_{\text{raw}} C_A^T q_A)$.
-    pub fn atom_augmentation_charges(
+    pub fn atom_augmentation_charges<R: Real>(
         &self,
         projections: &[DMatrix<f64>],
-        raw_density: &DMatrix<f64>,
+        raw_density: &DMatrix<R>,
     ) -> Vec<f64> {
         self.atoms
             .iter()
             .enumerate()
             .map(|(atom, &species_index)| {
-                let c = &projections[atom];
-                let q = &self.species_terms[species_index].overlap;
-                let projected = c.transpose() * raw_density * c;
-                projected.component_mul(q).sum()
+                let c = projections[atom].map(R::constant);
+                let q = self.species_terms[species_index].overlap.map(R::constant);
+                let projected = c.transpose() * raw_density * &c;
+                projected.component_mul(&q).sum().report()
             })
             .collect()
     }
@@ -834,8 +853,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
         .map(|s| {
             if let Some(file) = s.get("file").and_then(|f| f.as_str()) {
                 let ds = mandacaru_paw::record::PawDataset::read(ctx, std::path::Path::new(file))?;
-                let species =
-                    Species::from_dataset_in::<R>(ctx, &ds, raw, functional)?;
+                let species = Species::from_dataset_in::<R>(ctx, &ds, raw, functional)?;
                 let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<R>(ctx, &ds, raw)?);
                 Ok((species, Some(xc)))
             } else if let Some(text) = s.get("record").and_then(|t| t.as_str()) {
@@ -858,8 +876,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
                     })
                     .collect();
                 let ds = mandacaru_paw::record::PawDataset::from_parts(ctx, text, columns)?;
-                let species =
-                    Species::from_dataset_in::<R>(ctx, &ds, raw, functional)?;
+                let species = Species::from_dataset_in::<R>(ctx, &ds, raw, functional)?;
                 let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<R>(ctx, &ds, raw)?);
                 Ok((species, Some(xc)))
             } else {
@@ -1168,7 +1185,7 @@ impl Setup {
         let local_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
             let sp = &species[atoms[a]];
             let at = pos[a];
-            let active_orbitals = active_of(a, local_sphere(sp, self.ion_width(&grid)).0);
+            let active_orbitals = active_of(a, local_sphere::<R>(sp, self.ion_width(&grid)).0);
             let mut phi = vec![R::ZERO; m];
             let mut weighted = vec![R::ZERO; m];
             let mut local = PointAccumulator::<R>::new(ctx, m, m)?;
@@ -1213,7 +1230,7 @@ impl Setup {
                 // Its result is that matrix.
                 held: product(&[m, m, size_of::<R>()])?,
             },
-            |a| local_sphere(&species[atoms[a]], self.ion_width(&grid)),
+            |a| local_sphere::<R>(&species[atoms[a]], self.ion_width(&grid)),
             local_piece,
             |_, partial| {
                 for (tot, val) in values.as_mut_slice().iter_mut().zip(&partial) {
@@ -1391,7 +1408,10 @@ impl Setup {
         }
         let pairs = PairCorrection::new(leaves, memory)?;
         let charges: Vec<_> = atoms.iter().map(|&s| species[s].charge).collect();
-        let count: f64 = charges.iter().sum();
+        let count = charges
+            .iter()
+            .fold(-R::ZERO, |sum, &q| sum + R::constant(q))
+            .report();
         if count.fract().abs() > 1e-8 || count > usize::MAX as f64 {
             return Err(invalid("PAW valence electron count must be integral"));
         }
@@ -1418,7 +1438,12 @@ impl Setup {
                 core_tau: place_cores::<R>(ctx, &grid, &geometry, atoms, |s| {
                     &species[s].xc_core_tau
                 })?,
-                constant: atoms.iter().map(|&s| species[s].dft_constant).sum(),
+                constant: atoms
+                    .iter()
+                    .fold(-R::ZERO, |sum, &s| {
+                        sum + R::constant(species[s].dft_constant)
+                    })
+                    .report(),
                 relativistic_exchange: species.iter().any(|s| s.relativistic_exchange),
                 memory: ctx.reserve(product(&[m, m, 8])?)?,
             }),
@@ -1493,7 +1518,10 @@ fn coupled_leaves<R: Real>(
         let (nx, ny) = (norm(&q[a]), norm(&y));
         let scale = if nx > R::ZERO && ny > R::ZERO {
             // The power of two nearest to sqrt(|y| / |x|).
-            let exponent = ((ny / nx).report().log2() * 0.5).round().clamp(-30., 30.);
+            let exponent = (nalgebra::ComplexField::log2(ny / nx) * R::constant(0.5))
+                .report()
+                .round()
+                .clamp(-30., 30.);
             R::constant(exponent.exp2())
         } else {
             R::ONE

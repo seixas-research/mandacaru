@@ -17,12 +17,40 @@ use super::kernels::{fock_response, Factors};
 use super::{eigenframe_residual, require_resolved_cut};
 use crate::real::MolecularReal;
 use crate::{
-    cholesky_force::truncation_response_with, cholesky_force::Truncation,
-    double_factorized::DoubleFactorized, frame::degeneracy_tolerance, integrals::Eri, invalid,
-    local_correlation::Selection as LocalSelection,
+    cholesky_force::truncation_response_with,
+    cholesky_force::Truncation,
+    double_factorized::DoubleFactorized,
+    frame::degeneracy_tolerance,
+    integrals::Eri,
+    invalid,
+    local_correlation::{
+        amplitude, extrapolate_amplitudes, ClosedShellLocalState, Selection as LocalSelection,
+        PLAIN_SWEEPS,
+    },
 };
 use mandacaru_math::{Context, Result};
 use nalgebra::{DMatrix, DVector};
+
+/// The gradient of `<bar, D>` on the amplitudes of the ordered pair `(i, k)`, `D` the occupied
+/// density of the local pairs, `D_ij = -2 sum_k <2 t_ik - t_ik^T, S t_jk S^T>` with `S` the
+/// overlap of the two pair bases.
+fn occupied_pair_adjoint<R: MolecularReal>(
+    state: &ClosedShellLocalState<R>,
+    bar: &DMatrix<R>,
+    i: usize,
+    k: usize,
+) -> DMatrix<R> {
+    let n = state.lmo.ncols();
+    let pair = &state.pairs[state.lookup[i * n + k]];
+    let mut out = DMatrix::zeros(pair.eps.len(), pair.eps.len());
+    for j in 0..n {
+        let other = &state.pairs[state.lookup[j * n + k]];
+        let s = pair.c.transpose() * &other.c;
+        let x = &s * amplitude(other, j, k) * s.transpose();
+        out += (&x * R::constant(2.) - x.transpose()) * (R::constant(-4.) * bar[(i, j)]);
+    }
+    out
+}
 
 fn sym<R: MolecularReal>(x: &DMatrix<R>) -> DMatrix<R> {
     (x + x.transpose()) * R::constant(0.5)
@@ -80,6 +108,9 @@ pub struct ClosedShellDensities<R: MolecularReal = f64> {
     pub sigma: DMatrix<R>,
     /// `G_pq - G_qp` on the pairs of exactly degenerate clusters (zero elsewhere).
     pub cluster: DMatrix<R>,
+    /// The response of the deterministic frame of a supercell's degenerate clusters, whose
+    /// off-cluster rotations are already in the orbital response.
+    pub frame: Option<crate::frame::FrameResponse<R>>,
     /// The two-body density as Coulomb forms over the canonical orbitals.
     pub forms: Vec<Form<R>>,
     pub energy: R,
@@ -88,7 +119,6 @@ pub struct ClosedShellDensities<R: MolecularReal = f64> {
     /// What the truncated double factorization adds to the derivative of the dense Cholesky
     /// model (`relax_truncated`); `None` for the dense two-body tensor.
     pub truncation: Option<Truncation<R>>,
-    pub(super) boys_pulay: Option<DMatrix<R>>,
     pub(super) boys_gradient: Option<Vec<R>>,
     pub(super) kohn_sham_gradient: Option<Vec<R>>,
 }
@@ -111,7 +141,9 @@ pub fn relax_truncated<R: MolecularReal>(
     truncated: Option<&DoubleFactorized<R>>,
     selection: Option<(&crate::MolecularIntegrals<R>, &LocalSelection)>,
 ) -> Result<ClosedShellDensities<R>> {
-    relax_inner(ctx, input, truncated, selection, None, None, None)
+    relax_inner(
+        ctx, input, truncated, selection, None, None, None, false, None,
+    )
 }
 
 pub(super) fn relax_with_ks_and_columns<R: MolecularReal>(
@@ -122,8 +154,20 @@ pub(super) fn relax_with_ks_and_columns<R: MolecularReal>(
     ks: Option<(&crate::MolecularIntegrals<R>, &crate::MeanField<R>)>,
     columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
     precomputed: Option<(Truncation<R>, DMatrix<R>)>,
+    fitted: bool,
+    deterministic: Option<(&crate::MolecularIntegrals<R>, &crate::MeanField<R>)>,
 ) -> Result<ClosedShellDensities<R>> {
-    relax_inner(ctx, input, truncated, selection, ks, columns, precomputed)
+    relax_inner(
+        ctx,
+        input,
+        truncated,
+        selection,
+        ks,
+        columns,
+        precomputed,
+        fitted,
+        deterministic,
+    )
 }
 
 enum Reference<'a, R: MolecularReal> {
@@ -242,6 +286,8 @@ fn relax_inner<R: MolecularReal>(
     ks: Option<(&crate::MolecularIntegrals<R>, &crate::MeanField<R>)>,
     columns: Option<&dyn mandacaru_paw::pair_leaves::PairColumns<R>>,
     precomputed: Option<(Truncation<R>, DMatrix<R>)>,
+    fitted: bool,
+    deterministic: Option<(&crate::MolecularIntegrals<R>, &crate::MeanField<R>)>,
 ) -> Result<ClosedShellDensities<R>> {
     let eri = input.eri;
     let m = eri.m();
@@ -325,8 +371,15 @@ fn relax_inner<R: MolecularReal>(
         (None, Some(factorized)) => {
             let frozen = input.frozen.len();
             let active = ct.columns(frozen, input.active.len()).into_owned();
-            let response =
-                truncation_response_with(ctx, eri, columns, factorized, &active, input.active_two)?;
+            let response = truncation_response_with(
+                ctx,
+                eri,
+                columns,
+                factorized,
+                &active,
+                input.active_two,
+                fitted,
+            )?;
             let delta = c.tr_mul(&response.fock);
             for a in 0..input.active.len() {
                 for r in 0..m {
@@ -400,7 +453,6 @@ fn relax_inner<R: MolecularReal>(
     let mut g = &fock * R::constant(2.);
     // Lambda: the coefficients of the fixed-orbital Fock matrix f^(x); sigma: of S^(x) in frame A.
     let mut lambda = DMatrix::<R>::zeros(m, m);
-    let mut boys_pulay = None;
     let mut boys_gradient = None;
     let mut sigma = DMatrix::<R>::zeros(m, m);
     if let Some(rotation) = &input.rotation {
@@ -437,15 +489,14 @@ fn relax_inner<R: MolecularReal>(
             eigenframe_residual(&in_selector_frame(density, block, offset), &labels)
         };
         if let Some((integrals, local_sel)) = selection {
-            let state = crate::local_correlation::closed_shell_state(
+            let (state, occupied_density, ..) = crate::local_correlation::closed_shell_state(
                 integrals,
                 c,
                 eps,
                 o,
                 &local_sel.frozen,
                 &local_sel.options,
-            )?
-            .0;
+            )?;
             super::require_resolved_pno(state.pno_gap)?;
             let residual = off_diagonal(&state.virtual_density, &virtuals, o);
             if residual > super::floor::<R>(1e-11) {
@@ -467,6 +518,27 @@ fn relax_inner<R: MolecularReal>(
             let mut bar_v_full = DMatrix::<R>::zeros(m, m);
             bar_v_full.view_mut((o, o), (v, v)).copy_from(&bar_vv);
             let n_corr = state.lmo.ncols();
+            // The active occupied orbitals are eigenvectors of the occupied density too: its
+            // adjoint and the density's correlation part, both in the localized orbitals.
+            let correlated: Vec<usize> = (0..o).filter(|i| !local_sel.frozen.contains(i)).collect();
+            let (bar_occupied, occupied_change) = {
+                let bar_k = adjoint(&keep);
+                let mut bar_oo = DMatrix::<R>::zeros(n_corr, n_corr);
+                for (i, &p) in keep.iter().enumerate() {
+                    for (j, &q) in keep.iter().enumerate() {
+                        let at = |p| correlated.iter().position(|&x| x == p);
+                        if let (Some(a), Some(b)) = (at(p), at(q)) {
+                            bar_oo[(a, b)] = bar_k[(i, j)];
+                        }
+                    }
+                }
+                let change = DMatrix::from_fn(n_corr, n_corr, |i, j| {
+                    let two = if i == j { R::constant(2.) } else { R::ZERO };
+                    occupied_density[(correlated[i], correlated[j])] - two
+                });
+                let u = &state.boys_rotation;
+                (u.transpose() * bar_oo * u, u.transpose() * change * u)
+            };
             let mut rhs = Vec::with_capacity(state.pairs.len());
             let mut t_tilde = Vec::with_capacity(state.pairs.len());
             for pair in &state.pairs {
@@ -475,6 +547,10 @@ fn relax_inner<R: MolecularReal>(
                     - &bar_b * pair.t.transpose() * R::constant(0.5)
                     - pair.t.transpose() * &bar_b * R::constant(0.5))
                     * R::constant(4.);
+                let r = r
+                    + (occupied_pair_adjoint(&state, &bar_occupied, pair.i, pair.j)
+                        + occupied_pair_adjoint(&state, &bar_occupied, pair.j, pair.i).transpose())
+                        * R::constant(0.5);
                 let size = pair.eps.len();
                 let init = DMatrix::from_fn(size, size, |a, b| {
                     r[(a, b)]
@@ -486,7 +562,13 @@ fn relax_inner<R: MolecularReal>(
                 t_tilde.push(init);
             }
             let mut converged = state.pairs.is_empty();
-            for _ in 0..200 {
+            // The adjoint of the amplitude equations: the same sweep, accelerated the same way.
+            let guess = t_tilde.clone();
+            let mut diis = crate::scf::Diis::new();
+            for iteration in 0..2 * PLAIN_SWEEPS {
+                if iteration == PLAIN_SWEEPS {
+                    t_tilde.clone_from(&guess);
+                }
                 let mut next = Vec::with_capacity(state.pairs.len());
                 let mut largest = R::ZERO;
                 for (idx_p, pair) in state.pairs.iter().enumerate() {
@@ -531,6 +613,10 @@ fn relax_inner<R: MolecularReal>(
                                         - state.occupied_fock[(pair.j, pair.j)])
                             }),
                     );
+                }
+                if iteration >= PLAIN_SWEEPS {
+                    let old: Vec<_> = t_tilde.iter().collect();
+                    extrapolate_amplitudes(&mut diis, &old, next.iter_mut().collect());
                 }
                 t_tilde = next;
                 if largest < super::floor::<R>(1e-12) {
@@ -657,11 +743,6 @@ fn relax_inner<R: MolecularReal>(
                     if state.occupied_fock[(k, pair.i)].mag() > R::constant(1e-6) {
                         let other_idx = state.lookup[k * n_corr + pair.j];
                         let other = &state.pairs[other_idx];
-                        let w_other = if k == pair.j {
-                            R::constant(1.)
-                        } else {
-                            R::constant(2.)
-                        };
                         let tt_kj = if k <= pair.j {
                             t_tilde[other_idx].clone()
                         } else {
@@ -675,16 +756,14 @@ fn relax_inner<R: MolecularReal>(
                         g_c += &other.c
                             * (&tt_kj * (other.c.transpose() * &pair.c) * t_ij.transpose()
                                 + tt_kj.transpose() * (other.c.transpose() * &pair.c) * t_ij)
-                            * (w_other * state.occupied_fock[(k, pair.i)]);
+                            * (R::constant(2.) * state.occupied_fock[(k, pair.i)]);
                     }
-                    if state.occupied_fock[(pair.j, k)].mag() > R::constant(1e-6) {
+                    // The second orientation; a diagonal pair has only one.
+                    if pair.i != pair.j
+                        && state.occupied_fock[(pair.j, k)].mag() > R::constant(1e-6)
+                    {
                         let other_idx = state.lookup[pair.i * n_corr + k];
                         let other = &state.pairs[other_idx];
-                        let w_other = if pair.i == k {
-                            R::constant(1.)
-                        } else {
-                            R::constant(2.)
-                        };
                         let tt_ik = if pair.i <= k {
                             t_tilde[other_idx].clone()
                         } else {
@@ -698,7 +777,26 @@ fn relax_inner<R: MolecularReal>(
                         g_c += &other.c
                             * (&tt_ik * (other.c.transpose() * &pair.c) * t_ij.transpose()
                                 + tt_ik.transpose() * (other.c.transpose() * &pair.c) * t_ij)
-                            * (w_other * state.occupied_fock[(pair.j, k)]);
+                            * (R::constant(2.) * state.occupied_fock[(pair.j, k)]);
+                    }
+                }
+                // The pair's overlaps with its neighbors in the occupied density.
+                let orientations = if pair.i == pair.j {
+                    vec![(pair.i, pair.j)]
+                } else {
+                    vec![(pair.i, pair.j), (pair.j, pair.i)]
+                };
+                for (i, k) in orientations {
+                    let a = amplitude(pair, i, k);
+                    let y = &a * R::constant(2.) - a.transpose();
+                    for j in 0..n_corr {
+                        let other = &state.pairs[state.lookup[j * n_corr + k]];
+                        let s = pair.c.transpose() * &other.c;
+                        let b = amplitude(other, j, k);
+                        let gradient = &y * &s * b.transpose() + y.transpose() * &s * &b;
+                        g_c += &other.c
+                            * gradient.transpose()
+                            * (R::constant(-4.) * bar_occupied[(i, j)]);
                     }
                 }
                 let drop_c = &resp.spin.q * &resp.spin.v_drop;
@@ -709,10 +807,11 @@ fn relax_inner<R: MolecularReal>(
                 });
                 let bar_d = &resp.spin.v_drop * y * resp.spin.v_keep.transpose();
                 let bar_d = (&bar_d + bar_d.transpose()) * R::constant(0.5);
+                // The density that selects the pair natural orbitals carries the pair's weight.
                 let r0 = (&bar_d * &resp.t0_q + &resp.t0_q * &bar_d
                     - &bar_d * resp.t0_q.transpose() * R::constant(0.5)
                     - resp.t0_q.transpose() * &bar_d * R::constant(0.5))
-                    * R::constant(4.);
+                    * (R::constant(4.) * weight);
                 let sq = resp.spin.eps_q.len();
                 let t0_tilde = DMatrix::from_fn(sq, sq, |a, b| {
                     r0[(a, b)]
@@ -823,8 +922,11 @@ fn relax_inner<R: MolecularReal>(
             let m_occ = &state.occupied_fock * (&f_occ_lmo + f_occ_lmo.transpose());
             let lmo_occ = state.lmo.rows(0, o);
             let m_pair = lmo_occ.transpose() * g_pair_occ.rows(0, o) * lmo_occ;
-            let g_kappa = &m_occ - m_occ.transpose() + &m_pair - m_pair.transpose();
-            let correlated: Vec<usize> = (0..o).filter(|i| !local_sel.frozen.contains(i)).collect();
+            // The occupied density's adjoint is fixed in the canonical frame, so it turns with the
+            // localized orbitals.
+            let m_density = &bar_occupied * &occupied_change * R::constant(2.);
+            let g_kappa = &m_occ - m_occ.transpose() + &m_pair - m_pair.transpose() + &m_density
+                - m_density.transpose();
             let boys = super::boys_response(
                 integrals,
                 c,
@@ -835,8 +937,6 @@ fn relax_inner<R: MolecularReal>(
                 &g_kappa,
             )?;
             g += &boys.g_mo;
-            sigma += &boys.g_mo * R::constant(0.5);
-            boys_pulay = Some(boys.pulay);
             boys_gradient = Some(boys.ao_gradient);
             let eo = DMatrix::<R>::identity(m, o);
             let ev = DMatrix::from_fn(m, v, |p, a| {
@@ -1036,7 +1136,18 @@ fn relax_inner<R: MolecularReal>(
     }
     // The canonical occupied-occupied and virtual-virtual rotations; inside an exactly degenerate
     // cluster, the parallel-transport gauge of the displaced frames (`cluster`, through
-    // `lowdin_gauge`).
+    // `lowdin_gauge`), and where the caller's clusters follow the operators of a deterministic
+    // frame, their motion, which also couples them to the off-cluster rotations (added to g here).
+    let frame = match deterministic {
+        Some((integrals, reference)) => {
+            let antisymmetric = &g - g.transpose();
+            crate::frame::frame_response(integrals, reference, input.orbitals, &antisymmetric)?
+        }
+        None => None,
+    };
+    if let Some(response) = &frame {
+        g += &response.antisymmetric * R::constant(0.5);
+    }
     let antisymmetric = &g - g.transpose();
     let mut omega = DMatrix::<R>::zeros(m, m);
     let mut cluster = DMatrix::<R>::zeros(m, m);
@@ -1091,12 +1202,12 @@ fn relax_inner<R: MolecularReal>(
         gamma: gamma_a,
         sigma,
         cluster,
+        frame,
         forms: set.finish()?,
         energy,
         stationarity,
         cphf_residual,
         truncation,
-        boys_pulay,
         boys_gradient,
         kohn_sham_gradient,
     })

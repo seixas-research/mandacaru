@@ -2,7 +2,8 @@
 //! uniform grids its radial problem is solved on (the problem itself, which
 //! needs a PAW dataset, is `paw::confinement`).
 use super::invalid;
-use mandacaru_math::Result;
+use mandacaru_math::{Real, Result};
+use nalgebra::ComplexField;
 
 /// Amplitude `A` (Hartree) of the confining potential.
 pub const AMPLITUDE: f64 = 12.;
@@ -49,16 +50,17 @@ impl Potential {
 
 /// Junquera's smooth confining potential (Hartree) on `r` (Bohr): zero up to
 /// `r_i = inner_fraction r_c`, `+inf` from `r_c` on.
-pub fn potential(r: &[f64], r_c: f64, amplitude: f64, inner_fraction: f64) -> Vec<f64> {
-    let r_i = inner_fraction * r_c;
+pub fn potential<R: Real>(r: &[R], r_c: R, amplitude: f64, inner_fraction: f64) -> Vec<R> {
+    let amplitude = R::constant(amplitude);
+    let r_i = R::constant(inner_fraction) * r_c;
     r.iter()
         .map(|&x| {
             if x >= r_c {
-                f64::INFINITY
+                R::constant(f64::INFINITY)
             } else if x > r_i {
-                amplitude / (r_c - x) * (-(r_c - r_i) / (x - r_i)).exp()
+                amplitude / (r_c - x) * ComplexField::exp(-(r_c - r_i) / (x - r_i))
             } else {
-                0.
+                R::ZERO
             }
         })
         .collect()
@@ -66,8 +68,10 @@ pub fn potential(r: &[f64], r_c: f64, amplitude: f64, inner_fraction: f64) -> Ve
 
 /// Interior nodes of the uniform grid whose node `n` is the wall: the fine
 /// grid (`doubling == 0`) and the coarse one.
-pub fn grid(r_c: f64, doubling: usize) -> Vec<f64> {
-    let half = ((r_c / (2. * SPACING)).round_ties_even() as usize).max(8);
+pub fn grid<R: Real>(r_c: R, doubling: usize) -> Vec<R> {
+    // An integer read off the quotient: `report` is exact, the rounding picks the node count.
+    let half = ((r_c / R::constant(2. * SPACING)).report().round_ties_even() as usize).max(8);
     let n = if doubling == 0 { 2 * half } else { half };
-    (1..n).map(|i| (r_c / n as f64) * i as f64).collect()
+    let step = r_c / R::constant(n as f64);
+    (1..n).map(|i| step * R::constant(i as f64)).collect()
 }

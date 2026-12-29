@@ -146,7 +146,7 @@ stop = 2.5
 count = 5
 ```
 
-An all-electron `HAO` basis on a coarse grid does not give a physical bond curve, so use
+Gaussian bases on a coarse grid do not resolve the nuclear cusp, so use
 PAW-LCAO for scans ([which model to use](#forces-model); the PAW-LCAO set
 must be reachable, see [the PAW libraries](pseudopotentials.md)).
 

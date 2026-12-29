@@ -1,6 +1,6 @@
 //! Z2 tapering (`quantum::tapering`) on H2, LiH and H2O under every mapping, with the
-//! Hamiltonians built here from their real-space integrals (HAO basis, a frozen core and an
-//! active space for LiH and water): the generators found commute with the Hamiltonian, the
+//! Hamiltonians built here from their integrals (minimal numerical orbitals, a frozen core and
+//! an active space for LiH and water): the generators found commute with the Hamiltonian, the
 //! tapered Hamiltonian is narrower by exactly their number, the reference determinant has the
 //! same energy on both registers, and the tapered register's lowest eigenvalue equals the
 //! untapered one (the reference's sector holds the ground state) where the untapered register
@@ -9,9 +9,9 @@
 //! The generator search reads only the terms at or above `TAPER_CUT`, and says what it dropped.
 //! A synthetic Hamiltonian with a known spatial Z2 and a 1e-10 noise term that breaks it keeps
 //! the generator and reports the loss; a noise norm above `TAPER_DROP_BOUND` is refused by name;
-//! the coarse 0.35 Angstrom water pins the cut on a real molecule (788 sub-cut terms, 12 to 9
-//! qubits). Aligned HAO water on the 0.20 Angstrom grid tapers past the two number parities (12
-//! to 8) and its tapered ground energy is the ground energy of the reference's symmetry sector.
+//! water with sub-cut noise added to its Hamiltonian pins the cut on a real molecule. Aligned
+//! water tapers past the two number parities (12 to 8) and its tapered ground energy is the
+//! ground energy of the reference's symmetry sector.
 use mandacaru_algebra::{Basis, Encoding, Operator};
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid, C64};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
@@ -22,14 +22,11 @@ use mandacaru_quantum::{
 
 /// `(hamiltonian, encoding)` of a molecule under `mapping`: H2 at 0.74 Angstrom (2 orbitals),
 /// LiH at 1.595 Angstrom (frozen 1s core, the bond orbital pair active) and water (frozen
-/// oxygen 1s, 6 active orbitals, 4 + 4 electrons), each centered on the grid so the point-group
-/// symmetry is exact on it. `"H2O"` is on the 0.20 Angstrom grid: on 0.35 Angstrom its closed-shell
-/// state breaks both mirrors (`molecular/orbital_irreps.rs`) and keeps only the twofold
-/// axis, so it tapers to 9 qubits and not to the 8 of its C2v. `"H2O_coarse"` is that 0.35
-/// Angstrom water, kept for the cut test.
+/// oxygen 1s, 6 active orbitals, 4 + 4 electrons), each centered so the point-group symmetry is
+/// exact on the integration grid. The basis is the minimal numerical one.
 pub(crate) fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, Encoding) {
     let center = 4.2;
-    let spacing = if name == "H2O" { 0.20 } else { 0.35 };
+    let spacing = 0.35;
     let (numbers, positions, electrons, frozen, active): (
         Vec<u8>,
         Vec<[f64; 3]>,
@@ -57,7 +54,7 @@ pub(crate) fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, E
             vec![0],
             vec![1, 2],
         ),
-        "H2O" | "H2O_coarse" => (
+        "H2O" => (
             vec![8, 1, 1],
             vec![
                 [center, center, center],
@@ -68,7 +65,7 @@ pub(crate) fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, E
             vec![0],
             (1..7).collect(),
         ),
-        other => panic!("no molecule named {other:?} (H2, LiH, H2O, H2O_coarse)"),
+        other => panic!("no molecule named {other:?} (H2, LiH, H2O)"),
     };
     let geometry = Geometry::new(
         numbers,
@@ -80,9 +77,15 @@ pub(crate) fn molecule(ctx: &Context, name: &str, mapping: &str) -> (Operator, E
     .unwrap();
     let grid =
         SpatialGrid::from_geometry(&geometry, [spacing / 0.529177210903; 3], false, false).unwrap();
-    let integrals =
-        MolecularIntegrals::new(ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-            .unwrap();
+    let integrals = MolecularIntegrals::new(
+        ctx,
+        geometry,
+        grid,
+        crate::basis_specs::NAO_SZ,
+        "spectral",
+        None,
+    )
+    .unwrap();
     let reference = integrals
         .mean_field(
             "rhf",
@@ -394,13 +397,10 @@ fn lowest_over(ctx: &Context, problem: &QuantumProblem, keep: &dyn Fn(u64) -> bo
         .fold(f64::INFINITY, |m, &e| m.min(e))
 }
 
-/// The real molecule: aligned HAO water on the 0.20 Angstrom grid (6 active orbitals, 12
-/// qubits) keeps its C2v, so its two mirrors give two spatial Z2 beside the two number parities
-/// (12 to 8 qubits), and the tapered register's ground energy is the ground energy of the
-/// reference's symmetry sector. Measured: the whole number sector reaches -39.9118 Ha and the
-/// reference's sector -39.8403 Ha, so in this model the exact ground state lies outside the
-/// closed-shell reference's sector, and tapering to that sector excludes it. The gap is not
-/// investigated. No term is dropped here; the cut is pinned by the coarse-grid test below.
+/// The real molecule: aligned water (6 active orbitals, 12 qubits) keeps its C2v, so its two
+/// mirrors give two spatial Z2 beside the two number parities (12 to 8 qubits), and the tapered
+/// register's ground energy is the ground energy of the reference's symmetry sector. No term is
+/// dropped here; the cut is pinned by the noisy-water test below.
 #[test]
 fn aligned_c2v_water_tapers_to_8_qubits_and_equals_the_reference_sectors_ground_energy() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
@@ -428,10 +428,8 @@ fn aligned_c2v_water_tapers_to_8_qubits_and_equals_the_reference_sectors_ground_
          reference's symmetry sector), {reduced:+.12} (tapered)"
     );
     // The tapered ground energy is the lowest of the whole Hamiltonian in the reference's sector,
-    // and a sector cannot lie below the number sector that holds it. On this model the number
-    // sector's own ground state is in another symmetry sector, 0.0715 Ha below the reference's
-    // (-39.9118 against -39.8403 Ha at the first run of the C2v water): the tapered register
-    // answers for the reference's sector, as it must, and no longer for the whole number sector.
+    // and a sector cannot lie below the number sector that holds it: the tapered register answers
+    // for the reference's sector, not for the whole number sector.
     assert!(whole <= sector + 1e-12, "{whole} above {sector}");
     assert!(
         (sector - reduced).abs() <= taper.report.norm + 1e-9,
@@ -439,24 +437,46 @@ fn aligned_c2v_water_tapers_to_8_qubits_and_equals_the_reference_sectors_ground_
     );
 }
 
-/// The cut on a real molecule, a cut test and not a symmetry test: aligned HAO water on the coarse
-/// 0.35 Angstrom grid. It is kept because the closed-shell SCF there breaks both mirrors
-/// (`molecular/orbital_irreps.rs`), so the Hamiltonian carries integral noise: 788 of its 1707
-/// terms lie below the cut and break the one spatial Z2 that survives. The search must read past
-/// them (12 to 9 qubits, not the 12 to 10 of the two number parities), say what it dropped, stay
-/// under `TAPER_DROP_BOUND`, and keep the ground energy of the number sector (here the ground
-/// state is in the reference's sector). This case pins the mirror-broken SCF state: if the SCF
-/// keeps the point group there (a symmetrized SCF), the noise this test rests on disappears and
-/// the case must be rebuilt, for example as synthetic sub-cut noise, to keep a pin of the cut.
+/// The aligned water with symmetry-breaking noise below `TAPER_CUT`: a hopping string of 9e-9
+/// between every pair of its six active orbitals of each spin, which mixes the irreps and so
+/// breaks the spatial Z2 generators if the search read it.
+fn noisy_water(ctx: &Context) -> (Operator, Encoding) {
+    let (h, encoding) = molecule(ctx, "H2O", "jordan_wigner");
+    let mut terms = h.labels();
+    for offset in [0, 6] {
+        for p in 0..6 {
+            for q in p + 1..6 {
+                for letter in ['X', 'Y'] {
+                    let label: String = (0..h.n)
+                        .map(|j| {
+                            if j == offset + p || j == offset + q {
+                                letter
+                            } else {
+                                'I'
+                            }
+                        })
+                        .collect();
+                    terms.push((label, C64::new(9e-9, 0.)));
+                }
+            }
+        }
+    }
+    (Operator::new(ctx, h.n, &terms).unwrap(), encoding)
+}
+
+/// The cut on a real molecule, a cut test and not a symmetry test: the search must read past the
+/// noise of [`noisy_water`] (12 to 8 qubits, as without it, not the 12 to 10 of the two number
+/// parities), say what it dropped, stay under `TAPER_DROP_BOUND`, and keep the ground energy of
+/// the reference's symmetry sector.
 #[test]
-fn coarse_water_cut_drops_sub_threshold_terms_and_tapers_to_9_qubits_keeping_its_ground_energy() {
+fn noisy_water_cut_drops_sub_threshold_terms_and_tapers_to_8_qubits_keeping_its_ground_energy() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let (h, encoding) = molecule(&ctx, "H2O_coarse", "jordan_wigner");
+    let (h, encoding) = noisy_water(&ctx);
     let number = QuantumProblem::new(&ctx, encoding, h, true, false, true).unwrap();
     let tapered = number.with_taper().unwrap();
     let taper = tapered.taper.as_ref().unwrap();
     println!(
-        "coarse water: {} -> {} qubits, kinds {:?}, spatial {}, report {:?}",
+        "noisy water: {} -> {} qubits, kinds {:?}, spatial {}, report {:?}",
         taper.n,
         tapered.n_qubits(),
         taper.kinds(&tapered.encoding).unwrap(),
@@ -465,27 +485,23 @@ fn coarse_water_cut_drops_sub_threshold_terms_and_tapers_to_9_qubits_keeping_its
     );
     assert!(taper.report.dropped > 0, "{:?}", taper.report);
     assert!(taper.report.norm < TAPER_DROP_BOUND, "{:?}", taper.report);
-    assert_eq!(tapered.n_qubits(), 9);
-    let whole = lowest_over(&ctx, &number, &|_| true);
+    assert_eq!(tapered.n_qubits(), 8);
+    let sector = lowest_over(&ctx, &number, &|bits| taper.in_sector(bits));
     let reduced = lowest_over(&ctx, &tapered, &|_| true);
-    println!(
-        "coarse water ground energy {whole:+.12} (number sector) against {reduced:+.12} (tapered)"
-    );
+    println!("noisy water ground energy {sector:+.12} (sector) against {reduced:+.12} (tapered)");
     assert!(
-        (whole - reduced).abs() <= taper.report.norm + 1e-9,
-        "{whole} against {reduced}"
+        (sector - reduced).abs() <= taper.report.norm + 1e-9,
+        "{sector} against {reduced}"
     );
 }
 
-/// The coarse 0.35 Angstrom water: `sector="symmetry"` takes the generators of
-/// `taper=True` (the same search, the same cut), drops the same terms and reports them, so its
-/// basis is the image of the tapered one and its ground energy is the tapered ground energy. Before
-/// the sector adopted the cut it found two generators here (the exact search lost the spatial one
-/// to the integral noise) and its sector was the 225-determinant number sector.
+/// The noisy water: `sector="symmetry"` takes the generators of `taper=True` (the same search,
+/// the same cut), drops the same terms and reports them, so its basis is the image of the tapered
+/// one and its ground energy is the tapered ground energy.
 #[test]
-fn coarse_water_symmetry_sector_finds_the_tapering_generators_and_drops_the_same_noise() {
+fn noisy_water_symmetry_sector_finds_the_tapering_generators_and_drops_the_same_noise() {
     let ctx = Context::new(Some(1), 1 << 30).unwrap();
-    let (h, encoding) = molecule(&ctx, "H2O_coarse", "jordan_wigner");
+    let (h, encoding) = noisy_water(&ctx);
     let (modes, particles) = (encoding.modes, encoding.particles);
     let number = QuantumProblem::new(
         &ctx,
@@ -523,7 +539,7 @@ fn coarse_water_symmetry_sector_finds_the_tapering_generators_and_drops_the_same
         .count();
     let dimension = sector.basis.as_ref().unwrap().len();
     println!(
-        "coarse water sector: {} generators (taper=True {}), dimension {dimension} of the number \
+        "noisy water sector: {} generators (taper=True {}), dimension {dimension} of the number \
          sector's {}, tapered basis {}, enumeration {by_loop}, cut {:?}, terms {} -> {}",
         record.labels.z2().len(),
         taper.generators.len(),
@@ -533,7 +549,8 @@ fn coarse_water_symmetry_sector_finds_the_tapering_generators_and_drops_the_same
         number.hamiltonian.terms.len(),
         sector.hamiltonian.terms.len()
     );
-    assert_eq!(record.labels.z2().len(), 3);
+    // Two number parities and two mirrors.
+    assert_eq!(record.labels.z2().len(), 4);
     assert_eq!(record.labels.z2(), taper.generators.as_slice());
     assert_eq!(record.number_dimension, number_basis.len());
     assert_eq!(dimension, by_loop);
@@ -549,7 +566,7 @@ fn coarse_water_symmetry_sector_finds_the_tapering_generators_and_drops_the_same
     );
     let reduced = lowest_over(&ctx, &tapered, &|_| true);
     let restricted = lowest_over(&ctx, &sector, &|_| true);
-    println!("coarse water sector ground {restricted:+.12}, tapered ground {reduced:+.12}");
+    println!("noisy water sector ground {restricted:+.12}, tapered ground {reduced:+.12}");
     assert!(
         (restricted - reduced).abs() <= taper.report.norm + 1e-9,
         "{restricted} against {reduced}"

@@ -33,7 +33,7 @@ fn the_float32_one_body_build_is_the_float64_one_to_float32_accuracy() {
         let geometry = water();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let spec = r#"{"name":"HAO"}"#;
+        let spec = crate::basis_specs::GTO_MINIMAL;
         let wide =
             MolecularIntegrals::new(&ctx, geometry.clone(), grid.clone(), spec, "spectral", None)
                 .unwrap();
@@ -65,7 +65,7 @@ fn the_float32_cholesky_factors_reproduce_the_pair_integrals() {
         let geometry = water();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let spec = r#"{"name":"HAO"}"#;
+        let spec = crate::basis_specs::GTO_MINIMAL;
         let wide =
             MolecularIntegrals::new(&ctx, geometry.clone(), grid.clone(), spec, "spectral", None)
                 .unwrap();
@@ -104,7 +104,7 @@ fn the_float32_cholesky_rank_follows_the_tolerance_down_to_its_floor() {
         let geometry = water();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-        let spec = r#"{"name":"HAO"}"#;
+        let spec = crate::basis_specs::GTO_MINIMAL;
         let basis = Basis::build(&ctx, &geometry, spec).unwrap();
         let m = basis.orbitals.len();
         for tolerance in [1e-9, 1e-7, 1e-6, 1e-5, 1e-4, 1e-3] {
@@ -160,7 +160,7 @@ fn a_float32_continuation_with_fixed_pivots_keeps_the_pivots() {
     let geometry = water();
     let grid =
         SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
-    let basis = Basis::build(&ctx, &geometry, r#"{"name":"HAO"}"#).unwrap();
+    let basis = Basis::build(&ctx, &geometry, crate::basis_specs::GTO_MINIMAL).unwrap();
     let samples = basis.sample(&ctx, &grid, Precision::Float32).unwrap();
     let parts = (geometry.clone(), grid, basis);
     let integrals =

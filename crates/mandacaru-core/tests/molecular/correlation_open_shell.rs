@@ -22,7 +22,7 @@ fn integrals(ctx: &Context, numbers: Vec<u8>, positions: Vec<[f64; 3]>) -> Molec
         ctx,
         geometry,
         grid,
-        r#"{"name":"HAO","virtual_orbitals":1}"#,
+        crate::basis_specs::NAO_DZ,
         "spectral",
         None,
     )

@@ -30,9 +30,6 @@ PENDING: dict[str, str] = {
     "examples/bloch/03_si_bands_spectral.py": (
         "the spectral function needs the full supercell orbital space (molecular/periodic.rs:862), and "
         "a Si band path's two cells without an active space do not finish in 1800 s (ROADMAP RD6.3)"),
-    "examples/bloch/05_si_unit_cell_relaxation.py": (
-        "needs the crystal stress of a quantum method (ROADMAP RD6.3, stages 6d/6w); get_stress raises "
-        "NotImplementedError until then"),
 }
 CHILD = r"""
 import functools, ipaddress, json, os, pathlib, runpy, socket, sys, time, weakref

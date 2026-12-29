@@ -1,11 +1,15 @@
-"""End-to-end GPU acceleration tests (CUDA on Linux, Metal on macOS, graceful CPU fallback).
+"""Both precisions on both routes: ``resources={"device": True}`` and ``False``.
 
-Verifies:
-- Runtime GPU detection and backend reporting (`CUDA` / `Metal`) in `[PERFORMANCE]`.
-- Explicit disable switch (`resources={"device": False}`).
-- Float32 numerical agreement between GPU (`device=True`) and CPU (`device=False`) across
-  periodic DFT (`PAW-LCAO` and `NAO-AE`) and variational quantum solvers (`VQE` and `ADAPT-VQE`).
-- Float64 runs cleanly report no float32 GPU kernel dispatch.
+Each case (a NAO-AE molecule, a NAO-AE crystal, a PAW-LCAO molecule and an
+ADAPT-VQE state vector) runs at float64 and float32 on both routes. The two
+agree within the tolerance of the precision, and the ``device`` line of
+``[PERFORMANCE]`` names the route: the GPU for ``device=True`` on a CUDA
+machine, the host for ``device=False``. Without a CUDA device the host route is
+asserted instead.
+
+Tolerances. float64: 1e-10 Ha and 1e-10 Ha/Bohr (stress: 1e-10 Ha/Bohr^3).
+float32: ``k = 256 eps32 |E|`` with ``eps32 = 2^-23``, about 1e-3 eV for the
+30 eV cells here; forces ``k`` per angstrom, stress ``k`` per cell volume.
 """
 
 from __future__ import annotations
@@ -13,214 +17,150 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.build import bulk
+from ase.units import Bohr, Hartree
 
 from mandacaru import Mandacaru
 
-
-def _gpu_line(calc: Mandacaru) -> str:
-    return calc.context.peaks()["device"]
+NAO = {"name": "NAO-AE", "size": "SZ", "integration_level": 0}
 
 
-def _has_gpu(line: str) -> bool:
-    return ("CUDA not found" not in line) and ("no supported GPU" not in line) and ("GPU disabled" not in line)
-
-
-def _mol(symbols: str, positions: list[list[float]]) -> Atoms:
-    mol = Atoms(symbols, positions=positions)
+def _h2() -> Atoms:
+    mol = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.05, 0.02, 0.80]])
     mol.center(vacuum=3.5)
     return mol
 
 
-def test_gpu_detection_and_disable_switch():
-    mol = _mol("H2", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
-    calc_off = Mandacaru(
-        method="vqe",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
-        grid_spacing=0.6,
-        precision="float32",
-        resources={"device": False},
-        trace=False,
-    )
-    mol.calc = calc_off
-    mol.get_potential_energy()
-    assert _gpu_line(calc_off) == "CPU (GPU disabled for this calculation)"
+def _lih() -> Atoms:
+    mol = Atoms("LiH", positions=[[0.0, 0.0, 0.0], [0.05, 0.02, 1.6]])
+    mol.center(vacuum=3.5)
+    return mol
 
-    calc_on = Mandacaru(
-        method="adapt-vqe",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
-        grid_spacing=0.6,
-        precision="float32",
-        sector=False,
-        resources={"device": True},
-        trace=False,
-    )
-    mol.calc = calc_on
-    mol.get_potential_energy()
-    line = _gpu_line(calc_on)
-    calc_off.close()
-    calc_on.close()
-    if not _has_gpu(line):
-        assert line.startswith("CPU ("), line
-        pytest.skip(f"no supported GPU on this host: {line}")
-    if sys.platform.startswith("linux"):
+
+def _crystal() -> Atoms:
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0.05, 0.02, 0.80]], cell=[3.5] * 3,
+                  pbc=True)
+    atoms.center()
+    return atoms
+
+
+#: case -> (structure, calculator options, quantities, device kernels that must run)
+CASES = {
+    "nao_ae_molecule": (_h2, dict(method="dft", xc="lda", basis=NAO),
+                        "EF", ("matrix products",)),
+    "nao_ae_crystal": (_crystal, dict(method="dft", xc="lda", basis=NAO,
+                                      grid_spacing=0.4, kpts=(2, 1, 1)),
+                       "EFS", ("matrix products",)),
+    "paw_lcao_molecule": (_h2, dict(method="dft", xc="lda",
+                                    basis={"name": "PAW-LCAO", "size": "SZ"},
+                                    grid_spacing=0.3),
+                          "EF", ("matrix products",)),
+    "adapt_vqe_state_vector": (_lih, dict(method="adapt-vqe", basis=NAO,
+                                          grid_spacing=0.6, sector=False,
+                                          active_space={"frozen": "auto",
+                                                        "orbitals": 2}),
+                               "EF", ("matrix products", "rotations", "overlaps")),
+}
+DISABLED = "CPU (GPU disabled for this calculation)"
+
+
+def _run(case: str, precision: str, device: bool, txt=None):
+    build, options, wanted, _ = CASES[case]
+    atoms = build()
+    with Mandacaru(precision=precision, resources={"device": device},
+                   trace=False, txt=txt, **options) as calc:
+        atoms.calc = calc
+        values = {"E": atoms.get_potential_energy()}
+        if "F" in wanted:
+            values["F"] = atoms.get_forces()
+        if "S" in wanted:
+            values["S"] = atoms.get_stress()
+        line = calc.context.peaks()["device"]
+    return atoms, values, line
+
+
+def _tolerances(precision: str, energy: float, volume: float) -> dict:
+    if precision == "float64":
+        return {"E": 1e-10 * Hartree, "F": 1e-10 * Hartree / Bohr,
+                "S": 1e-10 * Hartree / Bohr**3}
+    k = 256 * float(np.finfo(np.float32).eps) * abs(energy)
+    return {"E": k, "F": k, "S": k / volume}
+
+
+def _device_count(line: str, kernel: str) -> int:
+    counts = line.split(": ", 1)[1].split(" on the device", 1)[0]
+    for part in counts.split(", "):
+        number, name = part.split(" ", 1)
+        if name == kernel:
+            return int(number)
+    raise AssertionError(f"no {kernel!r} in {line!r}")
+
+
+def _cuda(line: str) -> bool:
+    return sys.platform.startswith("linux") and "CUDA not found" not in line
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize("case", list(CASES))
+def test_both_routes_run_and_agree(case, precision, tmp_path):
+    log = tmp_path / "run.log"
+    atoms, on, line = _run(case, precision, True, txt=str(log))
+    _, off, host_line = _run(case, precision, False)
+
+    assert host_line == DISABLED
+    tolerance = _tolerances(precision, off["E"], atoms.get_volume())
+    for name in off:
+        difference = np.max(np.abs(np.asarray(on[name]) - np.asarray(off[name])))
+        assert difference <= tolerance[name], (name, difference, tolerance[name])
+
+    performance = log.read_text().split("[PERFORMANCE]", 1)[1]
+    assert line.split(":")[0] in performance
+    if _cuda(line):
         assert line.startswith("GPU (") and "CUDA)" in line, line
+        for kernel in CASES[case][3]:
+            assert _device_count(line, kernel) > 0, line
+    elif sys.platform.startswith("linux"):
+        assert line.startswith("CPU (CUDA not found"), line
+    else:
+        assert line.startswith(("GPU (", "CPU (")), line
+
+
+def _fresh(code: str, **env) -> str:
+    """The standard output of ``code`` in a new process that has this module as ``t``."""
+    load = (
+        "import importlib.util, sys; "
+        f"s = importlib.util.spec_from_file_location('t', {str(Path(__file__))!r}); "
+        "t = importlib.util.module_from_spec(s); s.loader.exec_module(t); "
+    )
+    done = subprocess.run([sys.executable, "-c", load + code],
+                          env=dict(os.environ, **env), capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_device_false_never_opens_the_device(precision):
+    if not sys.platform.startswith("linux"):
+        assert _run("nao_ae_molecule", precision, False)[2] == DISABLED
+        return
+    # The CUDA libraries are loaded on the first use of the device: a process that
+    # has run every case on the host has none of them mapped.
+    _fresh(f"[t._run(case, {precision!r}, False) for case in t.CASES]; "
+           "assert 'libcuda' not in open('/proc/self/maps').read()")
+
+
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_a_machine_without_a_gpu_runs_on_the_host(precision):
+    out = _fresh(f"print(t._run('nao_ae_molecule', {precision!r}, True)[2])",
+                 MANDACARU_DISABLE_GPU="1")
+    line = out.strip().splitlines()[-1]
+    if sys.platform.startswith("linux"):
+        assert line.startswith("CPU (CUDA not found"), line
     elif sys.platform == "darwin":
-        assert "Metal)" in line, line
-
-
-def test_float64_uses_gpu_by_default_on_cuda():
-    mol = _mol("H2", [[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
-    calc_gpu = Mandacaru(
-        method="adapt-vqe",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
-        grid_spacing=0.6,
-        precision="float64",
-        sector=False,
-        resources={"device": True},
-        trace=False,
-    )
-    mol.calc = calc_gpu
-    e_gpu = mol.get_potential_energy()
-    line = _gpu_line(calc_gpu)
-    calc_gpu.close()
-    if not _has_gpu(line):
+        assert line.startswith(("GPU (", "CPU (")), line
+    else:
         assert line.startswith("CPU ("), line
-        pytest.skip(f"no supported GPU on this host: {line}")
-    calc_cpu = Mandacaru(
-        method="adapt-vqe",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
-        grid_spacing=0.6,
-        precision="float64",
-        sector=False,
-        resources={"device": False},
-        trace=False,
-    )
-    mol_cpu = mol.copy()
-    mol_cpu.calc = calc_cpu
-    e_cpu = mol_cpu.get_potential_energy()
-    cpu_line = _gpu_line(calc_cpu)
-    calc_cpu.close()
-    assert e_gpu == pytest.approx(e_cpu, abs=1e-8)
-    if sys.platform.startswith("linux"):
-        assert line.startswith("GPU (") and "CUDA)" in line, line
-        assert cpu_line.startswith("CPU (")
-
-
-def test_quantum_vqe_and_adapt_vqe_float32_gpu_matches_cpu(tmp_path):
-    mol = _mol("LiH", [[0.0, 0.0, 0.0], [0.0, 0.0, 1.6]])
-    common = dict(
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
-        active_space={"frozen": "auto", "orbitals": 2},
-        grid_spacing=0.6,
-        precision="float32",
-        trace=False,
-    )
-    for method in ("vqe", "adapt-vqe"):
-        log_gpu = tmp_path / f"{method}_gpu.log"
-        calc_gpu = Mandacaru(
-            method=method,
-            resources={"device": True},
-            txt=str(log_gpu),
-            **common,
-        )
-        calc_cpu = Mandacaru(
-            method=method,
-            resources={"device": False},
-            **common,
-        )
-        mol_gpu = mol.copy()
-        mol_gpu.calc = calc_gpu
-        mol_cpu = mol.copy()
-        mol_cpu.calc = calc_cpu
-        e_gpu = mol_gpu.get_potential_energy()
-        e_cpu = mol_cpu.get_potential_energy()
-        assert e_gpu == pytest.approx(e_cpu, abs=5e-4)
-        log_text = log_gpu.read_text()
-        assert "[PERFORMANCE]" in log_text
-        assert "device" in log_text
-
-
-def test_periodic_dft_float32_gpu_matches_cpu():
-    si = bulk("Si", "diamond", a=5.43)
-    common = dict(
-        method="dft",
-        xc="pbe",
-        precision="float32",
-        basis={"name": "PAW-LCAO", "size": "SZ"},
-        kpts={"size": (2, 2, 2), "gamma": True},
-        grid_spacing=0.35,
-        trace=False,
-    )
-    si_gpu = si.copy()
-    si_gpu.calc = Mandacaru(resources={"device": True}, **common)
-    e_gpu = si_gpu.get_potential_energy()
-    f_gpu = si_gpu.get_forces()
-    line = _gpu_line(si_gpu.calc)
-    si_gpu.calc.close()
-
-    si_cpu = si.copy()
-    si_cpu.calc = Mandacaru(resources={"device": False}, **common)
-    e_cpu = si_cpu.get_potential_energy()
-    f_cpu = si_cpu.get_forces()
-    si_cpu.calc.close()
-
-    assert e_gpu == pytest.approx(e_cpu, rel=1e-6)
-    assert np.allclose(f_gpu, f_cpu, atol=5e-4)
-
-    if _has_gpu(line):
-        assert ("CUDA)" in line) or ("Metal)" in line), line
-        if sys.platform.startswith("linux"):
-            assert line.startswith("GPU ("), line
-
-
-def test_periodic_nao_ae_dft_float32_gpu_matches_cpu():
-    si = bulk("Si", "diamond", a=5.43)
-    common = dict(
-        method="dft",
-        xc="pbe",
-        precision="float32",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
-        kpts={"size": (1, 1, 1), "gamma": True},
-        trace=False,
-    )
-    si_gpu = si.copy()
-    si_gpu.calc = Mandacaru(resources={"device": True}, **common)
-    e_gpu = si_gpu.get_potential_energy()
-    line = _gpu_line(si_gpu.calc)
-    si_gpu.calc.close()
-
-    si_cpu = si.copy()
-    si_cpu.calc = Mandacaru(resources={"device": False}, **common)
-    e_cpu = si_cpu.get_potential_energy()
-    si_cpu.calc.close()
-
-    assert e_gpu == pytest.approx(e_cpu, rel=1e-6)
-    if _has_gpu(line) and sys.platform.startswith("linux"):
-        assert line.startswith("GPU (") and "CUDA)" in line, line
-
-
-def test_missing_cuda_falls_back_to_cpu_and_logs_cpu():
-    env = dict(os.environ, MANDACARU_DISABLE_GPU="1")
-    code = (
-        "from ase import Atoms; from mandacaru import Mandacaru; "
-        "mol = Atoms('H2', positions=[[0,0,0],[0,0,0.74]]); mol.center(vacuum=3.5); "
-        "c = Mandacaru(method='vqe', basis={'name':'NAO-AE','size':'SZ','integration_level':1}, "
-        "grid_spacing=0.6, trace=False); mol.calc = c; mol.get_potential_energy(); "
-        "print(c.context.peaks()['device'])"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    line = proc.stdout.strip().splitlines()[-1]
-    assert line.startswith("CPU ("), line
-    if sys.platform.startswith("linux"):
-        assert "CUDA not found" in line, line

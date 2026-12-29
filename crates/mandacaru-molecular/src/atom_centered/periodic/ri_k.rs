@@ -9,14 +9,7 @@
 //! Coulomb kernel exists at `q = 0` only; the isolated-hole constant is that of the Born-von
 //! Karman supercell of the mesh, so the mesh sampled this way and the one folded into its
 //! supercell are the same sum.
-use super::{
-    bloch,
-    ewald::GCUT,
-    exchange::madelung,
-    lattice::{Cell, KPoint},
-    ri::FIT_FLOOR,
-    solid::Solid,
-};
+use super::{bloch, ewald::GCUT, exchange::madelung, lattice::KPoint, ri::FIT_FLOOR, solid::Solid};
 use crate::atom_centered::{engine::column_scaled, ri::inverse_root_above};
 use crate::{invalid, real::MolecularReal};
 use mandacaru_math::{gemm::real_product, Result};
@@ -63,19 +56,25 @@ pub(super) fn reduced(q: [f64; 3]) -> ([f64; 3], bool) {
 }
 
 impl<R: MolecularReal> Solid<R> {
-    /// Whether the fit takes the k mesh of this solid itself: the Coulomb-metric fit on the whole
-    /// mesh (no time-reversal merging, no star reduction).
+    /// Whether the fit takes the k mesh of this solid itself: a mesh of more than one point
+    /// (the bra points may be its irreducible ones, see [`super::ri_mesh`]).
     pub(super) fn fit_on_mesh(&self) -> bool {
-        self.fit.is_some() && self.kpoints.len() > 1
+        self.fit.is_some() && self.full_kpoints.len() > 1
     }
 
-    /// The mesh `[n1, n2, n3]` of the k-points of this solid.
+    /// The mesh `[n1, n2, n3]` of the k-points of this solid (`k` and `-k` both counted when time
+    /// reversal merged them).
     pub(super) fn mesh_of(&self) -> [usize; 3] {
         std::array::from_fn(|axis| {
             let mut values: Vec<i64> = self
-                .kpoints
+                .full_kpoints
                 .iter()
-                .map(|k| (k.fraction[axis] * 1e9).round() as i64)
+                .flat_map(|k| {
+                    let f = k.fraction[axis];
+                    [Some(f), self.time_reversal.then_some(-f)]
+                })
+                .flatten()
+                .map(|f| (f.rem_euclid(1.) * 1e9).round() as i64 % 1_000_000_000)
                 .collect();
             values.sort_unstable();
             values.dedup();
@@ -92,9 +91,11 @@ impl<R: MolecularReal> Solid<R> {
     /// [`Self::mesh_madelung`] and its strain derivative (per electron).
     pub(super) fn mesh_hole(&self) -> (f64, [[f64; 3]; 3]) {
         let n = self.mesh_of();
-        let a = self.grid.cell.a;
-        let big: [[f64; 3]; 3] = std::array::from_fn(|i| a[i].map(|v| v * n[i] as f64));
-        let cell = Cell::new(big).expect("the supercell of a cell is a cell");
+        let cell = self
+            .grid
+            .cell
+            .scaled(n)
+            .expect("the supercell of a cell is a cell");
         let gvectors = cell.half_space(GCUT);
         madelung(&cell, &gvectors)
     }
@@ -294,35 +295,65 @@ impl<R: MolecularReal> Solid<R> {
         let frac = R::constant(fraction);
         let deg = R::constant(degeneracy);
         let gamma = self.fit_tables(omega)?;
+        // The ket points: the bra points themselves, or the whole mesh when those are its
+        // irreducible points (the orbitals carried there by the group).
+        let pairs = self.mesh_pairs()?;
+        let carried = if pairs.reduced {
+            Some(self.reduced_kets(&pairs, coefficients, occupations)?)
+        } else {
+            None
+        };
         let mut matrices = vec![];
         let mut energy = R::ZERO;
         for channel in 0..channels {
             let block = |k: usize| channel * nk + k;
             // The occupied bands of every k-point.
             let used: Vec<Vec<usize>> = (0..nk)
-                .map(|k| Self::used_bands(&occupations[block(k)]))
+                .map(|k| self.used_bands(&occupations[block(k)]))
                 .collect();
-            let occupied: Vec<Vec<Planes<R>>> = (0..nk)
-                .map(|k| {
-                    all[block(k)]
-                        .iter()
-                        .map(|(re, im)| (re.select_columns(&used[k]), im.select_columns(&used[k])))
-                        .collect()
-                })
-                .collect();
+            // The occupied bands of every ket point and their occupations.
+            let kets: Vec<(Vec<Planes<R>>, Vec<R>)> = match &carried {
+                None => (0..nk)
+                    .map(|k| {
+                        (
+                            all[block(k)]
+                                .iter()
+                                .map(|(re, im)| {
+                                    (re.select_columns(&used[k]), im.select_columns(&used[k]))
+                                })
+                                .collect(),
+                            used[k].iter().map(|&j| occupations[block(k)][j]).collect(),
+                        )
+                    })
+                    .collect(),
+                Some(carried) => {
+                    let nj = pairs.fraction.len();
+                    (0..nj)
+                        .map(|j| {
+                            let (c, occ) = &carried[channel * nj + j];
+                            let values = if occ.is_empty() {
+                                vec![]
+                            } else {
+                                self.ket_values(&pairs, j, c)?
+                            };
+                            Ok((values, occ.clone()))
+                        })
+                        .collect::<Result<_>>()?
+                }
+            };
             for k in 0..nk {
                 let b = block(k);
                 let mut op = Matrix::<R>::zeros(m, m);
-                for kp in 0..nk {
-                    let q: [f64; 3] = std::array::from_fn(|i| {
-                        self.kpoints[k].fraction[i] - self.kpoints[kp].fraction[i]
-                    });
-                    let weights: Vec<R> = used[kp]
+                for &(j, weight) in &pairs.pairs[k] {
+                    let (values, occupation) = &kets[j];
+                    if occupation.is_empty() {
+                        continue;
+                    }
+                    let q: [f64; 3] =
+                        std::array::from_fn(|i| self.kpoints[k].fraction[i] - pairs.fraction[j][i]);
+                    let weights: Vec<R> = occupation
                         .iter()
-                        .map(|&j| {
-                            frac * R::constant(self.kpoints[kp].weight) * occupations[block(kp)][j]
-                                / deg
-                        })
+                        .map(|&f| frac * R::constant(weight) * f / deg)
                         .collect();
                     let (qr, at_gamma) = reduced(q);
                     if at_gamma {
@@ -332,7 +363,7 @@ impl<R: MolecularReal> Solid<R> {
                                 root: &gamma.root,
                             },
                             &all[b],
-                            &occupied[kp],
+                            values,
                             &weights,
                             &mut op,
                         );
@@ -341,7 +372,7 @@ impl<R: MolecularReal> Solid<R> {
                         self.fit_exchange_pair(
                             &PairTables::Wave(&tables),
                             &all[b],
-                            &occupied[kp],
+                            values,
                             &weights,
                             &mut op,
                         );
@@ -356,8 +387,10 @@ impl<R: MolecularReal> Solid<R> {
                 let hermitian =
                     (&op + op.adjoint()).map(|z| z * Complex::new(R::constant(0.5), R::ZERO));
                 let wk = R::constant(self.kpoints[k].weight);
-                for &i in &used[k] {
-                    energy += wk * R::constant(0.5) * occupations[b][i] * hermitian[(i, i)].re;
+                if !pairs.reduced {
+                    for &i in &used[k] {
+                        energy += wk * R::constant(0.5) * occupations[b][i] * hermitian[(i, i)].re;
+                    }
                 }
                 let c = &coefficients[b];
                 let one = self.one_body(k).0;
@@ -367,7 +400,20 @@ impl<R: MolecularReal> Solid<R> {
                 } else {
                     super::spinor_exchange::doubled(one)
                 };
-                matrices.push(&s * c * &hermitian * c.adjoint() * &s);
+                let operator = &s * c * &hermitian * c.adjoint() * &s;
+                // On a reduced mesh the ket points are one of each orbit of the little group:
+                // the average completes the operator, and the energy is read from it.
+                let operator = self.mesh_average(&pairs, k, operator)?;
+                if pairs.reduced {
+                    for &i in &used[k] {
+                        let ci = c.column(i);
+                        energy += wk
+                            * R::constant(0.5)
+                            * occupations[b][i]
+                            * (ci.adjoint() * &operator * ci)[(0, 0)].re;
+                    }
+                }
+                matrices.push(operator);
             }
         }
         Ok((matrices, energy))

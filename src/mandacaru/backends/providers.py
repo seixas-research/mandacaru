@@ -182,6 +182,10 @@ class CircuitProvider(ABC):
     #: True when the provider can estimate ``<H>`` from measurement shots, i.e.
     #: can target real QPUs rather than only a state-vector simulator.
     supports_shots: bool = False
+    #: The complex type of the amplitudes a calculation keeps (``complex64`` at
+    #: ``precision="float32"``). Cirq also simulates in it; the Qiskit and Braket
+    #: simulators compute in ``complex128`` and their state is rounded to it.
+    amplitude_dtype = np.complex128
     #: What this provider can do beyond preparing a state; checked before an
     #: optimization spends anything (:func:`require_capability`).
     #: ``"expectation_values"`` many ``<P>`` of one state (the energy's strings,
@@ -1174,7 +1178,7 @@ class BraketProvider(CircuitProvider):
     def _exact_expectations(self, psi, labels):
         """The state-vector ``({label: value}, {label: 0})`` of a simulator run."""
         exact = self._context().state_expectations(
-            list(labels), np.ascontiguousarray(psi, dtype=complex))
+            list(labels), np.ascontiguousarray(psi, dtype=self.amplitude_dtype))
         return dict(zip(labels, exact)), dict.fromkeys(labels, 0.0)
 
     def _read_basis(self, labels, members, frame, result, values, stds):
@@ -1234,11 +1238,10 @@ class CirqProvider(CircuitProvider):
         import cirq
 
         circuit = self.build(n_qubits, occupied, generators, thetas)
-        result = cirq.Simulator(dtype=np.complex128).simulate(
-            circuit, qubit_order=self._qubits(n_qubits))
+        result = cirq.Simulator(dtype=self.amplitude_dtype).simulate(circuit, qubit_order=self._qubits(n_qubits))
         # cirq's qubit_order is big-endian: the first qubit is the most
         # significant amplitude bit, matching Mandacaru.
-        return np.asarray(result.final_state_vector, dtype=complex)
+        return np.asarray(result.final_state_vector, dtype=self.amplitude_dtype)
 
     def profile(self, n_qubits: int, occupied, generators) -> dict:
         import cirq

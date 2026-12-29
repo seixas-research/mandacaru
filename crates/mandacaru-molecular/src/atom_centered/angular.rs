@@ -4,12 +4,45 @@ use mandacaru_math::{Real, Result};
 use std::f64::consts::PI;
 
 /// A rule on the unit sphere: directions and weights that sum to `4 pi`.
-pub struct Sphere {
-    pub direction: Vec<[f64; 3]>,
-    pub weight: Vec<f64>,
+pub struct Sphere<R = f64> {
+    pub direction: Vec<[R; 3]>,
+    pub weight: Vec<R>,
 }
 
 impl Sphere {
+    /// The same rule with every number rounded once into `R`.
+    pub fn cast<R: Real>(&self) -> Sphere<R> {
+        Sphere {
+            direction: self.direction.iter().map(|d| d.map(R::constant)).collect(),
+            weight: self.weight.iter().map(|&w| R::constant(w)).collect(),
+        }
+    }
+}
+
+/// Degree of the product rule of a crystal at level 2 (36 x 72 = 2592 points).
+const PERIODIC_FINE: usize = 71;
+
+impl Sphere {
+    /// The angular rule of a crystal for a level of Lebedev degree `degree`, turned into the frame
+    /// `[e1, e2, e3]` when it is a product rule. Up to degree 29 it is the stored Lebedev rule; at
+    /// 47 (level 2) it is the product rule of degree [`PERIODIC_FINE`]. A crystal needs more
+    /// there than a molecule: the walls of the confined functions of many neighbors cross each
+    /// atom's spheres, and Lebedev 47 leaves frozen-phonon frequencies 8 to 14 % off.
+    pub fn periodic(degree: usize) -> Result<Self> {
+        if degree < 47 {
+            Self::new(degree)
+        } else {
+            let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+            Ok(Self::periodic_hexagonal(degree, axes))
+        }
+    }
+
+    /// The hexagonal rule that goes with [`Self::periodic`] for the same level.
+    pub fn periodic_hexagonal(degree: usize, frame: [[f64; 3]; 3]) -> Self {
+        let degree = if degree < 47 { degree } else { PERIODIC_FINE };
+        Self::hexagonal(degree, frame)
+    }
+
     /// The rule exact to at least `degree` (17, 23, 29 or 47 are kept).
     pub fn new(degree: usize) -> Result<Self> {
         let (direction, weight) = mandacaru_paw::lebedev::sphere_rule(degree)
@@ -212,5 +245,43 @@ pub fn harmonics_with_gradient<R: Real>(
         gradient[0][i] = g[0] - radial * x;
         gradient[1][i] = g[1] - radial * y;
         gradient[2][i] = g[2] - radial * z;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The level-2 rule of a crystal keeps the harmonics up to the level's multipole cutoff (16)
+    /// orthonormal and maps onto itself under a 4-fold turn and the inversion.
+    #[test]
+    fn the_periodic_fine_rule_integrates_multipoles_and_keeps_a_fourfold_axis() {
+        let sphere = Sphere::periodic(47).unwrap();
+        assert_eq!(sphere.weight.len(), 36 * 72);
+        let n = count(16);
+        let mut gram = vec![0.; n * n];
+        let mut y = vec![0.; n];
+        for (&u, &w) in sphere.direction.iter().zip(&sphere.weight) {
+            harmonics(16, u, &mut y);
+            for i in 0..n {
+                for j in 0..n {
+                    gram[i * n + j] += w * y[i] * y[j];
+                }
+            }
+        }
+        let worst = (0..n * n)
+            .map(|k| (gram[k] - if k / n == k % n { 1. } else { 0. }).abs())
+            .fold(0., f64::max);
+        assert!(worst < 1e-9, "{worst}");
+        let generators = [
+            [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]],
+            [[-1., 0., 0.], [0., -1., 0.], [0., 0., -1.]],
+        ];
+        for s in generators {
+            let map = crate::atom_centered::periodic::grid::direction_map(&sphere, &s).unwrap();
+            for (i, &j) in map.iter().enumerate() {
+                assert!((sphere.weight[i] - sphere.weight[j as usize]).abs() < 1e-15);
+            }
+        }
     }
 }

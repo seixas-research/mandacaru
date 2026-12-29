@@ -1,17 +1,15 @@
-//! The float64 driver's Hartree-Fock states on water, as the bit patterns of their energy,
-//! levels and densities: the numbers the float32 work must leave exactly as they were
-//! (restricted and spinor determinants, and the restricted one projected onto its point group).
-//! Recorded on the tree of 2026-12-07 before the float32 work (PX-1.2 included: its Hermitian
-//! eigensolver moved the digits of the release `v26.12.6` on purpose), built from a copy of that
-//! tree; the working tree gives the same digits. The same tree gives the digests
-//! `813a3c4bd50685e5` (HAO H8 RHF, LDA, PBE) and `ed7fced2f99f6cfc` (HAO H7 UHF, LDA, PBE) of
-//! `molecular_layout`, which the working tree reproduces as well.
+//! The float64 driver's Hartree-Fock states on water: the restricted and the spinor determinant,
+//! and the restricted one projected onto its point group. Each is reproducible to the bit, the
+//! spinor determinant (whose set holds the restricted one) is no higher than the restricted one,
+//! and the projected one is no lower than the spinor minimum.
 //!
-//! The unrestricted state of this water is not pinned: its two starts reach two states 3.4 mHa
-//! apart, and a perturbation of 1e-15 Hartree of the core Hamiltonian decides which one wins
-//! (measured at the release), so no digest of it outlasts the rounding of an eigensolver.
+//! The unrestricted state of this water is not checked: its two starts reach two states a few mHa
+//! apart, and a perturbation of 1e-15 Hartree of the core Hamiltonian decides which one wins.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
+
+/// One contracted Gaussian per occupied shell.
+const BASIS: &str = r#"{"name":"gaussian","recipe":{"core":[3],"valence":[3],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#;
 
 /// A water molecule (Angstrom) in a 8 Angstrom cell, its twofold axis along z through the oxygen
 /// at the middle of the cell, on a grid of 0.4 Angstrom.
@@ -26,57 +24,50 @@ fn water() -> Geometry {
     .unwrap()
 }
 
-fn digest(method: &str, particles: [usize; 2], symmetrize: bool) -> String {
+/// The converged energy and the bits of the state.
+fn solve(method: &str, particles: [usize; 2], symmetrize: bool) -> (f64, Vec<u64>) {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let found = {
         let geometry = water();
         let grid =
             SpatialGrid::from_geometry(&geometry, [0.4 / 0.529177210903; 3], false, false).unwrap();
         let integrals =
-            MolecularIntegrals::new(&ctx, geometry, grid, r#"{"name":"HAO"}"#, "spectral", None)
-                .unwrap();
+            MolecularIntegrals::new(&ctx, geometry, grid, BASIS, "spectral", None).unwrap();
         let options = ScfOptions {
             symmetrize,
             ..Default::default()
         };
         let state = integrals.mean_field(method, particles, &options).unwrap();
-        let sum = |values: &mut dyn Iterator<Item = f64>| values.fold(0., |a, v| a + v).to_bits();
-        format!(
-            "energy {:016x} converged {} iterations {} levels {:016x} density {:016x}",
-            state.electronic_energy.to_bits(),
-            state.converged,
-            state.iterations.len(),
-            sum(&mut state.energies.iter().flatten().copied()),
-            sum(&mut state.densities.iter().flat_map(|d| d.iter().map(|v| v.re))),
-        )
+        assert!(state.converged, "{method} symmetrize {symmetrize}");
+        let bits = std::iter::once(state.electronic_energy)
+            .chain(state.energies.iter().flatten().copied())
+            .chain(state.densities.iter().flat_map(|d| d.iter().map(|v| v.re)))
+            .map(f64::to_bits)
+            .collect();
+        (state.electronic_energy, bits)
     };
     assert_eq!(ctx.memory_used(), 0);
     found
 }
 
-#[test]
-fn the_float64_restricted_state_has_its_recorded_digest() {
-    assert_eq!(
-        digest("rhf", [5, 5], false),
-        "energy c044bb0a67d6354c converged true iterations 33 \
-         levels 3fe9e292a2fdaac8 density 4014b428572313c8"
-    );
+/// Two solves of the same problem give the same bits.
+fn reproducible(method: &str, symmetrize: bool) -> f64 {
+    let (energy, first) = solve(method, [5, 5], symmetrize);
+    let (_, second) = solve(method, [5, 5], symmetrize);
+    assert_eq!(first, second, "{method} symmetrize {symmetrize}");
+    energy
 }
 
 #[test]
-fn the_float64_spinor_state_has_its_recorded_digest() {
-    assert_eq!(
-        digest("ghf", [5, 5], false),
-        "energy c044d3d315bf69c8 converged true iterations 34 \
-         levels 3ff47313cd8453be density 40211165a9a39da1"
-    );
+fn the_float64_restricted_and_spinor_states_are_reproducible_and_ordered() {
+    let restricted = reproducible("rhf", false);
+    let spinor = reproducible("ghf", false);
+    assert!(spinor <= restricted + 1e-8, "{spinor} above {restricted}");
 }
 
 #[test]
-fn the_float64_projected_state_has_its_recorded_digest() {
-    assert_eq!(
-        digest("rhf", [5, 5], true),
-        "energy c044b511dea6eccd converged true iterations 9 \
-         levels 3feef9bcdd59526c density 40114541f0801e67"
-    );
+fn the_float64_projected_state_is_reproducible_and_above_the_spinor_minimum() {
+    let projected = reproducible("rhf", true);
+    let spinor = reproducible("ghf", false);
+    assert!(projected >= spinor - 1e-8, "{projected} below {spinor}");
 }

@@ -1,4 +1,4 @@
-//! The Born-von Karman supercell Hamiltonian of a crystal on the hydrogen-like basis (the Bloch methods).
+//! The Born-von Karman supercell Hamiltonian of a crystal on a Gaussian recipe (the Bloch methods).
 //!
 //! A Gamma-centered `n1 x n2 x n3` Monkhorst-Pack mesh of a primitive cell is the Gamma point of
 //! the `n1 x n2 x n3` supercell. The correlated solvers act on that supercell, so its
@@ -37,6 +37,7 @@
 //! operators `c+_{k nu} = N^{-1/2} sum_R exp(2 pi i k.R) c+_{R nu}` the spectral function needs,
 //! and the mean-field band structure at any `k` (exact at the mesh points, a Fourier
 //! interpolation between them).
+pub(crate) mod frame;
 pub(crate) mod momentum;
 pub mod paw;
 pub(crate) mod paw_fock;
@@ -49,10 +50,9 @@ use mandacaru_basis::{Basis, Orbital};
 use mandacaru_math::linalg::eigen;
 use mandacaru_math::storage::RealSamples;
 use mandacaru_math::SpatialGrid;
-use mandacaru_math::C64;
 use mandacaru_math::{product, Context, Geometry, LengthUnit, Result};
 use mandacaru_models::spin::SpinRep;
-use mandacaru_periodic::ewald::Ewald;
+use mandacaru_periodic::ewald::EwaldIn;
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use num_complex::Complex;
 use std::f64::consts::PI;
@@ -834,9 +834,17 @@ pub fn sample_images<R: mandacaru_math::Real>(
 
 /// `v_M`: twice the jellium Ewald energy of one unit charge per cell.
 pub fn madelung_constant(ctx: &Context, cell: &[[f64; 3]; 3]) -> Result<f64> {
+    madelung_constant_in::<f64>(ctx, cell)
+}
+
+/// [`madelung_constant`] with the Ewald sums in the scalar `R`.
+pub fn madelung_constant_in<R: mandacaru_math::smearing::Erfc>(
+    ctx: &Context,
+    cell: &[[f64; 3]; 3],
+) -> Result<R> {
     let flat: [f64; 9] = std::array::from_fn(|i| cell[i / 3][i % 3]);
-    Ok(2.
-        * Ewald::new(ctx, &[[0.; 3]], &[1.], flat, EWALD_ACCURACY, None)?
+    Ok(R::constant(2.)
+        * EwaldIn::<R>::new(ctx, &[[0.; 3]], &[1.], flat, EWALD_ACCURACY, None)?
             .evaluate(ctx)?
             .energy)
 }
@@ -938,16 +946,16 @@ pub fn exchange_quadrupole(cell: &[[f64; 3]; 3]) -> Result<[[f64; 3]; 3]> {
     }))
 }
 
-fn electrostatics(
+fn electrostatics<R: MolecularReal>(
     ctx: &Context,
     geometry: &Geometry,
     grid: &SpatialGrid,
     supercell: Arc<Supercell>,
-) -> Result<PeriodicElectrostatics> {
+) -> Result<PeriodicElectrostatics<R>> {
     let cell = geometry.cell();
     let flat: [f64; 9] = std::array::from_fn(|i| cell[i / 3][i % 3]);
     let charges: Vec<f64> = geometry.numbers().iter().map(|&z| z as f64).collect();
-    let ions = Ewald::new(
+    let ions = EwaldIn::<R>::new(
         ctx,
         geometry.positions(),
         &charges,
@@ -963,22 +971,26 @@ fn electrostatics(
     let g = grid.index.points();
     let volume = grid.index.dv() * g as f64;
     let origin = Vector3::from(grid.origin);
-    let mut coefficients = ctx.allocate::<C64>(g)?;
+    let mut coefficients = ctx.allocate::<Complex<R>>(g)?;
     for (at, q) in wavevectors(grid)? {
         let q2 = q.norm_squared();
         if q2 <= 0. {
             continue;
         }
-        let structure: C64 = geometry
+        let structure = geometry
             .positions()
             .iter()
             .zip(&charges)
-            .map(|(r, z)| C64::from_polar(*z, q.dot(&(origin - Vector3::from(*r)))))
-            .sum();
-        coefficients.as_mut_slice()[at] = structure * (-4. * PI / (volume * q2));
+            .map(|(r, &z)| {
+                let angle = R::constant(q.dot(&(origin - Vector3::from(*r))));
+                let z = R::constant(z);
+                Complex::new(z * angle.cos(), z * angle.sin())
+            })
+            .fold(Complex::new(R::ZERO, R::ZERO), |a, b| a + b);
+        coefficients.as_mut_slice()[at] = structure * R::constant(-4. * PI / (volume * q2));
     }
-    let mut external = ctx.allocate::<f64>(g)?;
-    synthesize::<f64>(
+    let mut external = ctx.allocate::<R>(g)?;
+    synthesize::<R>(
         ctx,
         grid,
         coefficients.as_mut_slice(),
@@ -988,7 +1000,7 @@ fn electrostatics(
     Ok(PeriodicElectrostatics {
         external,
         ions,
-        madelung: 0.5 * electrons * madelung_constant(ctx, cell)?,
+        madelung: R::constant(0.5 * electrons) * madelung_constant_in::<R>(ctx, cell)?,
         supercell,
     })
 }
@@ -1049,8 +1061,8 @@ pub(super) fn build(
 impl<R: MolecularReal> MolecularIntegrals<R> {
     /// [`MolecularIntegrals::supercell`] in the scalar `R`: the image-summed orbital stack is
     /// formed in `R` and stored as `R`, and the one-body matrices, the Lowdin frame and the
-    /// orthonormal rows are contracted from the stored rows in `R`. The grid, the lattice sums
-    /// (Ewald potential, Madelung term) are geometry, formed in float64 and rounded once.
+    /// orthonormal rows are contracted from the stored rows in `R`, and so are the lattice sums
+    /// (Ewald potential, Madelung term). The grid is geometry, float64 rounded once.
     pub fn supercell_in(
         ctx: &Context,
         primitive: &Geometry,
@@ -1106,69 +1118,20 @@ impl MolecularIntegrals {
     }
 }
 
-/// The mean-field bands of a supercell calculation on the primitive cell, at any `kpoints`.
-///
-/// The Fock matrix of each spin channel is rebuilt from the converged orbitals and energies in
-/// the Lowdin frame, `F = C diag(e) C+`, taken back to the atomic orbitals,
-/// `F_AO = S^{1/2} F S^{1/2}`, and unfolded with [`Supercell::unfold`].
+/// The mean-field bands of a supercell calculation on the primitive cell, at any `kpoints`
+/// ([`BlochReference::bands`]).
 pub fn mean_field_bands<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     mean_field: &super::MeanField<R>,
     kpoints: &[[f64; 3]],
 ) -> Result<UnfoldedBands<R>> {
-    let supercell = integrals.supercell.as_ref().ok_or_else(|| {
-        invalid("bands on the primitive cell need a periodic supercell calculation")
-    })?;
-    let m = integrals.m();
-    let cells = supercell.orbital_cells(&integrals.basis)?;
-    let centers: Vec<[f64; 3]> = integrals.basis.orbitals.iter().map(|o| o.center).collect();
-    let overlap = DMatrix::from_row_slice(m, m, integrals.overlap.as_slice());
-    // S^{1/2} = S S^{-1/2}; `lowdin` is the symmetric S^{-1/2}.
-    let root = &overlap * &integrals.lowdin;
-    let level = |v: &R| Complex::new(*v, R::ZERO);
-    if mean_field.method == SpinRep::Spinor {
-        // The generalized reference of a spin-orbit crystal: one 2m x 2m Fock in the Lowdin
-        // frame, each spin block taken back to the atomic orbitals.
-        let (c, e) = match (&mean_field.coefficients[..], &mean_field.energies[..]) {
-            ([c], [e]) if c.shape() == (2 * m, 2 * m) && e.len() == 2 * m => (c, e),
-            _ => {
-                return Err(invalid(
-                    "the spinor mean field does not span the supercell basis",
-                ))
-            }
-        };
-        let diagonal = DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
-            2 * m,
-            e.iter().map(level),
-        ));
-        let lowdin_fock = c * diagonal * c.adjoint();
-        let mut lift = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
-        let complex_root = root.map(|v| Complex::new(v, R::ZERO));
-        lift.view_mut((0, 0), (m, m)).copy_from(&complex_root);
-        lift.view_mut((m, m), (m, m)).copy_from(&complex_root);
-        let fock = &lift * lowdin_fock * &lift;
-        return integrals
-            .context
-            .run(|| supercell.unfold_spinor(&cells, &centers, &overlap, &fock, kpoints));
-    }
-    let mut fock = Vec::with_capacity(mean_field.coefficients.len());
-    for (c, e) in mean_field.coefficients.iter().zip(&mean_field.energies) {
-        if c.shape() != (m, m) || e.len() != m {
-            return Err(invalid("the mean field does not span the supercell basis"));
-        }
-        let diagonal =
-            DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(m, e.iter().map(level)));
-        let lowdin_fock = c * diagonal * c.adjoint();
-        let half = R::constant(0.5);
-        let real = DMatrix::from_fn(m, m, |i, j| {
-            half * (lowdin_fock[(i, j)].re + lowdin_fock[(j, i)].re)
-        });
-        fock.push(&root * real * &root);
-    }
-    integrals
-        .context
-        .run(|| supercell.unfold(&cells, &centers, &overlap, &fock, kpoints))
+    BlochReference::from_molecular(integrals, mean_field)?.bands(kpoints)
 }
 
+mod reference;
 mod spectral;
-pub use spectral::{bloch_spectral, correlated_bands, BlochSpectral, CorrelatedBands};
+pub use reference::BlochReference;
+pub use spectral::{
+    bloch_spectral, bloch_spectral_on, correlated_bands, correlated_bands_on, BlochSpectral,
+    CorrelatedBands,
+};

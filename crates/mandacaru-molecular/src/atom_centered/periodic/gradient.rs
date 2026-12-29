@@ -27,7 +27,9 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 
 /// Pre-sorts `grid.images` by distance from each cell atom center, enabling exact triangle-
 /// inequality filtering in [`weight_derivatives`].
-pub(super) fn sorted_images_by_atom(grid: &PeriodicGrid) -> Vec<Vec<(f64, usize)>> {
+pub(super) fn sorted_images_by_atom<R: MolecularReal>(
+    grid: &PeriodicGrid<R>,
+) -> Vec<Vec<(f64, usize)>> {
     grid.rules
         .iter()
         .map(|rule| {
@@ -41,6 +43,97 @@ pub(super) fn sorted_images_by_atom(grid: &PeriodicGrid) -> Vec<Vec<(f64, usize)
             list
         })
         .collect()
+}
+
+/// The images nearest to a point that are tried first for a vanishing factor.
+const NEAREST: usize = 12;
+
+/// Products run side by side in [`others_of`].
+const LANES: usize = 16;
+
+/// One vector per image touched, in a dense slot table (cleared through the touched list).
+struct Sparse {
+    slot: Vec<u32>,
+    entries: Vec<(usize, [f64; 3])>,
+}
+
+impl Sparse {
+    fn new(images: usize) -> Self {
+        Self {
+            slot: vec![u32::MAX; images],
+            entries: Vec::new(),
+        }
+    }
+
+    fn entry(&mut self, image: usize) -> &mut [f64; 3] {
+        if self.slot[image] == u32::MAX {
+            self.slot[image] = self.entries.len() as u32;
+            self.entries.push((image, [0.; 3]));
+        }
+        &mut self.entries[self.slot[image] as usize].1
+    }
+
+    fn get(&self, image: usize) -> [f64; 3] {
+        match self.slot[image] {
+            u32::MAX => [0.; 3],
+            at => self.entries[at as usize].1,
+        }
+    }
+
+    fn clear(&mut self) {
+        for (image, _) in self.entries.drain(..) {
+            self.slot[image] = u32::MAX;
+        }
+    }
+}
+
+/// A factor of a cell function: the other image, its distance from the point, the confocal
+/// coordinate, the separation of the pair, the step and its slope.
+struct Factor {
+    image: usize,
+    distance: f64,
+    u: f64,
+    separation: f64,
+    step: f64,
+    slope: f64,
+}
+
+/// For every factor, the product of the steps of all the others, each multiplied left to right
+/// as a plain product is (so the bits are those of one product per factor). A lane starts from
+/// the product of the steps before its own, and the lanes of a block run side by side.
+fn others_of(factors: &[Factor], steps: &mut Vec<f64>, others: &mut Vec<f64>) {
+    steps.clear();
+    steps.extend(factors.iter().map(|f| f.step));
+    others.clear();
+    let mut prefix = 1.;
+    for &s in steps.iter() {
+        others.push(prefix);
+        prefix *= s;
+    }
+    let mut blocks = others.chunks_exact_mut(LANES);
+    let mut first = 0;
+    for block in &mut blocks {
+        let mut lanes: [f64; LANES] = std::array::from_fn(|l| block[l]);
+        // Inside the block a lane takes the steps after its own.
+        for i in 1..LANES {
+            let s = steps[first + i];
+            for lane in &mut lanes[..i] {
+                *lane *= s;
+            }
+        }
+        for &s in &steps[first + LANES..] {
+            for lane in &mut lanes {
+                *lane *= s;
+            }
+        }
+        block.copy_from_slice(&lanes);
+        first += LANES;
+    }
+    for (l, value) in blocks.into_remainder().iter_mut().enumerate() {
+        for &s in &steps[first + l + 1..] {
+            *value *= s;
+        }
+    }
 }
 
 /// The derivative of the normalized weight of the owner (a cell atom, image `own`) at `point`
@@ -96,53 +189,72 @@ pub(super) fn weight_derivatives(
     let unit = |j: usize, rj: f64| -> [f64; 3] {
         std::array::from_fn(|k| (point[k] - images[j][k]) / rj.max(1e-300))
     };
-    let mut slope: std::collections::HashMap<usize, [f64; 3]> = std::collections::HashMap::new();
+    // The candidates nearest to the point: one of them zeroes the cell function of most images,
+    // found here before the whole candidate list is walked (a zero is a zero in any order).
+    let mut nearest = cand_r.clone();
+    if nearest.len() > NEAREST {
+        nearest.select_nth_unstable_by(NEAREST, |a, b| a.1.total_cmp(&b.1));
+        nearest.truncate(NEAREST);
+    }
+    nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+    // The factors of a cell function that differ from a constant one: a step of exactly one with
+    // no slope leaves every product and derivative unchanged, so it is not kept.
+    let mut factors: Vec<Factor> = Vec::new();
+    let (mut steps, mut products) = (Vec::new(), Vec::new());
     // The cell function of image j and its derivative into `out` (sparse).
-    let cell = |j: usize, rj: f64, out: &mut std::collections::HashMap<usize, [f64; 3]>| -> f64 {
-        let mut factors = vec![];
+    let mut cell = |j: usize, rj: f64, out: &mut Sparse| -> f64 {
+        factors.clear();
+        for &(c, rc) in &nearest {
+            if c != j && rc < SKIP * rj && step((rj - rc) / distance(images[j], images[c])) == 0. {
+                return 0.;
+            }
+        }
         for &(c, rc) in &cand_r {
             if c == j || rc >= SKIP * rj {
                 continue;
             }
             let d = distance(images[j], images[c]);
             let u = (rj - rc) / d;
-            if step(u) == 0. {
+            let value = step(u);
+            if value == 0. {
                 // One vanishing factor zeroes the cell function and its derivative.
                 return 0.;
             }
-            factors.push((c, rc, u, d));
+            let slope = step_slope(u);
+            if value != 1. || slope != 0. {
+                factors.push(Factor {
+                    image: c,
+                    distance: rc,
+                    u,
+                    separation: d,
+                    step: value,
+                    slope,
+                });
+            }
         }
-        let steps: Vec<f64> = factors.iter().map(|&(_, _, u, _)| step(u)).collect();
-        let value: f64 = steps.iter().product();
+        let value: f64 = factors.iter().map(|f| f.step).product();
         if value == 0. {
             return 0.;
         }
-        for (index, &(c, rc, u, d)) in factors.iter().enumerate() {
-            let slope_u = step_slope(u);
-            if slope_u == 0. {
+        others_of(&factors, &mut steps, &mut products);
+        for (factor, &others) in factors.iter().zip(products.iter()) {
+            if factor.slope == 0. {
                 continue;
             }
-            let others: f64 = steps
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| i != index)
-                .map(|(_, v)| *v)
-                .product();
-            let ds = slope_u * others;
+            let ds = factor.slope * others;
             if ds == 0. {
                 continue;
             }
+            let (c, rc, u, d) = (factor.image, factor.distance, factor.u, factor.separation);
             let e: [f64; 3] =
                 std::array::from_fn(|k| (images[j][k] - images[c][k]) / d.max(1e-300));
             let (uj, uc) = (unit(j, rj), unit(c, rc));
-            let mut targets = vec![own];
-            if j != own {
-                targets.push(j);
-            }
-            if c != own && c != j {
-                targets.push(c);
-            }
-            for b in targets {
+            let targets = [
+                Some(own),
+                (j != own).then_some(j),
+                (c != own && c != j).then_some(c),
+            ];
+            for b in targets.into_iter().flatten() {
                 let mut du = [0.; 3];
                 for k in 0..3 {
                     let (mut dra, mut drc, mut dist) = (0., 0., 0.);
@@ -160,7 +272,7 @@ pub(super) fn weight_derivatives(
                     }
                     du[k] = (dra - drc) / d - u * dist / d;
                 }
-                let entry = out.entry(b).or_insert([0.; 3]);
+                let entry = out.entry(b);
                 for k in 0..3 {
                     entry[k] += ds * du[k];
                 }
@@ -169,35 +281,33 @@ pub(super) fn weight_derivatives(
         value
     };
     let mut total = 0.;
-    let mut dtotal: std::collections::HashMap<usize, [f64; 3]> = std::collections::HashMap::new();
+    let mut dtotal = Sparse::new(images.len());
+    let mut slope = Sparse::new(images.len());
+    let mut local = Sparse::new(images.len());
     let mut own_value = 0.;
     for &(j, rj) in &active {
-        let mut local = std::collections::HashMap::new();
+        local.clear();
         let v = cell(j, rj, &mut local);
         total += v;
-        for (b, d) in &local {
-            let e = dtotal.entry(*b).or_insert([0.; 3]);
+        for &(b, d) in &local.entries {
+            let e = dtotal.entry(b);
             for k in 0..3 {
                 e[k] += d[k];
             }
         }
         if j == own {
             own_value = v;
-            slope = local;
+            std::mem::swap(&mut slope, &mut local);
         }
     }
-    let mut keys: Vec<usize> = dtotal.keys().cloned().collect();
-    for k in slope.keys() {
-        if !dtotal.contains_key(k) {
-            keys.push(*k);
-        }
-    }
+    let mut keys: Vec<usize> = dtotal.entries.iter().map(|e| e.0).collect();
+    keys.extend(slope.entries.iter().map(|e| e.0));
     keys.sort_unstable();
     keys.dedup();
     keys.into_iter()
         .map(|b| {
-            let s = slope.get(&b).cloned().unwrap_or([0.; 3]);
-            let t = dtotal.get(&b).cloned().unwrap_or([0.; 3]);
+            let s = slope.get(b);
+            let t = dtotal.get(b);
             (
                 b,
                 std::array::from_fn(|k| s[k] / total - own_value * t[k] / (total * total)),
@@ -207,9 +317,9 @@ pub(super) fn weight_derivatives(
 }
 
 /// The force on each nucleus from the Ewald repulsion `E_nn` (Hartree/Bohr, minus its gradient).
-pub(super) fn nuclear_repulsion_forces(
-    solid: &Solid<impl MolecularReal>,
-    grid: &PeriodicGrid,
+pub(super) fn nuclear_repulsion_forces<R: MolecularReal>(
+    solid: &Solid<R>,
+    grid: &PeriodicGrid<R>,
 ) -> Vec<[f64; 3]> {
     let z: Vec<f64> = solid.charges.clone();
     let sa = ALPHA.sqrt();
@@ -246,7 +356,8 @@ pub(super) fn nuclear_repulsion_forces(
             re += z[a] * ph.cos();
             im += z[a] * ph.sin();
         }
-        let prefactor = 4. * PI / volume * (-g2 / (4. * ALPHA)).exp() / g2;
+        let prefactor = 4. * PI / volume * (-g2 / (4. * ALPHA)).exp() / g2
+            * grid.cell.kernel_factor(*g, g2, None);
         for (a, ph) in phases.iter().enumerate() {
             // -dE/dR_a = -prefactor 2 Re[conj(S) i G z_a e^{i ph}] = 2 prefactor z_a G Im[conj(S) e^{i ph}]
             let imag = re * ph.sin() - im * ph.cos();
@@ -261,9 +372,9 @@ pub(super) fn nuclear_repulsion_forces(
 type Cx<R> = Complex<R>;
 
 /// The derivative `dE_nn/d eps` of the Ewald repulsion with respect to a homogeneous strain.
-pub(super) fn nuclear_repulsion_virial(
-    solid: &Solid<impl MolecularReal>,
-    grid: &PeriodicGrid,
+pub(super) fn nuclear_repulsion_virial<R: MolecularReal>(
+    solid: &Solid<R>,
+    grid: &PeriodicGrid<R>,
 ) -> [[f64; 3]; 3] {
     let z: Vec<f64> = solid.charges.clone();
     let sa = ALPHA.sqrt();
@@ -298,17 +409,28 @@ pub(super) fn nuclear_repulsion_virial(
             re += z[a] * ph.cos();
             im += z[a] * ph.sin();
         }
-        let e = 4. * PI / volume * (-g2 / (4. * ALPHA)).exp() / g2 * (re * re + im * im);
+        let e = 4. * PI / volume * (-g2 / (4. * ALPHA)).exp() / g2
+            * (re * re + im * im)
+            * grid.cell.kernel_factor(*g, g2, None);
+        let truncated = grid
+            .cell
+            .is_isolated()
+            .then(|| grid.cell.truncated_slope(*g, None, ALPHA));
         for i in 0..3 {
             for k in 0..3 {
                 let delta = if i == k { 1. } else { 0. };
-                vir[i][k] += e * (-delta + 2. * g[i] * g[k] / g2 + g[i] * g[k] / (2. * ALPHA));
+                vir[i][k] += e * truncated.map_or(
+                    -delta + 2. * g[i] * g[k] / g2 + g[i] * g[k] / (2. * ALPHA),
+                    |slope| slope[i][k],
+                );
             }
         }
     }
     let total: f64 = z.iter().sum();
     for (i, row) in vir.iter_mut().enumerate() {
-        row[i] += PI * total * total / (2. * ALPHA * volume);
+        row[i] += grid
+            .cell
+            .background(PI * total * total / (2. * ALPHA * volume));
     }
     vir
 }
@@ -413,17 +535,23 @@ pub enum Part {
     /// integrand `F` the partition weights are differentiated against. No kinetic, nuclear or
     /// Hartree term.
     Field,
+    /// The spin-orbit energy of the density of the state's bands (a spinor pass): no kinetic,
+    /// nuclear or Hartree term.
+    SpinOrbit,
 }
 
 impl Part {
-    fn kernel(self) -> bool {
+    pub(super) fn kernel(self) -> bool {
         matches!(self, Part::All | Part::OneBody)
     }
-    fn nuclear(self) -> bool {
+    pub(super) fn nuclear(self) -> bool {
         matches!(self, Part::All | Part::OneBody)
     }
-    fn hartree(self) -> bool {
+    pub(super) fn hartree(self) -> bool {
         matches!(self, Part::All | Part::Hartree)
+    }
+    pub(super) fn spin_orbit(self) -> bool {
+        matches!(self, Part::All | Part::OneBody | Part::SpinOrbit)
     }
 }
 
@@ -483,6 +611,30 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
     explicit_virial: Option<[[f64; 3]; 3]>,
     symmetric: bool,
 ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
+    derivatives_sweep_given(
+        solid,
+        passes,
+        basis,
+        stress,
+        explicit_virial,
+        symmetric,
+        vec![],
+    )
+}
+
+/// [`derivatives_sweep`] with the exchange-like terms of passes given by the caller (by pass;
+/// `None` or a short list: those of the pass's state): the fitted Coulomb forms of a variational
+/// state, swept on every point.
+pub(super) fn derivatives_sweep_given<R: MolecularReal>(
+    solid: &Solid<R>,
+    passes: &[(&State<R>, Part)],
+    basis: &Basis,
+    stress: bool,
+    explicit_virial: Option<[[f64; 3]; 3]>,
+    symmetric: bool,
+    given: Vec<Option<super::exchange::Terms<R>>>,
+) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
+    let mut given = given.into_iter();
     let whole = explicit_virial.is_none();
     if stress && whole && (passes.len() != 1 || passes[0].1 != Part::All) {
         return Err(crate::invalid(
@@ -501,6 +653,10 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
     let sweep: Option<&super::grid::Symmetric> = solid.symmetry_table().filter(|_| {
         symmetric
             && solid.kpoints.len() == solid.full_kpoints.len()
+            // The pairs of the exact exchange on a k mesh are reduced by the little groups:
+            // their terms are not invariant point by point.
+            && !((solid.exact_on_mesh() || solid.fit_on_mesh())
+                && passes.iter().any(|(s, _)| s.exchange_fraction != 0.))
             && passes.iter().all(|(state, _)| !splits_a_multiplet(state))
     });
     // A k mesh of the group (the k-points are the irreducible ones, so the whole-grid density
@@ -547,6 +703,10 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
             passes[0].0.channels,
         ),
     };
+    // A point moves with its owner atom, so the terms of the owner's own functions, kernel and
+    // fields cancel exactly between the two derivative accumulators. float32 drops them: each is
+    // huge near a heavy nucleus and their rounding would be the force. float64 keeps both sums.
+    let cancel_own = std::mem::size_of::<R>() == 4;
     let two = R::constant(2.);
     let half = R::constant(0.5);
     let ctx_radius: Vec<f64> = basis
@@ -605,10 +765,13 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
             } else {
                 vec![vec![[R::ZERO; 3]; n]; atoms]
             };
-            let exact = if state.exchange_fraction > 0. {
-                Some(solid.exchange_terms(state, gsym, stress)?)
-            } else {
-                None
+            // A pseudo-state of a quadratic form may carry a negative fraction.
+            let exact = match given.next().flatten() {
+                Some(terms) => Some(terms),
+                None if state.exchange_fraction != 0. => {
+                    Some(solid.exchange_terms(state, gsym, stress)?)
+                }
+                None => None,
             };
             let used: Vec<Vec<usize>> = (0..blocks)
                 .map(|b| {
@@ -758,8 +921,8 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                 let p = grid.points[point];
                 // An irreducible point stands for its whole orbit.
                 let w = match sweep {
-                    Some(s) => R::constant(grid.weight[point] * s.mult[pos]),
-                    None => R::constant(grid.weight[point]),
+                    Some(s) => grid.weight[point] * R::constant(s.mult[pos]),
+                    None => grid.weight[point],
                 };
                 let kernel_g = if !any_kernel {
                     R::ZERO
@@ -899,8 +1062,10 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                             let slope = mandacaru_basis::zora_kernel_slope(kernel_g.report());
                             for j in 0..3 {
                                 let term = w * kin_kernel * R::constant(-slope * dv[j]);
-                                dedr[at][j] += term;
-                                dedr_other[owner][j] -= term;
+                                if !(cancel_own && at == owner) {
+                                    dedr[at][j] += term;
+                                    dedr_other[owner][j] -= term;
+                                }
                                 if stress {
                                     for l in 0..3 {
                                         let sep = image[l] - grid.rules[owner].center[l];
@@ -942,8 +1107,10 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                                     for i in 0..3 {
                                         term -= ye[i].re * hs[i][j];
                                     }
-                                    dedr[orbital.atom][j] += w * term;
-                                    dedr_other[owner][j] -= w * term;
+                                    if !(cancel_own && orbital.atom == owner) {
+                                        dedr[orbital.atom][j] += w * term;
+                                        dedr_other[owner][j] -= w * term;
+                                    }
                                     if stress {
                                         for l in 0..3 {
                                             let sep = grid.rules[at].center[l] + t.vector[l]
@@ -973,7 +1140,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                     let wr = w * rho_g;
                     for j in 0..3 {
                         let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
-                        for a in 0..atoms {
+                        for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
                             nuc_total += prep.nuclear_fields[a][pos][j];
                             hart_total += prep.hartree_fields[a][pos][j];
                             dedr[a][j] -= wr * prep.nuclear_fields[a][pos][j]
@@ -989,7 +1156,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                     if let Some(ex) = &prep.exact {
                         for j in 0..3 {
                             let mut total = R::ZERO;
-                            for a in 0..atoms {
+                            for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
                                 total += ex.field[a][point][j];
                                 dedr[a][j] -= half * w * ex.field[a][point][j];
                             }
@@ -1007,9 +1174,9 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
                         - ovl;
                 }
                 // The partition weights: the integrand against the derivative of the weight.
-                let factor = R::constant(
-                    sweep.map_or(1., |s| s.mult[pos]) * grid.weight[point] / grid.share[point],
-                ) * f_g;
+                let factor = grid
+                    .weight_over_share(point, R::constant(sweep.map_or(1., |s| s.mult[pos])))
+                    * f_g;
                 for (j, d) in weight_derivatives(&grid.images, &sorted_images[owner], p, owner) {
                     let a = grid.image_of[j] as usize;
                     for k in 0..3 {
@@ -1136,7 +1303,8 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
     } else {
         [[R::ZERO; 3]; 3]
     };
-    if let (true, Some(ex)) = (whole, &preps[0].exact) {
+    // Every pass's exact exchange (the whole energy has one pass).
+    for ex in preps.iter().filter_map(|p| p.exact.as_ref()) {
         for i in 0..3 {
             for j in 0..3 {
                 explicit[i][j] += ex.virial[i][j] + ex.direct_virial[i][j];
@@ -1165,7 +1333,9 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
         None => nuclear_repulsion_virial(solid, grid),
         Some(v) => v,
     };
-    let volume = grid.cell.volume;
+    // The stress of a chain or a layer is that of its periodic directions, per the volume of the
+    // cell as given.
+    let volume = grid.cell.given_volume();
     let raw: [[f64; 3]; 3] = std::array::from_fn(|i| {
         std::array::from_fn(|j| {
             let cont = if whole {
@@ -1179,6 +1349,7 @@ pub(super) fn derivatives_sweep<R: MolecularReal>(
             (partial[i][j]).report() + enn[i][j] + cont
         })
     });
+    let raw = grid.cell.periodic_strain(raw);
     let sigma =
         std::array::from_fn(|i| std::array::from_fn(|j| 0.5 * (raw[i][j] + raw[j][i]) / volume));
     Ok((forces, Some(sigma)))

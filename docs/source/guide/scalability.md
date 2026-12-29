@@ -25,9 +25,8 @@ Two options choose how the operators are held.
   point characters. It shrinks the local state vector and the matrices built on it,
   and spends no qubit. It is refused with `shots > 0`, `ansatz="hva"`,
   `pool="qubit"` and `transfer=True`. What it saves depends on what the Hamiltonian
-  shows: H2 goes from 4 determinants to 2 and water (`HAO` basis, 0.35 Angstrom grid)
-  from 225 to 117; the further reduction on larger molecules needs orbitals that carry
-  the point-group classes. No memory
+  shows: measured on the `NAO-AE` `SZ` basis, H2 goes from 4 determinants to 2 and
+  water (frozen oxygen 1s) from 225 to 65. No memory
   saving has been measured. [The options reference](#options-reference) has the counts
   and what the restricted basis does not hold.
 * `sparse` is `True` or `False` and holds the operators in compressed sparse
@@ -43,7 +42,7 @@ from mandacaru import Mandacaru
 atoms = molecule("LiH")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis="HAO",
+                       basis={"name": "NAO-AE", "size": "SZ"},
                        grid_spacing=0.25,
                        pool="fermionic",
                        sector=True,
@@ -178,6 +177,16 @@ truncation. A truncation breaks the point-group zeros of a Hamiltonian, so in
 general it can raise the number of Pauli terms: the representation lowers memory,
 not the measurement count.
 
+At `truncation=0` the two operators agree coefficient by coefficient to
+$10^{-12}$ Ha, but the term counts need not be equal. The double factorization
+drops two-body strings at or below $10^{-12}$ Ha, while the dense operator keeps
+the roundoff strings of the point-group zeros that its integrals leave. Measured
+on `NAO-AE` `DZP` (level 0): H$_2$O with 6 active orbitals has 935 (dense) against
+779 strings with the Cholesky factors, 1079 against 1071 with `ri-lvl` and 551
+against 551 with `ri-v`; LiH with 5 active orbitals has 276 against 276 for all
+three. Above 0 the count can rise: at 0.01 eV the same H$_2$O has 1079, 1079 and
+1031 strings and LiH 360, 344 and 276.
+
 A double-factorized model has no dense tensor, and what needs one raises
 `NotImplementedError` naming the representation: `mp2_natural_orbitals()` and the model's
 `two_body`. `measurement_scheme="double-factorized"` needs none: it measures the model's own
@@ -210,8 +219,8 @@ peak process memory was measured; the representation is for larger $n$, where $n
 outgrows the number of leaves times $n^2$. At a truncation of 0 its ground energy equals the
 dense model's to 6e-12 Ha on 16 spinors and 4e-14 Ha with a frozen pair; at truncations of
 1e-6 to 1e-2 Ha the change of the exact ground energy (1.8e-11 to 1.5e-5 Ha) stays inside the
-bound (4.6e-9 to 9.6e-3 Ha). Its force is the dense force at a truncation of 0 and
-raises `NotImplementedError` above it; its `measurement_scheme="double-factorized"`
+bound (4.6e-9 to 9.6e-3 Ha). Its force is the derivative of its truncated energy (the
+dense force at a truncation of 0); its `measurement_scheme="double-factorized"`
 measures the model's own leaves with complex Givens networks, so the measured operator is the
 model's operator, truncation included.
 

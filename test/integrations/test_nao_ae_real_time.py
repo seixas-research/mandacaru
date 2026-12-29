@@ -120,3 +120,17 @@ def test_a_core_level_width_splits_the_requested_step_into_stable_sub_steps():
     rt = atoms.calc.get_real_time(duration=0.03, time_step=0.005, direction="z", strength=0.01)
     assert len(rt.times) == 7
     assert rt.step_width < 4 and rt.worst_norm_error < 1e-10 and np.isfinite(rt.dipole).all()
+
+
+@pytest.mark.parametrize("precision, bound", [("float64", 1e-10), ("float32", 1e-4)])
+def test_a_kick_that_no_orbital_pair_couples_runs_and_moves_nothing(precision, bound):
+    """H2 in the minimal basis holds only s functions: the default kick, across the bond, has a
+    generator of rounding noise alone."""
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.75]])
+    atoms.calc = Mandacaru(method="dft", xc="pbe", precision=precision,
+                           basis={"name": "NAO-AE", "size": "SZ"})
+    rt = atoms.calc.get_real_time(duration=0.1, time_step=0.02, strength=0.02)
+    assert rt.worst_norm_error < bound
+    # No response across the bond; along it only the propagation's drift from the reference
+    # (1.7e-6 at float64), against 1e-2 for a kick that couples.
+    assert np.abs(rt.dipole).max() < 1e-4

@@ -57,6 +57,12 @@ pub trait Symmetric<T: Real = f64> {
     /// no root; it keeps the trial vectors of an operator that is applied block by block in one
     /// block each. The default leaves the vector as it is.
     fn clean(&self, _vector: &mut DVector<T>) {}
+    /// The orthonormal columns the search starts from, `count` per block for an operator of
+    /// several uncoupled blocks (a search only reaches the blocks its start has weight in). The
+    /// default starts from the `count` unit vectors of the lowest diagonal entries.
+    fn starts(&self, _count: usize) -> Option<DMatrix<T>> {
+        None
+    }
 }
 
 /// The two symmetric operators of a paired problem.
@@ -70,6 +76,10 @@ pub trait Paired<T: Real = f64> {
     fn difference(&self, block: &DMatrix<T>) -> Result<DMatrix<T>>;
     /// As [`Symmetric::clean`].
     fn clean(&self, _vector: &mut DVector<T>) {}
+    /// As [`Symmetric::starts`].
+    fn starts(&self, _count: usize) -> Option<DMatrix<T>> {
+        None
+    }
 }
 
 /// The roots of [`lowest`].
@@ -415,7 +425,8 @@ fn search<T: Real>(
         ));
     }
     let limit = options.max_subspace.max(2 * k + 2).min(n);
-    let mut v = start(&diagonal, initial_count(options, n));
+    let count = initial_count(options, n);
+    let mut v = op.starts(count).unwrap_or_else(|| start(&diagonal, count));
     if let Some(seeds) = seeds {
         let columns: Vec<DVector<T>> = seeds.column_iter().map(|c| c.into_owned()).collect();
         v = extend(&v, &columns);
@@ -531,7 +542,8 @@ pub fn lowest_paired<T: Real>(op: &impl Paired<T>, options: &Options<T>) -> Resu
         ));
     }
     let limit = options.max_subspace.max(4 * k + 4).min(n);
-    let mut v = start(&diagonal, initial_count(options, n));
+    let count = initial_count(options, n);
+    let mut v = op.starts(count).unwrap_or_else(|| start(&diagonal, count));
     let mut sum = op.sum(&v)?;
     let mut difference = op.difference(&v)?;
     let mut applications = v.ncols();

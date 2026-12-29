@@ -12,7 +12,7 @@ from mandacaru import Mandacaru
 def setup():
     return Mandacaru(
         method="rhf",
-        basis={"name": "HAO", "virtual_orbitals": 1},
+        basis={"name": "NAO-AE", "size": "DZ"},
         grid_spacing=0.5,
         parallelization={"threads": 1},
         atoms=Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5] * 3),
@@ -97,7 +97,7 @@ def test_symmetry_selection_keeps_atomic_p_multiplets_whole():
     with Mandacaru(
         method="rhf",
         atoms=atoms,
-        basis={"name": "HAO", "virtual_orbitals": 2},
+        basis={"name": "NAO-AE", "size": "DZP"},
         grid_spacing=0.3,
         parallelization={"threads": 1},
     ) as calc:
@@ -148,7 +148,12 @@ def test_threshold_and_occupied_count_preserve_frozen_density_and_hartree_fock_e
             gamma=np.zeros((4, 4), complex), model=frozen, quantity="density"
         )
         assert sum(values["occupations"]) == pytest.approx(2.0, abs=1e-12)
-        assert values["integral"] == pytest.approx(2.0, abs=1e-11)
+        # The frozen density is the Hartree-Fock density, on the same grid. NAO-AE orbitals are
+        # orthonormal on their atom-centered grid, so the coarse uniform grid of the field
+        # integrates the two electrons only to its quadrature error.
+        full = reference.observables(quantity="density")
+        assert values["integral"] == pytest.approx(full["integral"], abs=1e-11)
+        assert values["integral"] == pytest.approx(2.0, abs=0.1)
 
 
 @pytest.mark.parametrize("method", ["adapt-vqe", "subspace-adapt-vqe"])
@@ -157,7 +162,7 @@ def test_quantum_result_retains_selected_orbitals_for_every_state_after_close(me
     with Mandacaru(
         method=method,
         atoms=atoms,
-        basis={"name": "HAO", "virtual_orbitals": 1},
+        basis={"name": "NAO-AE", "size": "DZ"},
         grid_spacing=0.5,
         active_space={"method": "mp2", "orbitals": 3},
         parallelization={"threads": 1},
@@ -194,7 +199,7 @@ def test_kohn_sham_mp2_and_dlpno_mp2_selection_produces_valid_occupations():
             method="dft",
             xc="lda",
             atoms=atoms,
-            basis={"name": "HAO", "virtual_orbitals": 1},
+            basis={"name": "NAO-AE", "size": "DZ"},
             grid_spacing=0.5,
             parallelization={"threads": 1},
         ) as calc:
@@ -207,3 +212,34 @@ def test_kohn_sham_mp2_and_dlpno_mp2_selection_produces_valid_occupations():
             assert occs is not None
             assert np.all((occs >= -1e-12) & (occs <= 2.0 + 1e-12))
             assert np.sum(occs) == pytest.approx(2.0, abs=1e-10)
+
+
+def test_the_adapt_forces_of_water_in_localized_orbitals_are_mirror_images():
+    """A C2v water with a ``dlpno-mp2`` active space (Boys-localized orbitals): the mirror that
+    swaps the two hydrogens swaps their forces."""
+    atoms = Atoms("OH2", positions=[[0, 0, 0.119], [0, 0.763, -0.477], [0, -0.763, -0.477]])
+    with Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, max_iterations=1,
+                   active_space={"method": "dlpno-mp2", "frozen": 1, "orbitals": 4}, trace=False,
+                   parallelization={"threads": 2}, atoms=atoms):
+        forces = atoms.get_forces()
+    assert forces[2] == pytest.approx(forces[1] * [1, -1, 1], abs=1e-7)
+    assert np.abs(forces[0, :2]).max() < 1e-7
+
+
+@pytest.mark.parametrize("symbols, positions, frozen, orbitals", [
+    # Two linear molecules whose localized orbitals have a soft mode about the axis (pair
+    # rotations alone do not finish within their sweep limit on HF), and a bent one.
+    ("HF", [[0, 0, 0], [0.02, 0.03, 0.95]], 1, 5),
+    ("N2", [[0, 0, 0], [0.02, 0.03, 1.10]], 2, 6),
+    ("OH2", [[0, 0, 0.119], [0, 0.763, -0.477], [0, -0.763, -0.477]], 1, 5),
+])
+def test_the_boys_orbitals_of_dlpno_mp2_converge(symbols, positions, frozen, orbitals):
+    atoms = Atoms(symbols, positions=positions)
+    with Mandacaru(method="rhf", atoms=atoms, basis={"name": "NAO-AE", "size": "SZ"},
+                   parallelization={"threads": 1}) as calc:
+        atoms.get_potential_energy()
+        selected = calc.native_reference.active_model(
+            json.dumps({"method": "dlpno-mp2", "frozen": frozen, "orbitals": orbitals}))
+        occupations = selected.selection_occupations
+        assert selected.n_spatial_orbitals == orbitals
+        assert np.all((occupations >= -1e-12) & (occupations <= 2.0 + 1e-12))

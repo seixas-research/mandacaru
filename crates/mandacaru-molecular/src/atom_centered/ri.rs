@@ -179,11 +179,10 @@ pub(crate) fn at_points<R: MolecularReal>(orbitals: &[Orbital], points: &[[f64; 
     let columns: Vec<Vec<R>> = points
         .par_iter()
         .map(|p| {
-            let point = p.map(R::constant);
             let mut memo = RadialMemo::<R>::default();
             orbitals
                 .iter()
-                .map(|o| o.evaluate_with_in(point, &mut memo))
+                .map(|o| o.evaluate_from_in(*p, &mut memo))
                 .collect()
         })
         .collect();

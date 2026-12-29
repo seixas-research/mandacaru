@@ -477,7 +477,8 @@ fn an_explicit_seed_selects_between_the_orbital_patterns_of_a_ni_atom() {
 
 /// The integer starts are the orbital choices of the moment seed: ten for the three minority d
 /// electrons of the Ni atom, ten for an ordered pair of sites (they share one choice), none for
-/// an explicit seed or a fractional electron count.
+/// an explicit seed or a moment that leaves a spin channel a fractional count. A fractional
+/// reference occupation of the dataset (3d8.375) starts from its nearest integer.
 #[test]
 fn the_integer_starts_are_the_orbital_choices_of_the_moment_seed() {
     let ctx = context();
@@ -521,6 +522,13 @@ fn the_integer_starts_are_the_orbital_choices_of_the_moment_seed() {
         assert_eq!(diagonal(&start[0]), diagonal(&start[3]));
         assert_eq!(diagonal(&start[1]), diagonal(&start[2]));
     }
+    let mut fraction = load(&ctx, "ni_atom_7");
+    fraction.hubbard.as_mut().unwrap().shells[0].seed = Seed::Moment {
+        n_electrons: 8.375,
+        moment: 2.,
+    };
+    let rounded = fraction.hubbard.as_ref().unwrap();
+    assert_eq!(rounded.integer_starts(&fraction).unwrap().len(), 10);
     let mut explicit = load(&ctx, "ni_atom_7");
     let matrices = explicit.hubbard.as_ref().unwrap().seed(2).unwrap();
     explicit.hubbard.as_mut().unwrap().shells[0].seed = Seed::Occupations(matrices);

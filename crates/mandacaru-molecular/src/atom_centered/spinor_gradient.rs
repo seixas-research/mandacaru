@@ -60,6 +60,19 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
     densities: &SpinorDensities<R>,
     given: Option<&XcFields<R>>,
 ) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
+    spinor_terms_with(engine, basis, functional, densities, given, true)
+}
+
+/// [`spinor_terms`], without the grid's Coulomb (Hartree) terms when `coulomb` is false (a
+/// Hartree-Fock state of fitted integrals takes the fit's).
+fn spinor_terms_with<R: MolecularReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    functional: &str,
+    densities: &SpinorDensities<R>,
+    given: Option<&XcFields<R>>,
+    coulomb: bool,
+) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
     let definition = mandacaru_models::functional(functional)?.semilocal;
     let gradient = definition.gradient();
     let n = engine.grid.len();
@@ -72,7 +85,13 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
     let half = R::constant(0.5);
     // The charge and the Hartree and nuclear potentials.
     let rho_total = engine.density(&ao[0]);
-    let hartree = engine.hartree_symmetric(&rho_total)?.1;
+    // The density the grid's Hartree potential and fields are taken of.
+    let hartree_density = if coulomb {
+        rho_total.clone()
+    } else {
+        vec![R::ZERO; n]
+    };
+    let hartree = engine.hartree_symmetric(&hartree_density)?.1;
     let external = engine.nuclear_potential();
     // The four channel densities and their gradients, and the exchange-correlation fields.
     // A state invariant under the point group of the grid sweeps the orbit representatives with
@@ -163,25 +182,10 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
         }
     };
     let (scalar, vector, eps) = (&xc.potential, &xc.flux, &xc.density);
-    // Hellmann-Feynman: the charge against the derivative of -Z/|r - R| with respect to R.
-    let mut hellmann_feynman = vec![R::ZERO; 3 * atoms];
-    for (b, (center, &z)) in engine.grid.centers.iter().zip(&engine.charges).enumerate() {
-        for k in 0..3 {
-            hellmann_feynman[3 * b + k] = mandacaru_models::grid_xc::chunked_sum((0..n).map(|g| {
-                let p = engine.grid.points[g];
-                let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-                let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
-                -R::constant(z * d[k] / r3) * rho_total[g] * weights[g]
-            }));
-        }
-    }
-    let fields = super::hartree::atom_gradients(&engine.grid, engine.lmax, &rho_total)?;
-    let c_total = real_product(&ao[0], &engine.phi);
-    let mut moving = vec![[R::ZERO; 3]; m];
-    let mut overlap = vec![[R::ZERO; 3]; m];
-    let mut so_moving = vec![[R::ZERO; 3]; m];
-    let mut grid_term = vec![R::ZERO; 3 * atoms];
-    let distances = pair_distances(&engine.grid.centers);
+    // As in the collinear sweep: a point moves with its owner atom, so the terms of the owner's own
+    // nucleus, functions, kernel, spin-orbit potential and field cancel exactly between the two
+    // derivative accumulators. float32 drops them; float64 keeps both sums.
+    let cancel_own = std::mem::size_of::<R>() == 4;
     let owner_of = |g: usize| -> usize {
         engine
             .grid
@@ -190,6 +194,28 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
             .position(|a| g >= a.first && g < a.first + a.radial.len() * a.angular)
             .unwrap_or(0)
     };
+    // Hellmann-Feynman: the charge against the derivative of -Z/|r - R| with respect to R.
+    let mut hellmann_feynman = vec![R::ZERO; 3 * atoms];
+    for (b, (center, &z)) in engine.grid.centers.iter().zip(&engine.charges).enumerate() {
+        for k in 0..3 {
+            hellmann_feynman[3 * b + k] = mandacaru_models::grid_xc::chunked_sum((0..n).map(|g| {
+                if cancel_own && owner_of(g) == b {
+                    return R::ZERO;
+                }
+                let p = engine.grid.points[g];
+                let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
+                -R::constant(z * d[k] / r3) * rho_total[g] * weights[g]
+            }));
+        }
+    }
+    let fields = super::hartree::atom_gradients(&engine.grid, engine.lmax, &hartree_density)?;
+    let c_total = real_product(&ao[0], &engine.phi);
+    let mut moving = vec![[R::ZERO; 3]; m];
+    let mut overlap = vec![[R::ZERO; 3]; m];
+    let mut so_moving = vec![[R::ZERO; 3]; m];
+    let mut grid_term = vec![R::ZERO; 3 * atoms];
+    let distances = pair_distances(&engine.grid.centers);
     // G_c[a, b] = Im(P_c)_ba: the spin-orbit energy is `sum_c tr(G_c^T A_c)` of the antisymmetric
     // matrices `A_c` of the operator.
     let g_mats: Vec<DMatrix<R>> = densities.imaginary.iter().map(|i| i.transpose()).collect();
@@ -247,6 +273,8 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
             let charge = c == 0;
             for g in 0..count {
                 let point = chunk[g];
+                let owner = owner_of(point);
+                let own = |atom: usize| cancel_own && atom == owner;
                 let u = if charge {
                     external[point] + hartree[point] + scalar[c][point]
                 } else {
@@ -294,7 +322,12 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                     let vn = external[point];
                     let point_xyz = engine.grid.points[point];
                     let mut gvn = [0.; 3];
-                    for (center, &z) in engine.grid.centers.iter().zip(&engine.charges) {
+                    for (b, (center, &z)) in
+                        engine.grid.centers.iter().zip(&engine.charges).enumerate()
+                    {
+                        if own(b) {
+                            continue;
+                        }
                         let dv: [f64; 3] = std::array::from_fn(|k| point_xyz[k] - center[k]);
                         let r3 = dv.iter().map(|x| x * x).sum::<f64>().powf(1.5);
                         for k in 0..3 {
@@ -304,20 +337,33 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                     f_value[g] += kg * tau_s + vn * rho_s;
                     kinetic_sum[g] += tau_s;
                     for k in 0..3 {
-                        let mut t = gtau[k] * (kg + vt)
-                            + (vn + scalar[c][point]) * grho[k]
-                            + rho_s * R::constant(gvn[k]);
-                        for i in 0..3 {
-                            t += v[i] * hrho[k][i];
+                        // float32 takes the orbitals' part from the other atoms' functions, in
+                        // the loop below.
+                        let mut t = if cancel_own {
+                            rho_s * R::constant(gvn[k])
+                        } else {
+                            gtau[k] * (kg + vt)
+                                + (vn + scalar[c][point]) * grho[k]
+                                + rho_s * R::constant(gvn[k])
+                        };
+                        if !cancel_own {
+                            for i in 0..3 {
+                                t += v[i] * hrho[k][i];
+                            }
                         }
                         if relativistic {
                             let slope_k = zora_kernel_slope(kg.report());
-                            let sum: f64 = atom_slopes[g].iter().map(|d| d[k]).sum();
+                            let sum: f64 = atom_slopes[g]
+                                .iter()
+                                .enumerate()
+                                .filter(|(b, _)| !own(*b))
+                                .map(|(_, d)| d[k])
+                                .sum();
                             t += tau_s * R::constant(slope_k * sum);
                         }
                         f_grad[g][k] += t;
                     }
-                } else {
+                } else if !cancel_own {
                     for k in 0..3 {
                         let mut t = scalar[c][point] * grho[k] + gtau[k] * vt;
                         for i in 0..3 {
@@ -327,6 +373,9 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                     }
                 }
                 for a in 0..m {
+                    if own(basis.orbitals[a].atom) {
+                        continue;
+                    }
                     let ca = cm[(a, g)];
                     let cda = [cd[0][(a, g)], cd[1][(a, g)], cd[2][(a, g)]];
                     let first_part = u * ca + v[0] * cda[0] + v[1] * cda[1] + v[2] * cda[2];
@@ -337,6 +386,9 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                                 * (v[i] * ca + half * (kg + vt) * cda[i]);
                         }
                         moving[a][k] += w * sum;
+                        if cancel_own {
+                            f_grad[g][k] += two * sum;
+                        }
                     }
                 }
             }
@@ -394,6 +446,8 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                 let (per_atom, big_k, dk) = &per_point[g];
                 let w = wt[chunk[g]];
                 let big_k = big_k.map(R::constant);
+                let owner = owner_of(chunk[g]);
+                let own = |atom: usize| cancel_own && atom == owner;
                 // q[c][j] = phi . X[c][j].
                 let mut q = [[R::ZERO; 3]; 3];
                 for c in 0..3 {
@@ -409,8 +463,23 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                 for k in 0..3 {
                     let mut t = R::ZERO;
                     for &(c, i, j, sign) in &CROSS {
-                        let mut inner = R::constant(dk[i][k]) * q[c][j];
+                        // The potential's own gradient at the point: in float32 the other atoms'
+                        // part of it (the whole is minus the sum of the per-atom derivatives).
+                        let slope = if cancel_own {
+                            -per_atom
+                                .iter()
+                                .enumerate()
+                                .filter(|(b, _)| !own(*b))
+                                .map(|(_, d)| d[i][k])
+                                .sum::<f64>()
+                        } else {
+                            dk[i][k]
+                        };
+                        let mut inner = R::constant(slope) * q[c][j];
                         for a in 0..m {
+                            if own(basis.orbitals[a].atom) {
+                                continue;
+                            }
                             inner += big_k[i]
                                 * (dphi[k][(a, g)] * x[c][j][(a, g)]
                                     - z[c][(a, g)] * hessian[slot(k, j)][(a, g)]);
@@ -421,6 +490,9 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                 }
                 // The orbitals' motion with their atoms (first and second derivatives).
                 for a in 0..m {
+                    if own(basis.orbitals[a].atom) {
+                        continue;
+                    }
                     for k in 0..3 {
                         let mut t = R::ZERO;
                         for &(c, i, j, sign) in &CROSS {
@@ -433,7 +505,7 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
                     }
                 }
                 // The potential follows each atom.
-                for (b, d) in per_atom.iter().enumerate() {
+                for (b, d) in per_atom.iter().enumerate().filter(|(b, _)| !own(*b)) {
                     for k in 0..3 {
                         let mut t = R::ZERO;
                         for &(c, i, j, sign) in &CROSS {
@@ -447,15 +519,19 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
         for g in 0..count {
             let w = wt[chunk[g]];
             let (mut rho_w, mut grad_w) = (R::ZERO, [R::ZERO; 3]);
+            let owner = owner_of(chunk[g]);
+            let own = |atom: usize| cancel_own && atom == owner;
             for a in 0..m {
                 rho_w += phi[(a, g)] * w_phi[(a, g)];
+                if own(basis.orbitals[a].atom) {
+                    continue;
+                }
                 for k in 0..3 {
                     overlap[a][k] += w * dphi[k][(a, g)] * w_phi[(a, g)];
                     grad_w[k] += two * dphi[k][(a, g)] * w_phi[(a, g)];
                 }
             }
             let p = chunk[g];
-            let owner = owner_of(p);
             let cell = engine.grid.cell[p];
             f_value[g] += eps[p] - rho_w + rho_total[p] * hartree[p];
             let mut grad_rho = [R::ZERO; 3];
@@ -466,12 +542,21 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
             }
             for k in 0..3 {
                 let mut field = R::ZERO;
-                for atom_field in &fields {
-                    field += atom_field[p][k];
-                }
-                f_grad[g][k] += hartree[p] * grad_rho[k] + half * rho_total[p] * field;
                 for (b, atom_field) in fields.iter().enumerate() {
-                    grid_term[3 * b + k] -= half * w * rho_total[p] * atom_field[p][k];
+                    if !own(b) {
+                        field += atom_field[p][k];
+                    }
+                }
+                // (The Hartree potential's part of the orbitals is in the float32 loop above.)
+                f_grad[g][k] += if cancel_own {
+                    half * rho_total[p] * field
+                } else {
+                    hartree[p] * grad_rho[k] + half * rho_total[p] * field
+                };
+                for (b, atom_field) in fields.iter().enumerate() {
+                    if !own(b) {
+                        grid_term[3 * b + k] -= half * w * rho_total[p] * atom_field[p][k];
+                    }
                 }
             }
             for k in 0..3 {
@@ -479,7 +564,7 @@ pub(crate) fn spinor_terms<R: MolecularReal>(
             }
             if relativistic {
                 let slope_k = zora_kernel_slope(engine.kernel[p].report());
-                for (b, d) in atom_slopes[g].iter().enumerate() {
+                for (b, d) in atom_slopes[g].iter().enumerate().filter(|(b, _)| !own(*b)) {
                     for k in 0..3 {
                         grid_term[3 * b + k] -= w * kinetic_sum[g] * R::constant(slope_k * d[k]);
                     }
@@ -546,7 +631,37 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return Err(invalid("a spinor state holds one 2m x 2m density"));
         }
         let h = one_body(self)?;
-        let evaluation = evaluate(self, &h, d, name)?;
+        let mut evaluation = evaluate(self, &h, d, name)?;
+        // A density-fitted Hartree-Fock state holds the fit's Coulomb term, not the grid's (a
+        // Kohn-Sham state's is the grid's): the evaluation takes it, in the energy and the Fock
+        // matrix.
+        let fitted_coulomb = state.functional.is_none() && self.fitted();
+        if fitted_coulomb {
+            let part = noncollinear::component(d, m, 0).map(|v| v.re);
+            let charge = (&part + part.transpose()) * R::constant(0.5);
+            let (grid_energy, grid_matrix) = engine.coulomb(&(l * &charge * l.transpose()))?;
+            let eri = self.grid_eri()?;
+            let rank = eri
+                .factor_count()
+                .ok_or_else(|| invalid("the fit holds no factors"))?;
+            let mut fit_matrix = DMatrix::<R>::zeros(m, m);
+            for column in 0..rank {
+                let factor = eri.factor(column);
+                let weight = factor.dot(&charge);
+                fit_matrix += factor * weight;
+            }
+            let on_grid = l.transpose() * grid_matrix * l;
+            let delta = &fit_matrix - (&on_grid + on_grid.transpose()) * R::constant(0.5);
+            for s in 0..2 {
+                for a in 0..m {
+                    for b in 0..m {
+                        evaluation.fock[(s * m + a, s * m + b)] +=
+                            Complex::new(delta[(a, b)], R::ZERO);
+                    }
+                }
+            }
+            evaluation.energy += R::constant(0.5) * fit_matrix.dot(&charge) - grid_energy;
+        }
         // A Hartree-Fock state's Coulomb energy comes from the Cholesky factors of the pair matrix,
         // that of the evaluation from the multipole solver: they agree to the factorization.
         let floor = if state.functional.is_some() {
@@ -589,7 +704,20 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             weighted,
         };
         let (hf, mut pulay, mut grid_term) =
-            spinor_terms(engine, &self.basis, name, &densities, None)?;
+            spinor_terms_with(engine, &self.basis, name, &densities, None, !fitted_coulomb)?;
+        if fitted_coulomb {
+            let (coulomb_pulay, coulomb_grid) =
+                crate::atom_centered::ri_gradient::fitted_coulomb_gradient(
+                    &self.context,
+                    engine,
+                    &self.basis,
+                    &[(R::ONE, densities.pauli[0].clone())],
+                )?;
+            for i in 0..pulay.len() {
+                pulay[i] += coulomb_pulay[i];
+                grid_term[i] += coulomb_grid[i];
+            }
+        }
         let (omega, fraction) = mandacaru_models::functional(name)?
             .screened_exchange
             .unwrap_or((0., 0.));
@@ -618,15 +746,27 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 block(0, |c| c.im),
                 block(1, |c| c.im),
             ];
-            let (exchange_pulay, exchange_grid) = super::spinor_exchange::spinor_exchange_gradient(
-                engine,
-                &self.basis,
-                &components,
-                fraction,
-                omega,
-                exchange_wedge,
-                0,
-            )?;
+            // Fitted integrals: the exchange of the energy is the fit's, so is its derivative.
+            let (exchange_pulay, exchange_grid) = if self.fitted() {
+                crate::atom_centered::ri_gradient::fitted_spinor_exchange_gradient(
+                    &self.context,
+                    engine,
+                    &self.basis,
+                    &components,
+                    fraction,
+                    omega,
+                )?
+            } else {
+                super::spinor_exchange::spinor_exchange_gradient(
+                    engine,
+                    &self.basis,
+                    &components,
+                    fraction,
+                    omega,
+                    exchange_wedge,
+                    0,
+                )?
+            };
             for i in 0..pulay.len() {
                 pulay[i] += exchange_pulay[i];
                 grid_term[i] += exchange_grid[i];

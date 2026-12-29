@@ -1014,7 +1014,7 @@ fn the_windows_are_smooth_and_compact() {
     assert_eq!(window_at(8., 8., 0.), 0.);
     assert_eq!(mask_at(1., 2., 3.), 1.);
     assert_eq!(mask_at(3., 2., 3.), 0.);
-    assert!((mask_at(2.5, 2., 3.) - 0.5).abs() < 1e-15);
+    assert!((mask_at(2.5_f64, 2., 3.) - 0.5).abs() < 1e-15);
     assert_eq!(mask_at(0.5, 1., 1.), 1.);
     assert_eq!(mask_at(1.5, 1., 1.), 0.);
 }

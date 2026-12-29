@@ -62,23 +62,19 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     }
 
     /// The tables, when the cache was asked for and fits.
-    pub(super) fn images(&self, grid: &PeriodicGrid) -> Option<&Images<R>> {
+    pub(super) fn images(&self, grid: &PeriodicGrid<R>) -> Option<&Images<R>> {
         if !self.cached.load(Ordering::Relaxed) {
             return None;
         }
         self.images.get_or_init(|| self.build_images(grid)).as_ref()
     }
 
-    fn build_images(&self, grid: &PeriodicGrid) -> Option<Images<R>> {
+    fn build_images(&self, grid: &PeriodicGrid<R>) -> Option<Images<R>> {
         let near = self.near_all(grid);
         let (n, atoms, nlm) = (near.len(), grid.rules.len(), count(self.lmax));
         let size = std::mem::size_of::<R>();
         let stride: usize = self.reach.iter().map(|r| 2 * (*r as usize) + 1).sum();
-        let nodes: Vec<Vec<R>> = grid
-            .rules
-            .iter()
-            .map(|r| r.radial.r.iter().map(|&v| R::constant(v)).collect())
-            .collect();
+        let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
         // The image geometry is formed in `R`: each image vector is narrowed once, and its
         // length and direction are `R` arithmetic.
         let vector = |delta: [f64; 3]| delta.map(R::constant);
@@ -206,7 +202,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// coefficients of the model, the cell mean and the constant: the point sums of the map.
     pub(super) fn potential_cached(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         images: &Images<R>,
         potential: &[Vec<R>],
         rho_g: &[(R, R)],
@@ -257,7 +253,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     #[allow(clippy::type_complexity)]
     pub(super) fn adjoint_parts_cached(
         &self,
-        grid: &PeriodicGrid,
+        grid: &PeriodicGrid<R>,
         images: &Images<R>,
         y: &[R],
     ) -> Vec<(Vec<Vec<R>>, Vec<(R, R)>)> {

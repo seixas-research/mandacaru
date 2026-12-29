@@ -25,7 +25,7 @@ def helium(size=4.5, copies=1, pbc=True, **options):
     ("periodic_scf_options", {"periodic_scf_options": {"mixing": 0.3}}, "dft"),
     ("tetrahedron", {"smearing": "tetrahedron"}, "dft"),
     ("active_space", {"active_space": {"orbitals": 1}}, "dft"),
-    ("localization", {"embedding": {"active_atoms": [0], "localization": "spade"}}, "vqe"),
+    ("localization", {"embedding": {"active_atoms": [0], "localization": "mlwf", "wannier": {"centers": [[2.25, 2.25, 2.25]]}}}, "vqe"),
     ("gygi-baldereschi", {"xc": "pbe0", "exxdiv_treatment": "gygi-baldereschi"}, "dft"),
 ])
 def test_an_option_a_crystal_does_not_build_raises_naming_it(name, options, method):
@@ -50,14 +50,44 @@ def test_a_saved_crystal_state_is_a_parquet_file_that_starts_the_next_run(tmp_pa
     assert path.read_bytes()[:4] == b"PAR1" and path.read_bytes()[-4:] == b"PAR1"
     loaded = hydrogen(0.74, load_state=path)
     assert abs(loaded.get_potential_energy() - energy) < 1e-8
-    assert loaded.calc.result._raw["iterations"] < saved.calc.result._raw["iterations"]
+    assert loaded.calc.result._raw["n_iterations"] < saved.calc.result._raw["n_iterations"]
+    assert saved.calc.result.optimizer_failures == []
     with pytest.raises(Exception, match="another problem"):
         hydrogen(0.80, load_state=path).get_potential_energy()
 
 
-def test_a_slab_raises():
-    with pytest.raises(NotImplementedError, match="periodic along some axes only"):
-        helium(pbc=[True, True, False], kpts=(1, 1, 1)).get_potential_energy()
+def hydrogen_chain(**options):
+    """Two H atoms per 2 A cell, 0.6 A apart: a compressed bond of a chain along x."""
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0.6, 0, 0]], cell=[2.0, 8.0, 8.0], pbc=[True, False, False])
+    atoms.calc = Mandacaru(txt=None, **options)
+    return atoms
+
+
+def test_a_default_basis_hydrogen_chain_runs_its_energy_and_forces():
+    atoms = hydrogen_chain(method="dft", xc="lda", kpts=(2, 1, 1))
+    assert atoms.get_potential_energy() < -25.0
+    forces = atoms.get_forces()
+    assert forces[0, 0] < -1.0 and forces[1, 0] > 1.0
+    assert np.abs(forces.sum(axis=0)).max() < 1e-4 and np.abs(forces[:, 1:]).max() < 1e-4
+    with pytest.raises(NotImplementedError, match="chain or a layer"):
+        atoms.calc.get_elastic_constants()
+
+
+def test_a_quantum_method_on_a_chain_has_bands_and_a_spectral_function():
+    # One H per 1 A cell; the two-cell supercell is shorter than the orbitals reach.
+    atoms = Atoms("H", positions=[[0, 0, 0]], cell=[1.0, 8.0, 8.0], pbc=[True, False, False])
+    atoms.calc = Mandacaru(method="adapt-vqe", basis=BASIS, kpts={"size": (2, 1, 1), "gamma": True}, txt=None)
+    atoms.get_potential_energy()
+    calc = atoms.calc
+    np.testing.assert_allclose(calc.kpoints, [[0, 0, 0], [0.5, 0, 0]])
+    levels = calc.bands()
+    assert levels.shape == (2, 1) and levels[0, 0] < levels[1, 0]
+    weights = calc.band_weights()  # quasiparticle weights of the correlated state
+    assert weights.shape == (2, 1) and np.all(weights > 0.9) and np.all(weights <= 1 + 1e-8)
+    spectrum = calc.get_spectral_function()
+    np.testing.assert_allclose(spectrum.sum_rule, 1.0, atol=1e-6)
+    bands = calc.band_structure(path="GX", npoints=5)
+    assert np.all(np.isfinite(bands.energies)) and bands.energies.shape[1] == 5
 
 
 def test_the_energy_of_a_k_mesh_of_a_quantum_method_is_per_cell():
@@ -113,6 +143,16 @@ def test_the_band_structure_along_a_path_through_the_scf_k_points_gives_the_scf_
     assert np.allclose(np.asarray(bands.energies)[0, 0], levels, atol=1e-4)
 
 
+def test_the_run_log_of_a_crystal_names_the_requested_basis_size(tmp_path):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[3.0, 3.0, 3.0], pbc=True)
+    log = tmp_path / "run.log"
+    atoms.calc = Mandacaru(method="dft", xc="lda", basis=BASIS, kpts=(1, 1, 1), txt=str(log))
+    atoms.get_potential_energy()
+    text = log.read_text()
+    block = text[text.index("[BASIS]"):].split("\n[", 1)[0]
+    assert "size: SZ" in block and "DZP" not in block
+
+
 def test_the_per_atom_moments_of_a_spin_polarized_crystal_sum_to_its_moment():
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 3.0]], cell=[8.0, 8.0, 8.0], pbc=True)
     atoms.set_initial_magnetic_moments([1.0, 1.0])
@@ -120,6 +160,19 @@ def test_the_per_atom_moments_of_a_spin_polarized_crystal_sum_to_its_moment():
     atoms.get_potential_energy()
     moments = atoms.get_magnetic_moments()
     assert moments.sum() == pytest.approx(2.0, abs=0.2) and (moments > 0.5).all()
+
+
+@pytest.mark.parametrize("symmetry", (True, False))
+def test_the_per_atom_moments_of_a_ferromagnetic_spinor_chain_sum_to_its_moment(symmetry):
+    atoms = Atoms("H2", positions=[[0, 0, 0], [3.0, 0, 0]], cell=[6.0, 8.0, 8.0], pbc=[True, False, False])
+    atoms.set_initial_magnetic_moments([1.0, 1.0])
+    basis = {"name": "NAO-AE", "size": "SZ", "integration_level": 0, "relativity": "scalar", "spin_orbit": True}
+    atoms.calc = Mandacaru(method="dft", xc="lda", basis=basis, kpts=(2, 1, 1), symmetry=symmetry, trace=False)
+    atoms.get_potential_energy()
+    moments = atoms.get_magnetic_moments()
+    total = atoms.get_magnetic_moment()
+    assert total == pytest.approx(2.0, abs=0.2) and (moments > 0.5).all()
+    assert moments.sum() == pytest.approx(total, abs=1e-3)
 
 
 def test_the_density_of_a_crystal_integrates_to_its_electrons_and_the_spin_density_to_its_moment(tmp_path):
@@ -187,3 +240,17 @@ def test_a_double_hybrid_crystal_adds_its_second_order_correlation_and_refuses_i
     assert -0.1 < correlation < -0.005 and np.isfinite(energy)
     with pytest.raises(NotImplementedError, match="second-order gradient"):
         atoms.calc.result.forces()
+
+
+def test_a_periodic_nao_ae_quantum_method_takes_the_density_fit_it_is_given():
+    """The model of a crystal reads the fit: its energy differs from the exact-integral one by the
+    fit error of this cell, about -0.25 meV."""
+
+    def energy(two_body):
+        atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.8, 0.0, 0.0]], cell=[3.0, 3.0, 3.0], pbc=True)
+        atoms.calc = Mandacaru(method="vqe", basis={**BASIS, "points": 200}, grid_spacing=0.5, two_body=two_body,
+                               kpts={"size": (1, 1, 1), "gamma": True}, trace=False)
+        return atoms.get_potential_energy()
+
+    difference = energy({"method": "ri-v"}) - energy(None)
+    assert -1e-3 < difference < -5e-5

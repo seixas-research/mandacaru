@@ -133,6 +133,16 @@ impl PyModel {
         Ok(out)
         })
     }
+    /// The model with its two-body part double factorized at `truncation` Hartree (a crystal's
+    /// model, built from its tensor).
+    fn double_factorized(&self, py: Python<'_>, truncation: f64) -> PyResult<Self> {
+        with_source!(&self.source, (R, model) => {
+            let out = py
+                .detach(crate::cancel::pooled(&self.context, || model.double_factorize(&self.context, truncation)))
+                .map_err(error)?;
+            Ok(self.wrap::<R>(out))
+        })
+    }
     #[getter]
     fn orbital_rotation<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyAny>>> {
         with_source!(&self.source, (R, model) => model
@@ -167,7 +177,7 @@ impl PyModel {
             .dense_two(&self.context, "mp2_natural_orbitals")
             .map_err(error)?;
         let out = py
-            .detach(|| {
+            .detach(crate::cancel::pooled(&self.context, || {
                 mandacaru_molecular::correlation::natural_orbitals(
                     &self.context,
                     model.m,
@@ -176,10 +186,16 @@ impl PyModel {
                     model.particles[0],
                     model.exchange_madelung,
                 )
-            })
+            }))
             .map_err(error)?;
         crate::advanced::mp2_result(py, out)
         })
+    }
+    /// The degenerate levels `(energy in Hartree, degeneracy)` of a crystal's model whose
+    /// orbitals keep the eigensolver's frame.
+    #[getter]
+    fn unframed_levels(&self) -> Vec<(f64, usize)> {
+        with_source!(&self.source, (R, model) => model.unframed_levels.clone())
     }
     #[getter]
     fn orbital_indices(&self) -> Vec<usize> {
@@ -242,7 +258,7 @@ impl PyModel {
     fn reduce(&self, py: Python<'_>, frozen: Vec<usize>, active: Vec<usize>) -> PyResult<Self> {
         with_source!(&self.source, (R, model) => {
             let reduced = py
-                .detach(|| model.reduce(&self.context, &frozen, &active))
+                .detach(crate::cancel::pooled(&self.context, || model.reduce(&self.context, &frozen, &active)))
                 .map_err(error)?;
             Ok(self.wrap::<R>(reduced))
         })
@@ -252,7 +268,7 @@ impl PyModel {
     fn active_space(&self, py: Python<'_>, specification: &str) -> PyResult<Self> {
         with_source!(&self.source, (R, model) => {
             let reduced = py
-                .detach(|| model.with_active_space(&self.context, specification))
+                .detach(crate::cancel::pooled(&self.context, || model.with_active_space(&self.context, specification)))
                 .map_err(error)?;
             Ok(self.wrap::<R>(reduced))
         })
@@ -278,11 +294,11 @@ impl PyModel {
     #[pyo3(signature=(mapping="jordan_wigner"))]
     fn operator(&self, py: Python<'_>, mapping: &str) -> PyResult<PyOperator> {
         let inner = with_source!(&self.source, (R, model) => py
-            .detach(|| {
+            .detach(crate::cancel::pooled(&self.context, || {
                 model
                     .operator(&self.context, mapping)
                     .and_then(|operator| operator.rounded::<f64>(&self.context))
-            })
+            }))
             .map_err(error)?);
         Ok(PyOperator {
             context: self.context.clone(),
@@ -333,7 +349,7 @@ impl PyModel {
         let inner = crate::quantum::by_precision!(precision, T => with_source!(
             &self.source,
             (R, model) => py
-                .detach(|| model.problem_with_as::<T>(&self.context, &options))
+                .detach(crate::cancel::pooled(&self.context, || model.problem_with_as::<T>(&self.context, &options)))
                 .map_err(error)?
         ));
         Ok(PyQuantumProblem { inner })
@@ -342,14 +358,14 @@ impl PyModel {
     fn reference_state<'py>(&self, py: Python<'py>, mapping: &str) -> PyResult<Bound<'py, PyAny>> {
         with_source!(&self.source, (R, model) => {
             let out = py
-                .detach(|| {
+                .detach(crate::cancel::pooled(&self.context, || {
                     let encoding = Encoding::new(mapping, 2 * model.m, model.particles)?;
                     let basis = Basis::register(&self.context, encoding.n_qubits())?;
                     let mut state = self.context.allocate::<Complex<R>>(basis.len())?;
                     state.as_mut_slice()[encoding.reference() as usize] =
                         Complex::new(R::constant(1.), R::constant(0.));
                     Ok::<_, mandacaru_math::Error>(state)
-                })
+                }))
                 .map_err(error)?;
             Ok(array(py, &[out.as_slice().len()], out.as_slice().to_vec())?.into_any())
         })

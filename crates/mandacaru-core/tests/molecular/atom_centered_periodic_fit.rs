@@ -240,9 +240,10 @@ fn the_fit_on_a_k_mesh_has_the_forces_and_stress_of_its_supercell() {
     const MESH: &str = r#"{"method":"ri-v","extra":[[0,1.5]]}"#;
     let mut bloch = small_cell(problem("pbe0", Some(MESH), false));
     bloch.options.mesh = [2, 1, 1];
+    // Both sweeps on their symmetry wedge (the mesh of two points has no point to reduce).
+    bloch.options.symmetry = true;
     let mut folded = bloch.clone();
     folded.options.fold_mesh = true;
-    folded.options.symmetry = true;
     let (e0, _, d0) = run::<f64>(&bloch, true, true);
     let (e1, _, d1) = run::<f64>(&folded, true, true);
     let (f0, s0) = d0.map(|d| (d.0, d.1.unwrap())).unwrap();
@@ -265,6 +266,31 @@ fn the_fit_on_a_k_mesh_has_the_forces_and_stress_of_its_supercell() {
         }
     }
     assert!((s0[0][1] - s0[1][0]).abs() < 1e-12);
+}
+
+/// The fit on the irreducible points of a mesh against the fit on every point.
+fn irreducible_mesh_is_the_whole_one(fit: &str) {
+    let mut whole = small_cell(problem("pbe0", Some(fit), false));
+    whole.options.mesh = [3, 1, 1];
+    let mut wedge = whole.clone();
+    wedge.options.symmetry = true;
+    let (e0, x0, _) = run::<f64>(&whole, false, false);
+    let (e1, x1, _) = run::<f64>(&wedge, false, false);
+    println!("irreducible mesh dE {:.2e} dEx {:.2e}", e1 - e0, x1 - x0);
+    assert!(
+        (e1 - e0).abs() < 1e-9 && (x1 - x0).abs() < 1e-9,
+        "{e0} {e1}"
+    );
+}
+
+#[test]
+fn the_fit_on_the_irreducible_points_of_a_k_mesh_is_the_fit_on_all_of_them() {
+    irreducible_mesh_is_the_whole_one(r#"{"method":"ri-v","extra":[[0,1.5]]}"#);
+}
+
+#[test]
+fn the_localized_fit_on_the_irreducible_points_of_a_k_mesh_is_the_fit_on_all_of_them() {
+    irreducible_mesh_is_the_whole_one(r#"{"method":"ri-lvl","extra":[[0,1.5]]}"#);
 }
 
 #[test]
@@ -314,13 +340,20 @@ fn the_fit_on_a_shifted_k_mesh_follows_the_pair_route() {
 }
 
 #[test]
-fn the_pair_route_forces_on_a_shifted_k_mesh_are_refused() {
-    // The pair route cannot fold a shifted mesh into a Gamma-centered supercell and does not
-    // sample it for forces: it raises, it does not return the force of a folded cell.
+fn a_shifted_k_mesh_takes_pair_route_forces_and_cannot_be_folded() {
+    // The pair route samples a shifted mesh, forces included. Folding it into a Gamma-centered
+    // supercell raises: it does not return the force of a folded cell.
     let mut pair = problem("pbe0", None, false);
     pair.options.mesh = [2, 1, 1];
     pair.options.shifted = [true, false, false];
     let ctx = Context::new(Some(2), 4 << 30).unwrap();
+    let (_, derived) = solve_with_forces::<f64>(&ctx, &pair, true, false).unwrap();
+    let forces = derived.unwrap().0;
+    let total: f64 = (0..3)
+        .map(|k| forces.iter().map(|f| f[k]).sum::<f64>().abs())
+        .fold(0., f64::max);
+    assert!(total < 1e-5, "{forces:?}");
+    pair.options.fold_mesh = true;
     let error = solve_with_forces::<f64>(&ctx, &pair, true, false)
         .unwrap_err()
         .to_string();

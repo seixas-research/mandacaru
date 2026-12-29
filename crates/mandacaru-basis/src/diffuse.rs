@@ -5,7 +5,8 @@ use super::{
     invalid,
     pao::{quasi_gaussian, radial_norm, trapezoid},
 };
-use mandacaru_math::{special::gamma_q_inverse, spline::Cubic, Context, Result};
+use mandacaru_math::{special::gamma_q_inverse_in, spline::Cubic, Context, Real, Result};
+use nalgebra::{ComplexField, RealField};
 
 /// The rms radius of the first diffuse shell over the free-atom valence rms radius of its `l` (the
 /// default recipe), the ratio between the rms radii of successive shells of one channel (the Gaussian
@@ -45,41 +46,42 @@ const UNIT_SAMPLES: usize = 20_001;
 
 /// `c_l` with `r_cut = c_l / sqrt(alpha)`: the radius leaving `cutoff_norm` of
 /// the squared norm of `r^l exp(-alpha r^2)` outside.
-pub fn gaussian_cut(l: usize, cutoff_norm: f64) -> Result<f64> {
-    Ok((0.5 * gamma_q_inverse(l as f64 + 1.5, cutoff_norm)?).sqrt())
+pub fn gaussian_cut<R: Real>(l: usize, cutoff_norm: f64) -> Result<R> {
+    let q = gamma_q_inverse_in(R::constant(l as f64 + 1.5), R::constant(cutoff_norm))?;
+    Ok(ComplexField::sqrt(R::constant(0.5) * q))
 }
 
 /// rms radius `sqrt(<r^2>)` of the radial function `values` on `r`.
-pub fn rms(r: &[f64], values: &[f64]) -> f64 {
-    let density: Vec<f64> = r.iter().zip(values).map(|(&r, &v)| v * v * r * r).collect();
-    let weighted: Vec<f64> = density.iter().zip(r).map(|(d, &r)| d * r * r).collect();
-    (trapezoid(r, &weighted) / trapezoid(r, &density)).sqrt()
+pub fn rms<R: Real>(r: &[R], values: &[R]) -> R {
+    let density: Vec<R> = r.iter().zip(values).map(|(&r, &v)| v * v * r * r).collect();
+    let weighted: Vec<R> = density.iter().zip(r).map(|(&d, &r)| d * r * r).collect();
+    ComplexField::sqrt(trapezoid(r, &weighted) / trapezoid(r, &density))
 }
 
 /// numpy's `linspace(0, stop, count)`.
-fn linspace(stop: f64, count: usize) -> Vec<f64> {
-    let step = stop / (count - 1) as f64;
-    let mut out: Vec<f64> = (0..count).map(|i| i as f64 * step).collect();
+fn linspace<R: Real>(stop: R, count: usize) -> Vec<R> {
+    let step = stop / R::constant((count - 1) as f64);
+    let mut out: Vec<R> = (0..count).map(|i| R::constant(i as f64) * step).collect();
     out[count - 1] = stop;
     out
 }
 
 /// rms radius of the cut quasi-Gaussian at `alpha = 1` (Bohr).
-pub fn unit_rms(l: usize, cutoff_norm: f64) -> Result<f64> {
-    let c = gaussian_cut(l, cutoff_norm)?;
+pub fn unit_rms<R: Real>(l: usize, cutoff_norm: f64) -> Result<R> {
+    let c = gaussian_cut::<R>(l, cutoff_norm)?;
     let r = linspace(c, UNIT_SAMPLES);
-    let shape = quasi_gaussian(&r, 1., c);
-    let values: Vec<f64> = r
+    let shape = quasi_gaussian(&r, R::ONE, c);
+    let values: Vec<R> = r
         .iter()
         .zip(&shape)
-        .map(|(&r, g)| r.powi(l as i32) * g)
+        .map(|(&r, &g)| ComplexField::powi(r, l as i32) * g)
         .collect();
     Ok(rms(&r, &values))
 }
 
-fn check_recipe(rms: f64, cutoff_norm: f64) -> Result<()> {
-    if rms.is_finite()
-        && rms > 0.
+fn check_recipe<R: Real>(rms: R, cutoff_norm: f64) -> Result<()> {
+    if rms.is_finite_value()
+        && rms > R::ZERO
         && cutoff_norm.is_finite()
         && cutoff_norm > 0.
         && cutoff_norm < 1.
@@ -94,25 +96,28 @@ fn check_recipe(rms: f64, cutoff_norm: f64) -> Result<()> {
 
 /// `(alpha, r_cut)` (Bohr^-2, Bohr) of the cut quasi-Gaussian of angular
 /// momentum `l` whose rms radius is `rms` (Bohr).
-pub fn parameters(l: usize, rms: f64, cutoff_norm: f64) -> Result<(f64, f64)> {
+pub fn parameters<R: Real>(l: usize, rms: R, cutoff_norm: f64) -> Result<(R, R)> {
     check_recipe(rms, cutoff_norm)?;
-    let alpha = (unit_rms(l, cutoff_norm)? / rms).powi(2);
-    Ok((alpha, gaussian_cut(l, cutoff_norm)? / alpha.sqrt()))
+    let alpha = ComplexField::powi(unit_rms::<R>(l, cutoff_norm)? / rms, 2);
+    Ok((
+        alpha,
+        gaussian_cut::<R>(l, cutoff_norm)? / ComplexField::sqrt(alpha),
+    ))
 }
 
 /// The unit-norm diffuse shell on `r`: `(R, alpha, r_cut)`.
-pub fn radial(r: &[f64], l: usize, rms: f64, cutoff_norm: f64) -> Result<(Vec<f64>, f64, f64)> {
-    if r.len() < 4 || r.windows(2).any(|w| w[1] <= w[0]) || r[0] < 0. {
+pub fn radial<R: Real>(r: &[R], l: usize, rms: R, cutoff_norm: f64) -> Result<(Vec<R>, R, R)> {
+    if r.len() < 4 || r.windows(2).any(|w| w[1] <= w[0]) || r[0] < R::ZERO {
         return Err(invalid("a diffuse shell needs an increasing radial grid"));
     }
     let (alpha, r_cut) = parameters(l, rms, cutoff_norm)?;
     let shape = quasi_gaussian(r, alpha, r_cut);
-    let mut values: Vec<f64> = r
+    let mut values: Vec<R> = r
         .iter()
         .zip(&shape)
-        .map(|(&r, g)| r.powi(l as i32) * g)
+        .map(|(&r, &g)| ComplexField::powi(r, l as i32) * g)
         .collect();
-    let norm = radial_norm(r, &values).sqrt();
+    let norm = ComplexField::sqrt(radial_norm(r, &values));
     for v in &mut values {
         *v /= norm;
     }
@@ -120,7 +125,7 @@ pub fn radial(r: &[f64], l: usize, rms: f64, cutoff_norm: f64) -> Result<(Vec<f6
 }
 
 /// `r` continued with its last spacing up to `reach` (Bohr).
-pub fn extended_grid(r: &[f64], reach: f64) -> Result<Vec<f64>> {
+pub fn extended_grid<R: Real>(r: &[R], reach: R) -> Result<Vec<R>> {
     if r.len() < 2 || r.windows(2).any(|w| w[1] <= w[0]) {
         return Err(invalid("the radial grid must be increasing"));
     }
@@ -130,35 +135,36 @@ pub fn extended_grid(r: &[f64], reach: f64) -> Result<Vec<f64>> {
         return Ok(out);
     }
     let h = last - r[r.len() - 2];
-    let count = ((reach - last) / h).ceil() as usize;
+    // An integer read off the quotient of `R` (`report` is exact).
+    let count = ((reach - last) / h).report().ceil() as usize;
     if count > 100_000_000 {
         return Err(invalid("the diffuse grid would be too large"));
     }
-    out.extend((1..=count).map(|i| last + h * i as f64));
+    out.extend((1..=count).map(|i| last + h * R::constant(i as f64)));
     Ok(out)
 }
 
 /// A table on `r_old` resampled on `r_new`, zero past its end.
-pub fn on_grid(ctx: &Context, r_new: &[f64], r_old: &[f64], values: &[f64]) -> Result<Vec<f64>> {
+pub fn on_grid<R: Real>(ctx: &Context, r_new: &[R], r_old: &[R], values: &[R]) -> Result<Vec<R>> {
     if r_old.len() != values.len() {
         return Err(invalid("the table and its grid differ in length"));
     }
     if r_new.len() >= r_old.len() && r_new[..r_old.len()] == *r_old {
         let mut out = values.to_vec();
-        out.resize(r_new.len(), 0.);
+        out.resize(r_new.len(), R::ZERO);
         return Ok(out);
     }
-    let curve = Cubic::new(ctx, ctx.copy_slice(r_old)?, ctx.copy_slice(values)?)?;
+    let curve = Cubic::<R>::new(ctx, ctx.copy_slice(r_old)?, ctx.copy_slice(values)?)?;
     let (first, last) = (r_old[0], r_old[r_old.len() - 1]);
     Ok(r_new
         .iter()
         .map(|&x| {
             if x > last {
-                0.
+                R::ZERO
             } else {
-                let out = curve.value_slope(x.clamp(first, last)).0;
-                if out.is_nan() {
-                    0.
+                let out = curve.value_slope(RealField::clamp(x, first, last)).0;
+                if out.report().is_nan() {
+                    R::ZERO
                 } else {
                     out
                 }
@@ -172,29 +178,29 @@ pub const LINEAR_DEPENDENCE_TOL: f64 = 1e-4;
 
 /// One diffuse shell after the one-center Gram-Schmidt.
 #[derive(Clone, Debug)]
-pub struct Shell {
+pub struct Shell<R = f64> {
     /// Squared norm left after the projection.
-    pub residual: f64,
+    pub residual: R,
     pub accepted: bool,
     /// The orthonormalized shell (empty when rejected).
-    pub values: Vec<f64>,
+    pub values: Vec<R>,
 }
 
-fn weight(r: &[f64], a: &[f64], b: &[f64]) -> f64 {
-    let y: Vec<f64> = (0..r.len()).map(|i| a[i] * b[i] * r[i] * r[i]).collect();
+fn weight<R: Real>(r: &[R], a: &[R], b: &[R]) -> R {
+    let y: Vec<R> = (0..r.len()).map(|i| a[i] * b[i] * r[i] * r[i]).collect();
     trapezoid(r, &y)
 }
 
 /// Orthogonalize the shell `values` against the functions `same` of its
 /// channel (modified Gram-Schmidt on an orthonormalized copy of them, twice).
 /// `renormalize` rescales `values` to unit norm first (after a filter).
-pub fn orthogonalize(
-    r: &[f64],
-    same: &[&[f64]],
-    values: &[f64],
+pub fn orthogonalize<R: Real>(
+    r: &[R],
+    same: &[&[R]],
+    values: &[R],
     renormalize: bool,
     tolerance: f64,
-) -> Result<Shell> {
+) -> Result<Shell<R>> {
     let n = r.len();
     if values.len() != n || same.iter().any(|g| g.len() != n) {
         return Err(invalid(
@@ -203,42 +209,44 @@ pub fn orthogonalize(
     }
     let mut values = values.to_vec();
     if renormalize {
-        let norm = radial_norm(r, &values).sqrt();
+        let norm = ComplexField::sqrt(radial_norm(r, &values));
         for v in &mut values {
             *v /= norm;
         }
     }
     let mut candidate = values.clone();
-    let mut ortho: Vec<Vec<f64>> = Vec::new();
+    let mut ortho: Vec<Vec<R>> = Vec::new();
     for g in same {
         let norm = weight(r, g, g);
-        if norm <= 0. {
+        if norm <= R::ZERO {
             continue;
         }
-        let mut g: Vec<f64> = g.iter().map(|v| v / norm.sqrt()).collect();
+        let root = ComplexField::sqrt(norm);
+        let mut g: Vec<R> = g.iter().map(|&v| v / root).collect();
         for _pass in 0..2 {
             for o in &ortho {
                 let overlap = weight(r, o, &g);
-                for (v, o) in g.iter_mut().zip(o) {
+                for (v, &o) in g.iter_mut().zip(o) {
                     *v -= overlap * o;
                 }
             }
         }
         let norm = weight(r, &g, &g);
-        if norm > 1e-12 {
-            ortho.push(g.iter().map(|v| v / norm.sqrt()).collect());
+        if norm > R::constant(1e-12) {
+            let root = ComplexField::sqrt(norm);
+            ortho.push(g.iter().map(|&v| v / root).collect());
         }
     }
     for _pass in 0..2 {
         for o in &ortho {
             let overlap = weight(r, o, &candidate);
-            for (v, o) in candidate.iter_mut().zip(o) {
+            for (v, &o) in candidate.iter_mut().zip(o) {
                 *v -= overlap * o;
             }
         }
     }
     let residual = weight(r, &candidate, &candidate);
-    let accepted = residual >= tolerance;
+    let accepted = residual >= R::constant(tolerance);
     if !accepted {
         return Ok(Shell {
             residual,
@@ -246,10 +254,11 @@ pub fn orthogonalize(
             values: Vec::new(),
         });
     }
+    let root = ComplexField::sqrt(residual);
     for v in &mut candidate {
-        *v /= residual.sqrt();
+        *v /= root;
     }
-    if weight(r, &candidate, &values) < 0. {
+    if weight(r, &candidate, &values) < R::ZERO {
         for v in &mut candidate {
             *v = -*v;
         }
@@ -339,7 +348,7 @@ pub struct Row {
 
 /// An accepted shell: `(r, values, n, l)` on its own grid (the base grid continued past its end
 /// when the support needs it).
-pub type Table = (Vec<f64>, Vec<f64>, usize, usize);
+pub type Table<R = f64> = (Vec<R>, Vec<R>, usize, usize);
 
 /// The diffuse shells of one atom. `existing` are its ordinary radial functions `(n, l, r, values)`
 /// in final (filtered) form; `channels` are `(l, reference l, reference rms in Bohr)`. Each channel's
@@ -347,23 +356,23 @@ pub type Table = (Vec<f64>, Vec<f64>, usize, usize);
 /// at `filter_wavevector`, and Gram-Schmidt orthogonalized against the atom's functions of the same
 /// `l` and the shells accepted before them; one left with less than `linear_dependence_tol` of its
 /// squared norm is recorded and dropped.
-pub fn build_tables(
+pub fn build_tables<R: Real>(
     ctx: &Context,
-    r_base: &[f64],
-    existing: &[(usize, usize, &[f64], &[f64])],
-    channels: &[(usize, usize, f64)],
+    r_base: &[R],
+    existing: &[(usize, usize, &[R], &[R])],
+    channels: &[(usize, usize, R)],
     recipe: &Recipe,
     filter_wavevector: Option<f64>,
     grid_reach: f64,
     linear_dependence_tol: f64,
-) -> Result<(Vec<Table>, Vec<Row>)> {
+) -> Result<(Vec<Table<R>>, Vec<Row>)> {
     if recipe.count == 0 {
         return Err(invalid(
             "a diffuse recipe needs at least one shell per channel",
         ));
     }
     let mut n_by_l = std::collections::BTreeMap::new();
-    let mut existing_by_l: std::collections::BTreeMap<usize, Vec<(&[f64], &[f64])>> =
+    let mut existing_by_l: std::collections::BTreeMap<usize, Vec<(&[R], &[R])>> =
         std::collections::BTreeMap::new();
     for &(n, l, r, values) in existing {
         n_by_l
@@ -374,15 +383,17 @@ pub fn build_tables(
     }
     let (mut tables, mut rows) = (Vec::new(), Vec::new());
     for &(l, reference_l, reference_rms) in channels {
-        let first = recipe
-            .rms_radius
-            .unwrap_or(recipe.rms_ratio * reference_rms);
-        let targets: Vec<f64> = (0..recipe.count)
-            .map(|k| first * recipe.ratio.powi(k as i32))
+        let first = match recipe.rms_radius {
+            Some(value) => R::constant(value),
+            None => R::constant(recipe.rms_ratio) * reference_rms,
+        };
+        let ratio = R::constant(recipe.ratio);
+        let targets: Vec<R> = (0..recipe.count)
+            .map(|k| first * ComplexField::powi(ratio, k as i32))
             .collect();
         let (_alpha, widest) = parameters(l, targets[recipe.count - 1], recipe.cutoff_norm)?;
-        let r = extended_grid(r_base, grid_reach * widest)?;
-        let mut same: Vec<Vec<f64>> = Vec::new();
+        let r = extended_grid(r_base, R::constant(grid_reach) * widest)?;
+        let mut same: Vec<Vec<R>> = Vec::new();
         for &(r_old, values) in existing_by_l.get(&l).map(Vec::as_slice).unwrap_or(&[]) {
             same.push(on_grid(ctx, &r, r_old, values)?);
         }
@@ -400,7 +411,7 @@ pub fn build_tables(
                 )?
                 .0;
             }
-            let views: Vec<&[f64]> = same.iter().map(Vec::as_slice).collect();
+            let views: Vec<&[R]> = same.iter().map(Vec::as_slice).collect();
             let shell = orthogonalize(
                 &r,
                 &views,
@@ -413,13 +424,13 @@ pub fn build_tables(
                 index: k,
                 n: n_next + k,
                 reference_l,
-                reference_rms,
-                rms,
-                alpha,
-                r_cut,
-                residual: shell.residual,
+                reference_rms: reference_rms.report(),
+                rms: rms.report(),
+                alpha: alpha.report(),
+                r_cut: r_cut.report(),
+                residual: shell.residual.report(),
                 accepted: shell.accepted,
-                r_max: r[r.len() - 1],
+                r_max: r[r.len() - 1].report(),
             });
             if shell.accepted {
                 tables.push((r.clone(), shell.values.clone(), n_next + k, l));

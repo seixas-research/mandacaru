@@ -291,7 +291,7 @@ fn embedding_float32_kmesh_mlwf_recovers_the_crystal_in_float32() {
             "wannier": {"centers": [at(3.0), at(8.7)]},
         }));
         let problem = integrals.embedded_problem(&state, &spec, &options).unwrap();
-        let error = problem.dft_in_dft_energy - f64::from(whole);
+        let error = f64::from(problem.dft_in_dft_energy - whole);
         eprintln!(
             "float32 k-mesh MLWF: recovery {error:.3e} Ha, A {:?}",
             problem.diagnostics["electrons_active"]

@@ -9,8 +9,9 @@ for method in ("vqe", "adapt-vqe", "vasqa", "valsqa"):
     search = {"seed": 0} if method in ("vasqa", "valsqa") else {}
     chain.calc = Mandacaru(method=method,
                            crystal_orbitals="real-space",
-                           basis="HAO",
-                           grid_spacing=0.25,
+                           # One function per H on a coarse atom-centered grid;
+                           # each method repeats the SCF: about a quarter hour in all.
+                           basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
                            kpts={"size": (4, 1, 1), "gamma": True},
                            optimizer={"method": "L-BFGS", "maxiter": 2000,
                                       "tol": 1e-12},

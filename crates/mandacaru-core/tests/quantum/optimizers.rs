@@ -111,6 +111,31 @@ fn gradient_and_simplex_methods_solve_a_nonseparable_rosenbrock_problem() {
     assert_eq!(ctx.memory_used(), 0);
 }
 
+#[test]
+fn a_quasi_newton_trial_moves_no_angle_by_more_than_one_period() {
+    let context = Context::new(Some(1), 64 << 20).unwrap();
+    for method in [Method::Bfgs, Method::Lbfgs] {
+        let options = Options {
+            method,
+            max_evaluations: 40,
+            tolerance: Some(1e-12),
+            ..Default::default()
+        };
+        // A slope that never turns: the line search keeps doubling its step.
+        let mut visited: Vec<f64> = vec![];
+        optimizer::minimize(&context, &[0.], &options, |x| {
+            visited.push(x[0]);
+            Ok((-1e-3 * x[0], vec![-1e-3]))
+        })
+        .unwrap();
+        let farthest = visited.iter().fold(0., |m: f64, v| m.max(v.abs()));
+        assert!(
+            farthest <= visited.len() as f64 * std::f64::consts::TAU,
+            "{method:?}: {farthest}"
+        );
+    }
+}
+
 fn shifted_quadratic(x: &[f64]) -> mandacaru_math::Result<(f64, Vec<f64>)> {
     Ok((
         (x[0] - 0.7).powi(2) + 2. * (x[1] + 0.4).powi(2),

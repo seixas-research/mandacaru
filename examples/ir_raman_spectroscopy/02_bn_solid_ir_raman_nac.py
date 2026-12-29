@@ -30,8 +30,10 @@ bn = bulk("BN", "zincblende", a=3.615)
 calc = Mandacaru(
     method="dft",
     xc="pbe",
+    # A coarse k mesh keeps the response within its 3 GB limit and the run in minutes; raise it
+    # (and check the memory) to converge the frequencies.
     basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
-    kpts={"size": (4, 4, 4), "gamma": True},
+    kpts={"size": (2, 2, 2), "gamma": True},
     smearing={"method": "fermi-dirac", "width": 0.0},
     txt=os.path.join(DATA, "bn_ir_raman_nac.txt"),
 )
@@ -43,7 +45,7 @@ spec_to = calc.get_ir_raman_spectrum(
     displacement=0.01,
     compute_raman=True,
     nac=False,
-    kpts=(4, 4, 4),
+    kpts=(2, 2, 2),
     dielectric_kernel="independent",
 )
 # Apply Non-Analytical Correction (NAC) along q -> [0, 0, 1] at zero extra SCF cost.

@@ -1,6 +1,7 @@
 //! The Kohn-Sham Fock matrices of an atom-centered all-electron molecule: the evaluation the
 //! uniform-grid term system (`dft::evaluate_with`) hands over when the integrals carry an engine.
 use crate::{invalid, real::MolecularReal, MolecularIntegrals};
+use mandacaru_math::projection::Series;
 use mandacaru_models::term::{Energies, EnergySlot};
 use nalgebra::DMatrix;
 use num_complex::Complex;
@@ -160,13 +161,13 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
         None => None,
     };
     let mut f = vec![];
-    let mut one_body = R::ZERO;
+    let mut one_body = Series::<R>::new();
     let mut e_exact = R::ZERO;
     for (s, density) in d.iter().enumerate() {
         let weight = if restricted { R::constant(2.) } else { R::ONE };
         for a in 0..m {
             for b in 0..m {
-                one_body += weight * density[(a, b)].re * h[(b, a)].re;
+                one_body.add(weight * density[(a, b)].re * h[(b, a)].re);
             }
         }
         let g = l.transpose() * (&coulomb + &v[s]) * l;
@@ -193,7 +194,7 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
         f.push(fock);
     }
     let mut energies = Energies::default();
-    energies.add(EnergySlot::OneBody, one_body);
+    energies.add(EnergySlot::OneBody, one_body.value());
     energies.add(EnergySlot::Hartree, e_hartree);
     energies.add(EnergySlot::Xc, e_xc);
     if exact.is_some() {

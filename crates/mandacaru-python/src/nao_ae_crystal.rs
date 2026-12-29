@@ -2,12 +2,15 @@
 //! periodic`): the request's arrays in, the converged energy, levels and derivatives out. No
 //! numerics here.
 use super::{error, PyContext};
+use crate::bloch_reference::{PyBlochReference, ReferenceHeld};
 use mandacaru_molecular::atom_centered::periodic::{
     driver::{
-        hubbard_response, quantum_model, solve_bands, solve_density, solve_filed, Held, Problem,
+        hubbard_response, quantum_model_with_finite_size, solve_bands, solve_density, solve_filed,
+        Held, Problem,
     },
     Options,
 };
+use std::sync::Arc;
 
 /// The problem of a crystal request: the geometry, the basis recipe and the state options (spin,
 /// smearing, spin-orbit, `+U` shells), shared by the SCF and the linear response of `U`.
@@ -151,7 +154,11 @@ pub(crate) fn problem_of(
     };
     Ok((problem, spins, moment, spinor))
 }
-use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::PyValueError,
+    prelude::*,
+    types::{PyDict, PyTuple},
+};
 
 /// The converged state of a crystal solved for its energy only, at either precision.
 enum Kept {
@@ -177,7 +184,12 @@ pub struct PyCrystalState {
     fock: mandacaru_molecular::atom_centered::periodic::solid::StateBlocks,
     project_translation: bool,
     screening: std::sync::Mutex<CachedScreening>,
+    /// The excited state the run asked for: the derivatives are then those of its energy.
+    excited: Option<ExcitedRoot>,
 }
+
+/// One root of the response: Tamm-Dancoff, spin triplet and its index.
+type ExcitedRoot = (bool, bool, usize);
 
 #[pymethods]
 impl PyCrystalState {
@@ -185,6 +197,21 @@ impl PyCrystalState {
     /// (Hartree/Bohr^3, `stress_hartree_bohr3`) of the kept state.
     #[pyo3(signature = (*, stress = false))]
     fn derivatives<'py>(&self, py: Python<'py>, stress: bool) -> PyResult<Bound<'py, PyDict>> {
+        self.problem.require_analytic_derivatives().map_err(error)?;
+        if let Some(root) = self.excited {
+            let out = PyDict::new(py);
+            let narrow = matches!(self.kept, Kept::F32(_));
+            put_excited(
+                &out,
+                &self.ctx,
+                &self.problem,
+                root,
+                narrow,
+                self.project_translation,
+                Some(stress),
+            )?;
+            return Ok(out);
+        }
         let mut d = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => held.derivatives(stress),
             Kept::F32(held) => held.derivatives(stress),
@@ -304,16 +331,15 @@ impl PyCrystalState {
             Kept::F64(held) => held.volumetric_field(quantity, shape, charge),
             Kept::F32(held) => held.volumetric_field(quantity, shape, charge),
         })?;
-        let grid = mandacaru_math::SpatialGrid::new(
-            field.shape,
-            field.origin_bohr,
-            field.step_bohr,
-            true,
-        )
-        .map_err(error)?;
+        let grid =
+            mandacaru_math::SpatialGrid::new(field.shape, field.origin_bohr, field.step_bohr, true)
+                .map_err(error)?;
         let out = PyDict::new(py);
         out.set_item("data", crate::arrays::array(py, &field.shape, field.data)?)?;
-        out.set_item("grid", Py::new(py, crate::geometry::PySpatialGrid { inner: grid })?)?;
+        out.set_item(
+            "grid",
+            Py::new(py, crate::geometry::PySpatialGrid { inner: grid })?,
+        )?;
         out.set_item(
             "numbers",
             crate::arrays::array(
@@ -398,10 +424,22 @@ impl PyCrystalState {
 
         let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
         let dict = PyDict::new(py);
-        dict.set_item("ks_direct_gap", user(&[out.ks_direct_gap], Quantity::Energy)?[0])?;
-        dict.set_item("ks_indirect_gap", user(&[out.ks_indirect_gap], Quantity::Energy)?[0])?;
-        dict.set_item("qp_direct_gap", user(&[out.qp_direct_gap], Quantity::Energy)?[0])?;
-        dict.set_item("qp_indirect_gap", user(&[out.qp_indirect_gap], Quantity::Energy)?[0])?;
+        dict.set_item(
+            "ks_direct_gap",
+            user(&[out.ks_direct_gap], Quantity::Energy)?[0],
+        )?;
+        dict.set_item(
+            "ks_indirect_gap",
+            user(&[out.ks_indirect_gap], Quantity::Energy)?[0],
+        )?;
+        dict.set_item(
+            "qp_direct_gap",
+            user(&[out.qp_direct_gap], Quantity::Energy)?[0],
+        )?;
+        dict.set_item(
+            "qp_indirect_gap",
+            user(&[out.qp_indirect_gap], Quantity::Energy)?[0],
+        )?;
         let tables = out.qp_eigenvalues.len();
         let width = out.qp_eigenvalues.first().map_or(0, Vec::len);
         dict.set_item(
@@ -410,12 +448,19 @@ impl PyCrystalState {
                 py,
                 &[tables, width],
                 user(
-                    &out.qp_eigenvalues.iter().flatten().copied().collect::<Vec<_>>(),
+                    &out.qp_eigenvalues
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect::<Vec<_>>(),
                     Quantity::Energy,
                 )?,
             )?,
         )?;
-        dict.set_item("exchange_cutoff", user(&[out.exchange_cutoff], Quantity::Wavenumber)?[0])?;
+        dict.set_item(
+            "exchange_cutoff",
+            user(&[out.exchange_cutoff], Quantity::Wavenumber)?[0],
+        )?;
         dict.set_item("cutoff", user(&[out.cutoff], Quantity::Wavenumber)?[0])?;
         dict.set_item("omega_p", user(&[out.omega_p], Quantity::Energy)?[0])?;
         dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
@@ -433,12 +478,19 @@ impl PyCrystalState {
             )
         };
         let record: Vec<(String, String)> = vec![
-            ("reference".into(), format!("kohn-sham {functional} (NAO-AE RI-V)")),
+            (
+                "reference".into(),
+                format!("kohn-sham {functional} (NAO-AE RI-V)"),
+            ),
             (
                 "symmetry".into(),
                 format!(
                     "{} (ibz k {} of {}, q {} of {})",
-                    out.symmetry, out.ibz_kpoints, out.full_kpoints, out.ibz_qpoints, out.full_kpoints
+                    out.symmetry,
+                    out.ibz_kpoints,
+                    out.full_kpoints,
+                    out.ibz_qpoints,
+                    out.full_kpoints
                 ),
             ),
             ("ks_direct_gap".into(), gap(out.ks_direct_gap)),
@@ -498,19 +550,45 @@ impl PyCrystalState {
         let dict = PyDict::new(py);
         dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
         dict.set_item("cbm", user(&[out.cbm_ha], Quantity::Energy)?[0])?;
-        dict.set_item("direct_gap", user(&[out.direct_gap_ha], Quantity::Energy)?[0])?;
-        dict.set_item("indirect_gap", user(&[out.indirect_gap_ha], Quantity::Energy)?[0])?;
+        dict.set_item(
+            "direct_gap",
+            user(&[out.direct_gap_ha], Quantity::Energy)?[0],
+        )?;
+        dict.set_item(
+            "indirect_gap",
+            user(&[out.indirect_gap_ha], Quantity::Energy)?[0],
+        )?;
         let spins = out.ks_eigenvalues.len();
         let points = out.k_points_frac.len();
-        let flat_ks: Vec<f64> = out.ks_eigenvalues.iter().flatten().flatten().copied().collect();
-        let flat_qp: Vec<f64> = out.qp_eigenvalues.iter().flatten().flatten().copied().collect();
+        let flat_ks: Vec<f64> = out
+            .ks_eigenvalues
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect();
+        let flat_qp: Vec<f64> = out
+            .qp_eigenvalues
+            .iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .collect();
         dict.set_item(
             "ks_eigenvalues",
-            crate::arrays::array(py, &[spins, points, out.bands], user(&flat_ks, Quantity::Energy)?)?,
+            crate::arrays::array(
+                py,
+                &[spins, points, out.bands],
+                user(&flat_ks, Quantity::Energy)?,
+            )?,
         )?;
         dict.set_item(
             "qp_eigenvalues",
-            crate::arrays::array(py, &[spins, points, out.bands], user(&flat_qp, Quantity::Energy)?)?,
+            crate::arrays::array(
+                py,
+                &[spins, points, out.bands],
+                user(&flat_qp, Quantity::Energy)?,
+            )?,
         )?;
         dict.set_item(
             "kpoints",
@@ -578,15 +656,26 @@ impl PyCrystalState {
         let dict = PyDict::new(py);
         dict.set_item("vbm", user(&[out.vbm_ha], Quantity::Energy)?[0])?;
         dict.set_item("spins", out.spins)?;
-        dict.set_item("energies", crate::arrays::array(py, &[n], user(&out.energies_ha, Quantity::Energy)?)?)?;
+        dict.set_item(
+            "energies",
+            crate::arrays::array(py, &[n], user(&out.energies_ha, Quantity::Energy)?)?,
+        )?;
         dict.set_item(
             "total_dos",
-            crate::arrays::array(py, &[out.spins, n], user(&out.total_dos, Quantity::InverseEnergy)?)?,
+            crate::arrays::array(
+                py,
+                &[out.spins, n],
+                user(&out.total_dos, Quantity::InverseEnergy)?,
+            )?,
         )?;
         let channels_atoms = out.pdos.len().checked_div(n).unwrap_or(0);
         dict.set_item(
             "pdos",
-            crate::arrays::array(py, &[n, channels_atoms], user(&out.pdos, Quantity::InverseEnergy)?)?,
+            crate::arrays::array(
+                py,
+                &[n, channels_atoms],
+                user(&out.pdos, Quantity::InverseEnergy)?,
+            )?,
         )?;
         dict.set_item("csv", out.to_csv())?;
         dict.set_item("json", out.to_json().map_err(error)?)?;
@@ -703,8 +792,21 @@ impl PyCrystalState {
 
         let out = PyDict::new(py);
         let view = PyDict::new(py);
-        view.set_item("energies", crate::arrays::array(py, &[n], roots.iter().map(|r| user(r.energy)).collect())?)?;
-        view.set_item("binding", crate::arrays::array(py, &[n], roots.iter().map(|r| user(response.onset - r.energy)).collect())?)?;
+        view.set_item(
+            "energies",
+            crate::arrays::array(py, &[n], roots.iter().map(|r| user(r.energy)).collect())?,
+        )?;
+        view.set_item(
+            "binding",
+            crate::arrays::array(
+                py,
+                &[n],
+                roots
+                    .iter()
+                    .map(|r| user(response.onset - r.energy))
+                    .collect(),
+            )?,
+        )?;
         view.set_item("onset", user(response.onset))?;
         let weights: Vec<f64> = roots
             .iter()
@@ -718,26 +820,42 @@ impl PyCrystalState {
             })
             .collect();
         view.set_item("weights", crate::arrays::array(py, &[n, 3], weights)?)?;
-        view.set_item("participation", crate::arrays::array(py, &[n], roots.iter().map(|r| r.participation).collect())?)?;
+        view.set_item(
+            "participation",
+            crate::arrays::array(py, &[n], roots.iter().map(|r| r.participation).collect())?,
+        )?;
         view.set_item(
             "kpoint_weights",
             crate::arrays::array(
                 py,
                 &[n, response.blocks],
-                roots.iter().flat_map(|r| r.k_weights.iter().copied()).collect(),
+                roots
+                    .iter()
+                    .flat_map(|r| r.k_weights.iter().copied())
+                    .collect(),
             )?,
         )?;
         view.set_item(
             "dominant",
-            roots.iter().map(|r| (r.dominant.0, r.dominant.1, r.dominant.2, r.dominant.3)).collect::<Vec<_>>(),
+            roots
+                .iter()
+                .map(|r| (r.dominant.0, r.dominant.1, r.dominant.2, r.dominant.3))
+                .collect::<Vec<_>>(),
         )?;
-        view.set_item("dominant_channels", roots.iter().map(|r| r.channel).collect::<Vec<_>>())?;
+        view.set_item(
+            "dominant_channels",
+            roots.iter().map(|r| r.channel).collect::<Vec<_>>(),
+        )?;
         view.set_item("spin", if triplet { "triplet" } else { "singlet" })?;
         view.set_item("kernel", "bse")?;
         view.set_item("approximation", approximation)?;
         view.set_item(
             "static_tensor",
-            crate::arrays::array(py, &[3, 3], response.static_tensor().iter().flatten().copied().collect())?,
+            crate::arrays::array(
+                py,
+                &[3, 3],
+                response.static_tensor().iter().flatten().copied().collect(),
+            )?,
         )?;
         view.set_item("kpoints", response.kpoints)?;
         view.set_item("bands", response.bands.to_vec())?;
@@ -745,7 +863,14 @@ impl PyCrystalState {
         view.set_item("hermiticity", response.hermiticity)?;
         view.set_item("residuals", vec![0.0f64; n])?;
         view.set_item("converged", true)?;
-        view.set_item("solver", if response.transitions <= 2000 { "dense" } else { "davidson" })?;
+        view.set_item(
+            "solver",
+            if response.transitions <= 2000 {
+                "dense"
+            } else {
+                "davidson"
+            },
+        )?;
         view.set_item("f_sum", response.f_sum().to_vec())?;
         view.set_item("electrons", response.electrons)?;
         view.set_item("energy_unit", unit)?;
@@ -754,15 +879,26 @@ impl PyCrystalState {
             vec![
                 ("approximation".to_string(), approximation.to_string()),
                 ("kernel".to_string(), "bse".to_string()),
-                ("spin".to_string(), if triplet { "triplet" } else { "singlet" }.to_string()),
+                (
+                    "spin".to_string(),
+                    if triplet { "triplet" } else { "singlet" }.to_string(),
+                ),
                 ("transitions".to_string(), response.transitions.to_string()),
                 ("kpoints".to_string(), response.kpoints.to_string()),
-                (format!("onset_{unit}"), format!("{:.6}", user(response.onset))),
+                (
+                    format!("onset_{unit}"),
+                    format!("{:.6}", user(response.onset)),
+                ),
                 (
                     format!("first_root_{unit}"),
-                    roots.first().map_or("none".to_string(), |r| format!("{:.6}", user(r.energy))),
+                    roots
+                        .first()
+                        .map_or("none".to_string(), |r| format!("{:.6}", user(r.energy))),
                 ),
-                ("hermiticity".to_string(), format!("{:.3e}", response.hermiticity)),
+                (
+                    "hermiticity".to_string(),
+                    format!("{:.3e}", response.hermiticity),
+                ),
             ],
         )?;
         out.set_item("excitations", view)?;
@@ -781,11 +917,20 @@ impl PyCrystalState {
             let dict = PyDict::new(py);
             let m = grid.len();
             let freqs_ha: Vec<f64> = grid.iter().map(|e| e / energy_scale).collect();
-            let tensors = sol.dielectric_tensor(&freqs_ha, damping / energy_scale).map_err(error)?;
-            let along: Vec<_> = tensors.iter().map(|t| Response::along(t, dir_vec)).collect();
+            let tensors = sol
+                .dielectric_tensor(&freqs_ha, damping / energy_scale)
+                .map_err(error)?;
+            let along: Vec<_> = tensors
+                .iter()
+                .map(|t| Response::along(t, dir_vec))
+                .collect();
             let flat: Vec<numpy::Complex64> = tensors
                 .iter()
-                .flat_map(|t| t.iter().flatten().map(|v| numpy::Complex64::new(v.re, v.im)))
+                .flat_map(|t| {
+                    t.iter()
+                        .flatten()
+                        .map(|v| numpy::Complex64::new(v.re, v.im))
+                })
                 .collect();
             dict.set_item("energies", crate::arrays::array(py, &[m], grid.clone())?)?;
             dict.set_item("tensor", crate::arrays::array(py, &[m, 3, 3], flat)?)?;
@@ -794,7 +939,10 @@ impl PyCrystalState {
                 crate::arrays::array(
                     py,
                     &[m],
-                    along.iter().map(|v| numpy::Complex64::new(v.re, v.im)).collect(),
+                    along
+                        .iter()
+                        .map(|v| numpy::Complex64::new(v.re, v.im))
+                        .collect(),
                 )?,
             )?;
             dict.set_item(
@@ -804,12 +952,16 @@ impl PyCrystalState {
                     &[m],
                     along
                         .iter()
-                        .map(|e| -(numpy::Complex64::new(1., 0.) / numpy::Complex64::new(e.re, e.im)).im)
+                        .map(|e| {
+                            -(numpy::Complex64::new(1., 0.) / numpy::Complex64::new(e.re, e.im)).im
+                        })
                         .collect(),
                 )?,
             )?;
-            let eps_c64: Vec<mandacaru_math::C64> =
-                along.iter().map(|v| mandacaru_math::C64::new(v.re, v.im)).collect();
+            let eps_c64: Vec<mandacaru_math::C64> = along
+                .iter()
+                .map(|v| mandacaru_math::C64::new(v.re, v.im))
+                .collect();
             dict.set_item(
                 "absorption",
                 crate::arrays::array(
@@ -826,7 +978,11 @@ impl PyCrystalState {
             )?;
             dict.set_item(
                 "static_tensor",
-                crate::arrays::array(py, &[3, 3], response.static_tensor().iter().flatten().copied().collect())?,
+                crate::arrays::array(
+                    py,
+                    &[3, 3],
+                    response.static_tensor().iter().flatten().copied().collect(),
+                )?,
             )?;
             dict.set_item("sum_rule", response.f_sum().to_vec())?;
             dict.set_item("damping", damping)?;
@@ -846,7 +1002,10 @@ impl PyCrystalState {
                     ("kernel".to_string(), "bse".to_string()),
                     ("approximation".to_string(), approximation.to_string()),
                     ("transitions".to_string(), response.transitions.to_string()),
-                    (format!("onset_{unit}"), format!("{:.6}", user(response.onset))),
+                    (
+                        format!("onset_{unit}"),
+                        format!("{:.6}", user(response.onset)),
+                    ),
                 ],
             )?;
             out.set_item("dielectric", dict)?;
@@ -902,18 +1061,37 @@ impl PyCrystalState {
         let flatten_r = |t: &[[[f64; 3]; 3]; 3]| -> Vec<f64> {
             t.iter().flat_map(|a| a.iter().flatten()).copied().collect()
         };
-        let labels: Vec<String> = out.independent_components.iter().map(|c| c.label()).collect();
+        let labels: Vec<String> = out
+            .independent_components
+            .iter()
+            .map(|c| c.label())
+            .collect();
         let dict = PyDict::new(py);
-        dict.set_item("energies", crate::arrays::array(py, &[n], user(&out.frequencies, Quantity::Energy)?)?)?;
+        dict.set_item(
+            "energies",
+            crate::arrays::array(py, &[n], user(&out.frequencies, Quantity::Energy)?)?,
+        )?;
         dict.set_item("damping", user(&[out.damping], Quantity::Energy)?[0])?;
         dict.set_item("scissor", user(&[out.scissor], Quantity::Energy)?[0])?;
         dict.set_item("centrosymmetric", out.centrosymmetric)?;
         dict.set_item("point_group_order", out.point_group_order)?;
         dict.set_item("independent_components", &labels)?;
-        dict.set_item("tensor_au", crate::arrays::array(py, &[n, 3, 3, 3], flatten_c(&out.tensor))?)?;
-        dict.set_item("tensor_pm_per_v", crate::arrays::array(py, &[n, 3, 3, 3], flatten_c(&out.tensor_pm_per_v))?)?;
-        dict.set_item("static_au", crate::arrays::array(py, &[3, 3, 3], flatten_r(&out.static_tensor))?)?;
-        dict.set_item("static_pm_per_v", crate::arrays::array(py, &[3, 3, 3], flatten_r(&out.static_tensor_pm_per_v))?)?;
+        dict.set_item(
+            "tensor_au",
+            crate::arrays::array(py, &[n, 3, 3, 3], flatten_c(&out.tensor))?,
+        )?;
+        dict.set_item(
+            "tensor_pm_per_v",
+            crate::arrays::array(py, &[n, 3, 3, 3], flatten_c(&out.tensor_pm_per_v))?,
+        )?;
+        dict.set_item(
+            "static_au",
+            crate::arrays::array(py, &[3, 3, 3], flatten_r(&out.static_tensor))?,
+        )?;
+        dict.set_item(
+            "static_pm_per_v",
+            crate::arrays::array(py, &[3, 3, 3], flatten_r(&out.static_tensor_pm_per_v))?,
+        )?;
         dict.set_item("csv", out.to_csv())?;
         dict.set_item("json", out.to_json().map_err(error)?)?;
         let static_summary = if out.centrosymmetric {
@@ -923,23 +1101,48 @@ impl PyCrystalState {
         } else {
             out.independent_components
                 .iter()
-                .map(|c| format!("{}={:.4} pm/V", c.label(), out.static_tensor_pm_per_v[c.a][c.b][c.c]))
+                .map(|c| {
+                    format!(
+                        "{}={:.4} pm/V",
+                        c.label(),
+                        out.static_tensor_pm_per_v[c.a][c.b][c.c]
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         };
         dict.set_item(
             "record",
             vec![
-                ("reference".to_string(), format!("kohn-sham {functional} (NAO-AE)")),
-                ("mesh".to_string(), format!("{} {} {}", out.mesh[0], out.mesh[1], out.mesh[2])),
-                ("point_group_order".to_string(), out.point_group_order.to_string()),
-                ("centrosymmetric".to_string(), out.centrosymmetric.to_string()),
+                (
+                    "reference".to_string(),
+                    format!("kohn-sham {functional} (NAO-AE)"),
+                ),
+                (
+                    "mesh".to_string(),
+                    format!("{} {} {}", out.mesh[0], out.mesh[1], out.mesh[2]),
+                ),
+                (
+                    "point_group_order".to_string(),
+                    out.point_group_order.to_string(),
+                ),
+                (
+                    "centrosymmetric".to_string(),
+                    out.centrosymmetric.to_string(),
+                ),
                 (
                     "independent_components".to_string(),
-                    if labels.is_empty() { "none".into() } else { labels.join(" ") },
+                    if labels.is_empty() {
+                        "none".into()
+                    } else {
+                        labels.join(" ")
+                    },
                 ),
                 ("static_chi2".to_string(), static_summary),
-                ("wall_time_s".to_string(), format!("{:.2}", started.elapsed().as_secs_f64())),
+                (
+                    "wall_time_s".to_string(),
+                    format!("{:.2}", started.elapsed().as_secs_f64()),
+                ),
             ],
         )?;
         Ok(dict)
@@ -997,7 +1200,7 @@ impl PyCrystalState {
 /// vector per row) are in Bohr; `spec_json` is the `NAO-AE` recipe. `forces` and `stress` ask for
 /// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, guess_state = None, solvent_json = None, multigrid_scf = "auto", atomic_units = true))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, guess_state = None, solvent_json = None, multigrid_scf = "auto", atomic_units = true, pbc = [true; 3], excited_state = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal<'py>(
     context: PyRef<'_, PyContext>,
@@ -1037,6 +1240,8 @@ fn nao_ae_crystal<'py>(
     solvent_json: Option<&str>,
     multigrid_scf: &str,
     atomic_units: bool,
+    pbc: [bool; 3],
+    excited_state: Option<PyRef<'_, crate::excitations::PyExcitedStateTarget>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
     let mg_mode = mandacaru_molecular::MultigridScf::parse(multigrid_scf).map_err(error)?;
@@ -1073,6 +1278,7 @@ fn nao_ae_crystal<'py>(
         hubbard_u,
         ghf,
     )?;
+    problem.options.isolated = pbc.map(|p| !p);
     problem.options.solvent = solvent_model.clone();
     problem.options.multigrid_scf = mg_mode;
     problem.options.save_state = save_state;
@@ -1082,6 +1288,10 @@ fn nao_ae_crystal<'py>(
             problem.options.guess = guess.fock.clone();
         }
     }
+    let excited = excited_state
+        .as_ref()
+        .map(|target| target.crystal_root())
+        .transpose()?;
     let mut bands = None;
     let mut fields = None;
     let mut kept = None;
@@ -1112,14 +1322,18 @@ fn nao_ae_crystal<'py>(
         }
         ("float64", None) if field_shape.is_some() => {
             let (o, d) = py
-                .detach(|| solve_density::<f64>(ctx, &problem, &points))
+                .detach(crate::cancel::pooled(ctx, || {
+                    solve_density::<f64>(ctx, &problem, &points)
+                }))
                 .map_err(error)?;
             fields = Some(d);
             (o, None)
         }
         ("float32", None) if field_shape.is_some() => {
             let (o, d) = py
-                .detach(|| solve_density::<f32>(ctx, &problem, &points))
+                .detach(crate::cancel::pooled(ctx, || {
+                    solve_density::<f32>(ctx, &problem, &points)
+                }))
                 .map_err(error)?;
             fields = Some(d);
             (o, None)
@@ -1131,20 +1345,24 @@ fn nao_ae_crystal<'py>(
         }
         ("float64", Some(path)) => {
             let (o, b) = py
-                .detach(|| solve_bands::<f64>(ctx, &problem, path))
+                .detach(crate::cancel::pooled(ctx, || {
+                    solve_bands::<f64>(ctx, &problem, path)
+                }))
                 .map_err(error)?;
             bands = Some(b);
             (o, None)
         }
         ("float32", Some(path)) => {
             let (o, b) = py
-                .detach(|| solve_bands::<f32>(ctx, &problem, path))
+                .detach(crate::cancel::pooled(ctx, || {
+                    solve_bands::<f32>(ctx, &problem, path)
+                }))
                 .map_err(error)?;
             bands = Some(b);
             (o, None)
         }
         ("float64", None) => {
-            let need_derivs = forces || stress;
+            let need_derivs = (forces || stress) && excited.is_none();
             let (o, held, d) = crate::cancel::detach_cancellable(py, ctx, || {
                 let (o, held) =
                     solve_filed::<f64>(ctx, &problem, need_derivs || prepare_derivatives)?;
@@ -1159,7 +1377,7 @@ fn nao_ae_crystal<'py>(
             (o, d)
         }
         ("float32", None) => {
-            let need_derivs = forces || stress;
+            let need_derivs = (forces || stress) && excited.is_none();
             let (o, held, d) = crate::cancel::detach_cancellable(py, ctx, || {
                 let (o, held) =
                     solve_filed::<f32>(ctx, &problem, need_derivs || prepare_derivatives)?;
@@ -1191,7 +1409,7 @@ fn nao_ae_crystal<'py>(
     )?;
     out.set_item("spins", spins)?;
     out.set_item("converged", output.converged)?;
-    out.set_item("iterations", output.iterations)?;
+    out.set_item("n_iterations", output.iterations)?;
     out.set_item("n_points", output.grid_points)?;
     out.set_item("m_orbitals", output.orbitals)?;
     out.set_item("symmetry_operations", output.symmetry_operations)?;
@@ -1219,6 +1437,9 @@ fn nao_ae_crystal<'py>(
         scf_rows.append(item)?;
     }
     out.set_item("scf_iterations", scf_rows)?;
+    if let Some(note) = output.multigrid {
+        out.set_item("multigrid_scf", note.line())?;
+    }
     out.set_item("kinetic_hartree", output.kinetic)?;
     out.set_item("electron_nuclear_hartree", output.electron_nuclear)?;
     out.set_item("hartree_hartree", output.hartree)?;
@@ -1314,6 +1535,7 @@ fn nao_ae_crystal<'py>(
             fock: output.fock,
             project_translation,
             screening: std::sync::Mutex::new(CachedScreening::None),
+            excited,
         };
         out.set_item("crystal_state", Py::new(py, state)?)?;
     }
@@ -1337,11 +1559,77 @@ fn nao_ae_crystal<'py>(
             out.set_item("stress_hartree_bohr3", d.stress)?;
         }
     }
+    if let Some(root) = excited {
+        put_excited(
+            &out,
+            ctx,
+            &problem,
+            root,
+            precision == "float32",
+            project_translation,
+            (forces || stress).then_some(stress),
+        )?;
+    }
     Ok(out)
 }
 
+/// The energy of `out` becomes that of one excited state `E_0 + omega` of `problem` (the
+/// self-consistency is run again on every point of the mesh, with no group) and `excitation`
+/// holds the root. With `derivatives` (whether the stress is wanted too) its forces, and stress,
+/// are formed as well; an energy-only request pays for the root alone.
+#[allow(clippy::too_many_arguments)]
+fn put_excited(
+    out: &Bound<'_, PyDict>,
+    ctx: &mandacaru_math::Context,
+    problem: &Problem,
+    (tda, triplet, root): ExcitedRoot,
+    narrow: bool,
+    project_translation: bool,
+    derivatives: Option<bool>,
+) -> PyResult<()> {
+    use mandacaru_molecular::atom_centered::periodic::{
+        driver::excited_forces, response::gradient::Request,
+    };
+    let request = Request {
+        tda,
+        triplet,
+        root,
+        bands: 0,
+        derivatives: derivatives.is_some(),
+        stress: derivatives == Some(true),
+        mesh_points: 1,
+    };
+    let (output, mut found) = crate::cancel::detach_cancellable(out.py(), ctx, || {
+        if narrow {
+            excited_forces::<f32>(ctx, problem, &request)
+        } else {
+            excited_forces::<f64>(ctx, problem, &request)
+        }
+    })?;
+    out.set_item("energy_hartree", output.energy + found.omega)?;
+    out.set_item("excitation", found.omega)?;
+    if derivatives.is_none() {
+        return Ok(());
+    }
+    if project_translation && !found.forces.is_empty() {
+        let n = found.forces.len() as f64;
+        let mean: [f64; 3] =
+            std::array::from_fn(|x| found.forces.iter().map(|f| f[x]).sum::<f64>() / n);
+        for f in &mut found.forces {
+            for x in 0..3 {
+                f[x] -= mean[x];
+            }
+        }
+    }
+    out.set_item("forces_hartree_bohr", found.forces)?;
+    if derivatives == Some(true) {
+        out.set_item("stress_hartree_bohr3", found.stress)?;
+    }
+    Ok(())
+}
+
 /// The Hartree-Fock problem of the crystal a quantum method runs on (a k mesh folds into a
-/// supercell at Gamma).
+/// supercell at Gamma). `pbc`: the periodic directions.
 #[allow(clippy::too_many_arguments)]
 fn hf_problem(
     numbers: Vec<u8>,
@@ -1352,6 +1640,8 @@ fn hf_problem(
     (tolerance, max_iterations, charge): (f64, usize, f64),
     ghosts: &[usize],
     gamma: bool,
+    pbc: [bool; 3],
+    spin_orbit: bool,
 ) -> PyResult<Problem> {
     let mut flags = vec![false; numbers.len()];
     for &atom in ghosts {
@@ -1367,21 +1657,45 @@ fn hf_problem(
         spec: spec_json.to_string(),
         options: Options {
             functional: "hf".to_string(),
+            isolated: pbc.map(|p| !p),
             mesh,
             shifted: mesh.map(|n| !gamma && n % 2 == 0),
             tolerance,
             max_iterations,
             charge,
+            // The spin-orbit term asks for the spinor (noncollinear) Hartree-Fock reference.
+            spinor: spin_orbit,
             ..Options::default()
         },
     })
+}
+
+/// The implicit solvent of the `solvent_json` options.
+fn solvent_model(
+    solvent_json: Option<&str>,
+) -> PyResult<Option<mandacaru_periodic::solvation::SolventModel>> {
+    let Some(s) = solvent_json else {
+        return Ok(None);
+    };
+    let v = serde_json::from_str(s).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    mandacaru_periodic::setup::parse::parse_solvent_json(&v).map_err(error)
+}
+
+/// The `+U` shells of the `hubbard_u` option.
+fn hubbard_request(
+    hubbard_u: Option<&str>,
+) -> PyResult<Option<mandacaru_models::hubbard_request::Request>> {
+    hubbard_u
+        .map(mandacaru_models::hubbard_request::Request::parse)
+        .transpose()
+        .map_err(error)
 }
 
 /// The analytic force on the atoms of the cell (Hartree/Bohr) of a variational state of the
 /// crystal's Hartree-Fock model at Gamma: the densities of `state` relaxed for the response of the
 /// orbitals and differentiated on the atom-centered grid.
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, model, problem, state, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), gamma = true, indices = None, parameters = None, product_form = false, gradient_floor = None, stress = false))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, model, problem, state, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), gamma = true, indices = None, parameters = None, product_form = false, gradient_floor = None, stress = false, pbc = [true; 3], embedding = None, spin_orbit = false, hubbard_u = None, solvent_json = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_quantum_gradient<'py>(
     context: PyRef<'_, PyContext>,
@@ -1404,11 +1718,24 @@ fn nao_ae_crystal_quantum_gradient<'py>(
     product_form: bool,
     gradient_floor: Option<f64>,
     stress: bool,
+    pbc: [bool; 3],
+    embedding: Option<Bound<'py, PyAny>>,
+    spin_orbit: bool,
+    hubbard_u: Option<&str>,
+    solvent_json: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
     use crate::molecular::{prepare_variational_inputs, write_stationarity, Native};
     use crate::quantum::Problem as Quantum;
     let ctx = &context.inner;
-    let crystal = hf_problem(
+    let embedding = embedding
+        .map(|option| {
+            mandacaru_molecular::embedding::EmbeddingSpec::parse(&crate::request::json_text(
+                &option,
+            )?)
+            .map_err(error)
+        })
+        .transpose()?;
+    let mut crystal = hf_problem(
         numbers,
         positions,
         cell,
@@ -1417,7 +1744,14 @@ fn nao_ae_crystal_quantum_gradient<'py>(
         (tolerance, max_iterations, charge),
         &ghosts,
         gamma,
+        pbc,
+        spin_orbit,
     )?;
+    // The environment of an embedding is the Kohn-Sham crystal of its options.
+    if embedding.is_some() {
+        crystal.options.hubbard = hubbard_request(hubbard_u)?;
+        crystal.options.solvent = solvent_model(solvent_json)?;
+    }
     macro_rules! run {
         ($r:ty, $p:expr) => {{
             let (values, _memory, ansatz_inputs, lagrangian) =
@@ -1443,6 +1777,7 @@ fn nao_ae_crystal_quantum_gradient<'py>(
                         internal: false,
                     },
                     stress,
+                    embedding.as_ref(),
                 )
             })?;
             (
@@ -1474,7 +1809,7 @@ fn nao_ae_crystal_quantum_gradient<'py>(
 /// into its supercell), for `native_model=` of a quantum method, with the Hartree-Fock energy of
 /// that supercell (Hartree).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), precision = "float64", gamma = true))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), precision = "float64", gamma = true, pbc = [true; 3], spin_orbit = false, factorization = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_model(
     context: PyRef<'_, PyContext>,
@@ -1490,7 +1825,17 @@ fn nao_ae_crystal_model(
     ghosts: Vec<usize>,
     precision: &str,
     gamma: bool,
-) -> PyResult<(crate::molecular::PyModel, f64, usize)> {
+    pbc: [bool; 3],
+    spin_orbit: bool,
+    factorization: Option<(Option<String>, f64)>,
+) -> PyResult<(
+    crate::molecular::PyModel,
+    f64,
+    usize,
+    Option<PyBlochReference>,
+    Option<crate::finite_size_state::PyFiniteSizeData>,
+)> {
+    use crate::finite_size_state::{FiniteSizeHeld, PyFiniteSizeData};
     let ctx = &context.inner;
     let problem = hf_problem(
         numbers,
@@ -1501,25 +1846,46 @@ fn nao_ae_crystal_model(
         (tolerance, max_iterations, charge),
         &ghosts,
         gamma,
+        pbc,
+        spin_orbit,
     )?;
     let copies: usize = mesh.iter().product();
+    let factorization = factorization
+        .as_ref()
+        .map(|(active, truncation)| (active.as_deref(), *truncation));
     match precision {
         "float64" => {
-            let (model, energy) =
-                crate::cancel::detach_cancellable(py, ctx, || quantum_model::<f64>(ctx, &problem))?;
+            let (model, energy, reference, finite) =
+                crate::cancel::detach_cancellable(py, ctx, || {
+                    quantum_model_with_finite_size::<f64>(ctx, &problem, factorization)
+                })?;
             Ok((
                 crate::molecular::PyModel::from_native(ctx.clone(), model),
                 energy,
                 copies,
+                reference.map(|r| PyBlochReference {
+                    held: ReferenceHeld::Float64(Arc::new(r)),
+                }),
+                finite.map(|finite| PyFiniteSizeData {
+                    held: FiniteSizeHeld::Float64(Arc::new(finite)),
+                }),
             ))
         }
         "float32" => {
-            let (model, energy) =
-                crate::cancel::detach_cancellable(py, ctx, || quantum_model::<f32>(ctx, &problem))?;
+            let (model, energy, reference, finite) =
+                crate::cancel::detach_cancellable(py, ctx, || {
+                    quantum_model_with_finite_size::<f32>(ctx, &problem, factorization)
+                })?;
             Ok((
                 crate::molecular::PyModel::from_native(ctx.clone(), model),
                 energy,
                 copies,
+                reference.map(|r| PyBlochReference {
+                    held: ReferenceHeld::Float32(Arc::new(r)),
+                }),
+                finite.map(|finite| PyFiniteSizeData {
+                    held: FiniteSizeHeld::Float32(Arc::new(finite)),
+                }),
             ))
         }
         other => Err(PyValueError::new_err(format!(
@@ -1532,7 +1898,7 @@ fn nao_ae_crystal_model(
 /// mesh is folded into its supercell): the model of the atoms `active` (every copy of them), the
 /// Kohn-Sham energy of that supercell (Hartree), the number of copies and the partition report.
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, embedding, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), precision = "float64", gamma = true))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, embedding, *, mesh = [1, 1, 1], tolerance = 1e-8, max_iterations = 60, charge = 0.0, ghosts = Vec::new(), precision = "float64", gamma = true, pbc = [true; 3], spin_orbit = false, hubbard_u = None, solvent_json = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_embedded_model<'py>(
     context: PyRef<'_, PyContext>,
@@ -1549,9 +1915,18 @@ fn nao_ae_crystal_embedded_model<'py>(
     ghosts: Vec<usize>,
     precision: &str,
     gamma: bool,
+    pbc: [bool; 3],
+    spin_orbit: bool,
+    hubbard_u: Option<&str>,
+    solvent_json: Option<&str>,
 ) -> PyResult<(crate::molecular::PyModel, f64, usize, Bound<'py, PyDict>)> {
     use mandacaru_molecular::atom_centered::periodic::driver::embedded_model_with_spec;
     use mandacaru_molecular::embedding::{EmbeddingSpec, ReferenceKind, Region};
+    if spin_orbit {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "embedding with a spin-orbit NAO-AE crystal is not available: the partition is collinear",
+        ));
+    }
     let ctx = &context.inner;
     let spec = EmbeddingSpec::parse(&crate::request::json_text(embedding)?).map_err(error)?;
     let active = match &spec.options.region {
@@ -1593,11 +1968,14 @@ fn nao_ae_crystal_embedded_model<'py>(
         spec: spec_json.to_string(),
         options: Options {
             functional: spec.xc.clone(),
+            isolated: pbc.map(|p| !p),
             mesh,
             shifted: mesh.map(|n| !gamma && n % 2 == 0),
             tolerance,
             max_iterations,
             charge,
+            hubbard: hubbard_request(hubbard_u)?,
+            solvent: solvent_model(solvent_json)?,
             ..Options::default()
         },
     };
@@ -1647,7 +2025,7 @@ fn nao_ae_crystal_embedded_model<'py>(
 /// true), a hybrid or a spinor state the central difference. A smeared state carries the
 /// Fermi-surface term (a metal).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, hubbard_u, alpha_hartree, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, unrestricted = false, free_moment = false, spin_orbit = false, moment_vectors = None, precision = "float64", gamma = true, symmetry = false, energy_scale = 1.0, unit = "Ha", self_consistent = false))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, hubbard_u, alpha_hartree, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, unrestricted = false, free_moment = false, spin_orbit = false, moment_vectors = None, precision = "float64", gamma = true, symmetry = false, energy_scale = 1.0, unit = "Ha", self_consistent = false, pbc = [true; 3]))]
 #[allow(clippy::too_many_arguments)]
 fn nao_ae_crystal_hubbard_response<'py>(
     context: PyRef<'_, PyContext>,
@@ -1677,6 +2055,7 @@ fn nao_ae_crystal_hubbard_response<'py>(
     energy_scale: f64,
     unit: &str,
     self_consistent: bool,
+    pbc: [bool; 3],
 ) -> PyResult<Vec<Bound<'py, PyDict>>> {
     if self_consistent {
         return Err(pyo3::exceptions::PyNotImplementedError::new_err(
@@ -1713,16 +2092,21 @@ fn nao_ae_crystal_hubbard_response<'py>(
         Some(hubbard_u.to_string()),
         false,
     )?;
+    problem.options.isolated = pbc.map(|p| !p);
     if precision == "float32" {
         // the unperturbed state must converge: 1e-8 is below what float32 reaches, so the floor is set per type
         problem.options.tolerance = problem.options.tolerance.max(1e-5);
     }
     let rows = match precision {
         "float64" => py
-            .detach(|| hubbard_response::<f64>(ctx, &problem, alpha_hartree))
+            .detach(crate::cancel::pooled(ctx, || {
+                hubbard_response::<f64>(ctx, &problem, alpha_hartree)
+            }))
             .map_err(error)?,
         "float32" => py
-            .detach(|| hubbard_response::<f32>(ctx, &problem, alpha_hartree))
+            .detach(crate::cancel::pooled(ctx, || {
+                hubbard_response::<f32>(ctx, &problem, alpha_hartree)
+            }))
             .map_err(error)?,
         other => {
             return Err(PyValueError::new_err(format!(
@@ -1751,15 +2135,16 @@ fn nao_ae_crystal_hubbard_response<'py>(
 /// they raise `NotImplementedError`, each named, never ignored. `options` is the constructor's
 /// option dict, `smearing` the resolved smearing kind.
 #[pyfunction]
-#[pyo3(signature = (options, method, smearing, pbc, moments))]
+#[pyo3(signature = (options, method, smearing, pbc, moments, noncollinear))]
 fn nao_ae_crystal_refusals(
     options: &Bound<'_, PyDict>,
     method: &str,
     smearing: &str,
     pbc: [bool; 3],
     moments: Vec<f64>,
+    noncollinear: bool,
 ) -> PyResult<()> {
-    const REFUSED: [&str; 21] = [
+    const REFUSED: [&str; 20] = [
         "load_crystal",
         "save_crystal",
         "checkpoint",
@@ -1768,7 +2153,6 @@ fn nao_ae_crystal_refusals(
         "save_hamiltonian",
         "load_hamiltonian",
         "hamiltonian",
-        "excited_state",
         "electric_field",
         "dipole_correction",
         "sawtooth_center",
@@ -1831,25 +2215,48 @@ fn nao_ae_crystal_refusals(
             }
         }
     }
+    // A chain or a layer (periodic along some axes only) truncates the Coulomb interaction across
+    // its vacuum; what is built with the three-dimensional kernel alone is refused by name.
     if pbc.contains(&false) {
-        refused.push(
-            "a boundary periodic along some axes only (the 1D/2D Coulomb truncation is not built)"
-                .to_string(),
-        );
+        for key in ["solvent", "exxdiv_treatment"] {
+            let set = options.get_item(key)?.is_some_and(|v| {
+                !v.is_none() && !v.eq("none").unwrap_or(false) && !v.eq(false).unwrap_or(false)
+            });
+            if set {
+                refused.push(format!(
+                    "{key} on a chain or a layer (three periodic directions only)"
+                ));
+            }
+        }
     }
-    if method != "dft" && options.get_item("hubbard_u")?.is_some_and(|u| !u.is_none()) {
-        refused.push("hubbard_u on a quantum or Hartree-Fock method (a method='dft' correction of the Kohn-Sham shells)".to_string());
+    // `+U` corrects Kohn-Sham shells: those of `method="dft"`, or of an embedding's environment.
+    let environment = !["dft", "rhf", "uhf", "ghf"].contains(&method)
+        && options.get_item("embedding")?.is_some_and(|e| !e.is_none());
+    if method != "dft"
+        && !environment
+        && options.get_item("hubbard_u")?.is_some_and(|u| !u.is_none())
+    {
+        refused.push("hubbard_u on a quantum or Hartree-Fock method without an embedding (a correction of the Kohn-Sham shells: method='dft', or an embedding's environment)".to_string());
     }
     if !["dft", "rhf", "uhf", "ghf"].contains(&method) && moments.iter().any(|m| *m != 0.) {
         refused.push("initial magnetic moments on a quantum method (its model is the closed-shell Hartree-Fock one)".to_string());
     }
     if !["dft", "rhf", "uhf", "ghf"].contains(&method) {
         if let Some(tb) = options.get_item("two_body")? {
-            let is_dense = tb.is_none()
-                || (tb.is_instance_of::<pyo3::types::PyString>() && tb.eq("dense")?);
-            if !is_dense {
+            // The integrals of a crystal's model are the exact pair integrals or a density fit
+            // (`"ri-v"`, `"ri-lvl"`), held dense or double factorized.
+            let text = |v: &Bound<'_, PyAny>| v.extract::<String>().ok();
+            let is_dense = tb.is_none() || text(&tb).as_deref() == Some("dense");
+            let taken = match tb.cast::<PyDict>() {
+                Ok(spec) => match spec.get_item("method")?.as_ref().and_then(text) {
+                    Some(m) => m == "ri-v" || m == "ri-lvl",
+                    None => spec.get_item("representation")?.is_some(),
+                },
+                Err(_) => matches!(text(&tb).as_deref(), Some("ri-v" | "ri-lvl")),
+            };
+            if !is_dense && !taken {
                 refused.push(format!(
-                    "two_body={tb} on a periodic NAO-AE quantum method (periodic quantum models use exact pair integrals; RI-V and double-factorized representations are supported for molecular NAO-AE quantum methods and periodic NAO-AE hybrid DFT/HF)"
+                    "two_body={tb} on a periodic NAO-AE quantum method (its model takes exact pair integrals or a density fit, \"ri-v\" or \"ri-lvl\", held dense or double factorized)"
                 ));
             }
         }
@@ -1868,6 +2275,13 @@ fn nao_ae_crystal_refusals(
         refused.push("active_space (a quantum method's option)".to_string());
     }
     if refused.is_empty() {
+        // `noncollinear`: start moment vectors (a quantum method's model is the closed-shell
+        // Hartree-Fock one; a spin-orbit basis gives its spinor form).
+        if noncollinear && !["dft", "ghf"].contains(&method) {
+            return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+                "a quantum method on a NAO-AE crystal starts from the time-reversal symmetric Hartree-Fock reference: initial moment vectors are a method='dft' start",
+            ));
+        }
         return Ok(());
     }
     Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
@@ -1885,10 +2299,97 @@ fn nao_ae_reference_functional(spec_json: &str, xc: &str) -> PyResult<String> {
     Ok(mandacaru_basis::nao_ae::with_reference_functional(&spec, xc).to_string())
 }
 
+/// The crystal request without its boundary flags `pbc`, for the bindings that take three
+/// periodic directions only; a chain or a layer raises naming `what`.
+#[pyfunction]
+fn nao_ae_three_periodic<'py>(
+    request: &Bound<'py, PyDict>,
+    what: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let pbc: [bool; 3] = request
+        .get_item("pbc")?
+        .ok_or_else(|| PyValueError::new_err("a crystal request names its pbc"))?
+        .extract()?;
+    if pbc.contains(&false) {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            "{what} of a NAO-AE crystal is built for three periodic directions, not for a chain or a layer"
+        )));
+    }
+    let out = request.copy()?;
+    out.del_item("pbc")?;
+    Ok(out)
+}
+
+/// What must agree for the state of one crystal run to start the next one: the entries of the
+/// request that fix the orbital space and the Hamiltonian (a missing entry is `None`).
+#[pyfunction]
+fn nao_ae_warm_start_key<'py>(
+    py: Python<'py>,
+    request: &Bound<'py, PyDict>,
+) -> PyResult<Bound<'py, PyTuple>> {
+    let values = [
+        "numbers",
+        "mesh",
+        "functional",
+        "spec_json",
+        "unrestricted",
+        "gamma",
+        "symmetry",
+        "precision",
+        "spin_orbit",
+        "ghf",
+        "solvent_json",
+    ]
+    .iter()
+    .map(|key| request.get_item(key))
+    .collect::<PyResult<Vec<_>>>()?;
+    PyTuple::new(py, values)
+}
+
+/// The keyword arguments of [`nao_ae_crystal_quantum_gradient`] out of the request of the
+/// crystal: the structure and the basis, and, for an embedded model, the embedding options and the
+/// convergence settings the environment was solved with.
+#[pyfunction]
+#[pyo3(signature = (request, embedding = None))]
+fn nao_ae_gradient_request<'py>(
+    py: Python<'py>,
+    request: &Bound<'py, PyDict>,
+    embedding: Option<Bound<'py, PyAny>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let embedding = embedding.filter(|e| !e.is_none());
+    let mut keys = vec![
+        "numbers",
+        "positions",
+        "cell",
+        "spec_json",
+        "mesh",
+        "charge",
+        "ghosts",
+        "gamma",
+        "pbc",
+    ];
+    if embedding.is_some() {
+        keys.extend(["tolerance", "max_iterations", "hubbard_u", "solvent_json"]);
+    }
+    let out = PyDict::new(py);
+    for key in keys {
+        if let Some(value) = request.get_item(key)? {
+            out.set_item(key, value)?;
+        }
+    }
+    if let Some(embedding) = embedding {
+        out.set_item("embedding", embedding)?;
+    }
+    Ok(out)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyCrystalState>()?;
     m.add_function(wrap_pyfunction!(nao_ae_reference_functional, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_refusals, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_ae_three_periodic, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_ae_warm_start_key, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_ae_gradient_request, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_hubbard_response, m)?)?;
     m.add_function(wrap_pyfunction!(nao_ae_crystal_model, m)?)?;

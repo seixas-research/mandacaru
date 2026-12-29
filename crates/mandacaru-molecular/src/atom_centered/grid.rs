@@ -33,7 +33,11 @@ impl Level {
         let (base, per, degree, lmax) = match k {
             0 => (30, 8, 23, 8),
             1 => (45, 12, 29, 10),
-            2 => (70, 18, 47, 12),
+            // The level-2 multipole cutoff is set by the force error of the cells next to the
+            // dense core of a neighbor: up to neon 14 keeps level 2 below level 1, from the third
+            // period on 16 is needed (HBr, largest force error in eV/A: 0.088 at 12, 0.034 at 14,
+            // 0.0055 at 16; level 1 0.061). The engine takes the largest of its atoms.
+            2 => (70, 18, 47, if period <= 2 { 14 } else { 16 }),
             _ => return Err(invalid("the integration level is 0, 1 or 2")),
         };
         // The 1s core of a heavier atom needs more shells: the free-atom energy in the basis at
@@ -53,6 +57,11 @@ impl Level {
             scale: 1.0,
         })
     }
+}
+
+/// The multipole cutoff of a system: the largest of its atoms.
+pub(crate) fn multipole_cutoff(levels: &[Level]) -> usize {
+    levels.iter().map(|l| l.lmax).max().unwrap_or(0)
 }
 
 /// One atom's slice of the grid.

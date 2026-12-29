@@ -15,7 +15,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
 atoms.center(vacuum=3.0)
-atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.35)
+atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35)
 energy_ev = atoms.get_potential_energy()
 
 # Reuse the same molecular-orbital Hamiltonian and reference in ADAPT-VQE.
@@ -95,7 +95,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]])
 atoms.center(vacuum=3.0)
-atoms.calc = Mandacaru(method="rhf", basis="HAO", grid_spacing=0.35)
+atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.35)
 atoms.get_potential_energy()
 problem = atoms.calc.result.as_quantum_problem()
 

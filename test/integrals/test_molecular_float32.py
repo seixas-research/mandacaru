@@ -4,12 +4,16 @@ The generic driver's scalar is reached beside the float64 binding and not yet fr
 ``Mandacaru``: these tests hold the pair of classes to what they promise (float32 and complex64
 arrays, a converged state near the float64 one) at a size that runs in seconds.
 """
+import json
+
 import numpy as np
 import pytest
 
 from mandacaru import _native
+from mandacaru.specifications import basis_specification
 
 BOHR_PER_ANGSTROM = 1.0 / 0.529177210903
+BASIS = json.dumps(basis_specification("STO-3G"))
 
 
 def _water():
@@ -26,9 +30,11 @@ def _water():
 def states():
     context = _native.Context()
     spacing = 0.4 * BOHR_PER_ANGSTROM
-    low = context.molecular_integrals_f32(_water(), spacing_bohr=spacing).mean_field(
+    low = context.molecular_integrals_f32(
+        _water(), basis_spec=BASIS, spacing_bohr=spacing).mean_field(
         "rhf", (5, 5), tolerance=1e-5)
-    wide = context.molecular_integrals(_water(), spacing_bohr=spacing).mean_field(
+    wide = context.molecular_integrals(
+        _water(), basis_spec=BASIS, spacing_bohr=spacing).mean_field(
         "rhf", (5, 5), tolerance=1e-8)
     return low, wide
 

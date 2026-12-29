@@ -93,18 +93,24 @@ where
         let miss =
             (0..size)
                 .flat_map(|a| (0..size).map(move |b| (a, b)))
-                .fold(0f64, |w, (a, b)| {
+                .fold(R::ZERO, |w, (a, b)| {
                     let d = rows[(a, b)] - Complex::new(own[a * size + b], R::ZERO);
-                    w.max(d.re.widen().hypot(d.im.widen()))
+                    let size = d.re.hyp(d.im);
+                    if size > w {
+                        size
+                    } else {
+                        w
+                    }
                 });
-        let allowed = if std::mem::size_of::<R>() == 4 {
+        let allowed = R::constant(if std::mem::size_of::<R>() == 4 {
             1e-3
         } else {
             1e-8
-        };
+        });
         if miss > allowed {
             return Err(invalid(format!(
-                "the big cell's overlap differs from the supercell's by {miss:e}: the frames are not aligned"
+                "the big cell's overlap differs from the supercell's by {:e}: the frames are not aligned",
+                miss.report()
             )));
         }
         let zero = SphereZero::of(&crystal)?;
@@ -286,15 +292,15 @@ where
         let target = DMatrix::<R>::identity(m, m) - grid_overlap;
         let f0 = target.component_mul(&total).sum() / total.component_mul(&total).sum();
         let residual = (&target - &total * f0).norm() / target.norm();
-        let allowed = if std::mem::size_of::<R>() == 4 {
+        let allowed = R::constant(if std::mem::size_of::<R>() == 4 {
             5e-2
         } else {
             1e-4
-        };
-        if !(residual.widen() <= allowed) {
+        });
+        if !(residual <= allowed) {
             return Err(invalid(format!(
                 "the compensation charges of the crystal do not complete the grid overlap to the identity (relative miss {:e}): the position moments of the PAW-LCAO supercell are not available",
-                residual.widen()
+                residual.report()
             )));
         }
         let cell_vectors = self.geometry.cell();

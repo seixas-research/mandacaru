@@ -19,7 +19,7 @@ from mandacaru.integrations import measurement_scheme
 #: The geometries and basis of the factorization tests
 #: (``crates/mandacaru-core/tests/factorized_measurement.rs``).
 CASES = {"H2": (0.74, 8.0), "LiH": (1.60, 9.0)}
-OPTIONS = {"basis": "HAO", "grid_spacing": 0.35}
+OPTIONS = {"basis": {"name": "NAO-AE", "size": "SZ"}, "grid_spacing": 0.35}
 #: Leaf truncation of the energy: 3e-14 for H2 and 4e-13 for LiH at the trial point. (The frozen
 #: LiH factorized energy sits 1.65e-9 off the exact one because Qiskit's ``ObservablesArray``
 #: drops coefficients below 1e-8, not because of the factorization; see
@@ -97,7 +97,7 @@ class TestOption:
         ``ValueError`` (not a ``NotImplementedError``) that names the integrals."""
         atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
                       cell=np.diag([2.4, 5.0, 5.0]), pbc=[True, False, False])
-        atoms.calc = Mandacaru(method="vqe", basis="HAO", grid_spacing=0.45,
+        atoms.calc = Mandacaru(method="vqe", basis="STO-3G", grid_spacing=0.45,
                                kpts={"size": (3, 1, 1), "gamma": True}, execute_circuits=True,
                                optimizer={"method": "COBYLA", "maxiter": 0}, trace=False,
                                **FACTORIZED)
@@ -331,7 +331,7 @@ def test_subspace_methods_run_with_circuit_executor(models, method):
     """Subspace VQE and ADAPT-VQE execute via CircuitExecutor (exact statevector) and match local."""
     h2 = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[6.0, 6.0, 6.0], pbc=False)
     h2.center()
-    common = dict(method=method, basis="HAO", grid_spacing=0.45, weights=[2.0, 1.0],
+    common = dict(method=method, basis={"name": "NAO-AE", "size": "SZ"}, weights=[2.0, 1.0],
                   max_iterations=2, optimizer={"method": "BFGS", "maxiter": 20}, trace=False)
     local = Mandacaru(**common)
     e_local = local.run(h2).energies

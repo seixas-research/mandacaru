@@ -75,6 +75,7 @@ pub struct InProcess {
     node_memory_bytes: usize,
     ranks_per_node: usize,
     threads_per_rank: usize,
+    device: bool,
 }
 
 impl InProcess {
@@ -90,7 +91,15 @@ impl InProcess {
             node_memory_bytes,
             ranks_per_node: size,
             threads_per_rank: 1,
+            device: true,
         })
+    }
+
+    /// Every rank's context without the accelerator device ([`Context::without_device`]), so that
+    /// what a rank holds is the same on every machine.
+    pub fn without_device(mut self) -> Self {
+        self.device = false;
+        self
     }
 
     /// The ranks that share one node's budget (default: all of them). Each rank's budget is the
@@ -132,7 +141,14 @@ impl InProcess {
     ) -> Result<Vec<R>> {
         let share = self.rank_memory()?;
         let contexts = (0..self.size)
-            .map(|_| Context::new(Some(self.threads_per_rank), share))
+            .map(|_| {
+                let context = Context::new(Some(self.threads_per_rank), share)?;
+                Ok(if self.device {
+                    context
+                } else {
+                    context.without_device()
+                })
+            })
             .collect::<Result<Vec<_>>>()?;
         let mut endpoints = self.endpoints(contexts);
         let body = &body;

@@ -451,7 +451,7 @@ fn the_unrestricted_empty_block_has_a_deterministic_frame() {
 // The split-group guard (`MeanField::split_groups`, `require_unsplit`).
 
 /// A LiH chain (a = 3.2 A, H off the axis) as the Born-von Karman supercell of three k-points
-/// on the all-electron (HAO) basis: its `+-k` states are exactly degenerate pairs, and a
+/// on a minimal all-electron Gaussian basis: its `+-k` states are exactly degenerate pairs, and a
 /// periodic grid has no deterministic frame for them.
 fn lih_supercell(ctx: &Context) -> MolecularIntegrals {
     lih_supercell_with_hydrogen_at(ctx, 1.45)
@@ -471,7 +471,7 @@ fn lih_supercell_with_hydrogen_at(ctx: &Context, x: f64) -> MolecularIntegrals {
         ctx,
         &primitive,
         [3, 1, 1],
-        r#"{"name":"HAO"}"#,
+        crate::basis_specs::GTO_MINIMAL,
         0.3 / 0.529177210903,
         None,
     )
@@ -531,10 +531,14 @@ fn an_active_space_that_splits_a_degenerate_supercell_pair_is_found_and_refused(
         let state = base
             .mean_field("rhf", [6, 6], &mandacaru_molecular::ScfOptions::default())
             .unwrap();
-        // Three occupied sigma orbitals and the first of the degenerate virtual pair.
-        let split = state
-            .active_model(&base, r#"{"orbitals": 4, "frozen": [0, 1, 2]}"#)
-            .unwrap();
+        // Three occupied sigma orbitals, the virtual ones below the degenerate virtual pair and the
+        // first of the pair.
+        let levels = &state.energies[0];
+        let pair = (6..levels.len() - 1)
+            .find(|&i| (levels[i + 1] - levels[i]).abs() < 1e-8)
+            .expect("a degenerate virtual pair");
+        let spec = |orbitals| format!(r#"{{"orbitals": {orbitals}, "frozen": [0, 1, 2]}}"#);
+        let split = state.active_model(&base, &spec(pair - 2)).unwrap();
         let groups = state.split_groups(&base, &split).unwrap();
         assert_eq!(groups.len(), 1, "{groups:?}");
         let group = &groups[0];
@@ -556,9 +560,7 @@ fn an_active_space_that_splits_a_degenerate_supercell_pair_is_found_and_refused(
             "{error}"
         );
         // The whole pair active: nothing split, nothing refused.
-        let whole = state
-            .active_model(&base, r#"{"orbitals": 5, "frozen": [0, 1, 2]}"#)
-            .unwrap();
+        let whole = state.active_model(&base, &spec(pair - 1)).unwrap();
         assert!(state.split_groups(&base, &whole).unwrap().is_empty());
         state
             .require_unsplit(&base, &whole, "the test force")

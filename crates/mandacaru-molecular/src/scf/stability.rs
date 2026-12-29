@@ -443,6 +443,43 @@ const NEWTON_RADIUS: f64 = 0.2;
 /// The lowest eigenvalue (Hartree) of the shifted Hessian of a second-order step.
 const NEWTON_MARGIN: f64 = 0.02;
 
+/// The descent from `start` for a small gap above a partly filled degenerate level (a charged
+/// supercell), where DIIS stalls above the minimum or walks off it: the level shift on and no
+/// extrapolation for every iteration, which reaches the minimum's energy but crawls along a flat
+/// rotation, then second-order steps to close it, with the shift kept in the SCF that ends them.
+pub(super) fn shifted_descent<R: MolecularReal>(
+    source: &FockSource<'_, R>,
+    method: SpinRep,
+    h: &Matrix<R>,
+    particles: [usize; 2],
+    options: &ScfOptions,
+    projector: Option<&Arc<DensityProjector<R>>>,
+    start: Vec<Matrix<R>>,
+) -> Result<Candidate<R>> {
+    let settle = options.max_iterations;
+    let shifted = iterate(
+        source, method, h, particles, start, options, projector, settle,
+    )?;
+    if shifted.converged {
+        return Ok(shifted);
+    }
+    let second = second_order_descent(
+        source,
+        method,
+        h,
+        particles,
+        options,
+        projector,
+        shifted.coefficients.clone(),
+        settle,
+    )?;
+    Ok(if second.beats(&shifted, options.tolerance) {
+        second
+    } else {
+        shifted
+    })
+}
+
 /// Stability following of a converged Hartree-Fock candidate (RHF, UHF, GHF): an aufbau
 /// determinant can still be a saddle, which the SCF holds once it reaches it (N2 PAW-LCAO SZ in a
 /// box, root -0.32 Ha, 0.67 Ha above the minimum). While the lowest root of the orbital Hessian
@@ -502,12 +539,28 @@ pub(super) fn follow_instabilities<R: MolecularReal>(
             SETTLE_ITERATIONS,
         )?;
         if !(candidate.converged && below(&candidate)) {
-            let second =
-                second_order_descent(source, method, h, particles, options, projector, start)?;
+            let second = second_order_descent(
+                source,
+                method,
+                h,
+                particles,
+                options,
+                projector,
+                start.clone(),
+                0,
+            )?;
             if (second.converged && below(&second))
                 || second.energy < candidate.energy - lowering(candidate.energy)
             {
                 candidate = second;
+            }
+        }
+        // Both restarts above end in an unshifted SCF, which can walk off a minimum under a
+        // small gap (a charged supercell): the same descent with the shift kept on.
+        if !(candidate.converged && below(&candidate)) {
+            let shifted = shifted_descent(source, method, h, particles, options, projector, start)?;
+            if shifted.converged && below(&shifted) {
+                candidate = shifted;
             }
         }
         if below(&candidate) {
@@ -525,7 +578,9 @@ pub(super) fn follow_instabilities<R: MolecularReal>(
 /// the shifted Hessian [`NEWTON_MARGIN`] above zero (or zero on a strictly positive Hessian so
 /// soft atomic/shell valleys move at full Newton step), at most [`NEWTON_RADIUS`] long, accepted
 /// when the energy falls (or, at the float rounding floor of a positive Hessian, when `[F, D]`
-/// falls strictly); then the SCF from the last point.
+/// falls strictly); then the SCF from the last point, its first `settle` iterations level shifted
+/// (`iterate`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn second_order_descent<R: MolecularReal>(
     source: &FockSource<'_, R>,
     method: SpinRep,
@@ -534,6 +589,7 @@ pub(super) fn second_order_descent<R: MolecularReal>(
     options: &ScfOptions,
     projector: Option<&Arc<DensityProjector<R>>>,
     start: Vec<Matrix<R>>,
+    settle: usize,
 ) -> Result<Candidate<R>> {
     let eri = source.two_body.clone();
     let filled: Vec<usize> = match method {
@@ -657,7 +713,7 @@ pub(super) fn second_order_descent<R: MolecularReal>(
         }
     }
     let _ = f_now;
-    let mut out = iterate(source, method, h, particles, c, options, projector, 0)?;
+    let mut out = iterate(source, method, h, particles, c, options, projector, settle)?;
     out.converged &= !missed;
     Ok(out)
 }

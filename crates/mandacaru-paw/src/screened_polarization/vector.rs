@@ -30,13 +30,14 @@
 //! |m|` is zero where `|m| <= 1e-12 n_0`, and `|m|` itself is zeroed there, so a density without
 //! magnetization has `n_+ = n_- = n_0 / 2` and `P = 0`, `O = 0` exactly. The lift to the `2p x
 //! 2p` spinor operator is in `periodic::screened_onecenter`.
-use super::{lit, Exchange, Polarization};
+use super::{lit, Exchange, FieldKernel, Polarization};
 use crate::{invalid, onecenter_radial::gradient_first_edge, onecenter_radial::trapezoid};
 use mandacaru_math::{Context, Result};
 use mandacaru_models::{
-    noncollinear_gga, noncollinear_gga::CollinearPoint, noncollinear_gga::Fields,
-    noncollinear_gga::PointReal, xc::exchange_hole_hessian_replaced_batch,
-    xc::exchange_hole_replaced_batch, xc::hole_kink_gradient,
+    noncollinear_gga, noncollinear_gga::CollinearPoint, noncollinear_gga::CurveHessian,
+    noncollinear_gga::Fields, noncollinear_gga::Partials, noncollinear_gga::PointReal,
+    xc::exchange_hole_hessian_replaced_batch, xc::exchange_hole_replaced_batch,
+    xc::exchange_hole_replaced_curve_hessian_in, xc::hole_kink_gradient,
 };
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
@@ -130,6 +131,311 @@ impl<R: PointReal> CollinearPoint<R> for SpinScaled<'_, R> {
     fn kink_gradient(&self, n: R) -> Option<[R; 3]> {
         hole_kink_gradient(n)
     }
+
+    fn curve(&self, x: [[R; 3]; 5]) -> Result<([R; 3], [[R; 3]; 5])> {
+        let (f, p, _) = self.curve_hessian(x)?;
+        Ok((f, p))
+    }
+
+    fn curve_hessian(&self, x: [[R; 3]; 5]) -> Result<CurveHessian<R>> {
+        let zero = [R::ZERO; 3];
+        let mut value = zero;
+        let mut first = [zero; 5];
+        let mut second = [[zero; 5]; 5];
+        let half = lit::<R>(0.5);
+        for (density, gradient) in [(0, 2), (1, 4)] {
+            let rho = x[density].map(|c| lit::<R>(2.) * c);
+            // A contraction below zero is round-off (as in the values).
+            let sigma = if x[gradient][0] < R::ZERO {
+                zero
+            } else {
+                x[gradient].map(|c| lit::<R>(4.) * c)
+            };
+            let (e, p, h) =
+                exchange_hole_replaced_curve_hessian_in(rho, sigma, self.omega, self.replacement)?;
+            for k in 0..3 {
+                value[k] += half * e[k];
+                first[density][k] = p[0][k];
+                first[gradient][k] = lit::<R>(2.) * p[1][k];
+                second[density][density][k] = lit::<R>(2.) * h[0][0][k];
+                second[density][gradient][k] = lit::<R>(4.) * h[0][1][k];
+                second[gradient][density][k] = lit::<R>(4.) * h[1][0][k];
+                second[gradient][gradient][k] = lit::<R>(8.) * h[1][1][k];
+            }
+        }
+        Ok((value, first, second))
+    }
+}
+
+/// What the second derivative of the non-collinear `P` takes from the ground state, all-electron
+/// then smooth.
+pub struct VectorKernel<R: mandacaru_math::Real = f64> {
+    parts: Vec<VectorPart<R>>,
+}
+struct VectorPart<R: mandacaru_math::Real> {
+    /// The radial fields of each node and the point function's second partials there.
+    fields: Vec<Fields<R>>,
+    tapes: Vec<Vec<R>>,
+    /// The kernel of `F[max(n_0, 0)]` and the nodes where the floor is not active.
+    total: FieldKernel<R>,
+    indicator: Vec<R>,
+}
+
+impl Polarization {
+    /// The radial fields of each node: `n_0`, `m` and their radial slopes, with the cores added
+    /// to the charge when `core` (a change of the density has none).
+    fn node_fields<R: PointReal>(
+        &self,
+        sums: &[Vec<R>; 4],
+        smooth: bool,
+        core: bool,
+    ) -> Result<Vec<Fields<R>>> {
+        let (n0, m) = if core {
+            self.radial_fields(sums, smooth)
+        } else {
+            (
+                self.field(&sums[0], smooth),
+                std::array::from_fn(|a| self.field(&sums[a + 1], smooth)),
+            )
+        };
+        let slope_n = gradient_first_edge(&self.r, &n0)?;
+        let slope_m: [Vec<R>; 3] = [
+            gradient_first_edge(&self.r, &m[0])?,
+            gradient_first_edge(&self.r, &m[1])?,
+            gradient_first_edge(&self.r, &m[2])?,
+        ];
+        let zero = R::ZERO;
+        Ok((0..self.inside)
+            .map(|k| Fields {
+                n: n0[k],
+                m: [m[0][k], m[1][k], m[2][k]],
+                grad_n: [slope_n[k], zero, zero],
+                grad_m: [
+                    [slope_m[0][k], slope_m[1][k], slope_m[2][k]],
+                    [zero; 3],
+                    [zero; 3],
+                ],
+            })
+            .collect())
+    }
+
+    /// The pieces of `F[max(n_0, 0)]` at the ground state: the clamped charge on the nodes and
+    /// the indicator of the floor.
+    fn clamped_charge<R: PointReal>(&self, sums: &[Vec<R>; 4], smooth: bool) -> (Vec<R>, Vec<R>) {
+        let (n0, _) = self.radial_fields(sums, smooth);
+        let indicator = n0
+            .iter()
+            .map(|v| if *v > R::ZERO { R::ONE } else { R::ZERO })
+            .collect();
+        let clamped = n0
+            .into_iter()
+            .map(|v| nalgebra::RealField::max(v, R::ZERO))
+            .collect();
+        (clamped, indicator)
+    }
+
+    /// Adds one sphere's `dO^a / dt` (or its `t^2` coefficient) to the per-table `potentials`:
+    /// `partial` and `flux` are the node responses of the energy density's partials, `(local,
+    /// gradient)` those of `F[n_0]`.
+    #[allow(clippy::too_many_arguments)]
+    fn vector_integrals<R: PointReal>(
+        &self,
+        smooth: bool,
+        sign: R,
+        partial: &[Vec<R>],
+        flux: &[Vec<R>],
+        total: &(Vec<R>, Vec<R>),
+        indicator: &[R],
+        potentials: &mut [Vec<R>],
+    ) -> Result<()> {
+        let nodes = self.inside;
+        for (t, table) in self.tables.iter().enumerate() {
+            let (pair, slope) = if smooth {
+                (&table.ps, &table.d_ps)
+            } else {
+                (&table.ae, &table.d_ae)
+            };
+            for (a, channel) in potentials.iter_mut().enumerate() {
+                let integrand: Vec<R> = (0..nodes)
+                    .map(|k| {
+                        let r = lit::<R>(self.r[k]);
+                        (partial[a][k] * lit::<R>(pair[k]) + flux[a][k] * lit::<R>(slope[k]))
+                            * r
+                            * r
+                    })
+                    .collect();
+                channel[t] += sign * trapezoid(&self.r[..nodes], &integrand);
+            }
+            let weighted: Vec<R> = (0..self.r.len())
+                .map(|k| indicator[k] * lit::<R>(pair[k]))
+                .collect();
+            let response = self.response(
+                &Exchange {
+                    energy: R::ZERO,
+                    local: total.0.clone(),
+                    gradient: total.1.clone(),
+                },
+                &weighted,
+            )?;
+            potentials[0][t] -= sign * response;
+        }
+        Ok(())
+    }
+
+    fn matrices<R: PointReal>(&self, potentials: &[Vec<R>]) -> [DMatrix<R>; 4] {
+        std::array::from_fn(|a| self.layout_matrix(&potentials[a]))
+    }
+
+    /// The kernel of the non-collinear `P` at the Pauli components `q`.
+    pub fn vector_kernel<R: PointReal>(
+        &self,
+        ctx: &Context,
+        q: &[DMatrix<R>; 4],
+    ) -> Result<VectorKernel<R>> {
+        self.check_components(q)?;
+        let sums: [Vec<R>; 4] = std::array::from_fn(|a| self.table_sums(&q[a]));
+        let point = SpinScaled::<R> {
+            ctx,
+            omega: self.omega,
+            replacement: self.replacement,
+            scalar: std::marker::PhantomData,
+        };
+        let mut parts = Vec::with_capacity(2);
+        for smooth in [false, true] {
+            let fields = self.node_fields(&sums, smooth, true)?;
+            let tapes = ctx.map_independent(fields.len(), |k| {
+                noncollinear_gga::record(&point, &fields[k])
+            })?;
+            let (clamped, indicator) = self.clamped_charge(&sums, smooth);
+            parts.push(VectorPart {
+                fields,
+                tapes,
+                total: self.field_kernel(ctx, &clamped)?,
+                indicator,
+            });
+        }
+        Ok(VectorKernel { parts })
+    }
+
+    /// The first-order change of the operators `O^a` along the changes `dq` of the Pauli
+    /// components, at the ground state of `kernel`.
+    pub fn vector_linear_response<R: PointReal>(
+        &self,
+        ctx: &Context,
+        kernel: &VectorKernel<R>,
+        dq: &[DMatrix<R>; 4],
+    ) -> Result<[DMatrix<R>; 4]> {
+        self.check_components(dq)?;
+        if kernel.parts.len() != 2 {
+            return Err(invalid("a sphere kernel does not match its sphere"));
+        }
+        let sums: [Vec<R>; 4] = std::array::from_fn(|a| self.table_sums(&dq[a]));
+        let point = SpinScaled::<R> {
+            ctx,
+            omega: self.omega,
+            replacement: self.replacement,
+            scalar: std::marker::PhantomData,
+        };
+        let mut potentials = vec![vec![R::ZERO; self.tables.len()]; 4];
+        for ((smooth, sign), part) in [(false, R::ONE), (true, -R::ONE)]
+            .into_iter()
+            .zip(&kernel.parts)
+        {
+            let changes = self.node_fields(&sums, smooth, false)?;
+            let outs = ctx.map_independent(part.fields.len(), |k| {
+                noncollinear_gga::directional_replayed(
+                    &point,
+                    &part.tapes[k],
+                    &part.fields[k],
+                    &changes[k],
+                )
+                .map(|(_, slope)| slope)
+            })?;
+            let (partial, flux) = node_columns(&outs);
+            let d_n0 = self.field(&sums[0], smooth);
+            let change: Vec<R> = d_n0
+                .iter()
+                .zip(&part.indicator)
+                .map(|(d, i)| *d * *i)
+                .collect();
+            let total = self.exchange_change(&part.total, &change)?;
+            self.vector_integrals(
+                smooth,
+                sign,
+                &partial,
+                &flux,
+                &total,
+                &part.indicator,
+                &mut potentials,
+            )?;
+        }
+        Ok(self.matrices(&potentials))
+    }
+
+    /// Half the second change of the operators `O^a` along `dq` from the ground state `q` (the
+    /// `t^2` coefficient, half the third derivative of `P` contracted twice with the change).
+    pub fn vector_second_change<R: PointReal>(
+        &self,
+        ctx: &Context,
+        q: &[DMatrix<R>; 4],
+        dq: &[DMatrix<R>; 4],
+    ) -> Result<[DMatrix<R>; 4]> {
+        self.check_components(q)?;
+        self.check_components(dq)?;
+        let sums: [Vec<R>; 4] = std::array::from_fn(|a| self.table_sums(&q[a]));
+        let changed: [Vec<R>; 4] = std::array::from_fn(|a| self.table_sums(&dq[a]));
+        let point = SpinScaled::<R> {
+            ctx,
+            omega: self.omega,
+            replacement: self.replacement,
+            scalar: std::marker::PhantomData,
+        };
+        let mut potentials = vec![vec![R::ZERO; self.tables.len()]; 4];
+        for (smooth, sign) in [(false, R::ONE), (true, -R::ONE)] {
+            let fields = self.node_fields(&sums, smooth, true)?;
+            let changes = self.node_fields(&changed, smooth, false)?;
+            let outs = ctx.map_independent(fields.len(), |k| {
+                noncollinear_gga::second_change(&point, &fields[k], &changes[k])
+            })?;
+            let (partial, flux) = node_columns(&outs);
+            let (clamped, indicator) = self.clamped_charge(&sums, smooth);
+            let change: Vec<R> = self
+                .field(&changed[0], smooth)
+                .iter()
+                .zip(&indicator)
+                .map(|(d, i)| *d * *i)
+                .collect();
+            let total = self.exchange_second(&clamped, &change)?;
+            self.vector_integrals(
+                smooth,
+                sign,
+                &partial,
+                &flux,
+                &total,
+                &indicator,
+                &mut potentials,
+            )?;
+        }
+        Ok(self.matrices(&potentials))
+    }
+}
+
+/// The node values of the partials in `(n_0, m)` and in their radial slopes, by channel.
+fn node_columns<R: PointReal>(outs: &[Partials<R>]) -> (Vec<Vec<R>>, Vec<Vec<R>>) {
+    let channel = |f: &dyn Fn(&Partials<R>) -> R| outs.iter().map(f).collect::<Vec<R>>();
+    let partial = (0..4)
+        .map(|a| match a {
+            0 => channel(&|p| p.n),
+            _ => channel(&|p| p.m[a - 1]),
+        })
+        .collect();
+    let flux = (0..4)
+        .map(|a| match a {
+            0 => channel(&|p| p.flux_n[0]),
+            _ => channel(&|p| p.flux_m[0][a - 1]),
+        })
+        .collect();
+    (partial, flux)
 }
 
 impl Polarization {

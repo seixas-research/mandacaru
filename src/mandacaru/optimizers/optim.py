@@ -52,7 +52,7 @@ DEFAULT_OPTIMIZER = "SLSQP"
 #: method: for SLSQP and COBYLA it is a **function-value** criterion, so it has
 #: to be tighter than a gradient method's ``tol`` to leave an equally small
 #: gradient behind.  That matters because **ADAPT-VQE's own convergence test
-#: reads that residual gradient**: at ``1e-8`` SLSQP reaches the H2/HAO ground
+#: reads that residual gradient**: at ``1e-8`` SLSQP reaches the H2 minimal-basis ground
 #: state to 1e-10 eV but leaves ``max|g| = 4.6e-06``, just above a
 #: gradient convergence threshold of ``1e-6``, so the growth loop never stops
 #: and piles up 50 redundant operators.  At ``1e-12`` the same run converges after one

@@ -531,6 +531,11 @@ pub(super) trait Operator<R: MolecularReal = f64> {
     /// Clears from a correction vector the rounding noise outside the irrep it lies in, for an
     /// operator that is applied irrep by irrep ([`mandacaru_math::davidson::Symmetric::clean`]).
     fn clean(&self, _vector: &mut DVector<R>) {}
+    /// The start of the search, for an operator of uncoupled irreps
+    /// ([`mandacaru_math::davidson::Symmetric::starts`]).
+    fn starts(&self, _count: usize) -> Option<DMatrix<R>> {
+        None
+    }
     /// Gives back what the operator keeps between applications (its grid lanes): the solve is
     /// over.
     fn release(&self) {}
@@ -550,6 +555,9 @@ impl<R: MolecularReal, O: Operator<R>> Symmetric<R> for Tda<'_, O> {
     fn clean(&self, vector: &mut DVector<R>) {
         self.0.clean(vector);
     }
+    fn starts(&self, count: usize) -> Option<DMatrix<R>> {
+        self.0.starts(count)
+    }
 }
 struct Full<'r, O>(&'r O);
 impl<R: MolecularReal, O: Operator<R>> Paired<R> for Full<'_, O> {
@@ -567,6 +575,9 @@ impl<R: MolecularReal, O: Operator<R>> Paired<R> for Full<'_, O> {
     }
     fn clean(&self, vector: &mut DVector<R>) {
         self.0.clean(vector);
+    }
+    fn starts(&self, count: usize) -> Option<DMatrix<R>> {
+        self.0.starts(count)
     }
 }
 
@@ -800,14 +811,20 @@ pub fn excitations<R: MolecularReal>(
                      spin unset)",
                 ));
             }
-            let operator = Unrestricted::new(integrals, reference, request.coupling)?;
+            let mut operator = Unrestricted::new(integrals, reference, request.coupling)?;
+            if request.coupling == Kernel::Adiabatic {
+                operator.refine_kernel(integrals, reference)?;
+            }
             let (solved, count, symmetry) = blocks::roots_by_irrep(integrals, &operator, request)?;
             return properties::assemble_unrestricted(
                 integrals, reference, &operator, request, solved, count, symmetry,
             );
         }
         let spin = request.spin.unwrap_or(Spin::Singlet);
-        let response = Response::new(integrals, reference, spin, request.coupling)?;
+        let mut response = Response::new(integrals, reference, spin, request.coupling)?;
+        if request.coupling == Kernel::Adiabatic {
+            response.refine_kernel(integrals, reference)?;
+        }
         let (solved, count, symmetry) = blocks::roots_by_irrep(integrals, &response, request)?;
         properties::assemble(
             integrals, reference, &response, request, solved, count, symmetry,

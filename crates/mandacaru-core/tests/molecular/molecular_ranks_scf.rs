@@ -70,12 +70,12 @@ fn require_equal_at_every_rank_count(
 
 #[test]
 fn the_restricted_determinant_is_the_single_process_one_at_every_rank_count() {
-    require_equal_at_every_rank_count("HAO H4 RHF", "rhf", [2, 2], |ctx| chain(ctx, 4, 2));
+    require_equal_at_every_rank_count("Gaussian H4 RHF", "rhf", [2, 2], |ctx| chain(ctx, 4, 2));
 }
 
 #[test]
 fn the_unrestricted_determinant_is_the_single_process_one_at_every_rank_count() {
-    require_equal_at_every_rank_count("HAO H3 UHF", "uhf", [2, 1], |ctx| chain(ctx, 3, 2));
+    require_equal_at_every_rank_count("Gaussian H3 UHF", "uhf", [2, 1], |ctx| chain(ctx, 3, 2));
 }
 
 #[test]

@@ -1,0 +1,186 @@
+% =========================================================================
+% Mandacaru User Guide
+% Build from this folder, keeping the intermediate files elsewhere:
+%   latexmk -pdf -outdir=<build dir> -auxdir=<build dir> mandacaru_user_guide.tex
+% =========================================================================
+\documentclass[11pt,a4paper]{report}
+
+\usepackage[margin=2.5cm,headheight=26pt,headsep=16pt]{geometry}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{amsmath}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{tcolorbox}
+\usepackage{needspace}
+\usepackage{parskip}
+\usepackage{eso-pic}
+\tcbuselibrary{skins,breakable}
+
+% --- Colors ----------------------------------------------------------------
+% The website keeps the colors of its theme (docs/source/_static/custom.css
+% and conf.py define none), so the scheme is the one of the logos in
+% docs/source/_static/.
+%   mdgreen   the cactus green: rules, bars and accents (too light for text).
+%   mdink     the wordmark of logo_light: headings, cover ground.
+%   mdpaper   the wordmark of logo_dark: cover text, listing background.
+%   mddeep    mdgreen darkened, for anything that has to be read on white.
+%   mdgray    a neutral between mdink and mdpaper, for secondary text.
+\definecolor{mdgreen}{HTML}{45B43E}
+\definecolor{mdink}{HTML}{1A1A1A}
+\definecolor{mdpaper}{HTML}{F9F9F9}
+\definecolor{mddeep}{HTML}{2A6E26}
+\definecolor{mdgray}{HTML}{5E5E5E}
+
+\usepackage[colorlinks=true,linkcolor=mddeep,urlcolor=mddeep,
+            citecolor=mddeep]{hyperref}
+
+% --- Chapter and section typography ----------------------------------------
+\titleformat{\chapter}[display]
+  {\bfseries\color{mdink}}
+  {\raggedright\large\color{mdgray}\MakeUppercase{\chaptertitlename}\ \Huge\color{mddeep}\thechapter}
+  {6pt}
+  {\Huge\raggedright}
+  [\vspace{4pt}{\color{mdgreen}\rule{\textwidth}{2.2pt}}]
+\titlespacing*{\chapter}{0pt}{-18pt}{22pt}
+\titleformat{\section}
+  {\Large\bfseries\color{mdink}}
+  {\textcolor{mddeep}{\thesection}}{0.8em}{}
+  [\vspace{-6pt}{\color{mdgreen}\rule{\textwidth}{0.8pt}}]
+\titleformat{\subsection}
+  {\large\bfseries\color{mdink}}
+  {\textcolor{mddeep}{\thesubsection}}{0.8em}{}
+\titlespacing*{\section}{0pt}{18pt}{10pt}
+\titlespacing*{\subsection}{0pt}{12pt}{6pt}
+\setcounter{tocdepth}{1}
+
+% --- Running header and footer ---------------------------------------------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\raisebox{-4pt}{%
+  \includegraphics[height=18pt]{../docs/source/_static/logo_light.png}}}
+\fancyhead[R]{\small\color{mdgray}\nouppercase{\leftmark}}
+\fancyfoot[L]{\small\color{mdgray}Mandacaru User Guide}
+\fancyfoot[R]{\small\color{mdgray}\thepage}
+\renewcommand{\headrulewidth}{0.8pt}
+\renewcommand{\headrule}{{\color{mdgreen}%
+  \hrule width\headwidth height\headrulewidth}}
+\renewcommand{\footrulewidth}{0pt}
+\renewcommand{\chaptermark}[1]{\markboth{\thechapter.\ #1}{}}
+\fancypagestyle{plain}{\fancyhf{}%
+  \fancyfoot[R]{\small\color{mdgray}\thepage}%
+  \renewcommand{\headrulewidth}{0pt}}
+
+% --- Code listings ---------------------------------------------------------
+% "python" and "shell" are what you type (green bar); "output" is what a run
+% printed (gray bar).
+\lstdefinestyle{code}{
+  basicstyle=\ttfamily\small\color{mdink},
+  backgroundcolor=\color{mdpaper},
+  frame=leftline,
+  framerule=2.4pt,
+  rulecolor=\color{mdgreen},
+  framesep=8pt,
+  xleftmargin=12pt,
+  xrightmargin=6pt,
+  aboveskip=10pt,
+  belowskip=10pt,
+  breaklines=true,
+  breakatwhitespace=true,
+  postbreak=\mbox{\textcolor{mdgray}{$\hookrightarrow$}\space},
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  upquote=true,
+  commentstyle=\color{mdgray},
+  stringstyle=\color{mddeep},
+  keywordstyle=\color{mddeep}\bfseries,
+}
+\lstdefinestyle{output}{
+  style=code,
+  basicstyle=\ttfamily\footnotesize\color{mdink},
+  rulecolor=\color{mdgray},
+}
+\lstset{style=code}
+\lstnewenvironment{python}{\lstset{style=code,language=Python}}{}
+\lstnewenvironment{shell}{\lstset{style=code,language={}}}{}
+\lstnewenvironment{runoutput}{\lstset{style=output,language={}}}{}
+
+% --- Inline markup ---------------------------------------------------------
+\newcommand{\file}[1]{\texttt{#1}}
+\newcommand{\opt}[1]{\texttt{#1}}
+
+% --- Callout boxes ---------------------------------------------------------
+\tcbset{mdbox/.style={breakable, enhanced, boxrule=0pt, leftrule=3pt, arc=1pt,
+  left=8pt, right=8pt, top=6pt, bottom=6pt, fonttitle=\bfseries\small,
+  attach title to upper=\par\vspace{2pt}}}
+\newtcolorbox{mdnote}{mdbox, colback=mdpaper, colframe=mdgray,
+  title={Note}, coltitle=mdink}
+\newtcolorbox{mdtip}{mdbox, colback=mdgreen!8, colframe=mdgreen,
+  title={Tip}, coltitle=mddeep}
+\newtcolorbox{mdwarn}{mdbox, colback=mdink!6, colframe=mdink,
+  title={Caution}, coltitle=mdink}
+
+\setlist[description]{style=unboxed,leftmargin=1.2em,itemsep=3pt,topsep=4pt}
+\setlist[itemize]{itemsep=2pt,topsep=4pt}
+\setlist[enumerate]{itemsep=3pt,topsep=4pt}
+\renewcommand{\arraystretch}{1.15}
+% Long inline code names do not hyphenate; let a line stretch instead.
+\setlength{\emergencystretch}{3em}
+
+\input{mandacaru_version}
+
+\begin{document}
+
+% =========================== TITLE PAGE ===================================
+\begin{titlepage}
+\AddToShipoutPictureBG*{%
+  \AtPageLowerLeft{\color{mdink}\rule{\paperwidth}{\paperheight}}%
+  \AtPageLowerLeft{\color{mdgreen}\rule{\paperwidth}{14mm}}%
+  \AtPageLowerLeft{\raisebox{14mm}{\color{mdpaper}%
+    \rule{\paperwidth}{1mm}}}%
+}
+\centering
+\sffamily\color{mdpaper}
+\vspace*{4.2cm}
+\includegraphics[width=0.85\textwidth]{../docs/source/_static/logo_dark.png}\par
+\vspace{1.3cm}
+{\color{mdgreen}\rule{0.42\textwidth}{2.4pt}}\par
+\vspace{1.1cm}
+{\fontsize{32}{38}\selectfont\bfseries User Guide\par}
+\vspace{0.7cm}
+{\large\color{mdgreen} Electronic structure and fermionic\\[2pt]
+ quantum simulation\par}
+\vfill
+{\large\bfseries Leandro Seixas\par}
+\vspace{0.35cm}
+{\small Version \mandacaruversion\par}
+\vspace*{2.2cm}
+\end{titlepage}
+
+\input{sections/00_preface}
+
+\tableofcontents
+
+\input{sections/01_installation}
+\input{sections/02_first_calculation}
+\input{sections/03_basis_sets}
+\input{sections/04_methods}
+\input{sections/05_precision}
+\input{sections/06_forces}
+\input{sections/07_crystals}
+\input{sections/08_hardware}
+\input{sections/09_cli}
+\input{sections/10_output}
+\input{sections/11_reference}
+
+\end{document}

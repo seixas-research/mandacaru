@@ -192,6 +192,6 @@ def test_a_nao_ae_basis_takes_the_reference_atom_of_the_calculation_functional()
     # The gradient atom is also the scalar-relativistic one; a choice of the user stays.
     assert nao_ae_reference_functional(dict(spec, relativity="scalar"), "pbe")["reference_functional"] == "pbe"
     assert nao_ae_reference_functional(dict(spec, reference_functional="lda"), "pbe")["reference_functional"] == "lda"
-    assert nao_ae_reference_functional({"name": "HAO"}, "pbe") == {"name": "HAO"}
+    assert nao_ae_reference_functional({"name": "STO-3G"}, "pbe") == {"name": "STO-3G"}
     nested = {"name": "per_element", "elements": {"8": spec}}
     assert nao_ae_reference_functional(nested, "pbe")["elements"]["8"]["reference_functional"] == "pbe"

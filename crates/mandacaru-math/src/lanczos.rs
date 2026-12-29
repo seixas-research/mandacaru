@@ -119,7 +119,11 @@ pub fn poles<T: Real>(
             T::ZERO
         }
     });
-    let eigen = SymmetricEigen::new(t);
+    let (eigenvalues, eigenvectors) = crate::linalg::checked_lower_symmetric(t)?;
+    let eigen = SymmetricEigen {
+        eigenvalues,
+        eigenvectors,
+    };
     let mut order: Vec<usize> = (0..k).collect();
     order.sort_by(|&a, &b| eigen.eigenvalues[a].total_order(eigen.eigenvalues[b]));
     Ok(Ritz {

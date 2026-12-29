@@ -56,12 +56,13 @@ fn the_inverse_undoes_the_function() {
 fn the_support_leaves_the_requested_tail() {
     for l in 0..4 {
         for tail in [1e-2, 1e-4, 1e-6] {
-            let c = diffuse::gaussian_cut(l, tail).unwrap();
+            let c: f64 = diffuse::gaussian_cut(l, tail).unwrap();
             assert!(relative(gamma_q(l as f64 + 1.5, 2. * c * c).unwrap(), tail) < 1e-11);
         }
     }
     // A tighter tail is a shorter support.
-    assert!(diffuse::gaussian_cut(0, 1e-4).unwrap() < diffuse::gaussian_cut(0, 1e-6).unwrap());
+    let cut = |tail| diffuse::gaussian_cut::<f64>(0, tail).unwrap();
+    assert!(cut(1e-4) < cut(1e-6));
 }
 
 #[test]

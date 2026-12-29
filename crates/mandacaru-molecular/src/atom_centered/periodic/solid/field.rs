@@ -46,18 +46,14 @@ impl<R: MolecularReal> Held<R> {
         }
         match self {
             Held::Folded { held, .. } => held.volumetric_field(quantity, shape, charge),
-            Held::Refold { ctx, problem } => {
-                let (_, solved) =
-                    crate::atom_centered::periodic::driver::solve_filed::<R>(ctx, problem, true)?;
-                solved.volumetric_field(quantity, shape, charge)
-            }
+            Held::Refold { mesh, .. } => mesh.volumetric_field(quantity, shape, charge),
             Held::Collinear {
                 basis,
                 solid,
                 state,
             } => {
                 let (grid_shape, points, step_bohr, dv) =
-                    build_regular_cell_grid(&solid.grid.cell.a, shape)?;
+                    build_regular_cell_grid(&solid.grid.cell.given_vectors(), shape)?;
                 let fields = solid
                     .ctx
                     .install_pool(|| solid.density_at(basis, state, &points))?;
@@ -87,7 +83,7 @@ impl<R: MolecularReal> Held<R> {
                     )));
                 }
                 let (grid_shape, points, step_bohr, dv) =
-                    build_regular_cell_grid(&solid.grid.cell.a, shape)?;
+                    build_regular_cell_grid(&solid.grid.cell.given_vectors(), shape)?;
                 let data = solid
                     .ctx
                     .install_pool(|| solid.spinor_density_at(basis, state, &points))?;
@@ -109,7 +105,10 @@ fn build_regular_cell_grid(
             s
         }
         None => std::array::from_fn(|axis| {
-            let norm = (0..3).map(|c| cell[axis][c] * cell[axis][c]).sum::<f64>().sqrt();
+            let norm = (0..3)
+                .map(|c| cell[axis][c] * cell[axis][c])
+                .sum::<f64>()
+                .sqrt();
             ((norm / 0.2).ceil() as usize).max(4)
         }),
     };
@@ -261,7 +260,7 @@ impl<R: MolecularReal> Solid<R> {
                             if d > radius[o] * radius[o] {
                                 continue;
                             }
-                            let v = orbital.evaluate_with_in(q.map(R::constant), &mut memo);
+                            let v = orbital.evaluate_from_in(q, &mut memo);
                             for (k, point) in self.kpoints.iter().enumerate() {
                                 let angle = 2.
                                     * PI
@@ -387,7 +386,7 @@ impl<R: MolecularReal> Solid<R> {
                             if d > radius[o] * radius[o] {
                                 continue;
                             }
-                            let v = orbital.evaluate_with_in(q.map(R::constant), &mut memo);
+                            let v = orbital.evaluate_from_in(q, &mut memo);
                             for (k, point) in self.kpoints.iter().enumerate() {
                                 let angle = 2.
                                     * PI

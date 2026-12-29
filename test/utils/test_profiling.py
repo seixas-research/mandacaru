@@ -70,8 +70,8 @@ class TestADAPTProfiling:
     def test_calculator_summary_includes_integration(self, capsys):
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]],
                       cell=[[6, 0, 0], [0, 6, 0], [0, 0, 6]])
-        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis="HAO",
-                               grid_spacing=0.4, trace=True, max_iterations=4,
+        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+                               trace=True, max_iterations=4,
                                convergence={"gradient": 1e-3})
         atoms.get_total_energy()
         out = capsys.readouterr().out

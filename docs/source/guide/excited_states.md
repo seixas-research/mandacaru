@@ -118,10 +118,16 @@ There are no labels, and `irreps` is `None` with the reason in `irrep_blocking`,
 orbital has no irrep signature (a degenerate multiplet in an arbitrary frame, or a state that
 broke a mirror: a coarse grid can give `3 of the 7 canonical orbitals have no irrep
 signature`; one unlabeled orbital leaves every root unlabeled), when the molecule's symmetry
-operations are not a group at the orbital tolerance, when the memory budget has no room for
-the orbital representations, and on a spinor reference, whose roots are not blocked by the
-double group (its active-space labels do not reach them); the
+operations are not a group at the orbital tolerance and when the memory budget has no room for
+the orbital representations; the
 roots are the same whether or not the labels could be read.
+
+A spinor reference (`ghf`, noncollinear or spin-orbit Kohn-Sham) is labeled in an Abelian
+subgroup of the molecule's double group (`"C2 double group"`, `Cs`, `Ci` or `C2h`). An
+excitation is a product of two spinors, so the turn by $2\pi$ cancels and its irreps are the
+single-group ones: `A`, `B` (`C2`), `A'`, `A''` (`Cs`), `Ag`, `Au` (`Ci`), `Ag`, `Bg`, `Au`,
+`Bu` (`C2h`). A triplet split by spin-orbit coupling shows its components in different irreps
+(spatial irrep times those of the rotations).
 
 (excited-states-by-irrep)=
 #### The operator applied by irrep
@@ -519,9 +525,9 @@ The request must leave `spin` unset (a spinor reference mixes the spins) and `ke
 `"r2scan"` and `"r2scan+rvv10"` run: the rVV10 kernel acts on the spinor total density, and the
 meta-GGAs take the kernel of their four-branch lift with the paramagnetic spin-current term (the
 Python tests pin spinor `pbe+rvv10` and `r2scan` on H2 against the roots of the collinear
-singlet and triplet). `xc="hse06"` runs at a Kramers-unpolarized reference and raises
-`NotImplementedError` at a magnetized one, which needs the second variation of the spheres' vector
-polarization of the short-range exchange. A spinor
+singlet and triplet). `xc="hse06"` runs at a Kramers-unpolarized and at a magnetized
+reference (on PAW-LCAO the latter takes the second variation of the spheres' vector
+polarization of the short-range exchange). A spinor
 reference that is not a converged projector of its own Fock matrix raises `ValueError`,
 and one that is not the lowest of its symmetry (a root that is not positive) raises
 `ValueError` advising to converge the spinor SCF to its lowest state.
@@ -551,9 +557,8 @@ well as its roots ([below](#excited-states-surface)): for H2 with three electron
 spin-flip states follow reconverged excitation energies to 3e-10 Ha/Bohr, and on bent H3
 (two up, one down) the spin-conserving state's force equals the unrestricted PBE one to
 9e-11 Ha/Bohr. A fully polarized state (no minority spin: every occupied spinor along one
-direction, such as H2+ with one electron) is the exception: PBE's correlation is not
-differentiable at full polarization, so it has roots but no forces; `xc="reg-pbe"` (the
-spin scaling smoothed at full polarization) has both.
+direction, such as H2+ with one electron) has its forces with GGA and hybrid functionals too,
+on PAW-LCAO and on `NAO-AE` ([all-electron NAO](nao_ae.md)).
 
 (excited-states-surface)=
 ## One excited state as the calculation: `excited_state=`
@@ -626,11 +631,11 @@ for Kohn–Sham (LDA); larger systems were not measured.
 A spinor reference has an extra rule for its forces. A
 Kramers-unpolarized Kohn-Sham one (a closed shell, with or without spin-orbit coupling) has them for `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`, and `hse06`, with `"tda"` or
 `"casida"`. A magnetized one (noncollinear initial moments, or an open-shell spinor state,
-a spin-orbit dataset included) has them with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, or `"r2scan+rvv10"`. Its
-forces with a gradient functional at a fully polarized reference (no
-minority spin, such as H2+ with one electron) raise `NotImplementedError` by name when
-they are requested (the energy alone does not need the gradient; the refusal
-advises `xc="lda"` or `xc="reg-pbe"`). Where both spins flip (or the magnetization is
+a spin-orbit dataset included) has them with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, `"r2scan+rvv10"`, or `"hse06"`. With
+`"r2scan"` at a fully polarized reference (no minority spin, such as H2+ with one electron)
+`NAO-AE` has them for a state that keeps the spin, and a spin-flip state, like any state on
+PAW-LCAO, raises `NotImplementedError` by name when
+they are requested (the energy alone does not need the gradient). Where both spins flip (or the magnetization is
 noncollinear), `approximation="casida"` runs as the solve above, for the energy and
 the forces as for the other magnetized
 references, whatever the size of the basis. Two-component Hartree-Fock (`method="ghf"`) has
@@ -669,7 +674,9 @@ the state-averaged energy and forces.
   option the method does not use.
 - An all-electron basis: `NotImplementedError`; the gradient is the PAW-LCAO force
   contraction.
-- A crystal: `NotImplementedError`; a crystal's excitations are `get_excitations()`.
+- A `PAW-LCAO` crystal: `NotImplementedError`; a crystal's excitations are `get_excitations()`.
+  An all-electron (`NAO-AE`) crystal, collinear or spinor, has `excited_state=` with forces and
+  stress ([the all-electron guide](nao_ae.md)).
 - A collinear functional outside `lda`, `pbe`, `r2scan`, the rVV10 pairings (`pbe+rvv10`,
   `r2scan+rvv10`), and `hse06`: `NotImplementedError`. On a spinor reference, `hse06` runs at a Kramers-unpolarized
   reference (`lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10` also at a magnetized one).
@@ -710,7 +717,7 @@ Hartree part it is not zero by symmetry for a triplet. It is not added to `energ
 either, for the same reason. With `r2scan` and `hse06` the exchange-correlation part is not
 computed: `one_center_xc` is `None`, and the diagnostic is the Hartree part alone, a partial
 estimate (the run log says which columns it carries). On an all-electron
-basis (`HAO`) and on a Hartree-Fock state, the kernel has no PAW pieces and
+basis (`NAO-AE`, Gaussian) and on a Hartree-Fock state, the kernel has no PAW pieces and
 `one_center_hartree` and `one_center_xc` are `None`.
 
 A semilocal response works for every element the ground state supports. Hartree-Fock
@@ -744,10 +751,9 @@ subshell is refused by name ([not yet available](#not-yet-available)).
   the Hartree part, and with `lda` and `pbe` the exchange-correlation part.
 - **The irrep labels** are read in an eigenframe of the Abelian subgroup. A degenerate
   multiplet that the eigensolver leaves in an arbitrary frame either leaves an orbital with no
-  signature (no labels at all) or gives a root that reads `"mixed"`. A spinor reference has no
-  labels on its roots: the double-group labels of its active-space spinors
-  ([the spinor labels](#spinor-active-space-symmetry)) do not block its excited states
-  ([the irreps of the roots](#excited-states-irreps)).
+  signature (no labels at all) or gives a root that reads `"mixed"`. A spinor reference is
+  labeled in an Abelian double subgroup only, which is smaller than the spin-free subgroup
+  (water: `C2`, not `C2v`; [the irreps of the roots](#excited-states-irreps)).
 - **Gauge.** The view carries two oscillator strengths: `oscillator_strengths` in the
   length gauge and `velocity_oscillator_strengths` in the velocity gauge. They agree
   only in a complete basis (and, for the velocity form, only for a local Hamiltonian:
@@ -805,7 +811,6 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | --- | --- |
 | Any quantum method ([the methods table](#methods-table)) | `ValueError`: the response needs a mean-field state |
 | `excited_state=` on `method="ghf"` | Runs on PAW-LCAO molecules (TDHF/CIS); `hubbard_u=` with Hartree-Fock raises `NotImplementedError` |
-| A spinor Kohn-Sham reference (a spin-orbit dataset, or noncollinear initial moments) with `xc="hse06"` at a magnetized reference | `NotImplementedError` naming what the spinor response lacks (the second variation of the spheres' vector polarization). `lda`, `pbe`, `pbe+rvv10`, `r2scan`, `r2scan+rvv10`, and `hse06` at a Kramers-unpolarized reference run ([spinor references](#excited-states-spinor)) |
 | A spinor reference with `spin="singlet"` or `"triplet"`, or with `kernel="hartree"` or `"independent"` | `ValueError`: a spinor reference mixes the spins (leave `spin` unset); the response follows the adiabatic kernel |
 | A spinor reference's `transition_density_matrix` or `natural_transition_orbitals` with `channel` other than 0 | `ValueError`: a spinor reference has one channel of spinors |
 | `transition_density(..., component="imag")` of a real (closed-shell or unrestricted) reference | `ValueError`: its transition density is real |
@@ -827,7 +832,7 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | An unstable restricted reference: a Casida root with `omega^2 < 0` | `ValueError` naming the spin and a spin-unrestricted reference; the call never returns an imaginary root or switches to `approximation="tda"` |
 | An unrestricted reference that is not the lowest of its symmetry (a non-positive Tamm-Dancoff root or an imaginary Casida root) | `ValueError` advising to converge another state, for example from other initial magnetic moments |
 | A solve that does not reach `tolerance` in `max_iterations` | `RuntimeError` |
-| `excited_state=` where the reference has none: an all-electron basis, a crystal, a collinear functional beyond `lda`, `pbe`, `r2scan`, the rVV10 pairings, and `hse06` (or `hse06` at a magnetized spinor reference), a root with a degenerate partner (not a spinor reference), the forces of a spinor reference with a gradient functional at full polarization (no minority spin) | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf`, `uhf` and `ghf` ([`excited_state=`](#excited-states-surface)) |
+| `excited_state=` where the reference has none: a `PAW-LCAO` crystal (a `NAO-AE` crystal, collinear or spinor, `rVV10` included, has it, following its root by index), a collinear functional beyond `lda`, `pbe`, `r2scan`, the rVV10 pairings, and `hse06` (or `hse06` at a magnetized spinor reference), a root with a degenerate partner (not a spinor reference), the `r2scan` forces of a fully polarized spinor reference (no minority spin) for a spin-flip state, or on PAW-LCAO | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf`, `uhf` and `ghf` ([`excited_state=`](#excited-states-surface)) |
 
 ## The run log
 

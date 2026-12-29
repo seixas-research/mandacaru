@@ -45,6 +45,7 @@ mod embedding_kmesh;
 mod finite_size_ccmh;
 mod finite_size_kzk;
 mod finite_size_mpc;
+mod finite_size_state;
 mod optics_float32;
 mod optics_precision;
 mod periodic_bse;

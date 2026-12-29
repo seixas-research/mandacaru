@@ -29,10 +29,10 @@ from mandacaru import Mandacaru
 # space, so its reference is the explicit contraction in the rotated frame.
 ENERGY_SPECS = {
     "paw": {"orbitals": 8, "symmetry": True},
-    "hao": {"frozen": 1, "orbitals": 6},
+    "nao": {"frozen": 1, "orbitals": 6},
 }
 MP2_SPEC = {"orbitals": 6, "method": "mp2"}
-BASES = {"paw": {"name": "PAW-LCAO", "size": "DZ"}, "hao": "HAO"}
+BASES = {"paw": {"name": "PAW-LCAO", "size": "DZ"}, "nao": {"name": "NAO-AE", "size": "SZ"}}
 
 
 def _nh3():
@@ -44,7 +44,7 @@ def _nh3():
     return atoms
 
 
-@pytest.fixture(scope="module", params=["paw", "hao"])
+@pytest.fixture(scope="module", params=["paw", "nao"])
 def system(request):
     """The converged reference, the selections built before any dense model
     exists, and whether the reference still held no dense model after them."""
@@ -113,7 +113,7 @@ class TestRefusals:
     def hydroxyl(self):
         atoms = molecule("OH")
         atoms.center(vacuum=3.0)
-        with Mandacaru(method="uhf", basis="HAO", grid_spacing=0.3,
+        with Mandacaru(method="uhf", basis=BASES["nao"], grid_spacing=0.3,
                        parallelization={"threads": 1}, atoms=atoms) as calc:
             calc.get_potential_energy()
             yield calc.native_reference
@@ -132,12 +132,20 @@ class TestRefusals:
         assert len(dlpno.orbital_indices) == 6
         assert dlpno.mp2_correlation_energy < 0
         assert list(dlpno.num_particles) == [n_alpha, n_beta]
+        # Nothing truncated, the local amplitudes are canonical MP2 (five alpha orbitals correlate).
+        whole = hydroxyl.active_model(json.dumps(
+            {"orbitals": 6, "method": "dlpno-mp2", "full_domains": True, "pno_cutoff": 0.0}))
+        assert whole.mp2_correlation_energy == pytest.approx(chosen.mp2_correlation_energy, abs=1e-8)
 
     def test_correlating_pairs_keep_each_active_pair_together(self, system):
-        _kind, reference, _selected, _no_tensor = system
+        kind, reference, _selected, _no_tensor = system
         chosen = reference.active_model(json.dumps(
             {"orbitals": 8, "correlating_pairs": True}))
         assert len(chosen.orbital_indices) == 8
-        with pytest.raises(NotImplementedError, match="correlating_pairs together with symmetry"):
-            reference.active_model(json.dumps(
-                {"orbitals": 8, "correlating_pairs": True, "symmetry": True}))
+        with_symmetry = json.dumps({"orbitals": 8, "correlating_pairs": True, "symmetry": True})
+        if kind == "nao":
+            assert len(reference.active_model(with_symmetry).orbital_indices) == 8
+        else:
+            # Eight orbitals cannot hold the partners' whole multiplets on the DZ basis.
+            with pytest.raises(ValueError, match="complete symmetry multiplet"):
+                reference.active_model(with_symmetry)

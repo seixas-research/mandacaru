@@ -68,9 +68,9 @@ def test_paw_variational_force_uses_native_response_and_matches_reoptimized_bond
     assert internal[1, 2] == pytest.approx(-(energies[0] - energies[1]) / (2 * step), abs=1e-4)
 
 
-def test_an_all_electron_variational_force_raises_by_name():
+def test_a_gaussian_variational_force_raises_by_name():
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
-    with Mandacaru(method="adapt-vqe", atoms=atoms, basis="HAO", grid_spacing=.5,
+    with Mandacaru(method="adapt-vqe", atoms=atoms, basis="STO-3G", grid_spacing=.5,
                    project_translation=False, parallelization={"threads": 1}):
         with pytest.raises(NotImplementedError, match="PAW-LCAO and NAO-AE only"):
             atoms.get_forces()

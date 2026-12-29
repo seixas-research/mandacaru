@@ -138,7 +138,7 @@ pub(super) struct Evaluator<'a, T: Scalar = f64> {
     pub(super) problem: &'a QuantumProblem<T>,
     pub(super) options: &'a SearchOptions,
     pub(super) learned: Option<&'a Model<T>>,
-    pub(super) graph: Option<&'a BipartiteGraph>,
+    pub(super) graph: Option<&'a BipartiteGraph<T>>,
     pub(super) screen_hamiltonian: Option<&'a Operator<T>>,
     pub(super) ensemble: Option<Ensemble<'a, T>>,
     pub(super) prior_cache: Option<&'a BTreeMap<Vec<usize>, Evaluated<T>>>,
@@ -157,7 +157,7 @@ impl<'a, T: Scalar> Evaluator<'a, T> {
         problem: &'a QuantumProblem<T>,
         options: &'a SearchOptions,
         learned: Option<&'a Model<T>>,
-        graph: Option<&'a BipartiteGraph>,
+        graph: Option<&'a BipartiteGraph<T>>,
         screen_hamiltonian: Option<&'a Operator<T>>,
         ensemble: Option<Ensemble<'a, T>>,
     ) -> Self {
@@ -593,7 +593,7 @@ impl<'a, T: Scalar> Evaluator<'a, T> {
                     &state.sequence,
                     &candidates,
                     &gradients,
-                    state.energy - T::constant(graph.reference_energy),
+                    state.energy - graph.reference_energy,
                 )?;
                 let scores = model.scores_with_curvatures(
                     &self.problem.context,
@@ -664,7 +664,7 @@ impl<'a, T: Scalar> Evaluator<'a, T> {
                     &state.sequence,
                     &screen.gradients,
                     screen.curvatures.as_deref(),
-                    state.energy - T::constant(graph.reference_energy),
+                    state.energy - graph.reference_energy,
                 )? {
                     let temperature = model.temperature;
                     let scaled: Vec<_> = rem_scores.iter().map(|&v| v / temperature).collect();

@@ -10,20 +10,17 @@
 //! - Scaled-ZORA core and final-state energies and spinor SOC ($L_{2,3}$-edge splitting).
 use super::bloch::{Bloch, Cx, CHUNK};
 use super::driver::{Held, Problem};
-use crate::atom_centered::grid::Level;
 use super::lattice::{self, Cell};
 use super::solid::{hermitian, Matrix, Options, Solid, State};
-use crate::real::MolecularReal;
+use crate::atom_centered::grid::Level;
+use crate::invalid;
+use crate::real::{ordered_sum, MolecularReal};
 use crate::xas::{
     core_shell_ao_indices, element_symbol, localize_core_orbitals, normalize_polarization,
 };
-use crate::invalid;
 use mandacaru_basis::Basis;
 use mandacaru_math::{linalg::eigen, Context, Error, Geometry, LengthUnit, Result};
-use mandacaru_periodic::optics::xas::{
-    assemble_xas_result, XasRequest, XasResult, XasTransition,
-};
-use nalgebra::DMatrix;
+use mandacaru_periodic::optics::xas::{assemble_xas_result, XasRequest, XasResult, XasTransition};
 use num_complex::Complex;
 use rayon::prelude::*;
 
@@ -212,80 +209,73 @@ fn solve_periodic_core_hole_scf<R: MolecularReal>(
     let x_mats: Vec<Matrix<R>> = (0..nk)
         .map(|k| solid.orthogonalizer(k))
         .collect::<Result<_>>()?;
-    let s_half: Vec<DMatrix<Complex<f64>>> = (0..nk)
-        .map(|k| {
-            let s = solid.overlap_matrix(k);
-            let x = &x_mats[k];
-            let sh = s * x;
-            sh.map(|z| Complex::new(z.re.report(), z.im.report()))
-        })
+    let s_half: Vec<Matrix<R>> = (0..nk)
+        .map(|k| solid.overlap_matrix(k) * &x_mats[k])
         .collect();
 
-    let total_e: f64 = solid.charges.iter().sum::<f64>() - options.charge;
-    let hole_ch: Vec<f64> = if channels == 1 {
-        vec![hole]
+    let total_e: R =
+        ordered_sum(solid.charges.iter().map(|&q| R::constant(q))) - R::constant(options.charge);
+    let hole_ch: Vec<R> = if channels == 1 {
+        vec![R::constant(hole)]
     } else {
-        vec![hole, 0.0]
+        vec![R::constant(hole), R::ZERO]
     };
-    let target_e_ch: Vec<f64> = (0..channels)
+    let target_e_ch: Vec<R> = (0..channels)
         .map(|c| {
-            let gs_e: f64 = (0..nk)
-                .map(|k| {
-                    solid.kpoints[k].weight
-                        * gs_state.occupations[c * nk + k]
-                            .iter()
-                            .map(|v| v.report())
-                            .sum::<f64>()
-                })
-                .sum();
-            if gs_e > 0.0 {
+            let gs_e: R = ordered_sum((0..nk).map(|k| {
+                R::constant(solid.kpoints[k].weight)
+                    * ordered_sum(gs_state.occupations[c * nk + k].iter().copied())
+            }));
+            if gs_e > R::ZERO {
                 gs_e
             } else {
-                total_e / channels as f64
+                total_e / R::constant(channels as f64)
             }
         })
         .collect();
+    let full = R::constant(degeneracy);
+    let rounding = R::constant(1e-12);
+    let smaller = |a: R, b: R| if a < b { a } else { b };
 
     let mut captured = gs_state;
     let mut prev_fock: Option<Vec<Matrix<R>>> = None;
-    let mut prev_e = f64::MAX;
+    let mut prev_e = R::constant(f64::MAX);
     let max_iter = options.max_iterations.clamp(40, 100);
-    let tol = options.tolerance.max(1e-6);
+    let tol = R::constant(options.tolerance.max(1e-6));
 
     for iter in 0..max_iter {
         solid.ctx.check_cancelled()?;
         // Assign MOM occupations at every block (channel, k)
         for ch in 0..channels {
             let h_c = hole_ch[ch];
-            let core_occ = (degeneracy - h_c / d_core as f64).max(0.0);
+            let core_occ = (full - h_c / R::constant(d_core as f64)).larger(R::ZERO);
             for k in 0..nk {
                 let b = ch * nk + k;
-                let c_f64 = coefficients[b].map(|z| Complex::new(z.re.report(), z.im.report()));
-                let u_k = &s_half[k] * &c_f64;
-                let e_k: Vec<f64> = eigenvalues[b].iter().map(|v| v.report()).collect();
-                let mut occ_b = vec![0.0f64; m];
-                if h_c <= 0.0 {
+                let u_k = &s_half[k] * &coefficients[b];
+                let e_k = &eigenvalues[b];
+                let mut occ_b = vec![R::ZERO; m];
+                if h_c <= R::ZERO {
                     let mut rem = target_e_ch[ch];
                     for i in 0..m {
-                        let take = rem.min(degeneracy);
+                        let take = smaller(rem, full);
                         occ_b[i] = take;
                         rem -= take;
-                        if rem <= 1e-12 {
+                        if rem <= rounding {
                             break;
                         }
                     }
                 } else {
-                    let (excluded, _, _, _) =
-                        localize_core_orbitals(&u_k, &e_k, core_ao, m, false)?;
+                    let (excluded, _, _, _) = localize_core_orbitals(&u_k, e_k, core_ao, m, false)?;
                     // Identify top d_core orbitals with highest weight on absorbing_atom
-                    let mut ranked: Vec<(usize, f64)> = excluded
+                    let mut ranked: Vec<(usize, R)> = excluded
                         .iter()
                         .map(|&i| {
-                            let w: f64 = core_ao.iter().map(|&mu| u_k[(mu, i)].norm_sqr()).sum();
+                            let w = ordered_sum(core_ao.iter().map(|&mu| u_k[(mu, i)].norm_sqr()));
                             (i, w)
                         })
                         .collect();
-                    ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    ranked
+                        .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
                     let pinned: Vec<usize> = ranked.iter().take(d_core).map(|&(i, _)| i).collect();
                     let mut rem = if xch {
                         target_e_ch[ch]
@@ -300,15 +290,15 @@ fn solve_periodic_core_hole_scf<R: MolecularReal>(
                         if pinned.contains(&i) {
                             continue;
                         }
-                        if rem <= 1e-12 {
+                        if rem <= rounding {
                             break;
                         }
-                        let take = rem.min(degeneracy);
+                        let take = smaller(rem, full);
                         occ_b[i] = take;
                         rem -= take;
                     }
                 }
-                occupations[b] = occ_b.into_iter().map(R::constant).collect();
+                occupations[b] = occ_b;
             }
         }
 
@@ -320,8 +310,7 @@ fn solve_periodic_core_hole_scf<R: MolecularReal>(
             (channels, degeneracy),
         )?;
         let e_tot = (pass.e_kin + pass.e_en + pass.e_h + pass.e_xc + pass.e_exact + pass.e_hubbard)
-            .report()
-            + solid.es.nuclear_repulsion;
+            + R::constant(solid.es.nuclear_repulsion);
 
         captured = State {
             coefficients: coefficients.clone(),
@@ -357,18 +346,25 @@ fn solve_periodic_core_hole_scf<R: MolecularReal>(
                 .collect(),
             None => pass.next.clone(),
         };
-        let mut max_diff = 0.0f64;
+        let mut max_diff = R::ZERO;
+        let mut scale = R::ZERO;
         if let Some(pf) = &prev_fock {
             for b in 0..blocks {
                 for (a, c) in pass.next[b].iter().zip(pf[b].iter()) {
-                    let d = (a.re - c.re).report().hypot((a.im - c.im).report());
-                    max_diff = max_diff.max(d);
+                    max_diff = max_diff.larger((a.re - c.re).hyp(a.im - c.im));
+                    scale = scale.larger(a.re.hyp(a.im));
                 }
             }
         }
         prev_fock = Some(next_fock.clone());
 
-        if iter > 3 && (e_tot - prev_e).abs() < tol && max_diff < tol * 100.0 {
+        // Neither threshold is asked below the rounding of the scalar (zero in float64).
+        let energy_floor = R::constant(8.0) * R::TOLERANCE_UNIT * e_tot.abs();
+        let fock_floor = R::constant(64.0) * R::TOLERANCE_UNIT * scale;
+        if iter > 3
+            && (e_tot - prev_e).abs() < tol.larger(energy_floor)
+            && max_diff < (tol * R::constant(100.0)).larger(fock_floor)
+        {
             break;
         }
         prev_e = e_tot;
@@ -392,6 +388,7 @@ pub fn periodic_xas<R: MolecularReal>(
     request: &XasRequest,
     kpts: Option<[usize; 3]>,
 ) -> Result<XasResult> {
+    problem.require_periodic("core-level spectroscopy")?;
     let pol = normalize_polarization(request.polarization)?;
     let element = element_symbol(
         *problem
@@ -424,74 +421,73 @@ pub fn periodic_xas<R: MolecularReal>(
         let m = solid.m();
         let nk = solid.kpoints.len();
         let mut transitions = Vec::new();
-        let mut core_sum = 0.0;
+        let mut core_sum = R::ZERO;
         let mut core_cnt = 0usize;
-        let mut lumo_ha = f64::INFINITY;
+        let mut lumo_ha = R::constant(f64::INFINITY);
 
         for k in 0..nk {
-            let wk = solid.kpoints[k].weight;
+            let wk = R::constant(solid.kpoints[k].weight);
             let x = solid.orthogonalizer(k)?;
-            let sh_sp = (solid.overlap_matrix(k) * &x).map(|z| Complex::new(z.re.report(), z.im.report()));
-            let c_k = state.coefficients[k].map(|z| Complex::new(z.re.report(), z.im.report()));
+            let sh_sp = solid.overlap_matrix(k) * &x;
+            let c_k = &state.coefficients[k];
             let n_states = c_k.ncols();
-            let mut u_k = DMatrix::<Complex<f64>>::zeros(2 * m, n_states);
+            let mut u_k = Matrix::<R>::zeros(2 * m, n_states);
             u_k.view_mut((0, 0), (m, n_states))
                 .copy_from(&(&sh_sp * c_k.view((0, 0), (m, n_states))));
             u_k.view_mut((m, 0), (m, n_states))
                 .copy_from(&(&sh_sp * c_k.view((m, 0), (m, n_states))));
-            let e_k: Vec<f64> = state.eigenvalues[k].iter().map(|v| v.report()).collect();
+            let e_k = &state.eigenvalues[k];
             let (excluded, u_core, core_e_raw, _) =
-                localize_core_orbitals(&u_k, &e_k, &core_ao, m, true)?;
+                localize_core_orbitals(&u_k, e_k, &core_ao, m, true)?;
             let d_core = u_core.ncols();
             // Transform localized core back to AO frame: C_core = X * U_core
-            let x_f64 = x.map(|z| Complex::new(z.re.report(), z.im.report()));
-            let mut c_core = DMatrix::<Complex<f64>>::zeros(2 * m, d_core);
+            let mut c_core = Matrix::<R>::zeros(2 * m, d_core);
             c_core
                 .view_mut((0, 0), (m, d_core))
-                .copy_from(&(&x_f64 * u_core.view((0, 0), (m, d_core))));
+                .copy_from(&(&x * u_core.view((0, 0), (m, d_core))));
             c_core
                 .view_mut((m, 0), (m, d_core))
-                .copy_from(&(&x_f64 * u_core.view((m, 0), (m, d_core))));
+                .copy_from(&(&x * u_core.view((m, 0), (m, d_core))));
 
-            let zora_scale = |mat: &DMatrix<Complex<f64>>| -> Vec<f64> {
+            let zora_scale = |mat: &Matrix<R>| -> Vec<R> {
                 let Some(gm) = zora_m.as_ref() else {
-                    return vec![1.0; mat.ncols()];
+                    return vec![R::ONE; mat.ncols()];
                 };
-                let g_k = gm[k].map(|z| Complex::new(z.re.report(), z.im.report()));
+                let g_k = &gm[k];
                 (0..mat.ncols())
                     .map(|col| {
                         let a = mat.view((0, col), (m, 1));
                         let b = mat.view((m, col), (m, 1));
-                        let s = (a.adjoint() * &g_k * a)[(0, 0)].re
-                            + (b.adjoint() * &g_k * b)[(0, 0)].re;
-                        1.0 / (1.0 + s.max(0.0))
+                        let s =
+                            (a.adjoint() * g_k * a)[(0, 0)].re + (b.adjoint() * g_k * b)[(0, 0)].re;
+                        R::ONE / (R::ONE + s.larger(R::ZERO))
                     })
                     .collect()
             };
             let zc = zora_scale(&c_core);
-            let zf = zora_scale(&c_k);
-            let core_e: Vec<f64> = core_e_raw.iter().zip(&zc).map(|(&e, &s)| e * s).collect();
+            let zf = zora_scale(c_k);
+            let core_e: Vec<R> = core_e_raw.iter().zip(&zc).map(|(&e, &s)| e * s).collect();
             for &ce in &core_e {
                 core_sum += wk * ce;
                 core_cnt += 1;
             }
-            let mut v_fc: [DMatrix<Complex<f64>>; 3] =
-                std::array::from_fn(|_| DMatrix::zeros(n_states, d_core));
+            let mut v_fc: [Matrix<R>; 3] =
+                std::array::from_fn(|_| Matrix::<R>::zeros(n_states, d_core));
             for ax in 0..3 {
-                let vk = vel[k][ax].map(|z| Complex::new(z.re.report(), z.im.report()));
+                let vk = &vel[k][ax];
                 v_fc[ax] += c_k.view((0, 0), (m, n_states)).adjoint()
-                    * &vk
+                    * vk
                     * c_core.view((0, 0), (m, d_core));
                 v_fc[ax] += c_k.view((m, 0), (m, n_states)).adjoint()
-                    * &vk
+                    * vk
                     * c_core.view((m, 0), (m, d_core));
             }
             for f in 0..n_states {
                 if excluded.contains(&f) {
                     continue;
                 }
-                let unocc = (1.0 - state.occupations[k][f].report()).max(0.0);
-                if unocc < 1e-6 {
+                let unocc = (R::ONE - state.occupations[k][f]).larger(R::ZERO);
+                if unocc < R::constant(1e-6) {
                     continue;
                 }
                 let ef = e_k[f] * zf[f];
@@ -502,7 +498,7 @@ pub fn periodic_xas<R: MolecularReal>(
                 for c in 0..d_core {
                     if let Some(g) = groups
                         .iter_mut()
-                        .find(|g| (core_e[g[0]] - core_e[c]).abs() < 1e-3)
+                        .find(|g| (core_e[g[0]] - core_e[c]).abs() < R::constant(1e-3))
                     {
                         g.push(c);
                     } else {
@@ -510,26 +506,29 @@ pub fn periodic_xas<R: MolecularReal>(
                     }
                 }
                 for grp in groups {
-                    let ec = grp.iter().map(|&c| core_e[c]).sum::<f64>() / grp.len() as f64;
+                    let ec =
+                        ordered_sum(grp.iter().map(|&c| core_e[c])) / R::constant(grp.len() as f64);
                     let de = ef - ec;
-                    if de <= 1e-6 {
+                    if de <= R::constant(1e-6) {
                         continue;
                     }
-                    let inv_de = 1.0 / de;
-                    let mut osc = [0.0; 3];
-                    let mut osc_pol = 0.0;
+                    let inv_de = R::ONE / de;
+                    let mut osc = [R::ZERO; 3];
+                    let mut osc_pol = R::ZERO;
                     for &c in &grp {
                         // <f|r|c> = -i / de * <f|v|c>
                         let amp = [
-                            v_fc[0][(f, c)] * Complex::new(0.0, -inv_de),
-                            v_fc[1][(f, c)] * Complex::new(0.0, -inv_de),
-                            v_fc[2][(f, c)] * Complex::new(0.0, -inv_de),
+                            v_fc[0][(f, c)] * Complex::new(R::ZERO, -inv_de),
+                            v_fc[1][(f, c)] * Complex::new(R::ZERO, -inv_de),
+                            v_fc[2][(f, c)] * Complex::new(R::ZERO, -inv_de),
                         ];
                         for a in 0..3 {
                             osc[a] += amp[a].norm_sqr();
                         }
                         if let Some(ev) = pol {
-                            let proj = amp[0] * ev[0] + amp[1] * ev[1] + amp[2] * ev[2];
+                            let ev = ev.map(R::constant);
+                            let proj =
+                                amp[0].scale(ev[0]) + amp[1].scale(ev[1]) + amp[2].scale(ev[2]);
                             osc_pol += proj.norm_sqr();
                         }
                     }
@@ -537,31 +536,33 @@ pub fn periodic_xas<R: MolecularReal>(
                     let ox = pref * osc[0];
                     let oy = pref * osc[1];
                     let oz = pref * osc[2];
+                    // The transition list is a float64 record; `assemble_xas_result`
+                    // broadens it at the run's precision.
                     transitions.push(XasTransition {
                         spin: 0,
                         k_index: k,
                         band: f,
-                        energy_ha: de,
-                        unoccupied_weight: unocc,
-                        osc_x: ox,
-                        osc_y: oy,
-                        osc_z: oz,
-                        osc_iso: (ox + oy + oz) / 3.0,
-                        osc_pol: pref * osc_pol,
+                        energy_ha: de.report(),
+                        unoccupied_weight: unocc.report(),
+                        osc_x: ox.report(),
+                        osc_y: oy.report(),
+                        osc_z: oz.report(),
+                        osc_iso: ((ox + oy + oz) / R::constant(3.0)).report(),
+                        osc_pol: (pref * osc_pol).report(),
                     });
                 }
             }
         }
         let core_energy_ha = if core_cnt > 0 {
-            core_sum / (core_cnt as f64 / nk as f64).max(1.0)
+            core_sum / (R::constant(core_cnt as f64) / R::constant(nk as f64)).larger(R::ONE)
         } else {
-            0.0
+            R::ZERO
         };
         return Ok(assemble_xas_result(
             request,
             element,
-            core_energy_ha,
-            lumo_ha,
+            core_energy_ha.report(),
+            lumo_ha.report(),
             transitions,
             Vec::new(),
             <R as mandacaru_math::Real>::PRECISION,
@@ -622,12 +623,12 @@ pub fn periodic_xas<R: MolecularReal>(
     let eval_solid_owned;
     let (eval_solid, eval_eigs, eval_coeffs, eval_occs): (
         &Solid<R>,
-        Vec<Vec<Vec<f64>>>,
+        Vec<Vec<Vec<R>>>,
         Vec<Vec<Matrix<R>>>,
-        Vec<Vec<Vec<f64>>>,
+        Vec<Vec<Vec<R>>>,
     ) = if let Some(dense_mesh) = kpts.filter(|&km| km != problem.options.mesh) {
         let (_, ds) = build_plain_solid::<R>(ctx, problem, dense_mesh)?;
-        let bloch = ds.bloch_states(state_ref)?;
+        let bloch = ds.bloch_levels(state_ref)?;
         let mut eigs = Vec::with_capacity(state_ref.channels);
         let mut cfs = Vec::with_capacity(state_ref.channels);
         let mut occs = Vec::with_capacity(state_ref.channels);
@@ -635,21 +636,21 @@ pub fn periodic_xas<R: MolecularReal>(
         let mut fermi_ch = Vec::with_capacity(state_ref.channels);
         for ch in 0..state_ref.channels {
             let nk_scf = solid_ref.kpoints.len();
-            let mut max_occ_e = f64::NEG_INFINITY;
-            let mut min_unocc_e = f64::INFINITY;
+            let mut max_occ_e = R::constant(f64::NEG_INFINITY);
+            let mut min_unocc_e = R::constant(f64::INFINITY);
             for k in 0..nk_scf {
                 let b = ch * nk_scf + k;
                 for (i, &o) in state_ref.occupations[b].iter().enumerate() {
-                    let e = state_ref.eigenvalues[b][i].report();
-                    if o.report() > 0.5 * state_ref.degeneracy {
-                        max_occ_e = max_occ_e.max(e);
-                    } else {
-                        min_unocc_e = min_unocc_e.min(e);
+                    let e = state_ref.eigenvalues[b][i];
+                    if o > R::constant(0.5 * state_ref.degeneracy) {
+                        max_occ_e = max_occ_e.larger(e);
+                    } else if e < min_unocc_e {
+                        min_unocc_e = e;
                     }
                 }
             }
-            let ef = if min_unocc_e.is_finite() && max_occ_e.is_finite() {
-                0.5 * (max_occ_e + min_unocc_e)
+            let ef = if min_unocc_e.is_finite_value() && max_occ_e.is_finite_value() {
+                R::constant(0.5) * (max_occ_e + min_unocc_e)
             } else {
                 max_occ_e
             };
@@ -660,9 +661,15 @@ pub fn periodic_xas<R: MolecularReal>(
             let mut c_ch = Vec::new();
             let mut o_ch = Vec::new();
             for (vals, vecs) in ch_states {
-                let o_k: Vec<f64> = vals
+                let o_k: Vec<R> = vals
                     .iter()
-                    .map(|&e| if e <= fermi_ch[ch] { state_ref.degeneracy } else { 0.0 })
+                    .map(|&e| {
+                        if e <= fermi_ch[ch] {
+                            R::constant(state_ref.degeneracy)
+                        } else {
+                            R::ZERO
+                        }
+                    })
                     .collect();
                 e_ch.push(vals);
                 c_ch.push(vecs);
@@ -685,9 +692,9 @@ pub fn periodic_xas<R: MolecularReal>(
             let mut o_ch = Vec::with_capacity(nk);
             for k in 0..nk {
                 let b = ch * nk + k;
-                e_ch.push(state_ref.eigenvalues[b].iter().map(|v| v.report()).collect());
+                e_ch.push(state_ref.eigenvalues[b].clone());
                 c_ch.push(state_ref.coefficients[b].clone());
-                o_ch.push(state_ref.occupations[b].iter().map(|v| v.report()).collect());
+                o_ch.push(state_ref.occupations[b].clone());
             }
             eigs.push(e_ch);
             cfs.push(c_ch);
@@ -700,62 +707,58 @@ pub fn periodic_xas<R: MolecularReal>(
     let zora_m = zora_metric_matrices(eval_solid)?;
     let m = eval_solid.m();
     let nk = eval_solid.kpoints.len();
-    let deg = state_ref.degeneracy;
+    let deg = R::constant(state_ref.degeneracy);
 
     let mut transitions = Vec::new();
-    let mut core_sum = 0.0;
-    let mut core_weight = 0.0;
-    let mut lumo_ha = f64::INFINITY;
+    let mut core_sum = R::ZERO;
+    let mut core_weight = R::ZERO;
+    let mut lumo_ha = R::constant(f64::INFINITY);
 
     for s in 0..state_ref.channels {
         for k in 0..nk {
-            let wk = eval_solid.kpoints[k].weight;
+            let wk = R::constant(eval_solid.kpoints[k].weight);
             let x = eval_solid.orthogonalizer(k)?;
-            let sh = (eval_solid.overlap_matrix(k) * &x)
-                .map(|z| Complex::new(z.re.report(), z.im.report()));
-            let c_k = eval_coeffs[s][k].map(|z| Complex::new(z.re.report(), z.im.report()));
-            let u_k = &sh * &c_k;
+            let c_k = &eval_coeffs[s][k];
+            let u_k = (eval_solid.overlap_matrix(k) * &x) * c_k;
             let e_k = &eval_eigs[s][k];
             let (excluded, u_core, core_e_raw, _) =
                 localize_core_orbitals(&u_k, e_k, &core_ao, m, false)?;
-            let x_f64 = x.map(|z| Complex::new(z.re.report(), z.im.report()));
-            let c_core = &x_f64 * &u_core;
+            let c_core = &x * &u_core;
             let d_core = c_core.ncols();
             let n_states = c_k.ncols();
 
-            let zora_scale = |mat: &DMatrix<Complex<f64>>| -> Vec<f64> {
+            let zora_scale = |mat: &Matrix<R>| -> Vec<R> {
                 let Some(gm) = zora_m.as_ref() else {
-                    return vec![1.0; mat.ncols()];
+                    return vec![R::ONE; mat.ncols()];
                 };
-                let g_k = gm[k].map(|z| Complex::new(z.re.report(), z.im.report()));
+                let g_k = &gm[k];
                 (0..mat.ncols())
                     .map(|col| {
                         let a = mat.column(col);
-                        let s_val = (a.adjoint() * &g_k * a)[(0, 0)].re;
-                        1.0 / (1.0 + s_val.max(0.0))
+                        let s_val = (a.adjoint() * g_k * a)[(0, 0)].re;
+                        R::ONE / (R::ONE + s_val.larger(R::ZERO))
                     })
                     .collect()
             };
             let zc = zora_scale(&c_core);
-            let zf = zora_scale(&c_k);
-            let core_e: Vec<f64> = core_e_raw.iter().zip(&zc).map(|(&e, &sc)| e * sc).collect();
-            let ec_mean = core_e.iter().sum::<f64>() / d_core as f64;
+            let zf = zora_scale(c_k);
+            let core_e: Vec<R> = core_e_raw.iter().zip(&zc).map(|(&e, &sc)| e * sc).collect();
+            let ec_mean = ordered_sum(core_e.iter().copied()) / R::constant(d_core as f64);
             core_sum += wk * ec_mean;
             core_weight += wk;
 
-            let mut v_fc: [DMatrix<Complex<f64>>; 3] =
-                std::array::from_fn(|_| DMatrix::zeros(n_states, d_core));
+            let mut v_fc: [Matrix<R>; 3] =
+                std::array::from_fn(|_| Matrix::<R>::zeros(n_states, d_core));
             for ax in 0..3 {
-                let vk = vel[k][ax].map(|z| Complex::new(z.re.report(), z.im.report()));
-                v_fc[ax] = c_k.adjoint() * &vk * &c_core;
+                v_fc[ax] = c_k.adjoint() * &vel[k][ax] * &c_core;
             }
 
             for f in 0..n_states {
                 if excluded.contains(&f) {
                     continue;
                 }
-                let unocc = (1.0 - eval_occs[s][k][f] / deg).max(0.0);
-                if unocc < 1e-6 {
+                let unocc = (R::ONE - eval_occs[s][k][f] / deg).larger(R::ZERO);
+                if unocc < R::constant(1e-6) {
                     continue;
                 }
                 let ef = e_k[f] * zf[f];
@@ -763,23 +766,24 @@ pub fn periodic_xas<R: MolecularReal>(
                     lumo_ha = ef;
                 }
                 let de = ef - ec_mean;
-                if de <= 1e-6 {
+                if de <= R::constant(1e-6) {
                     continue;
                 }
-                let inv_de = 1.0 / de;
-                let mut osc = [0.0; 3];
-                let mut osc_pol = 0.0;
+                let inv_de = R::ONE / de;
+                let mut osc = [R::ZERO; 3];
+                let mut osc_pol = R::ZERO;
                 for c in 0..d_core {
                     let amp = [
-                        v_fc[0][(f, c)] * Complex::new(0.0, -inv_de),
-                        v_fc[1][(f, c)] * Complex::new(0.0, -inv_de),
-                        v_fc[2][(f, c)] * Complex::new(0.0, -inv_de),
+                        v_fc[0][(f, c)] * Complex::new(R::ZERO, -inv_de),
+                        v_fc[1][(f, c)] * Complex::new(R::ZERO, -inv_de),
+                        v_fc[2][(f, c)] * Complex::new(R::ZERO, -inv_de),
                     ];
                     for a in 0..3 {
                         osc[a] += amp[a].norm_sqr();
                     }
                     if let Some(ev) = pol {
-                        let proj = amp[0] * ev[0] + amp[1] * ev[1] + amp[2] * ev[2];
+                        let ev = ev.map(R::constant);
+                        let proj = amp[0].scale(ev[0]) + amp[1].scale(ev[1]) + amp[2].scale(ev[2]);
                         osc_pol += proj.norm_sqr();
                     }
                 }
@@ -791,28 +795,28 @@ pub fn periodic_xas<R: MolecularReal>(
                     spin: s,
                     k_index: k,
                     band: f,
-                    energy_ha: de,
-                    unoccupied_weight: unocc,
-                    osc_x: ox,
-                    osc_y: oy,
-                    osc_z: oz,
-                    osc_iso: (ox + oy + oz) / 3.0,
-                    osc_pol: pref * osc_pol,
+                    energy_ha: de.report(),
+                    unoccupied_weight: unocc.report(),
+                    osc_x: ox.report(),
+                    osc_y: oy.report(),
+                    osc_z: oz.report(),
+                    osc_iso: ((ox + oy + oz) / R::constant(3.0)).report(),
+                    osc_pol: (pref * osc_pol).report(),
                 });
             }
         }
     }
 
-    let core_energy_ha = if core_weight > 0.0 {
+    let core_energy_ha = if core_weight > R::ZERO {
         core_sum / core_weight
     } else {
-        0.0
+        R::ZERO
     };
     Ok(assemble_xas_result(
         request,
         element,
-        core_energy_ha,
-        lumo_ha,
+        core_energy_ha.report(),
+        lumo_ha.report(),
         transitions,
         Vec::new(),
         <R as mandacaru_math::Real>::PRECISION,
