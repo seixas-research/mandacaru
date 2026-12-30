@@ -213,7 +213,7 @@ class Excitations:
         """The transition density of ``root`` sampled in Rust, as a
         :class:`~mandacaru.analysis.fields.VolumetricField` (``write`` gives a
         cube or xsf file), on ``grid`` (a native ``SpatialGrid``; default the
-        calculation's output grid: 0.2 Angstrom for ``NAO-AE``, else the integration grid). ``channel=None`` gives the charge transition density,
+        calculation's output grid: 0.2 Angstrom for ``NAO``, else the integration grid). ``channel=None`` gives the charge transition density,
         whose dipole with the PAW one-center part is ``transition_dipoles[root]``
         (a closed-shell triplet has none and raises ``ValueError``); a channel
         index gives the spatial factor of that spin's change. On a spinor

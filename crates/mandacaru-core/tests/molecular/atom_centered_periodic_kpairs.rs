@@ -15,7 +15,7 @@ use std::time::Instant;
 /// that each comparison of two routes stays short.
 fn spec(relativity: &str) -> String {
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
     )
 }
 

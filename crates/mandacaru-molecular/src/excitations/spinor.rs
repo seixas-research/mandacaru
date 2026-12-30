@@ -361,23 +361,9 @@ fn spin_rotations<R: MolecularReal>(
 ) -> Vec<Vec<R>> {
     let v = 2 * m - o;
     let (co, cv) = (orbitals.columns(0, o), orbitals.columns(o, v));
-    let (one, i) = (Complex::new(R::ONE, R::ZERO), Complex::<R>::i());
     let mut modes: Vec<Vec<R>> = vec![];
-    let zero = Complex::new(R::ZERO, R::ZERO);
     for axis in 0..3 {
-        let mut k = DMatrix::<Complex<R>>::zeros(2 * m, 2 * m);
-        for p in 0..m {
-            let (up, down, flip) = match axis {
-                0 => (zero, zero, [i, i]),
-                1 => (zero, zero, [one, -one]),
-                _ => (i, -i, [zero; 2]),
-            };
-            k[(p, p)] = up;
-            k[(m + p, m + p)] = down;
-            k[(p, m + p)] = flip[0];
-            k[(m + p, p)] = flip[1];
-        }
-        let mut column = real_column(&(cv.adjoint() * k * co).transpose());
+        let mut column = real_column(&(cv.adjoint() * spin_turn::<R>(m, axis) * co).transpose());
         let size = (column.iter().map(|&x| x * x).sum::<R>()).sqrt();
         project(&modes, &mut column);
         let norm = column.iter().map(|&x| x * x).sum::<R>().sqrt();
@@ -387,6 +373,25 @@ fn spin_rotations<R: MolecularReal>(
         }
     }
     modes
+}
+
+/// `i sigma_a` on the spin blocks of the orthonormal frame (`2m x 2m`), `axis` = x, y, z.
+pub(super) fn spin_turn<R: MolecularReal>(m: usize, axis: usize) -> DMatrix<Complex<R>> {
+    let zero = Complex::new(R::ZERO, R::ZERO);
+    let (one, i) = (Complex::new(R::ONE, R::ZERO), Complex::<R>::i());
+    let (up, down, flip) = match axis {
+        0 => (zero, zero, [i, i]),
+        1 => (zero, zero, [one, -one]),
+        _ => (i, -i, [zero; 2]),
+    };
+    let mut k = DMatrix::zeros(2 * m, 2 * m);
+    for p in 0..m {
+        k[(p, p)] = up;
+        k[(m + p, m + p)] = down;
+        k[(p, m + p)] = flip[0];
+        k[(m + p, p)] = flip[1];
+    }
+    k
 }
 
 /// Removes the share of `x` along the orthonormal `modes`.
@@ -515,6 +520,10 @@ impl<'a, R: MolecularReal> Spinor<'a, R> {
             return Err(invalid(
                 "a spinor reference needs occupied and empty spinors",
             ));
+        }
+        // The excitations and the gradient each build this Fock matrix, and compare their spinors.
+        if let Some(solvent) = &integrals.solvent {
+            solvent.cold_start();
         }
         let spin_orbit = spinor_dft::spin_orbit_term(integrals)?;
         let reference_fock = match reference.functional.as_deref() {

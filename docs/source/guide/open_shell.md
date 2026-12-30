@@ -20,7 +20,7 @@ from mandacaru import Mandacaru
 oh = molecule("OH")
 oh.center(vacuum=3.0)
 oh.set_initial_magnetic_moments([1.0, 0.0])      # 9 electrons: a doublet
-oh.calc = Mandacaru(method="uhf", basis="NAO-AE", grid_spacing=0.3)
+oh.calc = Mandacaru(method="uhf", basis="NAO", grid_spacing=0.3)
 oh.get_potential_energy()
 print(oh.calc.result.num_particles)              # (n_alpha, n_beta)
 ```
@@ -74,14 +74,15 @@ Spinor Kohn–Sham fills integer occupations unless `smearing=` asks for Fermi�
 (not from a moment-vector start, which refuses it). A nearly degenerate frontier,
 which collinear Kohn–Sham shares fractionally
 ([Occupations](#dft-degenerate-shell)), is therefore not the same state.
-Other methods raise `NotImplementedError` for moment vectors. A crystal on a
+`method="ghf"` takes moment vectors too; the collinear `rhf` and `uhf` raise `ValueError` for
+them. A crystal on a
 spin-orbit dataset (`lda-fr`, `pbe-fr`) takes the same one vector per atom as the
 start of its noncollinear magnetization: its magnetic group keeps the operations
 that map the moment vectors onto themselves (a unitary operation by the axial
 rotation `(det R) R`, an anti-unitary one, time reversal times the operation, by
 `-(det R) R`), and the converged energy does not depend on the start direction. A start with all
-three components nonzero raises `NotImplementedError` under the default `symmetry=True` (the magnetic
-group converges it to a slightly different state, measured 1.7e-6 eV); `symmetry=False` runs it.
+three components nonzero runs under the default `symmetry=True` as well, the magnetic group including
+its antiunitary operations.
 A crystal on a dataset without the spin-orbit term raises `NotImplementedError`
 naming the dataset.
 

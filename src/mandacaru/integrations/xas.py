@@ -20,21 +20,21 @@ from .real_time import reference
 
 
 def xas(calculation, energies, **options):
-    """The XAS / XANES spectrum of a converged molecule (`NAO-AE`) or crystal (`NAO-AE` / `PAW-LCAO`),
+    """The XAS / XANES spectrum of a converged molecule (`NAO`) or crystal (`NAO` / `PAW-LCAO`),
     with its ``[XAS / XANES]`` block."""
     state, periodic = reference(calculation, "get_xas")
     if not periodic:
-        # Molecular NAO-AE XAS / XANES (kpts is periodic-only)
+        # Molecular NAO XAS / XANES (kpts is periodic-only)
         mol_opts = {k: v for k, v in options.items() if k != "kpts"}
         if options.get("kpts") is not None:
             raise ValueError("kpts is only valid for periodic XAS calculations")
         raw = _native.Session.molecular_xas(
             state, energies=[float(e) for e in energies], atomic_units=calculation._atomic_units, **mol_opts)
     elif state is calculation.result:
-        # Periodic NAO-AE crystal XAS / XANES
+        # Periodic NAO crystal XAS / XANES
         cstate = state._raw.get("crystal_state")
         if cstate is None:
-            raise NotImplementedError("get_xas needs the retained NAO-AE crystal state")
+            raise NotImplementedError("get_xas needs the retained NAO crystal state")
         raw = cstate.xas(
             energies=[float(e) for e in energies], atomic_units=calculation._atomic_units, **options)
     else:

@@ -25,7 +25,7 @@ Two options choose how the operators are held.
   point characters. It shrinks the local state vector and the matrices built on it,
   and spends no qubit. It is refused with `shots > 0`, `ansatz="hva"`,
   `pool="qubit"` and `transfer=True`. What it saves depends on what the Hamiltonian
-  shows: measured on the `NAO-AE` `SZ` basis, H2 goes from 4 determinants to 2 and
+  shows: measured on the `NAO` `SZ` basis, H2 goes from 4 determinants to 2 and
   water (frozen oxygen 1s) from 225 to 65. No memory
   saving has been measured. [The options reference](#options-reference) has the counts
   and what the restricted basis does not hold.
@@ -42,7 +42,7 @@ from mandacaru import Mandacaru
 atoms = molecule("LiH")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.25,
                        pool="fermionic",
                        sector=True,
@@ -181,7 +181,7 @@ At `truncation=0` the two operators agree coefficient by coefficient to
 $10^{-12}$ Ha, but the term counts need not be equal. The double factorization
 drops two-body strings at or below $10^{-12}$ Ha, while the dense operator keeps
 the roundoff strings of the point-group zeros that its integrals leave. Measured
-on `NAO-AE` `DZP` (level 0): H$_2$O with 6 active orbitals has 935 (dense) against
+on `NAO` `DZP` (level 0): H$_2$O with 6 active orbitals has 935 (dense) against
 779 strings with the Cholesky factors, 1079 against 1071 with `ri-lvl` and 551
 against 551 with `ri-v`; LiH with 5 active orbitals has 276 against 276 for all
 three. Above 0 the count can rise: at 0.01 eV the same H$_2$O has 1079, 1079 and

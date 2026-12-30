@@ -127,6 +127,78 @@ fn stencil_slopes<R: Real>(r: &[R], start: usize, t: usize) -> [R; 5] {
 /// The window start, the weights and (when asked) the slope weights of the Hermite interpolant
 /// of the interval holding `d`, over six consecutive nodes.
 pub(super) fn hermite<R: Real>(r: &[R], i: usize, d: R, slopes: bool) -> (usize, [R; 6], [R; 6]) {
+    hermite_with(r, i, d, slopes, &end_slopes(r, i))
+}
+
+/// The five-point slope weights at the two end nodes of the interval `i`.
+fn end_slopes<R: Real>(r: &[R], i: usize) -> [[R; 5]; 2] {
+    let n = r.len();
+    let si = i.saturating_sub(2).min(n - 5);
+    let s_next = (i + 1).saturating_sub(2).min(n - 5);
+    [stencil_slopes(r, si, i), stencil_slopes(r, s_next, i + 1)]
+}
+
+/// The radial nodes of one atom with the end slopes of every interval, which depend on the nodes
+/// alone: a map asks for them at every point of every atom.
+pub(super) struct Nodes<R> {
+    pub r: Vec<R>,
+    ends: Vec<[[R; 5]; 2]>,
+}
+
+impl<R: Real> Nodes<R> {
+    fn new(radial: &Radial) -> Self {
+        let r: Vec<R> = radial.r.iter().map(|&v| R::constant(v)).collect();
+        let ends = (0..r.len() - 1).map(|i| end_slopes(&r, i)).collect();
+        Self { r, ends }
+    }
+
+    /// [`place`] on these nodes.
+    fn place(&self, radii: &[f64], d: f64) -> Place<R> {
+        match self.locate(radii, d) {
+            Ok(k) => {
+                let (lo, w, _) = hermite_with(&self.r, k, R::constant(d), false, &self.ends[k]);
+                Place::Between(lo, w)
+            }
+            Err(outside) => outside,
+        }
+    }
+
+    /// The interval of `d`, or its place below or above the nodes.
+    fn locate(&self, radii: &[f64], d: f64) -> std::result::Result<usize, Place<R>> {
+        let n = self.r.len();
+        if d < radii[0] {
+            return Err(Place::Inside(R::constant(d / radii[0])));
+        }
+        if d > radii[n - 1] {
+            return Err(Place::Outside(R::constant(radii[n - 1] / d)));
+        }
+        Ok(radii
+            .partition_point(|&v| v <= d)
+            .saturating_sub(1)
+            .min(n - 2))
+    }
+
+    /// The place and, between nodes, the slope weights of the interpolant there.
+    fn place_with_slopes(&self, radii: &[f64], d: f64) -> (Place<R>, [R; 6]) {
+        match self.locate(radii, d) {
+            Ok(k) => {
+                let dd = R::constant(d.max(1e-300));
+                let (lo, w, _) = hermite_with(&self.r, k, R::constant(d), false, &self.ends[k]);
+                let s = hermite_with(&self.r, k, dd, true, &self.ends[k]).2;
+                (Place::Between(lo, w), s)
+            }
+            Err(outside) => (outside, [R::ZERO; 6]),
+        }
+    }
+}
+
+fn hermite_with<R: Real>(
+    r: &[R],
+    i: usize,
+    d: R,
+    slopes: bool,
+    [left, right]: &[[R; 5]; 2],
+) -> (usize, [R; 6], [R; 6]) {
     let n = r.len();
     let lo = if i < 2 { 0 } else { (i - 2).min(n - 6) };
     let si = i.saturating_sub(2).min(n - 5);
@@ -140,8 +212,6 @@ pub(super) fn hermite<R: Real>(r: &[R], i: usize, d: R, slopes: bool) -> (usize,
     let h10 = x3 - two * x2 + x;
     let h01 = three * x2 - two * x3;
     let h11 = x3 - x2;
-    let left = stencil_slopes(r, si, i);
-    let right = stencil_slopes(r, s_next, i + 1);
     let mut w = [R::ZERO; 6];
     w[i - lo] += h00;
     w[i + 1 - lo] += h01;
@@ -198,6 +268,68 @@ pub(super) fn place_in<R: Real>(r: &[R], d: R) -> Place<R> {
     Place::Between(lo, w)
 }
 
+/// `v[(b * nlm + lm) * nr + k]` with the harmonics innermost, `out[(b * nr + k) * nlm + lm]`:
+/// the layout in which the values of all the harmonics at one point are read together.
+fn by_node<R: Real>(v: &[R], nb: usize, nlm: usize, nr: usize) -> Vec<R> {
+    let mut out = vec![R::ZERO; v.len()];
+    for b in 0..nb {
+        for lm in 0..nlm {
+            for k in 0..nr {
+                out[(b * nr + k) * nlm + lm] = v[(b * nlm + lm) * nr + k];
+            }
+        }
+    }
+    out
+}
+
+/// The value of every radial function `lm` at `site`, `rows` in the layout of [`by_node`] for one
+/// density of `stride` harmonics; `out` holds the first `out.len()` of them.
+fn values_at<R: Real>(rows: &[R], stride: usize, site: &Place<R>, out: &mut [R]) {
+    let nlm = out.len();
+    let nr = rows.len() / stride;
+    match *site {
+        Place::Inside(ratio) | Place::Outside(ratio) => {
+            let outside = matches!(site, Place::Outside(_));
+            let node = if outside { nr - 1 } else { 0 };
+            let row = &rows[node * stride..node * stride + nlm];
+            powers(row, ratio, i32::from(outside), out);
+        }
+        Place::Between(first, c) => {
+            out.fill(R::ZERO);
+            for (j, &w) in c.iter().enumerate() {
+                let row = &rows[(first + j) * stride..(first + j) * stride + nlm];
+                for (o, &v) in out.iter_mut().zip(row) {
+                    *o += w * v;
+                }
+            }
+        }
+    }
+}
+
+/// `out_lm = row_lm ratio^{l + shift}`, one power per degree.
+fn powers<R: Real>(row: &[R], ratio: R, shift: i32, out: &mut [R]) {
+    let mut lm = 0;
+    for l in 0.. {
+        if lm >= out.len() {
+            break;
+        }
+        let power = ratio.powi(l + shift);
+        for _ in 0..2 * l + 1 {
+            out[lm] = row[lm] * power;
+            lm += 1;
+        }
+    }
+}
+
+/// `sum_lm y_lm v_lm(site)`, in the order of `lm`.
+fn contract<R: Real>(y: &[R], value: &[R]) -> R {
+    let mut total = R::ZERO;
+    for (&y, &v) in y.iter().zip(value) {
+        total += y * v;
+    }
+    total
+}
+
 /// The radial potentials of every atom for `nb` densities (`v[atom][(b * nlm + lm) * nr + k]`)
 /// and the radial nodes. With `screened` the kernel is the Coulomb one minus the long-range
 /// error-function one: the short-range `erfc(w r) / r`.
@@ -207,7 +339,7 @@ fn solve_radial<R: Real>(
     rho: &[R],
     nb: usize,
     screened: Option<&Screened<R>>,
-) -> (Vec<Vec<R>>, Vec<Vec<R>>) {
+) -> (Vec<Vec<R>>, Vec<Nodes<R>>) {
     let n = grid.len();
     let nlm = count(lmax);
     let sphere = &grid.sphere;
@@ -219,10 +351,11 @@ fn solve_radial<R: Real>(
     }
     let weights: Vec<R> = sphere.weight.iter().map(|&w| R::constant(w)).collect();
     let mut radial_potential: Vec<Vec<R>> = vec![];
-    let mut nodes: Vec<Vec<R>> = vec![];
+    let mut nodes: Vec<Nodes<R>> = vec![];
     for (ia, atom) in grid.atoms.iter().enumerate() {
         let nr = atom.radial.len();
-        let r: Vec<R> = atom.radial.r.iter().map(|&v| R::constant(v)).collect();
+        let held = Nodes::<R>::new(&atom.radial);
+        let r = &held.r;
         let mut v = vec![R::ZERO; nb * nlm * nr];
         let mut component = vec![R::ZERO; nr];
         let mut solved = vec![R::ZERO; nr];
@@ -240,7 +373,7 @@ fn solve_radial<R: Real>(
                     }
                     component[k] = sum;
                 }
-                radial_poisson(&atom.radial, &r, l, &component, &mut solved);
+                radial_poisson(&atom.radial, r, l, &component, &mut solved);
                 if let Some(kernel) = screened {
                     let matrix = &kernel.matrices[ia][l];
                     for j in 0..nr {
@@ -254,8 +387,8 @@ fn solve_radial<R: Real>(
                 v[(b * nlm + lm) * nr..(b * nlm + lm + 1) * nr].copy_from_slice(&solved);
             }
         }
-        radial_potential.push(v);
-        nodes.push(r);
+        radial_potential.push(by_node(&v, nb, nlm, nr));
+        nodes.push(held);
     }
     (radial_potential, nodes)
 }
@@ -287,7 +420,11 @@ pub fn potentials_with<R: Real>(
     }
     let nlm = count(lmax);
     let (radial_potential, nodes) = solve_radial(grid, lmax, rho, nb, screened);
-    let map = point_map(grid, lmax);
+    let map = if screened.is_none() {
+        point_map(grid, lmax)
+    } else {
+        None
+    };
     let chunk = 128;
     let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
         .into_par_iter()
@@ -296,6 +433,7 @@ pub fn potentials_with<R: Real>(
             let end = (start + chunk).min(n);
             let mut result = vec![R::ZERO; nb * (end - start)];
             let mut harmonic = vec![R::ZERO; nlm];
+            let mut value = vec![R::ZERO; nlm];
             for g in start..end {
                 for (ia, atom) in grid.atoms.iter().enumerate() {
                     let (site, y) = match map {
@@ -311,24 +449,8 @@ pub fn potentials_with<R: Real>(
                     let nr = atom.radial.len();
                     let v = &radial_potential[ia];
                     for b in 0..nb {
-                        let mut total = R::ZERO;
-                        for lm in 0..nlm {
-                            let l = ((lm as f64).sqrt().floor()) as usize;
-                            let row = &v[(b * nlm + lm) * nr..(b * nlm + lm + 1) * nr];
-                            let value = match site {
-                                Place::Inside(ratio) => row[0] * ratio.powi(l as i32),
-                                Place::Outside(ratio) => row[nr - 1] * ratio.powi(l as i32 + 1),
-                                Place::Between(first, c) => {
-                                    let mut sum = R::ZERO;
-                                    for j in 0..6 {
-                                        sum += c[j] * row[first + j];
-                                    }
-                                    sum
-                                }
-                            };
-                            total += y[lm] * value;
-                        }
-                        result[b * (end - start) + (g - start)] += total;
+                        values_at(&v[b * nr * nlm..(b + 1) * nr * nlm], nlm, &site, &mut value);
+                        result[b * (end - start) + (g - start)] += contract(y, &value);
                     }
                 }
             }
@@ -362,6 +484,104 @@ pub fn atom_gradients_with<R: Real>(
     atom_gradients_at(grid, lmax, rho, None, screened)
 }
 
+/// The radial potential of every atom's share of a density, held for the evaluation of its
+/// gradient at grid points: a force pass reads it batch by batch and holds no field of every atom
+/// on every point.
+pub(super) struct AtomFields<R> {
+    potential: Vec<Vec<R>>,
+    nodes: Vec<Nodes<R>>,
+    lmax: usize,
+}
+
+/// The scratch of [`AtomFields::gradient`].
+pub(super) struct FieldScratch<R> {
+    y: Vec<R>,
+    dy: [Vec<R>; 3],
+    value: Vec<R>,
+    slope: Vec<R>,
+}
+
+impl<R: Real> AtomFields<R> {
+    pub(super) fn new(
+        grid: &Grid<R>,
+        lmax: usize,
+        rho: &[R],
+        screened: Option<&Screened<R>>,
+    ) -> Result<Self> {
+        if rho.len() != grid.len() {
+            return Err(invalid("a Hartree solve needs one density value per point"));
+        }
+        let (potential, nodes) = solve_radial(grid, lmax, rho, 1, screened);
+        Ok(Self {
+            potential,
+            nodes,
+            lmax,
+        })
+    }
+
+    pub(super) fn scratch(&self) -> FieldScratch<R> {
+        let zero = vec![R::ZERO; count(self.lmax)];
+        FieldScratch {
+            y: zero.clone(),
+            dy: [zero.clone(), zero.clone(), zero.clone()],
+            value: zero.clone(),
+            slope: zero,
+        }
+    }
+
+    /// The gradient of the potential of atom `ia`'s share at the grid point `g`.
+    pub(super) fn gradient(
+        &self,
+        grid: &Grid<R>,
+        ia: usize,
+        g: usize,
+        scratch: &mut FieldScratch<R>,
+    ) -> [R; 3] {
+        let FieldScratch {
+            y,
+            dy,
+            value,
+            slope,
+        } = scratch;
+        let atom = &grid.atoms[ia];
+        let delta: [f64; 3] = std::array::from_fn(|k| grid.points[g][k] - atom.center[k]);
+        let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let u = delta.map(|c| R::constant(c / d.max(1e-300)));
+        let (site, weights) = self.nodes[ia].place_with_slopes(&atom.radial.r, d);
+        let nlm = value.len();
+        crate::atom_centered::angular::harmonics_with_gradient(self.lmax, u, y, dy);
+        let dd = R::constant(d.max(1e-300));
+        let v = &self.potential[ia];
+        values_at(v, nlm, &site, value);
+        match site {
+            Place::Between(first, _) => values_at(v, nlm, &Place::Between(first, weights), slope),
+            Place::Inside(_) => {
+                for lm in 0..nlm {
+                    let l = lm.isqrt();
+                    slope[lm] = if l == 0 {
+                        R::ZERO
+                    } else {
+                        value[lm] * R::constant(l as f64) / dd
+                    };
+                }
+            }
+            Place::Outside(_) => {
+                for lm in 0..nlm {
+                    let l = lm.isqrt();
+                    slope[lm] = -(value[lm] * R::constant((l + 1) as f64)) / dd;
+                }
+            }
+        }
+        let mut total = [R::ZERO; 3];
+        for lm in 0..nlm {
+            for k in 0..3 {
+                total[k] += slope[lm] * y[lm] * u[k] + value[lm] / dd * dy[k][lm];
+            }
+        }
+        total
+    }
+}
+
 /// [`atom_gradients_with`] at the grid points `subset` only (`out[atom][i]` at `subset[i]`), the
 /// whole grid when `None`: the same arithmetic at each point.
 pub fn atom_gradients_at<R: Real>(
@@ -371,83 +591,22 @@ pub fn atom_gradients_at<R: Real>(
     subset: Option<&[usize]>,
     screened: Option<&Screened<R>>,
 ) -> Result<Vec<Vec<[R; 3]>>> {
-    let n = grid.len();
-    let count_points = subset.map_or(n, <[usize]>::len);
-    if rho.len() != n {
-        return Err(invalid("a Hartree solve needs one density value per point"));
-    }
-    let nlm = count(lmax);
-    let (radial_potential, nodes) = solve_radial(grid, lmax, rho, 1, screened);
-    let mut out = vec![];
-    for (ia, atom) in grid.atoms.iter().enumerate() {
-        let nr = atom.radial.len();
-        let v = &radial_potential[ia];
-        let field: Vec<[R; 3]> = (0..count_points)
-            .into_par_iter()
-            .map_init(
-                || {
-                    (
-                        vec![R::ZERO; nlm],
-                        [vec![R::ZERO; nlm], vec![R::ZERO; nlm], vec![R::ZERO; nlm]],
-                    )
-                },
-                |(y, dy), i| {
-                    let g = subset.map_or(i, |s| s[i]);
-                    let delta: [f64; 3] =
-                        std::array::from_fn(|k| grid.points[g][k] - atom.center[k]);
-                    let d =
-                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-                    let u = delta.map(|c| R::constant(c / d.max(1e-300)));
-                    crate::atom_centered::angular::harmonics_with_gradient(lmax, u, y, dy);
-                    let site = place(&nodes[ia], &atom.radial.r, d);
-                    let dd = R::constant(d.max(1e-300));
-                    let mut total = [R::ZERO; 3];
-                    for lm in 0..nlm {
-                        let l = ((lm as f64).sqrt().floor()) as usize;
-                        let row = &v[lm * nr..(lm + 1) * nr];
-                        let (value, slope) = match site {
-                            Place::Inside(ratio) => {
-                                let f = row[0] * ratio.powi(l as i32);
-                                (
-                                    f,
-                                    if l == 0 {
-                                        R::ZERO
-                                    } else {
-                                        f * R::constant(l as f64) / dd
-                                    },
-                                )
-                            }
-                            Place::Outside(ratio) => {
-                                let f = row[nr - 1] * ratio.powi(l as i32 + 1);
-                                (f, -(f * R::constant((l + 1) as f64)) / dd)
-                            }
-                            Place::Between(first, c) => {
-                                let interval = atom
-                                    .radial
-                                    .r
-                                    .partition_point(|&v| v <= d)
-                                    .saturating_sub(1)
-                                    .min(nr - 2);
-                                let (_, _, s) = hermite(&nodes[ia], interval, dd, true);
-                                let (mut value, mut slope) = (R::ZERO, R::ZERO);
-                                for j in 0..6 {
-                                    value += c[j] * row[first + j];
-                                    slope += s[j] * row[first + j];
-                                }
-                                (value, slope)
-                            }
-                        };
-                        for k in 0..3 {
-                            total[k] += slope * y[lm] * u[k] + value / dd * dy[k][lm];
-                        }
-                    }
-                    total
-                },
-            )
-            .collect();
-        out.push(field);
-    }
-    Ok(out)
+    let count_points = subset.map_or(grid.len(), <[usize]>::len);
+    let fields = AtomFields::new(grid, lmax, rho, screened)?;
+    Ok((0..grid.atoms.len())
+        .map(|ia| {
+            (0..count_points)
+                .into_par_iter()
+                .map_init(
+                    || fields.scratch(),
+                    |scratch, i| {
+                        let g = subset.map_or(i, |s| s[i]);
+                        fields.gradient(grid, ia, g, scratch)
+                    },
+                )
+                .collect()
+        })
+        .collect())
 }
 
 /// The Hartree potential of `rho` at the grid points `subset` only (the values of
@@ -469,6 +628,7 @@ pub fn potentials_at<R: Real>(
         .par_chunks(128)
         .flat_map_iter(|block| {
             let mut y = vec![R::ZERO; nlm];
+            let mut value = vec![R::ZERO; nlm];
             block
                 .iter()
                 .map(|&g| {
@@ -483,28 +643,10 @@ pub fn potentials_at<R: Real>(
                         } else {
                             [R::ZERO, R::ZERO, R::ONE]
                         };
+                        let site = nodes[ia].place(&atom.radial.r, d);
                         harmonics(lmax, u, &mut y);
-                        let nr = atom.radial.len();
-                        let site = place(&nodes[ia], &atom.radial.r, d);
-                        let v = &radial_potential[ia];
-                        let mut atom_total = R::ZERO;
-                        for lm in 0..nlm {
-                            let l = ((lm as f64).sqrt().floor()) as usize;
-                            let row = &v[lm * nr..(lm + 1) * nr];
-                            let value = match site {
-                                Place::Inside(ratio) => row[0] * ratio.powi(l as i32),
-                                Place::Outside(ratio) => row[nr - 1] * ratio.powi(l as i32 + 1),
-                                Place::Between(first, c) => {
-                                    let mut sum = R::ZERO;
-                                    for j in 0..6 {
-                                        sum += c[j] * row[first + j];
-                                    }
-                                    sum
-                                }
-                            };
-                            atom_total += y[lm] * value;
-                        }
-                        total += atom_total;
+                        values_at(&radial_potential[ia], nlm, &site, &mut value);
+                        total += contract(&y, &value);
                     }
                     total
                 })
@@ -536,6 +678,7 @@ pub fn potential_and_gradient_at_points<R: Real>(
     let lmax_eff = lmax.min(4);
     let nlm = count(lmax_eff);
     let (radial_potential, nodes) = solve_radial(grid, lmax, rho, 1, None);
+    let nodes: Vec<Vec<R>> = nodes.into_iter().map(|n| n.r).collect();
     let results: Vec<(f64, [f64; 3])> = (0..np)
         .into_par_iter()
         .map_init(
@@ -554,8 +697,8 @@ pub fn potential_and_gradient_at_points<R: Real>(
                 let mut grad_sum = [0.0f64; 3];
                 for (ia, atom) in grid.atoms.iter().enumerate() {
                     let delta: [f64; 3] = std::array::from_fn(|k| point[k] - atom.center[k]);
-                    let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
-                        .sqrt();
+                    let d =
+                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
                     let d_safe = d.max(1e-30);
                     let u = delta.map(|c| R::constant(c / d_safe));
                     super::angular::harmonics_with_gradient(lmax_eff, u, y, dy);
@@ -577,10 +720,10 @@ pub fn potential_and_gradient_at_points<R: Real>(
                     let _ = nlm_full;
                     for lm in 0..nlm {
                         let l = (lm as f64).sqrt().floor() as usize;
-                        let row = &v[lm * nr..(lm + 1) * nr];
+                        let row = |k: usize| v[k * nlm_full + lm];
                         let (value, slope) = match site {
                             Place::Inside(ratio) => {
-                                let f = row[0] * ratio.powi(l as i32);
+                                let f = row(0) * ratio.powi(l as i32);
                                 (
                                     f,
                                     if l == 0 {
@@ -591,15 +734,15 @@ pub fn potential_and_gradient_at_points<R: Real>(
                                 )
                             }
                             Place::Outside(ratio) => {
-                                let f = row[nr - 1] * ratio.powi(l as i32 + 1);
+                                let f = row(nr - 1) * ratio.powi(l as i32 + 1);
                                 (f, -f * R::constant((l + 1) as f64) / dd)
                             }
                             Place::Between(first, c) => {
                                 let s = hermite_s.unwrap();
                                 let (mut f, mut df) = (R::ZERO, R::ZERO);
                                 for j in 0..6 {
-                                    f += c[j] * row[first + j];
-                                    df += s[j] * row[first + j];
+                                    f += c[j] * row(first + j);
+                                    df += s[j] * row(first + j);
                                 }
                                 (f, df)
                             }
@@ -649,6 +792,7 @@ pub fn potentials_subset_with<R: Real>(
         .map(|block| {
             let mut result = vec![R::ZERO; nb * block.len()];
             let mut y = vec![R::ZERO; nlm];
+            let mut value = vec![R::ZERO; nlm];
             for (i, &g) in block.iter().enumerate() {
                 let point = grid.points[g];
                 for (ia, atom) in grid.atoms.iter().enumerate() {
@@ -660,29 +804,13 @@ pub fn potentials_subset_with<R: Real>(
                     } else {
                         [R::ZERO, R::ZERO, R::ONE]
                     };
-                    harmonics(lmax, u, &mut y);
                     let nr = atom.radial.len();
-                    let site = place(&nodes[ia], &atom.radial.r, d);
+                    let site = nodes[ia].place(&atom.radial.r, d);
+                    harmonics(lmax, u, &mut y);
                     let v = &radial_potential[ia];
                     for b in 0..nb {
-                        let mut total = R::ZERO;
-                        for lm in 0..nlm {
-                            let l = ((lm as f64).sqrt().floor()) as usize;
-                            let row = &v[(b * nlm + lm) * nr..(b * nlm + lm + 1) * nr];
-                            let value = match site {
-                                Place::Inside(ratio) => row[0] * ratio.powi(l as i32),
-                                Place::Outside(ratio) => row[nr - 1] * ratio.powi(l as i32 + 1),
-                                Place::Between(first, c) => {
-                                    let mut sum = R::ZERO;
-                                    for j in 0..6 {
-                                        sum += c[j] * row[first + j];
-                                    }
-                                    sum
-                                }
-                            };
-                            total += y[lm] * value;
-                        }
-                        result[b * block.len() + i] += total;
+                        values_at(&v[b * nr * nlm..(b + 1) * nr * nlm], nlm, &site, &mut value);
+                        result[b * block.len() + i] += contract(&y, &value);
                     }
                 }
             }
@@ -728,7 +856,7 @@ fn locate<R: Real>(
     ia: usize,
     g: usize,
     lmax: usize,
-    nodes: &[R],
+    nodes: &Nodes<R>,
     y: &mut [R],
 ) -> (Place<R>, f64) {
     let atom = &grid.atoms[ia];
@@ -740,7 +868,7 @@ fn locate<R: Real>(
         [R::ZERO, R::ZERO, R::ONE]
     };
     harmonics(lmax, u, y);
-    (place(nodes, &atom.radial.r, d), d)
+    (nodes.place(&atom.radial.r, d), d)
 }
 
 /// What the multipole maps need of every (point, atom) pair, which does not depend on the density:
@@ -776,12 +904,7 @@ fn point_map<R: Real>(grid: &Grid<R>, lmax: usize) -> Option<&PointMap<R>> {
         let n = grid.len();
         let atoms = (0..grid.atoms.len())
             .map(|ia| {
-                let nodes: Vec<R> = grid.atoms[ia]
-                    .radial
-                    .r
-                    .iter()
-                    .map(|&v| R::constant(v))
-                    .collect();
+                let nodes = Nodes::<R>::new(&grid.atoms[ia].radial);
                 let parts: Vec<(Vec<Place<R>>, Vec<R>)> = (0..n.div_ceil(1024))
                     .into_par_iter()
                     .map(|block| {
@@ -899,16 +1022,21 @@ pub fn adjoint_potential_sweep<R: Real>(
         None => (0..n).map(|g| (g, grid.weight[g])).collect(),
     };
     let mut moments: Vec<Vec<R>> = Vec::with_capacity(grid.atoms.len());
-    let map = point_map(grid, lmax);
+    let map = if screened.is_none() {
+        point_map(grid, lmax)
+    } else {
+        None
+    };
     for (ia, atom) in grid.atoms.iter().enumerate() {
         let nr = atom.radial.len();
-        let r: Vec<R> = atom.radial.r.iter().map(|&v| R::constant(v)).collect();
+        let held = Nodes::<R>::new(&atom.radial);
         // E^T (W rho): the weighted density spread over the nodes of this atom.
         let spread: Vec<Vec<R>> = list
             .par_chunks(2048)
             .map(|block| {
                 let mut t = vec![R::ZERO; nlm * nr];
                 let mut harmonic = vec![R::ZERO; nlm];
+                let mut weighted = vec![R::ZERO; nlm];
                 for &(g, point_weight) in block {
                     let g_weight = point_weight * rho[g];
                     if g_weight == R::ZERO {
@@ -920,27 +1048,31 @@ pub fn adjoint_potential_sweep<R: Real>(
                             &map.atoms[ia].harmonics[g * nlm..(g + 1) * nlm],
                         ),
                         None => {
-                            let (site, _) = locate(grid, ia, g, lmax, &r, &mut harmonic);
+                            let (site, _) = locate(grid, ia, g, lmax, &held, &mut harmonic);
                             (site, harmonic.as_slice())
                         }
                     };
                     match site {
                         Place::Inside(ratio) => {
                             for lm in 0..nlm {
-                                let l = ((lm as f64).sqrt().floor()) as i32;
-                                t[lm * nr] += g_weight * y[lm] * ratio.powi(l);
+                                let l = lm.isqrt() as i32;
+                                t[lm] += g_weight * y[lm] * ratio.powi(l);
                             }
                         }
                         Place::Outside(ratio) => {
                             for lm in 0..nlm {
-                                let l = ((lm as f64).sqrt().floor()) as i32;
-                                t[lm * nr + nr - 1] += g_weight * y[lm] * ratio.powi(l + 1);
+                                let l = lm.isqrt() as i32;
+                                t[(nr - 1) * nlm + lm] += g_weight * y[lm] * ratio.powi(l + 1);
                             }
                         }
                         Place::Between(first, c) => {
-                            for lm in 0..nlm {
-                                for j in 0..6 {
-                                    t[lm * nr + first + j] += g_weight * y[lm] * c[j];
+                            for (w, &y) in weighted.iter_mut().zip(y) {
+                                *w = g_weight * y;
+                            }
+                            for (j, &c) in c.iter().enumerate() {
+                                let row = &mut t[(first + j) * nlm..(first + j + 1) * nlm];
+                                for (t, &w) in row.iter_mut().zip(&weighted) {
+                                    *t += w * c;
                                 }
                             }
                         }
@@ -951,8 +1083,10 @@ pub fn adjoint_potential_sweep<R: Real>(
             .collect();
         let mut t = vec![R::ZERO; nlm * nr];
         for part in &spread {
-            for (a, b) in t.iter_mut().zip(part) {
-                *a += *b;
+            for k in 0..nr {
+                for lm in 0..nlm {
+                    t[lm * nr + k] += part[k * nlm + lm];
+                }
             }
         }
         moments.push(t);
@@ -961,6 +1095,21 @@ pub fn adjoint_potential_sweep<R: Real>(
     if let Some(s) = sweep {
         (s.complete)(&mut moments);
     }
+    Ok(adjoint_tail(grid, lmax, screened, &ylm, &moments))
+}
+
+/// The radial solves and the moments of [`adjoint_potential_sweep`] transposed: from the values
+/// `moments` spread on the radial tables to the potential at the grid points.
+fn adjoint_tail<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    screened: Option<&Screened<R>>,
+    ylm: &[R],
+    moments: &[Vec<R>],
+) -> Vec<R> {
+    let n = grid.len();
+    let nlm = count(lmax);
+    let na = grid.sphere.weight.len();
     let mut out = vec![R::ZERO; n];
     let saved = if screened.is_none() {
         unit_responses(grid, lmax)
@@ -1012,6 +1161,273 @@ pub fn adjoint_potential_sweep<R: Real>(
                     sum += ylm[a * nlm + lm] * transposed[lm * nr + k];
                 }
                 out[atom.first + k * na + a] = sum / R::constant(atom.radial.weight[k]);
+            }
+        }
+    }
+    out
+}
+
+/// The exact adjoint of [`potential_and_gradient_at_points`]: for an energy with the derivatives
+/// `c` (with respect to the potential) and `d` (its gradient) at the points, the derivative with
+/// respect to the density as a potential at the grid points.
+pub fn adjoint_at_points<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    points: &[[f64; 3]],
+    mask: &[bool],
+    c: &[f64],
+    d: &[Vec<f64>; 3],
+) -> Result<Vec<R>> {
+    let np = points.len();
+    if mask.len() != np || c.len() != np || d.iter().any(|v| v.len() != np) {
+        return Err(invalid(
+            "the adjoint of the Hartree map needs one value per point",
+        ));
+    }
+    let nlm = count(lmax);
+    let lmax_eff = lmax.min(4);
+    let nlm_eff = count(lmax_eff);
+    let nodes: Vec<Vec<R>> = grid
+        .atoms
+        .iter()
+        .map(|a| a.radial.r.iter().map(|&v| R::constant(v)).collect())
+        .collect();
+    let zeros = || -> Vec<Vec<R>> {
+        grid.atoms
+            .iter()
+            .map(|a| vec![R::ZERO; nlm * a.radial.len()])
+            .collect()
+    };
+    let chunk = 1024;
+    // The transposed evaluation at the points: what each point spreads on the radial tables.
+    let parts: Vec<Vec<Vec<R>>> = (0..np.div_ceil(chunk))
+        .into_par_iter()
+        .map(|block| {
+            let mut t = zeros();
+            let mut y = vec![R::ZERO; nlm_eff];
+            let mut dy = [
+                vec![R::ZERO; nlm_eff],
+                vec![R::ZERO; nlm_eff],
+                vec![R::ZERO; nlm_eff],
+            ];
+            for idx in block * chunk..((block + 1) * chunk).min(np) {
+                if !mask[idx] {
+                    continue;
+                }
+                let cv = R::constant(c[idx]);
+                let dv = [d[0][idx], d[1][idx], d[2][idx]].map(R::constant);
+                for (a, atom) in grid.atoms.iter().enumerate() {
+                    let delta: [f64; 3] = std::array::from_fn(|k| points[idx][k] - atom.center[k]);
+                    let dist =
+                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                    let d_safe = dist.max(1e-30);
+                    let u = delta.map(|v| R::constant(v / d_safe));
+                    super::angular::harmonics_with_gradient(lmax_eff, u, &mut y, &mut dy);
+                    let nr = atom.radial.len();
+                    let dd = R::constant(d_safe);
+                    let site = place(&nodes[a], &atom.radial.r, dist);
+                    let slopes = if let Place::Between(_, _) = site {
+                        let interval = atom
+                            .radial
+                            .r
+                            .partition_point(|&v| v <= dist)
+                            .saturating_sub(1)
+                            .min(nr - 2);
+                        Some(hermite(&nodes[a], interval, dd, true).2)
+                    } else {
+                        None
+                    };
+                    for lm in 0..nlm_eff {
+                        let l = (lm as f64).sqrt().floor() as usize;
+                        let mut value = cv * y[lm];
+                        let mut slope = R::ZERO;
+                        for k in 0..3 {
+                            value += dv[k] * dy[k][lm] / dd;
+                            slope += dv[k] * u[k] * y[lm];
+                        }
+                        let at = lm * nr;
+                        match site {
+                            Place::Inside(ratio) => {
+                                let extra = if l == 0 {
+                                    R::ZERO
+                                } else {
+                                    slope * R::constant(l as f64) / dd
+                                };
+                                t[a][at] += (value + extra) * ratio.powi(l as i32);
+                            }
+                            Place::Outside(ratio) => {
+                                let extra = slope * R::constant((l + 1) as f64) / dd;
+                                t[a][at + nr - 1] += (value - extra) * ratio.powi(l as i32 + 1);
+                            }
+                            Place::Between(first, w) => {
+                                let s = slopes.unwrap();
+                                for j in 0..6 {
+                                    t[a][at + first + j] += w[j] * value + s[j] * slope;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            t
+        })
+        .collect();
+    let mut moments = zeros();
+    for part in &parts {
+        for (a, b) in moments.iter_mut().zip(part) {
+            for (x, z) in a.iter_mut().zip(b) {
+                *x += *z;
+            }
+        }
+    }
+    let sphere = &grid.sphere;
+    let na = sphere.weight.len();
+    let mut ylm = vec![R::ZERO; na * nlm];
+    for a in 0..na {
+        harmonics(
+            lmax,
+            sphere.direction[a].map(R::constant),
+            &mut ylm[a * nlm..(a + 1) * nlm],
+        );
+    }
+    Ok(adjoint_tail(grid, lmax, None, &ylm, &moments))
+}
+
+/// The derivative of `sum_p c_p V(p) + d_p . grad V(p)` with respect to the atom positions, `V`
+/// the potential of the density `rho` at its fixed moments (the atom's potential moves against
+/// the points).
+pub fn point_potential_gradient<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    rho: &[R],
+    points: &[[f64; 3]],
+    mask: &[bool],
+    c: &[f64],
+    d: &[Vec<f64>; 3],
+) -> Result<Vec<[f64; 3]>> {
+    let np = points.len();
+    // The step of the Hessian's central differences, above the rounding of the working scalar.
+    let step: f64 = if std::mem::size_of::<R>() == 4 {
+        2e-3
+    } else {
+        1e-5
+    };
+    let atoms = grid.atoms.len();
+    let lmax_eff = lmax.min(4);
+    let nlm = count(lmax_eff);
+    let (potential, nodes) = solve_radial(grid, lmax, rho, 1, None);
+    let full = count(lmax);
+    let potential: Vec<Vec<R>> = potential
+        .iter()
+        .zip(&grid.atoms)
+        .map(|(v, a)| {
+            let nr = a.radial.len();
+            let mut out = vec![R::ZERO; v.len()];
+            for k in 0..nr {
+                for lm in 0..full {
+                    out[lm * nr + k] = v[k * full + lm];
+                }
+            }
+            out
+        })
+        .collect();
+    let nodes: Vec<Vec<R>> = nodes.into_iter().map(|n| n.r).collect();
+    // The gradient of atom `a`'s potential at the displacement `r` from it.
+    let gradient = |a: usize, r: [f64; 3], y: &mut [R], dy: &mut [Vec<R>; 3]| -> [f64; 3] {
+        let atom = &grid.atoms[a];
+        let dist = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+        let d_safe = dist.max(1e-30);
+        let u = r.map(|v| R::constant(v / d_safe));
+        super::angular::harmonics_with_gradient(lmax_eff, u, y, dy);
+        let nr = atom.radial.len();
+        let dd = R::constant(d_safe);
+        let site = place(&nodes[a], &atom.radial.r, dist);
+        let slopes = if let Place::Between(_, _) = site {
+            let interval = atom
+                .radial
+                .r
+                .partition_point(|&v| v <= dist)
+                .saturating_sub(1)
+                .min(nr - 2);
+            Some(hermite(&nodes[a], interval, dd, true).2)
+        } else {
+            None
+        };
+        let mut out = [0.0; 3];
+        for lm in 0..nlm {
+            let l = (lm as f64).sqrt().floor() as usize;
+            let row = &potential[a][lm * nr..(lm + 1) * nr];
+            let (value, slope) = match site {
+                Place::Inside(ratio) => {
+                    let f = row[0] * ratio.powi(l as i32);
+                    let s = if l == 0 {
+                        R::ZERO
+                    } else {
+                        f * R::constant(l as f64) / dd
+                    };
+                    (f, s)
+                }
+                Place::Outside(ratio) => {
+                    let f = row[nr - 1] * ratio.powi(l as i32 + 1);
+                    (f, -f * R::constant((l + 1) as f64) / dd)
+                }
+                Place::Between(first, w) => {
+                    let s = slopes.unwrap();
+                    let (mut f, mut df) = (R::ZERO, R::ZERO);
+                    for j in 0..6 {
+                        f += w[j] * row[first + j];
+                        df += s[j] * row[first + j];
+                    }
+                    (f, df)
+                }
+            };
+            for k in 0..3 {
+                out[k] += (slope * y[lm] * u[k] + value / dd * dy[k][lm]).report();
+            }
+        }
+        out
+    };
+    let chunk = 1024;
+    let parts: Vec<Vec<[f64; 3]>> = (0..np.div_ceil(chunk))
+        .into_par_iter()
+        .map(|block| {
+            let mut total = vec![[0.0f64; 3]; atoms];
+            let mut y = vec![R::ZERO; nlm];
+            let mut dy = [vec![R::ZERO; nlm], vec![R::ZERO; nlm], vec![R::ZERO; nlm]];
+            for idx in block * chunk..((block + 1) * chunk).min(np) {
+                if !mask[idx] {
+                    continue;
+                }
+                let dv = [d[0][idx], d[1][idx], d[2][idx]];
+                let length = (dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2]).sqrt();
+                for (a, atom) in grid.atoms.iter().enumerate() {
+                    let r: [f64; 3] = std::array::from_fn(|k| points[idx][k] - atom.center[k]);
+                    let g = gradient(a, r, &mut y, &mut dy);
+                    let mut slope = g.map(|v| c[idx] * v);
+                    if length > 0.0 {
+                        // The Hessian of the potential along `d`, by central differences.
+                        let along = dv.map(|v| v / length * step);
+                        let plus =
+                            gradient(a, std::array::from_fn(|k| r[k] + along[k]), &mut y, &mut dy);
+                        let minus =
+                            gradient(a, std::array::from_fn(|k| r[k] - along[k]), &mut y, &mut dy);
+                        for k in 0..3 {
+                            slope[k] += length * (plus[k] - minus[k]) / (2.0 * step);
+                        }
+                    }
+                    for k in 0..3 {
+                        total[a][k] -= slope[k];
+                    }
+                }
+            }
+            total
+        })
+        .collect();
+    let mut out = vec![[0.0f64; 3]; atoms];
+    for part in &parts {
+        for (a, b) in out.iter_mut().zip(part) {
+            for k in 0..3 {
+                a[k] += b[k];
             }
         }
     }

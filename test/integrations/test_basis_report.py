@@ -31,8 +31,8 @@ def native(monkeypatch):
                                                 overlap_min=2.5e-3))
 
 
-def driver(basis="NAO-AE", spec=None, **options):
-    values = dict(basis=basis, _basis_spec={"name": "NAO-AE"} if spec is None else spec,
+def driver(basis="NAO", spec=None, **options):
+    values = dict(basis=basis, _basis_spec={"name": "NAO"} if spec is None else spec,
                   integrals=object(), _precision="float64", method="rhf",
                   capabilities=SimpleNamespace(quantum=False))
     values.update(options)
@@ -42,7 +42,7 @@ def driver(basis="NAO-AE", spec=None, **options):
 class TestAnAllElectronBasis:
     def test_it_names_the_family_and_counts_the_functions_per_element(self, native):
         fields, tables = basis_report(driver(), LIH)
-        assert fields["name"] == "NAO-AE" and fields["family"] == "all-electron"
+        assert fields["name"] == "NAO" and fields["family"] == "all-electron"
         assert fields["basis_functions"] == 3
         assert tables["functions"] == [("symbol", "atoms", "functions_per_atom"),
                                        ("Li", 1, 2), ("H", 1, 1)]
@@ -55,8 +55,8 @@ class TestAnAllElectronBasis:
     def test_the_options_are_the_resolved_ones_and_absent_when_there_are_none(self, native):
         plain, _ = basis_report(driver(), LIH)
         assert "options" not in plain
-        resolved = {"name": "NAO-AE", "size": "SZ"}
-        fields, _ = basis_report(driver(basis={"name": "NAO-AE", "size": "SZ"},
+        resolved = {"name": "NAO", "size": "SZ"}
+        fields, _ = basis_report(driver(basis={"name": "NAO", "size": "SZ"},
                                         spec=resolved), LIH)
         assert fields["options"] == "{size: SZ}"
 
@@ -65,8 +65,8 @@ class TestAnAllElectronBasis:
             "{a: {y: 2, z: 1}, b: 1}"
 
     def test_a_per_element_basis_is_named_as_such(self, native):
-        spec = {"name": "per_element", "elements": {"Li": {"name": "NAO-AE"}}}
-        fields, _ = basis_report(driver(basis={"Li": "NAO-AE"}, spec=spec), LIH)
+        spec = {"name": "per_element", "elements": {"Li": {"name": "NAO"}}}
+        fields, _ = basis_report(driver(basis={"Li": "NAO"}, spec=spec), LIH)
         assert fields["name"] == "per-element"
 
     def test_the_precision_is_the_last_scalar_field_and_the_only_one(self, native):

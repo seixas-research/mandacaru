@@ -10,7 +10,7 @@ import pytest
 from mandacaru import Mandacaru, _native
 
 # One all-electron orbital per H: two spatial orbitals, four qubits.
-BASIS = {"name": "NAO-AE", "size": "SZ"}
+BASIS = {"name": "NAO", "size": "SZ"}
 
 
 def h2():

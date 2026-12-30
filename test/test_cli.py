@@ -90,7 +90,7 @@ class TestForwardedOptions:
         assert main([h2_json]) == 0
         options = recorder.instances[0].options
         assert options["method"] == "dft" and options["xc"] == "lda"
-        assert options["basis"] == "NAO-AE" and options["grid_spacing"] == 0.2
+        assert options["basis"] == "NAO" and options["grid_spacing"] == 0.2
         assert options["resources"] == {"memory_limit_bytes": 32768 * 1024**2}
         # Absent, the calculator's own default worker count applies.
         assert "parallelization" not in options

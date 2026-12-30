@@ -1,4 +1,4 @@
-//! Periodic all-electron (`NAO-AE`) implicit continuum solvation using the cusp-free
+//! Periodic all-electron (`NAO`) implicit continuum solvation using the cusp-free
 //! Reaction-Field SCCS-GPE ([`mandacaru_periodic::solvation::solve_solvation_reaction_field`]).
 //!
 //! Evaluates the all-electron density on a uniform periodic Cartesian grid of the crystal cell,
@@ -64,7 +64,7 @@ fn atom_reaches<R: MolecularReal>(solid: &Solid<R>) -> Vec<f64> {
         .collect()
 }
 
-/// Evaluated periodic `NAO-AE` solvation fields for a converged or in-progress density.
+/// Evaluated periodic `NAO` solvation fields for a converged or in-progress density.
 #[derive(Clone, Debug)]
 pub struct CrystalSolvationEval {
     pub state: SolvationState,
@@ -269,7 +269,7 @@ impl CrystalSolvation {
         self.last_eval.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Evaluate periodic `NAO-AE` solvation for collinear density matrices (or spinor density
+    /// Evaluate periodic `NAO` solvation for collinear density matrices (or spinor density
     /// summed over spin) on `solid`.
     ///
     /// * `rho_atom`: total all-electron density on `solid.grid` (already computed by SCF).

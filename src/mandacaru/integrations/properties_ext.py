@@ -1,4 +1,4 @@
-"""Calculator hand-offs for Born effective charges (NAO-AE & quantum), crystal elastic constants,
+"""Calculator hand-offs for Born effective charges (NAO & quantum), crystal elastic constants,
 IR/Raman/NAC spectroscopy, real-space LDOS, and Tersoff-Hamann STM simulation.
 
 All numerics live in Rust; this module validates options, retrieves converged states, and wraps
@@ -31,11 +31,11 @@ def _ensure_run(calculation):
     return calculation.result
 
 
-def _nao_ae_request(result):
+def _nao_request(result):
     req = getattr(result, "_request", None)
     if req is None:
-        raise NotImplementedError("this property is implemented for periodic NAO-AE DFT crystals")
-    return {k: v for k, v in _native.nao_ae_three_periodic(req, "this property").items() if k not in ("project_translation", "multigrid_scf")}
+        raise NotImplementedError("this property is implemented for periodic NAO DFT crystals")
+    return {k: v for k, v in _native.nao_three_periodic(req, "this property").items() if k not in ("project_translation", "multigrid_scf")}
 
 
 def born_effective_charges_extended(
@@ -48,15 +48,15 @@ def born_effective_charges_extended(
     symmetry_reduce=True,
     acoustic_sum_rule="report",
 ):
-    """Born effective charges for periodic NAO-AE, molecular mean-field, and variational quantum runs."""
+    """Born effective charges for periodic NAO, molecular mean-field, and variational quantum runs."""
     result = _ensure_run(calculation)
     impose = acoustic_sum_rule == "impose"
 
-    # 1. Periodic NAO-AE DFT crystal (Berry phase)
+    # 1. Periodic NAO DFT crystal (Berry phase)
     if getattr(result, "_request", None) is not None:
-        req = _nao_ae_request(result)
+        req = _nao_request(result)
         berry_mesh = None if kpts is None else [int(n) for n in kpts]
-        return _native.nao_ae_crystal_born_charges(
+        return _native.nao_crystal_born_charges(
             calculation.context,
             berry_mesh=berry_mesh,
             displacement=float(displacement),
@@ -72,7 +72,7 @@ def born_effective_charges_extended(
         mf = calculation.native_reference
         model = result.hamiltonian
         problem = result._problem
-        if getattr(result, "_nao_ae_model", None) is not None or (mf is None and getattr(calculation, "_geometry", None) is not None and any(calculation._geometry.pbc)):
+        if getattr(result, "_nao_model", None) is not None or (mf is None and getattr(calculation, "_geometry", None) is not None and any(calculation._geometry.pbc)):
             raise NotImplementedError("Born effective charges for periodic quantum states are not built")
         if mf is None or model is None or problem is None or "state" not in result._raw:
             raise ValueError("quantum Born effective charges require a molecular statevector quantum calculation")
@@ -101,7 +101,7 @@ def born_effective_charges_extended(
             impose_asr=impose,
         )
 
-    # 3. Molecular mean-field (NAO-AE / PAW-LCAO / GTO)
+    # 3. Molecular mean-field (NAO / PAW-LCAO / GTO)
     mf = calculation.native_reference
     if mf is None:
         raise ValueError("Born effective charges require a converged mean-field or quantum state")
@@ -124,10 +124,10 @@ def elastic_constants(
     force_tolerance=1e-4,
     max_relax_steps=30,
 ):
-    """Crystal elastic stiffness tensor C_ij (Voigt), VRH moduli, and Born stability for NAO-AE DFT."""
+    """Crystal elastic stiffness tensor C_ij (Voigt), VRH moduli, and Born stability for NAO DFT."""
     result = _ensure_run(calculation)
-    req = _nao_ae_request(result)
-    raw = _native.nao_ae_crystal_elastic(
+    req = _nao_request(result)
+    raw = _native.nao_crystal_elastic(
         calculation.context,
         method=method,
         convention=convention,
@@ -173,9 +173,9 @@ def ir_raman_spectrum(
     masses = None if masses_amu is None else [float(m) for m in masses_amu]
 
     if getattr(result, "_request", None) is not None:
-        req = _nao_ae_request(result)
+        req = _nao_request(result)
         berry_mesh = None if kpts is None else [int(n) for n in kpts]
-        raw = _native.nao_ae_crystal_ir_raman(
+        raw = _native.nao_crystal_ir_raman(
             calculation.context,
             displacement=float(displacement),
             berry_mesh=berry_mesh,
@@ -209,7 +209,7 @@ def ir_raman_spectrum(
         raise NotImplementedError("IR/Raman spectroscopy is implemented for mean-field DFT/HF states, not variational quantum states")
     mf = calculation.native_reference
     if mf is None:
-        raise ValueError("IR/Raman spectroscopy requires a converged molecular or periodic NAO-AE state")
+        raise ValueError("IR/Raman spectroscopy requires a converged molecular or periodic NAO state")
     raw = mf.ir_raman(
         displacement=float(displacement),
         field_step=float(field_step),
@@ -240,11 +240,11 @@ def ldos(
     smearing_width=0.05,
     units="eV", **sampling,
 ):
-    """Energy-windowed 3D real-space LDOS for converged periodic NAO-AE or molecular states.
+    """Energy-windowed 3D real-space LDOS for converged periodic NAO or molecular states.
 
     A crystal is sampled on ``shape`` points of its cell. ``sampling`` is for a molecule: ``grid``, or a
     grid of ``grid_spacing`` Angstrom (default: that of the calculation's output, 0.2 Angstrom
-    for ``NAO-AE``); give one of the two.
+    for ``NAO``); give one of the two.
     """
     result = _ensure_run(calculation)
     e_min_ha = float(_native.energy_to_hartree(float(e_min), units))
@@ -267,7 +267,7 @@ def ldos(
 
     mf = calculation.native_reference
     if mf is None:
-        raise ValueError("LDOS requires a converged periodic NAO-AE or molecular calculation")
+        raise ValueError("LDOS requires a converged periodic NAO or molecular calculation")
     raw = mf.ldos(
         e_min_ha,
         e_max_ha,
@@ -294,11 +294,11 @@ def stm(
     smearing_width_ev=0.05,
     spin=None,
 ):
-    """Tersoff-Hamann simulated STM image (constant-height or constant-current) for NAO-AE crystals."""
+    """Tersoff-Hamann simulated STM image (constant-height or constant-current) for NAO crystals."""
     result = _ensure_run(calculation)
     crystal_state = result._raw.get("crystal_state")
     if crystal_state is None:
-        raise NotImplementedError("STM simulation requires a converged periodic NAO-AE calculation")
+        raise NotImplementedError("STM simulation requires a converged periodic NAO calculation")
     fermi_ha = float(result._raw["fermi_hartree"])
     width_ha = float(_native.energy_to_hartree(float(smearing_width_ev), "eV"))
     raw = crystal_state.stm(
@@ -337,11 +337,11 @@ def phonon_dispersion(
     impose_asr=True,
     masses_amu=None,
 ):
-    """Finite-q supercell phonon dispersion for periodic NAO-AE DFT crystals."""
+    """Finite-q supercell phonon dispersion for periodic NAO DFT crystals."""
     result = _ensure_run(calculation)
-    req = _nao_ae_request(result)
+    req = _nao_request(result)
     q_list = [] if q_points is None else [[float(x) for x in q] for q in q_points]
-    return _native.nao_ae_crystal_phonon_dispersion(
+    return _native.nao_crystal_phonon_dispersion(
         calculation.context,
         supercell=[int(n) for n in supercell],
         supercell_kmesh=[int(n) for n in supercell_kmesh],
@@ -381,13 +381,13 @@ def double_resonance_raman(
     displacement_directions=None,
 ):
     """4th-order KHD Double-Resonance Raman spectroscopy (G, D, D', 2D/G' bands) for periodic
-    NAO-AE DFT crystals (e.g. graphene).
+    NAO DFT crystals (e.g. graphene).
 
     ``displacement_directions`` lists the Cartesian directions (0, 1, 2) of the phonon
     displacements (default: all three)."""
-    req = _nao_ae_request(_ensure_run(calculation))
+    req = _nao_request(_ensure_run(calculation))
     lasers = [float(laser_energies_ev)] if isinstance(laser_energies_ev, (int, float)) else [float(e) for e in laser_energies_ev]
-    out = _native.nao_ae_crystal_double_resonance_raman(
+    out = _native.nao_crystal_double_resonance_raman(
         calculation.context,
         supercell=[int(n) for n in supercell],
         supercell_kmesh=[int(n) for n in supercell_kmesh],
@@ -443,11 +443,11 @@ def dfpt_phonons(
     vdos_f_max_cm1=None,
     temperatures_k=(100.0, 300.0),
 ):
-    """All-electron NAO-AE DFPT phonons, real-space IFCs, dispersion, and VDOS."""
+    """All-electron NAO DFPT phonons, real-space IFCs, dispersion, and VDOS."""
     result = _ensure_run(calculation)
-    req = _nao_ae_request(result)
+    req = _nao_request(result)
     q_list = [] if q_path is None else [[float(x) for x in q] for q in q_path]
-    raw = _native.nao_ae_crystal_dfpt_phonons(
+    raw = _native.nao_crystal_dfpt_phonons(
         calculation.context,
         q_mesh=[int(n) for n in q_mesh],
         q_path=q_list,
@@ -501,8 +501,8 @@ def vdos(
 ):
     """Vibrational Density of States (VDOS) and harmonic thermodynamics via DFPT or finite differences."""
     result = _ensure_run(calculation)
-    req = _nao_ae_request(result)
-    raw = _native.nao_ae_crystal_vdos(
+    req = _nao_request(result)
+    raw = _native.nao_crystal_vdos(
         calculation.context,
         source=str(source),
         q_mesh=[int(n) for n in q_mesh],
@@ -563,11 +563,11 @@ def superconductivity(
     fermi_velocity_ang_fs=None,
     fermi_bandwidth_ev=None,
 ):
-    """First-principles NAO-AE DFPT EPC, Migdal-Eliashberg, and BCS superconductivity."""
+    """First-principles NAO DFPT EPC, Migdal-Eliashberg, and BCS superconductivity."""
     result = _ensure_run(calculation)
-    req = _nao_ae_request(result)
+    req = _nao_request(result)
     q_list = [] if q_path is None else [[float(x) for x in q] for q in q_path]
-    raw = _native.nao_ae_crystal_superconductivity(
+    raw = _native.nao_crystal_superconductivity(
         calculation.context,
         q_mesh=[int(n) for n in q_mesh],
         q_path=q_list,

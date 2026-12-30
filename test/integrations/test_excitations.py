@@ -68,7 +68,7 @@ def test_unknown_names_raise_value_errors_listing_the_choices(h2_lda):
 
 def test_unsupported_states_raise_by_name():
     quantum = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
-    quantum.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"})
+    quantum.calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"})
     with pytest.raises(ValueError, match="mean-field"):
         quantum.calc.get_excitations(1)
     crystal = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[3, 3, 3], pbc=True)
@@ -296,7 +296,7 @@ def test_the_dispersion_of_the_ground_state_is_added_to_the_excited_state():
     assert abs(excited.get_potential_energy() - (ground.get_potential_energy() + omega)) < 1e-6
 
 
-def float32_water(basis={"name": "NAO-AE", "size": "SZ"}, **options):
+def float32_water(basis={"name": "NAO", "size": "SZ"}, **options):
     """Water at ``precision="float32"``, ``grid_spacing=0.3`` in a 3 A vacuum."""
     atoms = Atoms("OH2", positions=[[0, 0, 0.119262], [0, 0.763239, -0.477047],
                                     [0, -0.763239, -0.477047]])

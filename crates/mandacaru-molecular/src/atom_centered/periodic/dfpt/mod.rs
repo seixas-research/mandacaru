@@ -1,4 +1,4 @@
-//! All-electron `NAO-AE` **Density Functional Perturbation Theory (DFPT)** for arbitrary-$\mathbf{q}$
+//! All-electron `NAO` **Density Functional Perturbation Theory (DFPT)** for arbitrary-$\mathbf{q}$
 //! phonons, interatomic force constants (IFCs), Vibrational Density of States (VDOS), exact
 //! moving-basis electron–phonon coupling (EPC), and Migdal–Eliashberg / BCS superconductivity.
 //!
@@ -46,7 +46,7 @@ use perturbation::{
 use std::f64::consts::PI;
 use sternheimer::{eval_band_orbitals, solve_sternheimer_q, PerturbationResponse, XcPointKernel};
 
-/// Request parameters for all-electron `NAO-AE` DFPT phonons, dispersion, and VDOS.
+/// Request parameters for all-electron `NAO` DFPT phonons, dispersion, and VDOS.
 #[derive(Clone, Debug)]
 pub struct DfptRequest {
     /// Uniform Gamma-centered phonon q-mesh `[nq0, nq1, nq2]`.
@@ -501,12 +501,12 @@ impl<R: MolecularReal> DfptContext<R> {
         unreduced.options.symmetry = false;
         if unreduced.options.spinor {
             return Err(invalid(
-                "DFPT currently supports spin-restricted collinear NAO-AE states",
+                "DFPT currently supports spin-restricted collinear NAO states",
             ));
         }
         if unreduced.options.moment.is_some() || unreduced.options.free_moment {
             return Err(invalid(
-                "DFPT currently supports spin-restricted (non-magnetic) NAO-AE states",
+                "DFPT currently supports spin-restricted (non-magnetic) NAO states",
             ));
         }
         let def = mandacaru_models::functional(&unreduced.options.functional)?;
@@ -524,7 +524,7 @@ impl<R: MolecularReal> DfptContext<R> {
         } = held
         else {
             return Err(invalid(
-                "DFPT requires a collinear unreduced NAO-AE crystal state",
+                "DFPT requires a collinear unreduced NAO crystal state",
             ));
         };
         if state.channels != 1 {
@@ -892,7 +892,7 @@ pub fn vdos_from_force_constants<R: MolecularReal>(
     compute_vdos(model.cell, n_atoms, &q_freqs_cm1, &q_atom_weights, vdos_req)
 }
 
-/// Run full all-electron `NAO-AE` DFPT on `request.q_mesh`, build real-space IFCs via exact
+/// Run full all-electron `NAO` DFPT on `request.q_mesh`, build real-space IFCs via exact
 /// inverse FFT, evaluate phonon dispersion along `request.q_path`, and optionally compute VDOS
 /// and harmonic thermodynamics.
 pub fn dfpt_phonons<R: MolecularReal>(
@@ -1228,7 +1228,7 @@ mod tests {
             ghosts: vec![false, false],
             positions: pos.to_vec(),
             cell,
-            spec: r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1}"#.into(),
+            spec: r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1}"#.into(),
             options: Options {
                 functional: "lda".into(),
                 mesh,
@@ -1250,7 +1250,7 @@ mod tests {
             ghosts: vec![false],
             positions: vec![[0.0, 0.0, 0.0]],
             cell,
-            spec: r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1}"#.into(),
+            spec: r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1}"#.into(),
             options: Options {
                 functional: "lda".into(),
                 mesh,
@@ -1322,7 +1322,7 @@ mod tests {
                 positions: pos.clone(),
                 cell,
                 spec: format!(
-                    r#"{{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
+                    r#"{{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
                 ),
                 options: Options {
                     functional: "lda".into(),

@@ -58,6 +58,19 @@ pub fn occupations_and_entropy<R: Erfc + Sum>(
     method: Smearing,
     width: R,
 ) -> Result<(Vec<R>, R)> {
+    let (f, entropy, _) = occupations_entropy_shells(levels, n, method, width)?;
+    Ok((f, entropy))
+}
+
+/// [`occupations_and_entropy`] with the largest change that sharing one occupation in a
+/// degenerate shell ([`degeneracy_window`]) made to a member: what the scalar does not tell
+/// apart, so an SCF cannot ask its density to agree more closely than that.
+pub(crate) fn occupations_entropy_shells<R: Erfc + Sum>(
+    levels: &[R],
+    n: usize,
+    method: Smearing,
+    width: R,
+) -> Result<(Vec<R>, R, R)> {
     let (zero, one, half) = (R::ZERO, R::ONE, R::constant(0.5));
     let count = R::constant(n as f64);
     let size = levels.len();
@@ -65,7 +78,7 @@ pub fn occupations_and_entropy<R: Erfc + Sum>(
         return Err(super::invalid("invalid occupation count or smearing width"));
     }
     if n == 0 || n == size {
-        return Ok((vec![if n == 0 { zero } else { one }; size], zero));
+        return Ok((vec![if n == 0 { zero } else { one }; size], zero, zero));
     }
     let fill = |mu: R| -> Vec<R> {
         levels
@@ -121,6 +134,7 @@ pub fn occupations_and_entropy<R: Erfc + Sum>(
     let mut order: Vec<usize> = (0..size).collect();
     order.sort_by(|&a, &b| levels[a].total_order(levels[b]));
     let window = degeneracy_window(levels[order[0]]);
+    let mut spread = zero;
     let mut first = 0;
     while first < size {
         let mut last = first;
@@ -131,6 +145,10 @@ pub fn occupations_and_entropy<R: Erfc + Sum>(
             let shell = &order[first..=last];
             let mean = shell.iter().map(|&j| f[j]).sum::<R>() / R::constant(shell.len() as f64);
             for &j in shell {
+                let moved = (f[j] - mean).mag();
+                if moved > spread {
+                    spread = moved;
+                }
                 f[j] = mean;
             }
         }
@@ -140,7 +158,7 @@ pub fn occupations_and_entropy<R: Erfc + Sum>(
         .iter()
         .map(|e| method.entropy((*e - mu) / width))
         .sum();
-    Ok((f, entropy_sum))
+    Ok((f, entropy_sum, spread))
 }
 
 /// Fermi-Dirac occupations (0 to 1) of `levels` (any order) holding `n` electrons of one spin,

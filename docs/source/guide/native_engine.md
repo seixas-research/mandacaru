@@ -17,7 +17,7 @@ geometry = Geometry(
     cell=np.eye(3) * 5,
 )
 with Mandacaru(
-    method="dft", xc="pbe", basis="NAO-AE", grid_spacing=.35,
+    method="dft", xc="pbe", basis="NAO", grid_spacing=.35,
     parallelization={"threads": 2},
     resources={"memory_limit_bytes": 512 * 1024**2},
 ) as calculation:

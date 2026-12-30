@@ -9,7 +9,7 @@
 //! Coulomb kernel exists at `q = 0` only; the isolated-hole constant is that of the Born-von
 //! Karman supercell of the mesh, so the mesh sampled this way and the one folded into its
 //! supercell are the same sum.
-use super::{bloch, ewald::GCUT, exchange::madelung, lattice::KPoint, ri::FIT_FLOOR, solid::Solid};
+use super::{ewald::GCUT, exchange::madelung, ri::METRIC_FLOOR, solid::Solid};
 use crate::atom_centered::{engine::column_scaled, ri::inverse_root_above};
 use crate::{invalid, real::MolecularReal};
 use mandacaru_math::{gemm::real_product, Result};
@@ -28,6 +28,8 @@ pub(super) struct WaveTables<R> {
     pub phi_w: (DMatrix<R>, DMatrix<R>),
     /// `R` with `R R^dagger = V^-1` (`naux x rank`).
     pub root: (DMatrix<R>, DMatrix<R>),
+    /// The Hermitian metric `V` (empty for the Gamma tables, whose metric is in [`super::ri`]).
+    pub metric: (DMatrix<R>, DMatrix<R>),
     /// The local blocks of a localized fit (see [`super::ri_local_k`]; empty for the whole-set
     /// fit, whose `root` is empty for the localized one).
     pub local: Vec<Option<super::ri_local_k::LocalBlockC<R>>>,
@@ -125,32 +127,11 @@ impl<R: MolecularReal> Solid<R> {
         let es = self.exchange_es(omega);
         let (n, naux) = (self.grid.len(), fit.orbitals.len());
         let _memory = self.ctx.reserve(10 * naux * n * std::mem::size_of::<R>())?;
-        let wave = es.wave(&self.grid, q);
-        let point = [KPoint {
-            fraction: q,
-            weight: 1.,
-        }];
-        let sums = bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &point)?;
-        let chi_re = sums[0].value.re.clone();
-        let chi_im = sums[0]
-            .value
-            .im
-            .clone()
-            .unwrap_or_else(|| DMatrix::zeros(naux, n));
-        drop(sums);
-        let phi = es.mean_wave(&self.grid, &wave, (&chi_re, &chi_im))?;
+        let (phi, (a, b)) = self.wave_potentials(es, q)?;
         let phi_w = (
             column_scaled(&phi.0, &self.weight),
             column_scaled(&phi.1, &self.weight),
         );
-        // `V_PQ = sum_g w conj(chi_P) Phi_Q`, made Hermitian.
-        let v_re = real_product(&chi_re, &phi_w.0.transpose())
-            + real_product(&chi_im, &phi_w.1.transpose());
-        let v_im = real_product(&chi_re, &phi_w.1.transpose())
-            - real_product(&chi_im, &phi_w.0.transpose());
-        let half = R::constant(0.5);
-        let a = (&v_re + v_re.transpose()) * half;
-        let b = (&v_im - v_im.transpose()) * half;
         if fit.local {
             let local =
                 super::ri_local_k::local_blocks_complex(&a, &b, &fit.atom, self.grid.rules.len())?;
@@ -158,6 +139,7 @@ impl<R: MolecularReal> Solid<R> {
             let tables = Arc::new(WaveTables {
                 phi_w,
                 root: (empty(), empty()),
+                metric: (a, b),
                 local,
             });
             let mut held = fit.waves.lock().unwrap_or_else(|e| e.into_inner());
@@ -171,7 +153,7 @@ impl<R: MolecularReal> Solid<R> {
             (true, false) => -b[(i % naux, j % naux)],
             (false, true) => b[(i % naux, j % naux)],
         });
-        let e = inverse_root_above(embedded, R::constant(FIT_FLOOR))?;
+        let e = inverse_root_above(embedded, R::constant(METRIC_FLOOR))?;
         let scale = R::constant(std::f64::consts::FRAC_1_SQRT_2);
         let rank = e.ncols();
         let root = (
@@ -181,6 +163,7 @@ impl<R: MolecularReal> Solid<R> {
         let tables = Arc::new(WaveTables {
             phi_w,
             root,
+            metric: (a, b),
             local: vec![],
         });
         let mut held = fit.waves.lock().unwrap_or_else(|e| e.into_inner());

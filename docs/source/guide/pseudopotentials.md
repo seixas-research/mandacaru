@@ -4,7 +4,7 @@
 A projector augmented-wave (PAW) dataset replaces an atom's frozen core and the
 singular $-Z/r$ potential by a smooth, valence-only problem, and a PAW-LCAO
 basis is the dataset's own smooth pseudo-atomic orbitals. In Mandacaru the
-family is a basis name, selected exactly like `"NAO-AE"`:
+family is a basis name, selected exactly like `"NAO"`:
 
 ```python
 from mandacaru import Mandacaru

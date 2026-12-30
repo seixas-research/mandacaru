@@ -159,6 +159,17 @@ fn visit<R: MolecularReal>(
             }
             Ok(())
         }
+        Eri::Signed {
+            positive, negative, ..
+        } => {
+            visit(positive, v, push)?;
+            for factor in negative {
+                let factor = factor.map(|x| Complex::new(x, R::ZERO));
+                let leaf = up.adjoint() * &factor * &up + down.adjoint() * &factor * &down;
+                push(leaf, -R::ONE, false)?;
+            }
+            Ok(())
+        }
         Eri::Packed { .. } => Err(Error::Unsupported(
             "the double-factorized two-body representation needs Cholesky two-electron \
              factors; these integrals are a packed tensor: use representation 'dense'"

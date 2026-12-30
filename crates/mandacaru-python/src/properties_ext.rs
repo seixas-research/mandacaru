@@ -2,7 +2,7 @@
 //! constants ($C_{ij}$), IR/Raman spectroscopy with Non-Analytical Correction (NAC), and
 //! real-space LDOS / Tersoff–Hamann STM simulation. All numerics live in Rust.
 
-use super::nao_ae_crystal::problem_of;
+use super::nao_crystal::problem_of;
 use super::{array, error, Array, PyContext};
 use mandacaru_molecular::atom_centered::periodic::driver::Problem;
 use mandacaru_molecular::atom_centered::periodic::{
@@ -351,7 +351,7 @@ fn periodic_spec_dict<'py>(
 #[pyfunction]
 #[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [2, 2, 2], berry_mesh = None, smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-9, max_iterations = 150, charge = 0.0, moments = None, ghosts = Vec::new(), precision = "float64", unrestricted = false, gamma = true, symmetry = true, free_moment = false, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_polarization<'py>(
+fn nao_crystal_polarization<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -431,7 +431,7 @@ fn nao_ae_crystal_polarization<'py>(
 #[pyfunction]
 #[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [2, 2, 2], berry_mesh = None, displacement = 0.01, symmetry_reduce = true, impose_asr = false, smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-9, max_iterations = 150, charge = 0.0, moments = None, ghosts = Vec::new(), precision = "float64", unrestricted = false, gamma = true, symmetry = true, free_moment = false, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_born_charges<'py>(
+fn nao_crystal_born_charges<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -521,7 +521,7 @@ fn nao_ae_crystal_born_charges<'py>(
 #[pyfunction]
 #[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [2, 2, 2], method = "stress_strain", convention = "lagrangian", strains = vec![0.005], use_symmetry = true, relax_ions = false, force_tolerance = 1e-4, max_relax_steps = 30, smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-9, max_iterations = 150, charge = 0.0, moments = None, ghosts = Vec::new(), precision = "float64", unrestricted = false, gamma = true, symmetry = true, free_moment = false, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_elastic<'py>(
+fn nao_crystal_elastic<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -621,7 +621,7 @@ fn nao_ae_crystal_elastic<'py>(
 #[pyfunction]
 #[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [2, 2, 2], displacement = 0.01, berry_mesh = None, dielectric_kernel = "independent", dielectric_tda = false, compute_raman = true, nac = false, q_direction = [0.0, 0.0, 1.0], impose_asr = true, use_translational_invariance = true, masses_amu = None, smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-9, max_iterations = 150, charge = 0.0, moments = None, ghosts = Vec::new(), precision = "float64", unrestricted = false, gamma = true, symmetry = false, free_moment = false, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_ir_raman<'py>(
+fn nao_crystal_ir_raman<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -778,7 +778,7 @@ fn broaden_vibrational_spectrum<'py>(
     array(py, &[out.len()], out)
 }
 
-/// Finite-q supercell phonon dispersion for a periodic `NAO-AE` crystal.
+/// Finite-q supercell phonon dispersion for a periodic `NAO` crystal.
 #[pyfunction]
 #[pyo3(signature = (
     context, numbers, positions, cell, spec_json,
@@ -810,7 +810,7 @@ fn broaden_vibrational_spectrum<'py>(
     masses_amu = None,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_phonon_dispersion<'py>(
+fn nao_crystal_phonon_dispersion<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -922,7 +922,7 @@ fn phonon_dispersion_dict<'py, R: MolecularReal + numpy::Element>(
     Ok(d)
 }
 
-/// Double-Resonance (DR) Raman spectroscopy for periodic `NAO-AE` crystals (graphene D, G, D',
+/// Double-Resonance (DR) Raman spectroscopy for periodic `NAO` crystals (graphene D, G, D',
 /// 2D/G' bands and laser-energy dispersion) using 4th-order KHD perturbation theory.
 #[pyfunction]
 #[pyo3(signature = (
@@ -973,7 +973,7 @@ fn phonon_dispersion_dict<'py, R: MolecularReal + numpy::Element>(
     displacement_directions = None,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_double_resonance_raman<'py>(
+fn nao_crystal_double_resonance_raman<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -1157,12 +1157,12 @@ fn double_resonance_dict<R: MolecularReal + numpy::Element>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_polarization, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_born_charges, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_elastic, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_ir_raman, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_phonon_dispersion, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_double_resonance_raman, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_polarization, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_born_charges, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_elastic, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_ir_raman, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_phonon_dispersion, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_double_resonance_raman, m)?)?;
     m.add_function(wrap_pyfunction!(apply_nac_spectroscopy, m)?)?;
     m.add_function(wrap_pyfunction!(broaden_vibrational_spectrum, m)?)?;
     Ok(())

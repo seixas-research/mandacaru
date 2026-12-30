@@ -6,7 +6,7 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br>
 
-"""Finite-size corrections of a NAO-AE crystal: :mod:`mandacaru.core.finite_size`.
+"""Finite-size corrections of a NAO crystal: :mod:`mandacaru.core.finite_size`.
 
 The corrections themselves are native; these runs check them through
 ``Mandacaru(...).finite_size_correction``. A localized two-electron state has a known image
@@ -21,7 +21,7 @@ from mandacaru import Mandacaru
 from mandacaru.core.finite_size import CCMHCorrection, FiniteSizeCorrection, KZKCorrection
 
 OPTIMIZER = {"method": "SLSQP", "maxiter": 300, "tol": 1e-10}
-SZ = {"name": "NAO-AE", "size": "SZ"}
+SZ = {"name": "NAO", "size": "SZ"}
 # The coarse grid for the boxes, chains and layers: one test stays well inside its time limit.
 COARSE = {**SZ, "integration_level": 0}
 # The chains also take a shorter reach (onset and width in Angstrom): fewer images of every point.

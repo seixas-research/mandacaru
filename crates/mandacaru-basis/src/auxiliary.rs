@@ -85,7 +85,7 @@ pub fn valence_l(z: u8) -> usize {
     }
 }
 
-/// The measured default of the threshold (see `docs/source/guide/nao_ae.md`).
+/// The measured default of the threshold (see `docs/source/guide/nao.md`).
 pub const DEFAULT_THRESHOLD: f64 = 1e-4;
 /// The default threshold of the localized fit (RI-LVL). A pair sees only the functions of its two
 /// atoms, so it needs the tight combinations that a threshold of 1e-4 drops: with that one N2 in SZ
@@ -260,6 +260,96 @@ fn poisson(r: &[f64], f: &[f64], l: usize) -> (Vec<f64>, f64) {
         .map(|i| c * (r[i].powi(-li - 1) * q_in[i] + r[i].powi(li) * (total - q_out_cum[i])))
         .collect();
     (v, *q_in.last().unwrap_or(&0.))
+}
+
+/// What the analytic lattice potential of a crystal needs of an auxiliary function `f Y_LM`: the
+/// potential of `f` less the Gaussian density `r^L exp(-alpha r^2)` of the same multipole (it
+/// vanishes beyond both), its radial integral `int v0 r^2 dr` and the multipole `q`.
+#[derive(Clone, Debug)]
+pub struct Compensation {
+    pub integral: f64,
+    pub moment: f64,
+}
+
+/// The nodes of the radial grid of the one-center solves below `end`, continued to `R_OUTER`.
+fn all_nodes() -> Vec<f64> {
+    let count = ((R_OUTER / R_INNER).ln() / LOG_STEP).floor() as usize + 1;
+    (0..count)
+        .map(|i| R_INNER * (LOG_STEP * i as f64).exp())
+        .collect()
+}
+
+impl AuxiliaryBasis {
+    /// The same auxiliary functions with the potentials of their Gaussian-compensated densities
+    /// (exponent `alpha`), and the numbers of [`Compensation`] per species and function.
+    pub fn compensated(&self, ctx: &Context, alpha: f64) -> Result<(Self, Vec<Vec<Compensation>>)> {
+        let r = all_nodes();
+        let mut potentials = vec![];
+        let mut numbers = vec![];
+        for species in &self.species {
+            let mut tables = vec![];
+            let mut held = vec![];
+            for function in &species.functions {
+                let l = function.l;
+                let inside = function.density.values.as_slice();
+                let mut f = vec![0.; r.len()];
+                f[..inside.len()].copy_from_slice(inside);
+                let g: Vec<f64> = r
+                    .iter()
+                    .map(|r| r.powi(l as i32) * (-alpha * r * r).exp())
+                    .collect();
+                let (q, norm) = (poisson(&r, &f, l).1, poisson(&r, &g, l).1);
+                for (f, g) in f.iter_mut().zip(&g) {
+                    *f -= q / norm * g;
+                }
+                let v = poisson(&r, &f, l).0;
+                let top = v.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let end = (v.iter().rposition(|v| v.abs() > 1e-12 * top).unwrap_or(0) + 2)
+                    .clamp(4, r.len());
+                let integral = (0..end).map(|i| LOG_STEP * r[i].powi(3) * v[i]).sum();
+                let mut knots = ctx.allocate::<f64>(end)?;
+                knots.as_mut_slice().copy_from_slice(&r[..end]);
+                let mut values = ctx.allocate::<f64>(end)?;
+                values.as_mut_slice().copy_from_slice(&v[..end]);
+                tables.push(Arc::new(Cubic::new(ctx, knots, values)?));
+                held.push(Compensation {
+                    integral,
+                    moment: q,
+                });
+            }
+            potentials.push(tables);
+            numbers.push(held);
+        }
+        Ok((self.with_potentials(potentials)?, numbers))
+    }
+}
+
+impl AuxiliaryFunction {
+    /// `4 pi int f(r) j_L(g r) r^2 dr` of the density at every `g`.
+    pub fn transform(&self, g: &[f64]) -> Vec<f64> {
+        let knots = self.density.knots.as_slice();
+        let values = self.density.values.as_slice();
+        // Every fourth node: a step of 0.016 in `ln r` resolves `j_L(g r)` for the vectors of
+        // the Ewald sum out to the wall.
+        const SKIP: usize = 4;
+        g.iter()
+            .map(|&g| {
+                4. * PI
+                    * knots
+                        .iter()
+                        .zip(values)
+                        .step_by(SKIP)
+                        .map(|(&r, &f)| {
+                            SKIP as f64
+                                * LOG_STEP
+                                * r.powi(3)
+                                * f
+                                * mandacaru_math::special::spherical_bessel(self.l as i32, g * r)
+                        })
+                        .sum::<f64>()
+            })
+            .collect()
+    }
 }
 
 /// The smooth cut of an extra function at the wall.
@@ -438,7 +528,7 @@ impl AuxiliaryBasis {
                 Radial::Numerical(table) => sets[orbital.atom].push((orbital.l, table.clone())),
                 _ => {
                     return Err(invalid(
-                        "the auxiliary basis is generated from numerical radial functions (NAO-AE)",
+                        "the auxiliary basis is generated from numerical radial functions (NAO)",
                     ))
                 }
             }
@@ -584,7 +674,7 @@ mod tests {
         )
         .unwrap();
         let spec = format!(
-            r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":{polarization},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}}"#
+            r#"{{"name":"NAO","n_zeta":2,"n_polarization":{polarization},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}}"#
         );
         Basis::build(ctx, &geometry, &spec).unwrap()
     }
@@ -609,9 +699,7 @@ mod tests {
         ] {
             assert!(AuxiliaryOptions::from_spec(&bad).is_err(), "{bad}");
         }
-        assert!(Fit::from_spec(&json!({"name": "NAO-AE"}))
-            .unwrap()
-            .is_none());
+        assert!(Fit::from_spec(&json!({"name": "NAO"})).unwrap().is_none());
         let local = Fit::from_spec(&json!({"fit": {"method": "ri-lvl"}}))
             .unwrap()
             .unwrap();

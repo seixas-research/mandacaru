@@ -58,12 +58,14 @@ fn the_float32_closed_shell_hessian_and_solve_are_the_float64_ones() {
         c: &c64,
         o,
         energies: &e64,
+        reaction: None,
     };
     let narrow_hessian = Closed {
         eri: &*eri32,
         c: &c32,
         o,
         energies: &e32,
+        reaction: None,
     };
     let size = wide_hessian.dimension();
     assert_eq!(size, narrow_hessian.dimension());
@@ -123,12 +125,14 @@ fn the_float32_open_shell_hessian_and_solve_are_the_float64_ones() {
         c: [&c64[0], &c64[1]],
         nocc: state.particles,
         energies: [e64[0].as_slice(), e64[1].as_slice()],
+        reaction: None,
     };
     let narrow_hessian = Open {
         eri: &*eri32,
         c: [&c32[0], &c32[1]],
         nocc: state.particles,
         energies: [e32[0].as_slice(), e32[1].as_slice()],
+        reaction: None,
     };
     let size = wide_hessian.dimension();
     assert_eq!(size, narrow_hessian.dimension());

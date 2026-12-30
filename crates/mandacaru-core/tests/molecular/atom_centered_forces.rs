@@ -1,4 +1,4 @@
-//! The analytic nuclear gradient of the all-electron numerical-orbital basis (`NAO-AE`) on the
+//! The analytic nuclear gradient of the all-electron numerical-orbital basis (`NAO`) on the
 //! atom-centered grid, against a central difference of its own energy (owner-ordered check, one
 //! displaced pair per molecule), and the physical signs of the force on a bond.
 use mandacaru_basis::Basis;
@@ -32,7 +32,7 @@ fn integrals(
     };
     let (zeta, pol) = (size + 1, size);
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -391,7 +391,7 @@ fn the_second_derivatives_of_an_orbital_are_the_derivatives_of_its_gradient() {
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     let point = [0.9, 0.35, -0.6];
     let step = 1e-5;
@@ -635,4 +635,42 @@ fn the_gradient_of_two_helium_atoms_in_a_filled_basis_space_matches_a_central_di
     let positions = vec![[7., 7., 6.1], [7., 7., 8.0]];
     let worst = check_size(&[2, 2], positions, [2, 2], "lda", 0, 0, &[(1, 2)], 0.004);
     assert!(worst < 1e-5, "{worst:e}");
+}
+
+#[test]
+fn the_forces_of_a_large_chain_of_stretched_hydrogen_molecules_restore_its_bonds() {
+    // A chain far longer than the reach of an orbital: many atom pairs do not overlap, and the
+    // screened partition weights leave atoms out.
+    let (bond, spacing, molecules) = (2.2, 5.6, 6);
+    let positions: Vec<[f64; 3]> = (0..molecules)
+        .flat_map(|i| {
+            let z = 1. + spacing * i as f64;
+            [[7., 7., z], [7., 7., z + bond]]
+        })
+        .collect();
+    let numbers = vec![1u8; 2 * molecules];
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let g = gradient_of(
+        &ctx,
+        &numbers,
+        &positions,
+        [molecules, molecules],
+        "pbe",
+        0,
+        0,
+    );
+    for pair in g.chunks(6) {
+        // dE/dz is negative on the lower atom and positive on the upper: the bond pulls in.
+        assert!(pair[2] < -0.02 && pair[5] > 0.02, "{g:?}");
+    }
+    // Nothing pushes the chain as a whole, and the force of a mirrored atom is mirrored.
+    let atoms = 2 * molecules;
+    let net: f64 = g.chunks(3).map(|f| f[2]).sum();
+    assert!(net.abs() < 1e-3, "{net}");
+    for a in 0..atoms {
+        assert!(
+            (g[3 * a + 2] + g[3 * (atoms - 1 - a) + 2]).abs() < 1e-4,
+            "{g:?}"
+        );
+    }
 }

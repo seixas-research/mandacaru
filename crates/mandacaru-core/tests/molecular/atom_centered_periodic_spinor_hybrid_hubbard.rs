@@ -9,7 +9,7 @@ use mandacaru_molecular::atom_centered::periodic::{
     Options,
 };
 
-const SPEC: &str = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":150,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+const SPEC: &str = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":150,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
 
 /// The helium hydride cation along z (two electrons: the hydrogen shell's occupation changes with
 /// the bond, which a homonuclear bond's symmetry forbids).

@@ -1,4 +1,4 @@
-//! PyO3 bindings for all-electron `NAO-AE` DFPT phonons, Vibrational Density of States (VDOS),
+//! PyO3 bindings for all-electron `NAO` DFPT phonons, Vibrational Density of States (VDOS),
 //! normal-mode visualization (animation trajectories and static velocity/displacement vectors),
 //! electron–phonon coupling (EPC), isotropic Migdal–Eliashberg superconductivity, and
 //! first-principles BCS theory parameter approximation.
@@ -6,7 +6,7 @@
 //! All numerical computation, supercell tiling, Fourier interpolation, and spectral integration
 //! live in Rust (`mandacaru-molecular`); the Python layer only performs thin I/O and ASE wrapping.
 
-use super::nao_ae_crystal::problem_of;
+use super::nao_crystal::problem_of;
 use super::{array, PyContext};
 use mandacaru_molecular::atom_centered::periodic::driver::Problem;
 use mandacaru_molecular::atom_centered::periodic::{
@@ -482,7 +482,7 @@ fn bcs_dict<'py, R: Scalar>(py: Python<'py>, b: &BcsParameters<R>) -> PyResult<B
     Ok(d)
 }
 
-/// All-electron `NAO-AE` Density Functional Perturbation Theory (DFPT) phonons, real-space IFCs,
+/// All-electron `NAO` Density Functional Perturbation Theory (DFPT) phonons, real-space IFCs,
 /// dispersion along an optional q-path, and optional VDOS + harmonic thermodynamics.
 #[pyfunction]
 #[pyo3(signature = (
@@ -523,7 +523,7 @@ fn bcs_dict<'py, R: Scalar>(py: Python<'py>, b: &BcsParameters<R>) -> PyResult<B
     temperatures_k = vec![100.0, 300.0],
 ))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_dfpt_phonons<'py>(
+fn nao_crystal_dfpt_phonons<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -630,7 +630,7 @@ fn run_dfpt<'py, R: Scalar>(
     dfpt_phonons_dict(py, &out)
 }
 
-/// Vibrational Density of States (VDOS) and harmonic thermodynamics for periodic `NAO-AE` crystals
+/// Vibrational Density of States (VDOS) and harmonic thermodynamics for periodic `NAO` crystals
 /// via either DFPT (`source="dfpt"`) or supercell finite displacements (`source="fd"`).
 #[pyfunction]
 #[pyo3(signature = (
@@ -673,7 +673,7 @@ fn run_dfpt<'py, R: Scalar>(
     dfpt_max_iterations = 80,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_vdos<'py>(
+fn nao_crystal_vdos<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -1205,7 +1205,7 @@ fn run_static_vectors<'py, R: Scalar>(
     Ok(d)
 }
 
-/// First-principles `NAO-AE` DFPT electron–phonon coupling, Eliashberg spectral function
+/// First-principles `NAO` DFPT electron–phonon coupling, Eliashberg spectral function
 /// `alpha^2 F(omega)`, isotropic Migdal–Eliashberg equations (Matsubara & real-axis), and
 /// BCS theory parameter approximation.
 #[pyfunction]
@@ -1257,7 +1257,7 @@ fn run_static_vectors<'py, R: Scalar>(
     fermi_bandwidth_ev = None,
 ))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_crystal_superconductivity<'py>(
+fn nao_crystal_superconductivity<'py>(
     context: PyRef<'_, PyContext>,
     py: Python<'py>,
     numbers: Vec<u8>,
@@ -1581,13 +1581,13 @@ fn approximate_bcs_parameters<'py>(
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_dfpt_phonons, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_vdos, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_dfpt_phonons, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_vdos, m)?)?;
     m.add_function(wrap_pyfunction!(vdos_from_ifc, m)?)?;
     m.add_function(wrap_pyfunction!(ifc_dynamical_modes, m)?)?;
     m.add_function(wrap_pyfunction!(normal_mode_trajectory, m)?)?;
     m.add_function(wrap_pyfunction!(normal_mode_static_vectors, m)?)?;
-    m.add_function(wrap_pyfunction!(nao_ae_crystal_superconductivity, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_crystal_superconductivity, m)?)?;
     m.add_function(wrap_pyfunction!(solve_eliashberg_a2f, m)?)?;
     m.add_function(wrap_pyfunction!(approximate_bcs_parameters, m)?)?;
     Ok(())

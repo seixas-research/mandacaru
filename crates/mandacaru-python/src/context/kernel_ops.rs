@@ -180,12 +180,12 @@ impl PyContext {
     ) -> PyResult<molecular::PyIntegrals> {
         let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
         let geometry = geometry.inner.clone();
-        let is_nao_ae = crate::molecular::is_all_electron(basis_spec);
+        let is_nao = crate::molecular::is_all_electron(basis_spec);
         let grid = match grid {
             Some(grid) => grid.inner.clone(),
             // The default grid of an all-electron molecule's sampled output: its integrals are
             // atom-centered, so the requested spacing is ignored.
-            None if is_nao_ae => mandacaru_molecular::integrals::output_grid_of(
+            None if is_nao => mandacaru_molecular::integrals::output_grid_of(
                 &geometry,
                 mandacaru_molecular::integrals::OUTPUT_GRID_SPACING
                     * mandacaru_math::units::ANGSTROM_TO_BOHR,

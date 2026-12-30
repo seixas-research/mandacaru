@@ -1,4 +1,4 @@
-"""NAO-AE DFPT through ``Mandacaru``: phonons, VDOS, finite-q normal modes, superconductivity, and
+"""NAO DFPT through ``Mandacaru``: phonons, VDOS, finite-q normal modes, superconductivity, and
 the Migdal-Eliashberg and BCS solvers on their own."""
 
 from __future__ import annotations
@@ -58,7 +58,7 @@ def test_h2_crystal_dfpt_vdos_and_finite_q_mode_export(tmp_path):
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 0},
         kpts={"size": (2, 1, 1), "gamma": True},
         symmetry=False,
         txt=str(tmp_path / "h2_dfpt.txt"),
@@ -110,7 +110,7 @@ def test_hydrogen_chain_dfpt_q_and_minus_q_agree(tmp_path):
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 0},
         kpts={"size": (4, 1, 1), "gamma": True},
         symmetry=False,
         smearing=("fermi-dirac", 0.5),
@@ -143,7 +143,7 @@ def he_gamma_mesh_phonons(tmp_path_factory):
                 method="dft",
                 xc="lda",
                 precision=precision,
-                basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+                basis={"name": "NAO", "size": "SZ", "integration_level": 0},
                 kpts={"size": (1, 1, 1), "gamma": True},
                 symmetry=False,
                 txt=str(tmp_path_factory.mktemp("he_off_mesh") / f"{precision}.txt"),
@@ -181,7 +181,7 @@ def _hydrogen_chain(precision, tmp_path):
         method="dft",
         xc="lda",
         precision=precision,
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 0},
         kpts={"size": (2, 1, 1), "gamma": True},
         symmetry=False,
         smearing=("fermi-dirac", 0.5),
@@ -222,7 +222,7 @@ def test_hydrogen_chain_superconductivity_float32_follows_float64(tmp_path):
             method="dft",
             xc="lda",
             precision=precision,
-            basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+            basis={"name": "NAO", "size": "SZ", "integration_level": 0},
             kpts={"size": (4, 1, 1), "gamma": True},
             symmetry=False,
             smearing=("fermi-dirac", 0.5),

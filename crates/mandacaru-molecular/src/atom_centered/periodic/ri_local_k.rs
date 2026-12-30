@@ -20,7 +20,7 @@
 use super::{
     bloch::Bloch,
     exchange::Terms,
-    ri::FIT_FLOOR,
+    ri::METRIC_FLOOR,
     ri_k::{reduced, WaveTables},
     ri_k_terms::{wave_groups, KetSide},
     ri_local::SPIN_BLOCKS,
@@ -63,6 +63,14 @@ pub(super) fn local_blocks_complex<R: MolecularReal>(
     atom: &[usize],
     atoms: usize,
 ) -> Result<Vec<Option<LocalBlockC<R>>>> {
+    // The k-mesh form of the localized fit has no error-free correction of its float32 solve
+    // ([`super::ri_local`]), so it exists in float64 only.
+    if std::mem::size_of::<R>() == 4 {
+        return Err(crate::invalid(
+            "precision=\"float32\" is not available for the local density fit (ri-lvl) on a k \
+             mesh; use precision=\"float64\" or the ri-v fit",
+        ));
+    }
     let by_atom: Vec<Vec<usize>> = (0..atoms)
         .map(|at| (0..atom.len()).filter(|&p| atom[p] == at).collect())
         .collect();
@@ -92,7 +100,7 @@ pub(super) fn local_blocks_complex<R: MolecularReal>(
                     (false, true) => b[(p, q)],
                 }
             });
-            let root = inverse_root_above(embedded, R::constant(FIT_FLOOR))?;
+            let root = inverse_root_above(embedded, R::constant(METRIC_FLOOR))?;
             let m = real_product(&root, &root.transpose());
             let inverse = (
                 m.view((0, 0), (s, s)).into_owned(),
@@ -136,7 +144,7 @@ impl<R: MolecularReal> Solid<R> {
     /// The tables of the Gamma wave vector in the form of a wave's (the imaginary parts zero).
     fn gamma_wave_tables(&self, omega: f64) -> Result<WaveTables<R>> {
         let t = self.fit_tables(omega)?;
-        let (naux, n) = (t.chi.nrows(), self.grid.len());
+        let (naux, n) = (t.phi.nrows(), self.grid.len());
         let local = t
             .local
             .iter()
@@ -151,6 +159,7 @@ impl<R: MolecularReal> Solid<R> {
         Ok(WaveTables {
             phi_w: (t.phi_w.clone(), DMatrix::zeros(naux, n)),
             root: (empty(), empty()),
+            metric: (empty(), empty()),
             local,
         })
     }
@@ -500,10 +509,9 @@ impl<R: MolecularReal> Solid<R> {
             if gamma_group {
                 at_gamma = Some(sums);
             } else {
-                let (chi, grad) = self.wave_basis(q)?;
-                self.wave_tail(
+                self.wave_motion(
                     (es, q),
-                    (&chi, &grad, &phi),
+                    (&tables.phi_w.0, &tables.phi_w.1),
                     (sums.r, sums.gamma),
                     stress,
                     &mut rest,

@@ -109,7 +109,7 @@ dynamics](#forces-available) owns the full list; the conditions per family:
 `adapt-vqe`, `vasqa`, `valsqa`, `subspace-vasqa` and `subspace-valsqa`. A quantum method
 solves the Born-von Karman supercell
 of the Gamma-centered `kpts` mesh (the Gamma point alone when `kpts` is left out) with
-lattice-summed electrostatics and image-summed Gaussian or PAW-LCAO orbitals (the default `NAO-AE`
+lattice-summed electrostatics and image-summed Gaussian or PAW-LCAO orbitals (the default `NAO`
 runs on a model of the cell's Hartree-Fock orbitals at Gamma, on a chain or a layer with the Coulomb
 interaction truncated across the vacuum), and reports the
 energy per primitive cell. `crystal_orbitals` is `"k-space"` by default (complex Bloch
@@ -249,7 +249,7 @@ does not hide what the cut ignores: the terms below it that break a symmetry fou
 dropped, counted, and their 1-norm, which bounds the shift of any eigenvalue, is written
 on the run log's `Z2 tapering` line and held in `calc.problem.taper["cut"]`. A run whose
 dropped 1-norm exceeds 1e-6 Hartree is refused by name. H2 goes from 4 qubits to 1.
-Water in the `NAO-AE` `SZ` basis (frozen oxygen 1s, six active orbitals) keeps the C2v
+Water in the `NAO` `SZ` basis (frozen oxygen 1s, six active orbitals) keeps the C2v
 symmetry and the register goes from 12 qubits to 8: the two number parities plus two
 spatial Z2s (the two mirrors), with no term dropped. A spatial Z2
 is found only when the mean-field orbitals carry the symmetry. The sector is the one that holds the reference
@@ -310,7 +310,7 @@ combination (`taper=True` is allowed: the restriction is then attached to the ta
 register). The spin-orbit pool is accepted on a spinor model (a spin-orbit dataset); on a
 collinear model it is refused when the solver is built, so the error comes after the mean
 field has run and not in the constructor. And the default `sector=None` never selects it. What it saves depends on what the Hamiltonian
-shows: in the measured case (`NAO-AE` `SZ` basis), H2 goes from 4 determinants to 2 and water
+shows: in the measured case (`NAO` `SZ` basis), H2 goes from 4 determinants to 2 and water
 (frozen oxygen 1s, six active orbitals) from 225 to 65. With the active space's `symmetry` an
 `adapt-vqe` run takes the point characters of its orbitals as labels, and the methods that keep
 the whole pool do not (below). The
@@ -341,12 +341,12 @@ its point group at every iteration (an unrestricted state projects each spin den
 same operations). It is a constraint, not a noise filter: the projected state is the best state
 inside the group, and where the symmetric state is a saddle of the unconstrained problem it
 lies above the plain one. Where the plain state is already symmetric the two agree (water in the
-`NAO-AE` `SZ` basis: -75.871255 Ha both ways). A
+`NAO` `SZ` basis: -75.871255 Ha both ways). A
 spin-broken unrestricted state that also breaks the group (stretched H2, alpha on one atom
 and beta on the other) is not refused: its projection is the symmetric, spin-unpolarized
 state, higher in energy, and the plain run keeps the broken one. With the option on, the
 Fock matrix is also diagonalized one irrep at a time, automatically (the irreps of an Abelian
-subgroup of the point group; there is no separate option): on the `NAO-AE` `SZ` water
+subgroup of the point group; there is no separate option): on the `NAO` `SZ` water
 the blocks have 4, 2, 0 and 1 orbitals, so the diagonalization costs 73 (the sum of the
 cubes) against 343 for the whole matrix, a count and not a measured time, and the orbitals come
 out exactly adapted to the group. A group with no half turn, mirror or inversion, or a Fock matrix that

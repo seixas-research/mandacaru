@@ -1,4 +1,4 @@
-//! The analytic force of a variational density on a `NAO-AE` crystal at Gamma: the relaxed
+//! The analytic force of a variational density on a `NAO` crystal at Gamma: the relaxed
 //! densities of the Hartree-Fock determinant (the frozen occupied orbital, an empty active
 //! virtual) have the force of the Hartree-Fock crystal itself.
 use mandacaru_math::Context;
@@ -13,7 +13,7 @@ fn h2_cell(z: f64) -> Problem {
         ghosts: vec![],
         positions: vec![[2., 2., 2. - z / 2.], [2., 2., 2. + z / 2.]],
         cell: [[4., 0., 0.], [0., 4., 0.], [0., 0., 4.]],
-        spec: r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":200,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
+        spec: r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":200,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
         options: Options {
             functional: "hf".into(),
             tolerance: 1e-6,

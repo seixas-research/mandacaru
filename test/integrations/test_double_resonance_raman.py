@@ -1,4 +1,4 @@
-"""Finite-q phonons and double-resonance Raman of a dimerized hydrogen chain (NAO-AE DFT),
+"""Finite-q phonons and double-resonance Raman of a dimerized hydrogen chain (NAO DFT),
 displaced along the bond: the first-order line sits on the stretch mode and the two-phonon line
 on its overtone, in float64 and in float32; the phonons of the two precisions agree."""
 
@@ -19,7 +19,7 @@ def _chain(precision, log_path, period, vacuum, kmesh, **basis):
     atoms.calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0, **basis},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 0, **basis},
         kpts={"size": (kmesh, 1, 1), "gamma": True},
         precision=precision,
         periodic_scf_options={"tolerance": 1e-4, "smearing": "fermi-dirac", "width_ha": 0.005},
@@ -31,7 +31,7 @@ def _chain(precision, log_path, period, vacuum, kmesh, **basis):
 
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-def test_double_resonance_raman_nao_ae_lines_follow_the_stretch_mode(precision, tmp_path):
+def test_double_resonance_raman_nao_lines_follow_the_stretch_mode(precision, tmp_path):
     log_path = tmp_path / "raman.txt"
     calc = _chain(precision, log_path, period=2.4, vacuum=8.0, kmesh=2)
     result = calc.get_double_resonance_raman(
@@ -67,7 +67,7 @@ def test_double_resonance_raman_nao_ae_lines_follow_the_stretch_mode(precision, 
     assert "[DOUBLE-RESONANCE RAMAN]" in log_path.read_text()
 
 
-def test_double_resonance_raman_nao_ae_float32_phonons_follow_float64(tmp_path):
+def test_double_resonance_raman_nao_float32_phonons_follow_float64(tmp_path):
     # The Gamma modes from linear response: the same quantity in far fewer solves than the
     # displaced cells of the spectrum.
     modes = {}

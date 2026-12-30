@@ -39,13 +39,13 @@ def test_natural_transition_orbitals_are_weighted_pairs(excitations):
 
 
 def test_roots_carry_the_irrep_of_their_excitation(tmp_path):
-    """H2 in NAO-AE SZ has two orbitals, sigma_g and sigma_u: one transition, of odd parity. The label is
+    """H2 in NAO SZ has two orbitals, sigma_g and sigma_u: one transition, of odd parity. The label is
     the native one, once per root, and the operator is not applied by irrep (one irrep holds the
     only transition: nothing to take apart); the run log's ``[EXCITED STATES]`` block carries the
     same label and the one summary line."""
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
     atoms.center()
-    atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, txt=str(tmp_path / "run.log"))
+    atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO", "size": "SZ"}, txt=str(tmp_path / "run.log"))
     found = atoms.calc.get_excitations(1)
     assert len(found.irreps) == len(found) and found.irreps[0].endswith("u")
     assert "not blocked" in found.irrep_blocking

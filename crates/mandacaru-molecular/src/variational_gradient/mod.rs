@@ -24,7 +24,7 @@ pub mod kernels;
 mod open_shell;
 mod spinor;
 pub(crate) use spinor::{
-    embed_active_state, orbital_response, pair_density_forms, Response, Tensors,
+    embed_active_state, orbital_response, pair_density_forms, pair_frame_source, Response, Tensors,
 };
 
 pub use forms::{two_body_forms, Form};
@@ -555,6 +555,15 @@ fn closed<R: MolecularReal>(
     }
     let eri = R::whole_eri(integrals)?;
     let one = DMatrix::from_row_slice(m, m, integrals.one.as_slice());
+    // A solvated Hartree-Fock reference: the solvent's response between canonical orbitals.
+    let canonical_reaction = |x: &DMatrix<R>| -> Result<DMatrix<R>> {
+        let ortho = &c * x * c.transpose();
+        Ok(c.tr_mul(&integrals.reaction_response(&ortho)?) * &c)
+    };
+    let reaction: Option<cphf::Reaction<'_, R>> = match &integrals.reaction {
+        Some(_) => Some(&canonical_reaction),
+        None => None,
+    };
     let mut relaxed = closed_shell::relax_with_ks_and_columns(
         &integrals.context,
         &closed_shell::ClosedShell {
@@ -576,6 +585,7 @@ fn closed<R: MolecularReal>(
             active_one,
             active_two,
             matrix_free_above: cphf::MATRIX_FREE_ABOVE,
+            reaction,
         },
         truncated,
         model

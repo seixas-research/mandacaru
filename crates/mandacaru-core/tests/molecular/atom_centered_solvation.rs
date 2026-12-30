@@ -1,5 +1,5 @@
 //! Implicit continuum solvation (SCCS-GPE reaction field + electrolyte + cavitation) tests for
-//! all-electron `NAO-AE` molecules and crystals, including exact 3D B-spline interpolation/gradient
+//! all-electron `NAO` molecules and crystals, including exact 3D B-spline interpolation/gradient
 //! accuracy, hydration energy sign/magnitude, LPB/NLPB electrolyte screening, and analytic forces
 //! checked against finite differences.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -13,10 +13,10 @@ use mandacaru_periodic::solvation::{ElectrolyteConfig, PbMode, SolventModel};
 use nalgebra::Matrix3;
 use std::f64::consts::PI;
 
-fn nao_ae_spec(size: u8, level: u8) -> String {
+fn nao_spec(size: u8, level: u8) -> String {
     let (zeta, pol) = (size + 1, size);
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"none"}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"none"}}"#
     )
 }
 
@@ -73,7 +73,7 @@ fn periodic_spline_3d_interpolates_and_differentiates_analytically() {
 }
 
 #[test]
-fn nao_ae_molecular_water_implicit_solvation_energy_and_forces() {
+fn nao_molecular_water_implicit_solvation_energy_and_forces() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let water_pos = |dz: f64| {
         vec![
@@ -92,15 +92,9 @@ fn nao_ae_molecular_water_implicit_solvation_energy_and_forces() {
         )
         .unwrap();
         let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-        let mut integrals = MolecularIntegrals::<f64>::new(
-            &ctx,
-            geometry,
-            grid,
-            &nao_ae_spec(0, 0),
-            "spectral",
-            None,
-        )
-        .unwrap();
+        let mut integrals =
+            MolecularIntegrals::<f64>::new(&ctx, geometry, grid, &nao_spec(0, 0), "spectral", None)
+                .unwrap();
         if let Some(model) = solvent {
             integrals = integrals.with_solvent(model).unwrap();
         }
@@ -145,20 +139,26 @@ fn nao_ae_molecular_water_implicit_solvation_energy_and_forces() {
     let em = sm.electronic_energy + int_m.nuclear;
     let g_fd = (ep - em) / (2.0 * h);
     assert!(
-        (g_an - g_fd).abs() < 3e-3,
+        (g_an - g_fd).abs() < 2e-4,
         "molecular solvation gradient mismatch: analytic={g_an:.6}, fd={g_fd:.6}"
     );
+    // The continuum box moves with the atoms, so a rigid translation costs nothing.
+    let total = grad.total.as_slice();
+    for k in 0..3 {
+        let net = total[k] + total[3 + k] + total[6 + k];
+        assert!(net.abs() < 1e-6, "net solvated gradient on axis {k}: {net:e}");
+    }
 }
 
 #[test]
-fn nao_ae_periodic_solvation_water_electrolyte_and_forces() {
+fn nao_periodic_solvation_water_electrolyte_and_forces() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     // Water with both O-H bonds compressed.
     let make_problem = |solvent: Option<SolventModel>| Problem {
         numbers: vec![8, 1, 1],
         positions: vec![[4.5, 4.5, 4.5], [4.5, 5.6, 5.35], [4.5, 3.4, 5.35]],
         cell: [[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [0.0, 0.0, 9.0]],
-        spec: nao_ae_spec(0, 0),
+        spec: nao_spec(0, 0),
         ghosts: vec![],
         options: Options {
             functional: "pbe".into(),

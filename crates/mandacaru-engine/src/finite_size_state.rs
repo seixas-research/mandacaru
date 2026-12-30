@@ -1,5 +1,5 @@
 //! The finite-size correction of one many-body state of a periodic supercell, in its own
-//! precision, on the two integral routes: the atom-centered grid of a NAO-AE crystal and the
+//! precision, on the two integral routes: the atom-centered grid of a NAO crystal and the
 //! uniform grid of a real-space supercell.
 //!
 //! The state is its spin-summed density matrices `D` (`m^2`) and `Gamma` (`m^4`,
@@ -97,7 +97,7 @@ fn mpc_cutoff<R: FiniteReal>(a: &Rows<R>) -> R {
     }
 }
 
-/// The correction of a state of the quantum model of a NAO-AE crystal. `shells` is the number of
+/// The correction of a state of the quantum model of a NAO crystal. `shells` is the number of
 /// minimum-image translations (MPC) or of reciprocal shells (CCMH).
 pub fn atom_centered<R: MolecularReal + FiniteReal>(
     ctx: &Context,

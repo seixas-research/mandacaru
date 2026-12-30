@@ -1,4 +1,4 @@
-//! The integrals of an all-electron numerical-orbital basis (`NAO-AE`): the overlap, kinetic and
+//! The integrals of an all-electron numerical-orbital basis (`NAO`): the overlap, kinetic and
 //! nuclear-attraction matrices and, later, the Hartree, exchange-correlation and two-electron
 //! terms come from the atom-centered engine. No uniform grid is built or sampled for them; the
 //! grid of the request is kept as the default of the sampled output.
@@ -45,7 +45,7 @@ pub struct ScaledZora<R> {
 }
 
 impl<R: MolecularReal> MolecularIntegrals<R> {
-    /// The integrals of an isolated all-electron `NAO-AE` molecule in the scalar `R`. `grid` is
+    /// The integrals of an isolated all-electron `NAO` molecule in the scalar `R`. `grid` is
     /// the default grid of the sampled output; nothing is sampled on it, and `samples` is
     /// dropped.
     pub(super) fn build_atomic(
@@ -157,6 +157,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             spin_orbit: Default::default(),
             electric_field: None,
             solvent: None,
+            reaction: None,
             _matrices: matrices,
         })
     }

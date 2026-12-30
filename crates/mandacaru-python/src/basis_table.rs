@@ -3,7 +3,7 @@
 //! cubic coefficients. Arrays are copied in and returned owned; the numerics are
 //! in `mandacaru_basis::table`.
 use super::{array, copy, error, Array, PyContext};
-use mandacaru_basis::{ladders, nao_ae, sampling, sampling::Orbital, sampling::Sampled, table};
+use mandacaru_basis::{ladders, nao, sampling, sampling::Orbital, sampling::Sampled, table};
 use numpy::PyReadonlyArray1;
 use pyo3::{prelude::*, types::PyDict};
 
@@ -95,10 +95,10 @@ fn radial_orbital_sample<'py>(
 }
 
 /// `(onset, width, wall radius)` in Bohr of a confining wall given in Angstrom
-/// (`nao_ae::wall_radii`).
+/// (`nao::wall_radii`).
 #[pyfunction]
-fn nao_ae_wall_radii(onset: f64, width: f64) -> (f64, f64, f64) {
-    nao_ae::wall_radii(onset, width)
+fn nao_wall_radii(onset: f64, width: f64) -> (f64, f64, f64) {
+    nao::wall_radii(onset, width)
 }
 
 /// The shell ladder of `cc-pVXZ` (`cc-pCVXZ` with `core_correlating`) for `zeta = X`:
@@ -163,7 +163,7 @@ fn karlsruhe_ladder<'py>(py: Python<'py>, key: &str) -> PyResult<Bound<'py, PyDi
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add_function(wrap_pyfunction!(nao_ae_wall_radii, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_wall_radii, m)?)?;
     m.add_function(wrap_pyfunction!(dunning_ladder, m)?)?;
     m.add_function(wrap_pyfunction!(pople_ladder, m)?)?;
     m.add_function(wrap_pyfunction!(karlsruhe_ladder, m)?)?;

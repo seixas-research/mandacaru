@@ -428,6 +428,9 @@ pub struct Model<R: MolecularReal = f64> {
     /// operator resolves: their frame is the eigensolver's, so a truncated ansatz on them
     /// depends on its choice. Empty for every other model.
     pub unframed_levels: Vec<(f64, usize)>,
+    /// What the analytic force of a projection-based embedded model needs of the embedding;
+    /// `None` for every other model.
+    pub embedded: Option<Arc<crate::embedding::EmbeddedResponse<R>>>,
     _memory: Reservation,
 }
 pub struct OrbitalRotation<R: MolecularReal = f64> {
@@ -491,6 +494,7 @@ impl<R: MolecularReal> Model<R> {
             exchange_madelung: to(self.exchange_madelung),
             two_body_blocking: self.two_body_blocking.clone(),
             unframed_levels: self.unframed_levels.clone(),
+            embedded: self.embedded.as_ref().map(|e| Arc::new(e.converted())),
             _memory: ctx.reserve(product(&[n.max(1), n.max(1), 64])?)?,
         })
     }
@@ -587,6 +591,7 @@ impl<R: MolecularReal> Model<R> {
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
             unframed_levels: Vec::new(),
+            embedded: None,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
@@ -626,6 +631,7 @@ impl<R: MolecularReal> Model<R> {
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
             unframed_levels: Vec::new(),
+            embedded: None,
             _memory: ctx.reserve(product(&[m, m, 64])?)?,
         })
     }
@@ -671,6 +677,7 @@ impl<R: MolecularReal> Model<R> {
         out.frame_adapted = self.frame_adapted;
         out.exchange_madelung = self.exchange_madelung;
         out.unframed_levels = self.unframed_levels.clone();
+        out.embedded = self.embedded.clone();
         Ok(out)
     }
     /// A spinor model whose two-body part is the double factorization `factorized` (no `(2m)^4`
@@ -710,6 +717,7 @@ impl<R: MolecularReal> Model<R> {
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
             unframed_levels: Vec::new(),
+            embedded: None,
             _memory: ctx.reserve(product(&[n, n, 64])?)?,
         })
     }
@@ -982,6 +990,7 @@ impl<R: MolecularReal> Model<R> {
         result.orbital_irreps = self.orbital_irreps.clone();
         result.frame_adapted = self.frame_adapted;
         result.unframed_levels = self.unframed_levels.clone();
+        result.embedded = self.embedded.clone();
         Ok(result)
     }
     /// Lightweight descriptor holding only orbital index sets on `0..m` for canonical CPHF relaxation.
@@ -1006,6 +1015,7 @@ impl<R: MolecularReal> Model<R> {
             exchange_madelung: R::ZERO,
             two_body_blocking: None,
             unframed_levels: Vec::new(),
+            embedded: None,
             _memory: ctx.reserve(64)?,
         })
     }

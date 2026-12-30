@@ -119,6 +119,10 @@ pub struct EmbeddedHamiltonian<R: MolecularReal> {
     pub report: HamiltonianReport<R>,
     /// The frozen and active orbitals per channel (`m x (frozen + active)`, orthonormal frame).
     pub orbitals: Vec<Matrix<R>>,
+    /// The whole space of A per channel, ascending, before any [`Swap`].
+    pub space: Vec<Matrix<R>>,
+    /// The column of `space` of each of `orbitals` per channel.
+    pub order: Vec<Vec<usize>>,
 }
 
 /// The constant of the image-error operator and its value at the reference determinant.
@@ -448,6 +452,7 @@ impl<R: MolecularReal> Embedding<R> {
             }
             spaces.push(orbitals);
         }
+        let full = spaces.clone();
         if let Some(swap) = swap {
             spaces[swap.channel].swap_columns(swap.occupied, swap.occupied + 1);
         }
@@ -467,6 +472,15 @@ impl<R: MolecularReal> Embedding<R> {
             .map(|c| c.columns(0, frozen + active).into_owned())
             .collect();
         let nt = frozen + active;
+        let order: Vec<Vec<usize>> = (0..channels)
+            .map(|channel| {
+                let mut order: Vec<usize> = (0..nt).collect();
+                if let Some(swap) = swap.filter(|swap| swap.channel == channel) {
+                    order.swap(swap.occupied, swap.occupied + 1);
+                }
+                order
+            })
+            .collect();
         // The one-body operator of each channel in its orbitals.
         let one_body = |channel: usize| {
             let operator = &h + &self.potential.v_emb[channel] + &self.potential.p_b[channel];
@@ -642,6 +656,8 @@ impl<R: MolecularReal> Embedding<R> {
                 space: room,
             },
             orbitals: sets,
+            space: full,
+            order,
         })
     }
 }

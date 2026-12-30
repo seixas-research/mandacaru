@@ -20,7 +20,7 @@ fn integrals(ctx: &Context, method: Option<&str>) -> MolecularIntegrals {
         .map(|m| format!(r#","fit":{{"method":"{m}"}}"#))
         .unwrap_or_default();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"reference_functional":"pbe"{fit}}}"#
+        r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"reference_functional":"pbe"{fit}}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }

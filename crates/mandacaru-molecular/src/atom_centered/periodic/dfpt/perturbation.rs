@@ -1,4 +1,4 @@
-//! Bare finite-$\mathbf{q}$ moving-basis atomic perturbations for all-electron `NAO-AE` DFPT.
+//! Bare finite-$\mathbf{q}$ moving-basis atomic perturbations for all-electron `NAO` DFPT.
 //!
 //! For a monochromatic displacement wave $\delta\mathbf{R}_{\mathbf{T},\kappa} =
 //! u_{\kappa\alpha}(\mathbf{q}) e^{i\mathbf{q}\cdot\mathbf{T}} \hat{\mathbf{e}}_\alpha$,

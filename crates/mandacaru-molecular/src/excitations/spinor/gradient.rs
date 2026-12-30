@@ -5,8 +5,8 @@
 //! without spin-orbit coupling (an odd electron count or initial moments), Tamm-Dancoff or
 //! Casida. A fully polarized reference (no minority spin) runs with the GGAs and hybrids on both
 //! routes (PAW-LCAO here, all-electron in [`super::atomic_gradient`]). The meta-GGA runs there
-//! all-electron for a state that keeps the spin ([`check_meta_spin_flip`]) and refuses PAW-LCAO
-//! ([`check_meta_polarization`]). The ground-state minority density is exactly zero, and
+//! all-electron (a spin-flip state at float64 only, [`check_meta_spin_flip`]) and refuses
+//! PAW-LCAO ([`check_meta_polarization`]). The ground-state minority density is exactly zero, and
 //! the energy of a displaced geometry has a large curvature near a root's near-degeneracy and
 //! steps where grid points cross a sphere cutoff, so that a finite difference needs a step of
 //! `1e-4` Bohr or less to see the derivative. A magnetized reference with spin-orbit coupling
@@ -165,17 +165,20 @@ pub(crate) fn fully_polarized<R: MolecularReal>(occupied: &Matrix<R>, m: usize) 
     electrons > R::ZERO && moment > electrons * (R::ONE - margin)
 }
 
-/// Refuses, on the all-electron route, the gradient of a spin-flip state of a fully polarized
-/// spinor reference with a meta-GGA: `directions` (the transition densities) with a part across
-/// the moment. The noncollinear r2SCAN has no third derivative there (on H2+ such a force missed
-/// the difference of its own energy by 6e-3 Ha/Bohr); a state that keeps the spin runs.
+/// Refuses, on the all-electron route at float32, the gradient of a spin-flip state of a fully
+/// polarized spinor reference with a meta-GGA: `directions` (the transition densities) with a
+/// part across the moment. The float32 r2SCAN kernel has no third derivative there (on H2+ such
+/// a force missed the difference of its own energy by 6e-3 Ha/Bohr); float64 and a state that
+/// keeps the spin run.
 pub(in crate::excitations) fn check_meta_spin_flip<R: MolecularReal>(
     functional: &str,
     occupied: &Matrix<R>,
     m: usize,
     directions: &[Matrix<R>],
 ) -> Result<()> {
-    if !mandacaru_models::functional(functional)?.semilocal.meta() || !fully_polarized(occupied, m)
+    if R::TOLERANCE_UNIT == R::ZERO
+        || !mandacaru_models::functional(functional)?.semilocal.meta()
+        || !fully_polarized(occupied, m)
     {
         return Ok(());
     }
@@ -197,8 +200,8 @@ pub(in crate::excitations) fn check_meta_spin_flip<R: MolecularReal>(
     }
     let margin = raised_tolerance::<R>(1e-12, 64);
     if across > total * margin {
-        return Err(mandacaru_math::Error::Unsupported(
-            "excited-state forces of a spin-flip state of a fully polarized spinor reference (no minority spin) with xc='r2scan' are not implemented: the derivative of the meta-GGA kernel across the moment is not available at full polarization; choose a state that keeps the spin, a GGA or hybrid functional, or xc='lda'"
+        return Err(mandacaru_math::Error::Invalid(
+            "excited-state forces of a spin-flip state of a fully polarized spinor reference (no minority spin) with xc='r2scan' are not available at precision='float32': the derivative of the meta-GGA kernel across the moment at full polarization is float64 only; use precision='float64', or choose a state that keeps the spin"
                 .into(),
         ));
     }

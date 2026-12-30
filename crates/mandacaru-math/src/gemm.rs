@@ -56,6 +56,7 @@ pub trait Real:
     + std::ops::Mul<Output = Self>
     + nalgebra::RealField
     + rustfft::FftNum
+    + mandacaru_kernels::planewave::PhaseScalar
     + sealed::Sealed
 {
     /// Zero.
@@ -1048,6 +1049,18 @@ pub fn complex_product<T: Real>(
 pub fn real_product<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
     assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
     let mut out = DMatrix::zeros(a.nrows(), b.ncols());
+    real_product_into(a, b, &mut out);
+    out
+}
+
+/// [`real_product`] into a matrix of the shape of the product.
+pub fn real_product_into<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>, out: &mut DMatrix<T>) {
+    assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
+    assert_eq!(
+        out.shape(),
+        (a.nrows(), b.ncols()),
+        "matrix product dimensions disagree"
+    );
     let result = multiply(
         MatrixRef {
             values: a.as_slice(),
@@ -1071,7 +1084,6 @@ pub fn real_product<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>) -> DMatrix<T> {
         T::ZERO,
     );
     result.expect("the checked dimensions of a matrix product agree");
-    out
 }
 
 /// The inner dimension of one tile of [`quadrature_product_in`] in float32.

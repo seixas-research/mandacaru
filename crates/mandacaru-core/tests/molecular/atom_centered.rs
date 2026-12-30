@@ -11,7 +11,7 @@ fn spec(size: u8) -> String {
     // Size index: 0 is SZ, 1 is DZP, 2 is TZ2P (zetas, polarization shells).
     let (zeta, pol) = (size + 1, size);
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}}"#
     )
 }
 
@@ -100,6 +100,20 @@ fn the_angular_rule_integrates_the_harmonics_exactly() {
 }
 
 #[test]
+fn the_harmonics_of_a_high_degree_keep_their_norm() {
+    // The addition theorem up to the highest degree the recursion holds.
+    let lmax = 31;
+    let mut y = vec![0.; angular::count(lmax)];
+    let u = [2. / 7., 3. / 7., 6. / 7.];
+    angular::harmonics(lmax, u, &mut y);
+    for l in [8, 30, 31] {
+        let sum: f64 = y[l * l..(l + 1) * (l + 1)].iter().map(|v| v * v).sum();
+        let expected = (2 * l + 1) as f64 / (4. * PI);
+        assert!((sum / expected - 1.).abs() < 1e-10, "{l}: {sum} {expected}");
+    }
+}
+
+#[test]
 fn the_overlap_of_a_normalized_numerical_orbital_is_one_on_the_atomic_grid() {
     let (_ctx, engine) = setup(&[1], &[[0.; 3]], 1, 0);
     let s = engine.overlap();
@@ -169,7 +183,7 @@ fn water(level: u8) -> (Context, mandacaru_molecular::MolecularIntegrals) {
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.7; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":3000,"r_max":25.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
+        r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":3000,"r_max":25.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
     );
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, &spec, "spectral", None).unwrap();
     (ctx, integrals)

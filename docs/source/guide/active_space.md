@@ -57,7 +57,7 @@ orbitals are counted in the line.
 **The point group prunes the pool.** With `"symmetry"` on, a ground-state `adapt-vqe`
 run drops every operator of its pool whose irrep product is not totally symmetric. Such
 an operator has an exactly zero gradient at a determinant, so the run keeps its path and
-its energy and measures fewer gradients. On water in the `NAO-AE` `SZ` basis (frozen
+its energy and measures fewer gradients. On water in the `NAO` `SZ` basis (frozen
 oxygen 1s, six active orbitals, fermionic pool with singles) the pool goes from 92
 operators to 30, 62 of them dropped by the point-group generators C2 and sigma_xz.
 `pool_size` in the run log counts the pruned pool, and
@@ -119,7 +119,7 @@ atoms.center(vacuum=3.0)
 for spec in (None,
              {"frozen": "auto"},
              {"frozen": "auto", "method": "mp2", "orbitals": 2}):
-    atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"},
+    atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"},
                            grid_spacing=0.25, active_space=spec)
     energy = atoms.get_potential_energy()
     print(spec, atoms.calc.n_qubits, "qubits", f"{energy:.6f} eV")

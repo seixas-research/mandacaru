@@ -16,7 +16,7 @@ energies = []
 for distance in distances:
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.5-distance/2],
                                   [2.5, 2.5, 2.5+distance/2]], cell=[5.]*3)
-    atoms.calc = Mandacaru(method="dft", xc="pbe", basis="NAO-AE",
+    atoms.calc = Mandacaru(method="dft", xc="pbe", basis="NAO",
                            trace=False)
     energies.append(atoms.get_potential_energy())
 
@@ -35,7 +35,7 @@ with a more flexible basis (and, on a basis integrated on the uniform grid, a fi
 grid spacing and a larger cell) before
 interpreting the minimum or a dissociation energy.
 
-The `NAO-AE` integrals are formed on grids that follow the atoms. With a basis
+The `NAO` integrals are formed on grids that follow the atoms. With a basis
 integrated on the uniform grid (PAW-LCAO, the Gaussian families), moving atoms
 relative to grid nodes can produce sampling oscillations; a fixed box makes
 these visible instead of mixing them with changes in box geometry. Check

@@ -12,7 +12,7 @@ def _log_of_neon(tmp_path, precision):
     log = tmp_path / f"{precision}.txt"
     atoms.calc = Mandacaru(
         method="dft", xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ"},
+        basis={"name": "NAO", "size": "SZ"},
         precision=precision, trace=False, txt=str(log),
     )
     atoms.get_potential_energy()

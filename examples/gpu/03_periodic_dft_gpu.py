@@ -1,4 +1,4 @@
-"""Periodic crystal DFT (PAW-LCAO and NAO-AE) with GPU acceleration.
+"""Periodic crystal DFT (PAW-LCAO and NAO) with GPU acceleration.
 
 Runs bulk diamond silicon in `precision="float32"` with `resources={"device": True}` vs
 `resources={"device": False}`, checking total energy, atomic forces, and device telemetry.
@@ -67,7 +67,7 @@ def run_crystal(name: str, basis: dict, extra: dict) -> dict:
 
 report = {
     "paw_lcao": run_crystal("paw_lcao", {"name": "PAW-LCAO", "size": "SZ"}, {"grid_spacing": 0.25}),
-    "nao_ae": run_crystal("nao_ae", {"name": "NAO-AE", "size": "SZ", "integration_level": 1}, {}),
+    "nao": run_crystal("nao", {"name": "NAO", "size": "SZ", "integration_level": 1}, {}),
 }
 out_path = DATA_DIR / "periodic_dft_gpu.json"
 out_path.write_text(json.dumps(report, indent=2) + "\n")

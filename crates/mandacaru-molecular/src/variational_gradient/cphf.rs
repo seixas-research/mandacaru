@@ -297,6 +297,38 @@ pub fn conjugate_gradients<R: MolecularReal>(
     Ok((z, residual))
 }
 
+/// A solvent's response to a change of the total density, both in the basis of its caller: the
+/// change of the one-body potential it adds to every Fock matrix.
+pub type Reaction<'a, R> = &'a dyn Fn(&DMatrix<R>) -> Result<DMatrix<R>>;
+
+/// [`conjugate_gradients`] of a Hessian whose products carry a solvent's response, which is
+/// resolved to the reaction field's solve and difference step: converged to `1e-9` of the
+/// right-hand side and checked against `1e-7`.
+pub fn resolved_conjugate_gradients<R: MolecularReal>(
+    hessian: &dyn Hessian<R>,
+    rhs: &DVector<R>,
+) -> Result<(DVector<R>, R)> {
+    let scale = rhs.norm();
+    if rhs.is_empty() || scale == R::ZERO {
+        return Ok((DVector::zeros(rhs.len()), R::ZERO));
+    }
+    let z = pcg(
+        hessian,
+        rhs,
+        raised_tolerance::<R>(1e-9, 64),
+        MAX_ITERATIONS,
+    )?
+    .solution;
+    let residual = (hessian.apply(&z)? - rhs).norm();
+    if residual > raised_tolerance::<R>(1e-7, 512) * scale {
+        return Err(invalid(format!(
+            "the CPHF solve with a solvent response did not converge: residual {residual:.2e} \
+             against a right-hand side of {scale:.2e}"
+        )));
+    }
+    Ok((z, residual))
+}
+
 /// The orbital Hessian of a closed-shell reference (pairs `a o + i`, spin-summed), over the
 /// canonical orbitals `c` (`m x m`, orthonormal-basis coefficients) of which `o` are occupied.
 pub struct Closed<'a, R: MolecularReal = f64> {
@@ -304,6 +336,9 @@ pub struct Closed<'a, R: MolecularReal = f64> {
     pub c: &'a DMatrix<R>,
     pub o: usize,
     pub energies: &'a [R],
+    /// A solvent's response in the basis of `c`'s orbitals; the Hessian is then applied, never
+    /// assembled.
+    pub reaction: Option<Reaction<'a, R>>,
 }
 
 impl<R: MolecularReal> Hessian<R> for Closed<'_, R> {
@@ -322,7 +357,10 @@ impl<R: MolecularReal> Hessian<R> for Closed<'_, R> {
             }
         }
         let (j, k) = coulomb_exchange(self.eri, self.c, &unit);
-        let response = j - k * R::constant(0.5);
+        let mut response = j - k * R::constant(0.5);
+        if let Some(reaction) = self.reaction {
+            response += reaction(&unit)?;
+        }
         Ok(DVector::from_fn(o * v, |ai, _| {
             let (a, i) = (ai / o, ai % o);
             response[(o + a, i)] + (self.energies[o + a] - self.energies[i]) * z[ai]
@@ -377,6 +415,8 @@ pub struct Open<'a, R: MolecularReal = f64> {
     pub c: [&'a DMatrix<R>; 2],
     pub nocc: [usize; 2],
     pub energies: [&'a [R]; 2],
+    /// A solvent's response in the orthonormal basis.
+    pub reaction: Option<Reaction<'a, R>>,
 }
 
 impl<R: MolecularReal> Open<'_, R> {
@@ -417,6 +457,11 @@ impl<R: MolecularReal> Hessian<R> for Open<'_, R> {
         let mut coulomb = DMatrix::<R>::zeros(m, m);
         for s in 0..2 {
             coulomb += self.c[s] * &responses[s].0 * self.c[s].transpose();
+        }
+        if let Some(reaction) = self.reaction {
+            let total = self.c[0] * &delta[0] * self.c[0].transpose()
+                + self.c[1] * &delta[1] * self.c[1].transpose();
+            coulomb += reaction(&total)?;
         }
         let local: Vec<DMatrix<R>> = (0..2)
             .map(|s| self.c[s].tr_mul(&coulomb) * self.c[s] - &responses[s].1)

@@ -12,7 +12,7 @@ state the run converged: its one- and two-body density matrices, the orbitals an
 | `"ccmh"` | Chiesa-Ceperley-Martin-Holzmann: the missing `k = 0` term from the small-`k` limit of the structure factor |
 | `"kzk"` | Kwee-Zhang-Krakauer: a size-dependent LDA evaluated on the density of the state |
 
-The corrections run on a `NAO-AE` crystal (the default basis; a chain, a layer or a bulk, at
+The corrections run on a `NAO` crystal (the default basis; a chain, a layer or a bulk, at
 Gamma or on a Gamma-centered k mesh, with or without `active_space`) and on the real-space
 supercell of the other bases (PAW-LCAO and Gaussian recipes, spin-orbit datasets included). They
 are computed in the precision of the run: the cell vectors (and the positions and basis reach of
@@ -20,14 +20,14 @@ a chain or a layer) are converted once, and the reciprocal vectors, lattice sums
 truncation box follow in that precision. One number is not: on the real-space supercell `v_M` is
 the Madelung constant of the run's own energy, whose Ewald engine takes the cell in float64.
 `method="dft"`, a molecule, a plane-wave calculation
-and a `NAO-AE` embedding raise. They are diagnostics: the run's energy is not changed.
+and a `NAO` embedding raise. They are diagnostics: the run's energy is not changed.
 
 ```python
 from ase import Atoms
 from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5.0, 5.0, 5.0], pbc=True)
-atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"})
+atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"})
 atoms.get_potential_energy()
 
 mpc = atoms.calc.finite_size_correction("mpc")
@@ -40,6 +40,10 @@ kzk = atoms.calc.finite_size_correction("kzk")
 `correction` is the total of the supercell, `correction_per_cell` is that divided by the number
 of primitive cells, and `corrected_energy_per_cell` adds it to the energy per cell of the run.
 All records are in Hartree; `FiniteSizeCorrection.in_units("eV")` converts the MPC one.
+
+Runnable scripts are in `examples/finite_size/`: MPC (`01_mpc_h2_cube.py`), CCMH for a bulk, a
+chain and a layer (`02_ccmh_bulk_chain_layer.py`), KZK (`03_kzk_cubic_cells.py`), and a k mesh and
+a real-space supercell (`04_kmesh_and_supercell.py`).
 
 ## Model periodic Coulomb (MPC)
 
@@ -81,7 +85,7 @@ by more than 50 % across them.
 
 ### Chains and layers
 
-A `NAO-AE` chain or layer truncates the Coulomb kernel to its periodic directions, and the
+A `NAO` chain or layer truncates the Coulomb kernel to its periodic directions, and the
 `k = 0` term it drops is the interaction of the fluctuating dipoles of the cell with their
 periodic images:
 
@@ -98,15 +102,15 @@ them at the same wave number, so that the errors of the two fits cancel for an i
 The images fall as `1/L^3` and vanish for isotropic fluctuations; MPC, which evaluates them in
 real space, applies to chains and layers unchanged.
 
-For H2 (`NAO-AE` SZ, level 0, VQE) with the bond along the chain or in the layer, in Hartree:
+For H2 (`NAO` SZ, level 0, VQE) with the bond along the chain or in the layer, in Hartree:
 
 | period | chain MPC | chain CCMH | layer MPC | layer CCMH |
 |---|---|---|---|---|
 | 5 A | 0.000468 | 0.000595 | 0.000385 | 0.000760 |
 | 7 A | 0.000130 | 0.000127 | 0.000113 | 0.000119 |
 
-At 5 A the fit of `A` is outside the quadratic regime (`reliable` is false and the calculator
-warns). With the bond across the periodic directions MPC is negative and CCMH is less accurate:
+At 5 A, and for the layer at 7 A too, the fit of `A` is outside the quadratic regime
+(`reliable` is false and the calculator warns). With the bond across the periodic directions MPC is negative and CCMH is less accurate:
 at 7 A, -0.000070 and -0.000056 (chain), -0.000228 and -0.000193 (layer).
 
 ### The kinetic term
@@ -130,7 +134,7 @@ $$
 agree with arXiv:0711.0921). The fit assumes a cubic cell (`cubic_deviation` reports how far the
 supercell is from one).
 
-On a `NAO-AE` crystal the integral is taken on atom-centered rays: each radial ray is cut where the
+On a `NAO` crystal the integral is taken on atom-centered rays: each radial ray is cut where the
 density crosses the branch points of the fit (`n = 12/Omega`, `2/Omega`, `1/(2 Omega)`), with a
 Gauss rule on every piece, and the angular points are turned into the frame of the cell, so that
 the jump described below is integrated exactly along each ray and a rigid rotation carries the

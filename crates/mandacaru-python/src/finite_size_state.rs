@@ -22,7 +22,7 @@ pub enum FiniteSizeHeld {
     Float32(Arc<FiniteSizeData<f32>>),
 }
 
-/// What the finite-size corrections of a NAO-AE crystal read (opaque).
+/// What the finite-size corrections of a NAO crystal read (opaque).
 #[pyclass(name = "FiniteSizeData", module = "mandacaru._native", frozen)]
 pub struct PyFiniteSizeData {
     pub(crate) held: FiniteSizeHeld,
@@ -217,12 +217,12 @@ where
     report(py, out, energy)
 }
 
-/// The correction of a state of the quantum model `model` of a NAO-AE crystal; `rdm1` and `rdm2`
+/// The correction of a state of the quantum model `model` of a NAO crystal; `rdm1` and `rdm2`
 /// are the spin-orbital density matrices of the state over the model's orbitals.
 #[pyfunction]
 #[pyo3(signature = (context, data, model, scheme, rdm1, rdm2, n_cells, energy_per_cell, shells = None))]
 #[allow(clippy::too_many_arguments)]
-fn nao_ae_finite_size<'py>(
+fn nao_finite_size<'py>(
     context: PyRef<'_, crate::context::PyContext>,
     py: Python<'py>,
     data: PyRef<'_, PyFiniteSizeData>,
@@ -346,7 +346,7 @@ fn supercell_finite_size<'py>(
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFiniteSizeData>()?;
-    m.add_function(wrap_pyfunction!(nao_ae_finite_size, m)?)?;
+    m.add_function(wrap_pyfunction!(nao_finite_size, m)?)?;
     m.add_function(wrap_pyfunction!(supercell_finite_size, m)?)?;
     Ok(())
 }

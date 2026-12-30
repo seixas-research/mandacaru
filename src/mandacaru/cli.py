@@ -44,7 +44,7 @@ def build_parser():
     parser.add_argument("--method", choices=METHODS, default="dft")
     parser.add_argument("--xc", choices=FUNCTIONALS, default=None,
                         help="exchange-correlation functional of --method dft (default lda)")
-    parser.add_argument("--basis", default="NAO-AE")
+    parser.add_argument("--basis", default="NAO")
     parser.add_argument("--grid-spacing", type=float, default=0.2)
     parser.add_argument(
         "--precision", choices=("float64", "float32"), default="float64",

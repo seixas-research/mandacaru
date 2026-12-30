@@ -19,7 +19,7 @@ use std::{collections::HashMap, f64::consts::PI};
 
 /// The largest angular momentum a radial state or a basis function may have: the one owner of
 /// this bound, imported from here by every user (no crate re-exports it). The atom's occupied
-/// shells, the confined and NAO-AE radial states, `Basis::from_orbitals`, the Gaussian recipes,
+/// shells, the confined and NAO radial states, `Basis::from_orbitals`, the Gaussian recipes,
 /// the PAW dataset's channels and shells refuse more, and the symmetry of a linear molecule
 /// samples enough axial rotations to resolve every shell up to it. Not the radial filter's own cap
 /// (`filter::MAX_L`, 6), the Hubbard shells' (`hubbard::MAX_L`, 3) or the PAW record parser's

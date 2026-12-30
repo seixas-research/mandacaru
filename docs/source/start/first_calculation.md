@@ -3,7 +3,7 @@
 
 This page runs one small molecule with the ASE calculator and then with the
 command line. It needs only the installation ([Installation](../installation.md));
-the default `NAO-AE` basis used here (size `DZP`, [NAO-AE](#nao-ae)) is generated
+the default `NAO` basis used here (size `DZP`, [NAO](../guide/nao.md)) is generated
 by the program and reads no data files.
 
 ## With ASE
@@ -16,7 +16,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
-atoms.calc = Mandacaru(method="rhf", basis="NAO-AE", grid_spacing=0.35)
+atoms.calc = Mandacaru(method="rhf", basis="NAO", grid_spacing=0.35)
 
 energy = atoms.get_potential_energy()      # eV, including nuclear repulsion
 print(f"E = {energy:.4f} eV")
@@ -27,7 +27,7 @@ atoms.calc.close()
 What happens when you ask for the energy:
 
 1. Give the molecule a cell with vacuum around it, enough for the tails of its
-   orbitals. `NAO-AE` integrals are formed on an atom-centered grid; a uniform
+   orbitals. `NAO` integrals are formed on an atom-centered grid; a uniform
    real-space grid of spacing `grid_spacing` (Å), built from the geometry and the
    cell, carries the volumetric output. The PAW-LCAO and Gaussian bases form their
    integrals on that uniform grid.
@@ -51,7 +51,7 @@ one. A context manager closes the calculator, which releases its native memory
 and scratch directory:
 
 ```python
-with Mandacaru(method="dft", xc="pbe", basis="NAO-AE", grid_spacing=0.35,
+with Mandacaru(method="dft", xc="pbe", basis="NAO", grid_spacing=0.35,
                parallelization={"threads": 2},
                resources={"memory_limit_bytes": 512 * 1024**2}) as calc:
     result = calc.run(atoms)
@@ -78,7 +78,7 @@ write("h2.extxyz", atoms)
 ```
 
 ```console
-$ mandacaru h2.extxyz --method rhf --basis NAO-AE --grid-spacing 0.35
+$ mandacaru h2.extxyz --method rhf --basis NAO --grid-spacing 0.35
 ```
 
 The report has the keys `energy_ev`, `converged` and `method`, plus

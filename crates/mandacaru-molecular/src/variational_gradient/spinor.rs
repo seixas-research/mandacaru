@@ -182,7 +182,7 @@ fn pairwise<R: MolecularReal>(lo: usize, hi: usize, term: &dyn Fn(usize) -> R) -
 /// A pair the axis does not resolve (or one that is not in the deterministic frame), and every
 /// cluster of more than two degenerate spinors, keep the refusal: a state whose generalized-Fock
 /// element between two such spinors exceeds `CLUSTER_TOLERANCE` has no force.
-fn pair_frame_source<R: MolecularReal>(
+pub(crate) fn pair_frame_source<R: MolecularReal>(
     orbitals: &Matrix<R>,
     eps: &[R],
     is_occupied: &dyn Fn(usize) -> bool,

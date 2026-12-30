@@ -218,11 +218,14 @@ impl<R: MolecularReal> Points<R> {
         })
     }
 
-    fn series(&self, delta: &Density<R>) -> Result<Series<R>> {
+    /// The series along `delta`; the second-order potentials (the third derivatives of the
+    /// functional, its costliest part) are formed only when `third` asks for them and are zero
+    /// otherwise.
+    fn series(&self, delta: &Density<R>, third: bool) -> Result<Series<R>> {
         let n = delta.n[0].len();
         let half = R::constant(0.5);
         let dot = |a: &[R], b: &[R]| -> R { a.iter().zip(b).map(|(a, b)| *a * *b).sum() };
-        type Entry<R> = Option<(R, MetaPartials<R>, MetaPartials<R>)>;
+        type Entry<R> = Option<(R, MetaPartials<R>, Option<MetaPartials<R>>)>;
         let entries: Vec<Entry<R>> = match self {
             Self::Gradient {
                 point,
@@ -236,9 +239,11 @@ impl<R: MolecularReal> Points<R> {
                     };
                     let d = gga_fields(delta, *gradient, g);
                     let first = R::noncollinear_slope(point, tape, fields, &d)?;
-                    let second = R::noncollinear_second(point, fields, &d)?;
+                    let second = third
+                        .then(|| R::noncollinear_second(point, fields, &d))
+                        .transpose()?;
                     let energy = half * dot(&first.to_array(), &d.to_array());
-                    Ok(Some((energy, partials(first), partials(second))))
+                    Ok(Some((energy, partials(first), second.map(partials))))
                 })
                 .collect::<Result<Vec<_>>>()?,
             Self::Meta(table) => (0..n)
@@ -263,7 +268,9 @@ impl<R: MolecularReal> Points<R> {
                         tau: p.tau,
                         t: p.t,
                     };
-                    let second = noncollinear_meta::second_change(&f, fields, &d, [R::ZERO; 4])?;
+                    let second = third
+                        .then(|| noncollinear_meta::second_change(&f, fields, &d, [R::ZERO; 4]))
+                        .transpose()?;
                     Ok(Some((energy, first, second)))
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -277,7 +284,9 @@ impl<R: MolecularReal> Points<R> {
             if let Some((energy, first, second)) = entry {
                 out.energy[g] = energy;
                 out.first.set(g, &first);
-                out.second.set(g, &second);
+                if let Some(second) = second {
+                    out.second.set(g, &second);
+                }
             }
         }
         Ok(out)
@@ -549,7 +558,7 @@ impl<R: MolecularReal> Solid<R> {
         let mut tau_total = vec![];
         for (part, matrices) in parts.iter().enumerate() {
             let delta_t = density(matrices)?;
-            let s = points.series(&delta_t)?;
+            let s = points.series(&delta_t, true)?;
             for g in 0..n {
                 kernel_energy[part][g] = two * s.energy[g];
             }
@@ -644,7 +653,7 @@ impl<R: MolecularReal> Solid<R> {
         // The first-order Fock of a density change `P`.
         let fock1 = |x: &[Matrix<R>]| -> Result<Potential<R>> {
             let delta = density(x)?;
-            let mut out = points.series(&delta)?.first;
+            let mut out = points.series(&delta, false)?.first;
             let v = self.gradient_hartree(&delta.n[0])?;
             for g in 0..n {
                 out.s[0][g] += v[g];
@@ -721,6 +730,12 @@ impl<R: MolecularReal> Solid<R> {
         if hubbard.is_some() {
             add_shells(&mut f_delta, &shells(&with_delta)?, real(R::ONE));
         }
+        // A solvated reference: the reaction field moves with the density (see [`super::solvent`]).
+        let solvated = state.solvation.clone();
+        if solvated.is_some() {
+            let change = self.solvent_change(&ground_density, &with_delta)?;
+            self.add_solvent_fock(&mut f_delta, c, &change)?;
+        }
         let gamma0 = gamma_of(&outside, &f_delta);
         let nu = ground.elements.len();
         let mut rhs = Matrix::<R>::zeros(2 * nu, 1);
@@ -738,10 +753,31 @@ impl<R: MolecularReal> Solid<R> {
                 big[(nu + i, nu + j)] = ground.a[(i, j)].conj();
             }
         }
+        let hessian = big.clone();
         let factor = big.cholesky().ok_or_else(|| {
             invalid("the orbital Hessian of the ground state is not positive definite (the Z-vector has no solution)")
         })?;
-        let z = factor.solve(&rhs);
+        let z = if solvated.is_some() {
+            super::solvent::coupled_solve(&hessian, &factor, &rhs, |z| {
+                let mut y: Vec<_> = outside.iter().map(|o| o.clone() * real(R::ZERO)).collect();
+                for (e, el) in ground.elements.iter().enumerate() {
+                    y[el.block][(el.a, el.i)] = z[(e, 0)];
+                    y[el.block][(el.i, el.a)] = z[(e, 0)].conj();
+                }
+                let change = self.solvent_change(&ground_density, &back(&y))?;
+                let mut f: Vec<_> = y.iter().map(|y| y.clone() * real(R::ZERO)).collect();
+                self.add_solvent_fock(&mut f, c, &change)?;
+                let mut out = z.clone() * real(R::ZERO);
+                for (e, el) in ground.elements.iter().enumerate() {
+                    let v = f[el.block][(el.a, el.i)] * real(R::ONE);
+                    out[(e, 0)] = v;
+                    out[(nu + e, 0)] = v.conj();
+                }
+                Ok(out)
+            })?
+        } else {
+            factor.solve(&rhs)
+        };
         let mut y = outside.clone();
         for (e, el) in ground.elements.iter().enumerate() {
             y[el.block][(el.a, el.i)] = z[(e, 0)];
@@ -759,6 +795,17 @@ impl<R: MolecularReal> Solid<R> {
             Some(v)
         } else {
             None
+        };
+        let reaction = match &solvated {
+            Some(own) => {
+                let change = self.solvent_change(&ground_density, &relaxed)?;
+                self.add_solvent_fock(&mut f_relaxed, c, &change)?;
+                // The potential of the ground field is that of the state's own scalar field.
+                let mut own = own.clone();
+                own.v_solv_atom.iter_mut().for_each(|v| *v = 0.);
+                Some((own, change))
+            }
+            None => None,
         };
         let gamma = gamma_of(&y, &f_relaxed);
         let half = R::constant(0.5);
@@ -896,20 +943,28 @@ impl<R: MolecularReal> Solid<R> {
             }
             nonlocal_pairs.push(first);
         }
-        states.push((field(&relaxed, &own, energy_p)?, Part::Field));
+        let mut along = field(&relaxed, &own, energy_p)?;
+        along.solvation = reaction.as_ref().map(|(own, _)| own.clone());
+        states.push((along, Part::Field));
         // ... the kernel along `P` and the third derivative along `tau` on the ground density,
         // whose Hartree parts are in the forms above ...
-        let mut on_ground = points.series(&p_density)?.first;
+        let mut on_ground = points.series(&p_density, false)?.first;
         if nonlocal.is_some() {
             if let Some(first) = nonlocal_pairs.last() {
                 add_curve(&mut on_ground, first);
             }
         }
         on_ground.add(R::ONE, &third);
-        states.push((
-            field(&ground_density, &on_ground, vec![R::ZERO; n])?,
-            Part::Field,
-        ));
+        if let Some((_, change)) = &reaction {
+            for scalar in on_ground.s.iter_mut().take(1) {
+                for (s, v) in scalar.iter_mut().zip(&change.v_solv_atom) {
+                    *s += R::constant(*v);
+                }
+            }
+        }
+        let mut ground_field = field(&ground_density, &on_ground, vec![R::ZERO; n])?;
+        ground_field.solvation = reaction.as_ref().map(|(_, change)| change.clone());
+        states.push((ground_field, Part::Field));
         // ... and the kernel itself along the transition densities: `Omega_K = tr[G tau]`, whose
         // derivative at fixed ground density is twice `G` on them (the Hartree part is in the
         // forms).
@@ -969,6 +1024,15 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
+        if request.stress {
+            if let Some((_, change)) = &reaction {
+                for i in 0..3 {
+                    for j in 0..3 {
+                        explicit[i][j] += R::constant(change.continuum_virial[i][j]);
+                    }
+                }
+            }
+        }
         let passes: Vec<(&SpinorState<R>, Part)> = states.iter().map(|(s, p)| (s, *p)).collect();
         // The exact exchange of these passes reads band weights of either sign.
         let (excited, excited_sigma) = self.signed_weights(|| {
@@ -998,7 +1062,10 @@ impl<R: MolecularReal> Solid<R> {
             .map(|(atom, (g, e))| {
                 std::array::from_fn(|k| {
                     let pairs: R = nonlocal_pairs.iter().map(|c| c.force[3 * atom + k]).sum();
-                    g[k] + e[k] - pairs.report()
+                    let solvent = reaction
+                        .as_ref()
+                        .map_or(0., |(_, change)| change.nuclear_forces[atom][k]);
+                    g[k] + e[k] - pairs.report() + solvent
                 })
             })
             .collect();

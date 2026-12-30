@@ -570,19 +570,19 @@ def append_real_time(path: str, view, *, seconds: float) -> None:
             str(view.kernel), [int(n) for n in view.mesh], int(view.kpoints),
             float(view.electrons), [float(v) for v in view.diamagnetic],
             [float(v) for v in view.deficit], str(view.diamagnetic_source),
-            float(view.momentum_residual), str(view.symmetry),
+            view.momentum_residual, str(view.symmetry),
         )
     lines = _R.real_time(
         view.energy_unit, view.time_unit, view.length_unit, view.functional,
         view.propagator, float(view.time_step), int(view.steps),
-        float(view.times[-1]), float(view.corrector_tolerance),
-        float(view.effective_corrector_tolerance), int(view.corrector_iterations),
+        float(view.times[-1]), view.corrector_tolerance,
+        view.effective_corrector_tolerance, view.corrector_iterations,
         int(view.builds), str(view.kick), str(view.gauge),
         [float(v) for v in view.direction], float(view.strength),
-        float(view.width), float(view.step_width), float(view.step_width_bound),
-        float(view.aliased_weight), float(view.kick_energy),
-        float(view.energy_drift), str(view.max_energy_drift),
-        float(view.worst_norm_error), periodic, float(seconds),
+        view.width, view.step_width, view.step_width_bound,  # None: not computed by the route
+        view.aliased_weight, view.kick_energy, view.energy_drift,
+        str(view.max_energy_drift) if "max_energy_drift" in view._data else None,
+        float(view.worst_norm_error), periodic, float(seconds), view.warning,
     )
     _write_lines(path, lines)
 

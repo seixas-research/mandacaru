@@ -7,7 +7,7 @@ run logs (see README.md; the group needs the extension built with MANDACARU_MPI=
     mpiexec -n 2 python 01_h4_rhf_ranks.py h4_2ranks
 
 The ranks come from the launcher, never from an option of Mandacaru. Every rank runs this
-script and prints the energy; rank 0 alone writes the run log. The all-electron NAO-AE
+script and prints the energy; rank 0 alone writes the run log. The all-electron NAO
 single-zeta basis is a quick parity check of the split, not an energy to cite.
 """
 import os
@@ -36,7 +36,7 @@ if "RESUME_FILE" in os.environ:
 atoms = Atoms("H4", positions=[[3.0, 3.0, 2.2 + 0.9 * i] for i in range(4)],
               cell=[6.0, 6.0, 7.5])
 atoms.calc = Mandacaru(method="rhf",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.4,
                        trace=False,
                        txt=os.path.join(DATA, f"{NAME}.txt"),

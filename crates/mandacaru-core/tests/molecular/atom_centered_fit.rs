@@ -1,4 +1,4 @@
-//! The density fit of the exact exchange of an all-electron molecule (`"fit"` in the `NAO-AE`
+//! The density fit of the exact exchange of an all-electron molecule (`"fit"` in the `NAO`
 //! specification, `two_body={"method": "ri-v"}`): the fit reproduces the two-electron integrals
 //! of an atom, a hybrid energy and force follow the pivoted-Cholesky route within the error of
 //! the grid both are quadratures on, the force restores a compressed bond, and the float32 route
@@ -16,7 +16,7 @@ fn spec(size: (u8, u8), level: u8, fit: bool) -> String {
         ""
     };
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"reference_functional":"pbe"{fit}}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"reference_functional":"pbe"{fit}}}"#
     )
 }
 

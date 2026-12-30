@@ -1740,6 +1740,24 @@ impl<R: MolecularReal> Hessian<R> for Unrestricted<'_, R> {
     }
 }
 
+/// An orbital Hessian with the term of a solvated reference's reaction field.
+pub(super) struct Reacting<'a, R: MolecularReal> {
+    pub hessian: &'a dyn Hessian<R>,
+    pub extra: &'a dyn Fn(&DVector<R>) -> Result<DVector<R>>,
+}
+
+impl<R: MolecularReal> Hessian<R> for Reacting<'_, R> {
+    fn dimension(&self) -> usize {
+        self.hessian.dimension()
+    }
+    fn apply(&self, z: &DVector<R>) -> Result<DVector<R>> {
+        Ok(self.hessian.apply(z)? + (self.extra)(z)?)
+    }
+    fn energy_gaps(&self) -> DVector<R> {
+        self.hessian.energy_gaps()
+    }
+}
+
 /// The relative residual the Z-vector solve is asked to reach: `1e-11` where the arithmetic
 /// resolves it (float64), 64 roundings otherwise.
 pub(super) fn z_tolerance<R: MolecularReal>() -> R {
@@ -1804,6 +1822,7 @@ pub fn followed_excited_state<R: MolecularReal>(
 }
 
 mod atomic;
+pub(crate) use atomic::KsResponse;
 mod hubbard;
 mod picked;
 #[doc(hidden)]

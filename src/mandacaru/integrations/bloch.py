@@ -4,7 +4,7 @@
 methods marked periodic in ``mandacaru-engine/src/methods.rs``; ``subspace-vqe`` and
 ``subspace-adapt-vqe`` are not) on a structure with a periodic axis solve the
 Born-von Karman supercell of a Gamma-centered ``kpts`` mesh (Gamma alone by default), on the
-Gaussian basis (``molecular::periodic``), NAO-AE or PAW-LCAO, the last built from the crystal
+Gaussian basis (``molecular::periodic``), NAO or PAW-LCAO, the last built from the crystal
 setup (``molecular::periodic::paw``); the Hamiltonian, the unfolded mean-field bands, the spectral
 function and the tetrahedron density of states are computed in Rust (``molecular::spectral``,
 ``periodic::tetrahedron``). This module validates options, hands arrays across and wraps the
@@ -58,7 +58,7 @@ def paw_supercell_integrals(calculation, geometry, size):
     atoms, (name, options) = atoms_from_geometry(geometry), resolve_basis(calculation._basis)
     family = pseudopotential_family(name)
     if family.name != "paw-lcao":
-        raise NotImplementedError(f"a {family.name.upper()} basis is not available for the periodic quantum methods yet: use basis='PAW-LCAO', 'NAO-AE' or a Gaussian basis")
+        raise NotImplementedError(f"a {family.name.upper()} basis is not available for the periodic quantum methods yet: use basis='PAW-LCAO', 'NAO' or a Gaussian basis")
     options = with_functional_set(family.name, options, calculation.xc)
     spinor = bool(spin_orbit_symbols(atoms, options, family.name))
     request, paths = setup_request(calculation, atoms, family, options, np.zeros(len(atoms)), spinor)
@@ -86,7 +86,7 @@ def supercell_forces(calculation, geometry, result):
     (LiH chain, 3 k-points, 4 orbitals cutting a +-k pair: net force 0.016 eV/A,
     components changing with the step, nonzero forces across a mirror plane).
     """
-    if (calculation._basis_spec or {}).get("name") == "NAO-AE": from .nao_ae_forces import quantum_forces; return quantum_forces(calculation, geometry, result)
+    if (calculation._basis_spec or {}).get("name") == "NAO": from .nao_forces import quantum_forces; return quantum_forces(calculation, geometry, result)
     result._reference.require_unsplit(result.hamiltonian, "the crystal force of a quantum method")
     raw = _native.periodic_quantum_finite_difference_forces(
         calculation.context, geometry.native(), [float(m) for m in geometry.magnetic_moments],
@@ -118,7 +118,7 @@ def check_derivatives(calculation, properties):
     Stress on a Gaussian basis is refused: a strain moves the grid's wavevectors against the
     band limit, and the set of plane waves kept changes discontinuously.
     """
-    if (calculation._basis_spec or {}).get("name") == "NAO-AE": from .nao_ae_forces import check; return check(calculation, properties)
+    if (calculation._basis_spec or {}).get("name") == "NAO": from .nao_forces import check; return check(calculation, properties)
     if "stress" in properties and calculation._basis_spec is not None:
         raise NotImplementedError("no stress for a quantum method on a crystal: a strain changes the set of plane waves inside the band limit of the supercell orbitals, so a finite difference of the energy jumps; use method='dft' or a PAW-LCAO basis for stress")
     if "forces" in properties and calculation._basis_spec is not None:
@@ -131,7 +131,7 @@ def check_derivatives(calculation, properties):
 
 
 def source(calculation):
-    """What the Bloch views read: the reference of a NAO-AE crystal, else the supercell mean field."""
+    """What the Bloch views read: the reference of a NAO crystal, else the supercell mean field."""
     return getattr(calculation, "_nao_bloch", None) or calculation.native_reference
 
 
@@ -247,7 +247,7 @@ def primitive_shells(calculation):
 
 def supercell_stress(result):
     """Return Voigt stress (Ha/Bohr^3) and populate ``result.stress_details``."""
-    if (getattr(driver := result._device(), "_basis_spec", None) or {}).get("name") == "NAO-AE" and result._reference is None: from .nao_ae_forces import quantum_forces; quantum_forces(driver, getattr(result, "_nao_ae_geometry", None) or driver._geometry, result); return result._crystal_stress  # noqa: E702
+    if (getattr(driver := result._device(), "_basis_spec", None) or {}).get("name") == "NAO" and result._reference is None: from .nao_forces import quantum_forces; quantum_forces(driver, getattr(result, "_nao_geometry", None) or driver._geometry, result); return result._crystal_stress  # noqa: E702
     if result._problem is not None:
         states = result._raw.get("states")
         if "execution" in result._raw:

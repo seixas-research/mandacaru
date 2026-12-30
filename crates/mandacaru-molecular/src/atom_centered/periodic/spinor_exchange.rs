@@ -15,6 +15,11 @@ use num_complex::Complex;
 
 type Matrix<R> = DMatrix<Complex<R>>;
 
+/// The pair densities mapped in one pass (more only when one band has more).
+const TOGETHER_PAIRS: usize = 64;
+/// The bytes the fields of those densities may hold at once.
+const FIELD_BYTES: usize = 256 << 20;
+
 /// The values of the up and down components of spinors at the points:
 /// `(up_re, up_im, down_re, down_im)`, each `points x bands`.
 type Components<R> = (DMatrix<R>, DMatrix<R>, DMatrix<R>, DMatrix<R>);
@@ -129,30 +134,44 @@ impl<R: MolecularReal> Solid<R> {
                     &mut op,
                 );
             }
-            for &j in used.iter().filter(|_| !self.fit_active()) {
-                let nj = occupations[b][j];
-                let mut rho_re = DMatrix::<R>::zeros(n, m2);
-                let mut rho_im = DMatrix::<R>::zeros(n, m2);
-                let mut pot_re = DMatrix::<R>::zeros(n, m2);
-                let mut pot_im = DMatrix::<R>::zeros(n, m2);
-                let pairs: Vec<(Vec<R>, Vec<R>)> =
-                    (0..m2).map(|a| Self::spinor_pair(&values, j, a)).collect();
+            // The pairs of many bands at once: they share the geometry of the map, and the pairs
+            // (j, a) and (a, j) of occupied bands are one real density and one odd one. A pair
+            // holds eight fields of the points here and in the map.
+            let pairs_held = TOGETHER_PAIRS.max(FIELD_BYTES / (64 * n.max(1)));
+            let together = (pairs_held / m2.max(1)).max(1);
+            let banded: &[usize] = if self.fit_active() { &[] } else { &used };
+            for group in banded.chunks(together) {
+                let pairs: Vec<(Vec<R>, Vec<R>)> = group
+                    .iter()
+                    .flat_map(|&j| (0..m2).map(move |a| (j, a)))
+                    .map(|(j, a)| Self::spinor_pair(&values, j, a))
+                    .collect();
                 let potentials = Self::pair_potentials_at(es, &self.grid, None, &pairs)?;
-                for (a, ((re, im), (vr, vi))) in pairs.iter().zip(&potentials).enumerate() {
-                    for g in 0..n {
-                        rho_re[(g, a)] = re[g] * self.weight[g];
-                        rho_im[(g, a)] = im[g] * self.weight[g];
-                        pot_re[(g, a)] = vr[g];
-                        pot_im[(g, a)] = vi[g];
+                for (at, &j) in group.iter().enumerate() {
+                    let nj = occupations[b][j];
+                    let mut rho_re = DMatrix::<R>::zeros(n, m2);
+                    let mut rho_im = DMatrix::<R>::zeros(n, m2);
+                    let mut pot_re = DMatrix::<R>::zeros(n, m2);
+                    let mut pot_im = DMatrix::<R>::zeros(n, m2);
+                    let own = at * m2..(at + 1) * m2;
+                    for (a, ((re, im), (vr, vi))) in
+                        pairs[own.clone()].iter().zip(&potentials[own]).enumerate()
+                    {
+                        for g in 0..n {
+                            rho_re[(g, a)] = re[g] * self.weight[g];
+                            rho_im[(g, a)] = im[g] * self.weight[g];
+                            pot_re[(g, a)] = vr[g];
+                            pot_im[(g, a)] = vi[g];
+                        }
                     }
-                }
-                // sum_g w conj(rho_a) V_b.
-                let mre = rho_re.transpose() * &pot_re + rho_im.transpose() * &pot_im;
-                let mim = rho_re.transpose() * &pot_im - rho_im.transpose() * &pot_re;
-                for a in 0..m2 {
-                    for bb in 0..m2 {
-                        op[(a, bb)] +=
-                            Complex::new(-frac * nj * mre[(a, bb)], -frac * nj * mim[(a, bb)]);
+                    // sum_g w conj(rho_a) V_b.
+                    let mre = rho_re.transpose() * &pot_re + rho_im.transpose() * &pot_im;
+                    let mim = rho_re.transpose() * &pot_im - rho_im.transpose() * &pot_re;
+                    for a in 0..m2 {
+                        for bb in 0..m2 {
+                            op[(a, bb)] +=
+                                Complex::new(-frac * nj * mre[(a, bb)], -frac * nj * mim[(a, bb)]);
+                        }
                     }
                 }
             }
@@ -451,18 +470,57 @@ impl<R: MolecularReal> Solid<R> {
                     (values.2[(g, j)], values.3[(g, j)])
                 }
             };
+            // The pairs of a few bands at once (their potentials and fields): they share the
+            // geometry of the map, and the real parts of (j, i) and (i, j) are one density.
+            let bands = used.len();
+            let density_bytes = points.len() * atoms * std::mem::size_of::<[R; 3]>();
+            let together = (TOGETHER_PAIRS / bands.max(1))
+                .min(FIELD_BYTES / (2 * bands.max(1) * density_bytes.max(1)))
+                .max(1);
+            // One density at a time where the fields of one band would not fit.
+            let batched = 2 * bands * density_bytes <= FIELD_BYTES;
+            let mut group_pairs: Vec<(Vec<R>, Vec<R>)> = vec![];
+            let mut group_potentials: Vec<(Vec<R>, Vec<R>)> = vec![];
+            let mut group_fields = vec![];
             for (ji, &j) in used.iter().enumerate() {
                 let nj = occupations[b][j];
-                let pairs: Vec<(Vec<R>, Vec<R>)> = (0..used.len())
-                    .map(|ii| Self::spinor_pair(&values, ji, ii))
-                    .collect();
-                let potentials = Self::pair_potentials_at(es, &self.grid, sweep, &pairs)?;
+                if ji % together == 0 {
+                    group_pairs = (ji..bands.min(ji + together))
+                        .flat_map(|j| (0..bands).map(move |i| (j, i)))
+                        .map(|(j, i)| Self::spinor_pair(&values, j, i))
+                        .collect();
+                    group_potentials =
+                        Self::pair_potentials_at(es, &self.grid, sweep, &group_pairs)?;
+                    if batched {
+                        let densities: Vec<&[R]> = group_pairs
+                            .iter()
+                            .flat_map(|(re, im)| {
+                                let imaginary = im.iter().any(|v| v.mag() > R::constant(1e-9));
+                                std::iter::once(re.as_slice())
+                                    .chain(imaginary.then_some(im.as_slice()))
+                            })
+                            .collect();
+                        group_fields = es.hartree_fields_many_at(&self.grid, &densities, sweep);
+                        group_fields.reverse();
+                    }
+                }
+                let at = (ji % together) * bands;
+                let pairs = &group_pairs[at..at + bands];
+                let potentials = &group_potentials[at..at + bands];
                 for (ii, &i) in used.iter().enumerate() {
                     let fi = occupations[b][i];
                     let (re, im) = &pairs[ii];
                     let (vr, vi) = &potentials[ii];
                     let gamma = -frac * fi * nj;
                     let imaginary = im.iter().any(|v| v.mag() > R::constant(1e-9));
+                    // In the order the densities of the group were listed.
+                    let mut fields_of = |rho: &[R]| {
+                        if batched {
+                            group_fields.pop().expect("one set of fields per density")
+                        } else {
+                            es.hartree_fields_at(&self.grid, rho, sweep)
+                        }
+                    };
                     for (q, &g) in points.iter().enumerate() {
                         for s in 0..2 {
                             let (pr, pi) = comp(s, g, ji);
@@ -471,11 +529,7 @@ impl<R: MolecularReal> Solid<R> {
                         }
                         density[g] += gamma * (re[g] * vr[q] + im[g] * vi[q]);
                     }
-                    for (a, f) in es
-                        .hartree_fields_at(&self.grid, re, sweep)
-                        .iter()
-                        .enumerate()
-                    {
+                    for (a, f) in fields_of(re).iter().enumerate() {
                         for (q, &g) in points.iter().enumerate() {
                             for k in 0..3 {
                                 field[a][g][k] += gamma * re[g] * f[q][k];
@@ -483,11 +537,7 @@ impl<R: MolecularReal> Solid<R> {
                         }
                     }
                     if imaginary {
-                        for (a, f) in es
-                            .hartree_fields_at(&self.grid, im, sweep)
-                            .iter()
-                            .enumerate()
-                        {
+                        for (a, f) in fields_of(im).iter().enumerate() {
                             for (q, &g) in points.iter().enumerate() {
                                 for k in 0..3 {
                                     field[a][g][k] += gamma * im[g] * f[q][k];

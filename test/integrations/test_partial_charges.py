@@ -24,7 +24,7 @@ def _lih():
 def test_molecular_mean_field_partial_charges_conserve_charge_and_polarity(method_scf):
     kwargs = {"xc": "lda"} if method_scf == "dft" else {}
     h2 = _h2()
-    h2.calc = Mandacaru(method=method_scf, basis={"name": "NAO-AE", "size": "SZ"}, **kwargs)
+    h2.calc = Mandacaru(method=method_scf, basis={"name": "NAO", "size": "SZ"}, **kwargs)
     h2.get_potential_energy()
     for pm in ("bader", "hirshfeld", "voronoi"):
         q = h2.calc.get_partial_charges(pm)
@@ -33,7 +33,7 @@ def test_molecular_mean_field_partial_charges_conserve_charge_and_polarity(metho
         assert abs(q[0] - q[1]) < 1e-4
 
     lih = _lih()
-    lih.calc = Mandacaru(method=method_scf, basis={"name": "NAO-AE", "size": "SZ"}, **kwargs)
+    lih.calc = Mandacaru(method=method_scf, basis={"name": "NAO", "size": "SZ"}, **kwargs)
     lih.get_potential_energy()
     for pm in ("bader", "hirshfeld", "voronoi"):
         res = lih.calc.result.partial_charges(pm)
@@ -61,7 +61,7 @@ def test_variational_quantum_algorithms_support_all_partial_charge_methods(vq_me
     atoms = _h2()
     atoms.calc = Mandacaru(
         method=vq_method,
-        basis={"name": "NAO-AE", "size": "SZ"},
+        basis={"name": "NAO", "size": "SZ"},
         **extra,
     )
     atoms.get_potential_energy()

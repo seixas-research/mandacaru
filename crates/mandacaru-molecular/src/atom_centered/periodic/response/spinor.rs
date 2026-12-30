@@ -864,7 +864,8 @@ impl<R: MolecularReal> Solid<R> {
             onset,
             transitions: nu,
             bands: vec![(occupied[0], m2 - occupied[0])],
-            volume: self.grid.cell.volume,
+            // The cell as given (on a chain or a layer `volume` is the box of the truncation).
+            volume: self.grid.cell.given_volume(),
             electrons,
             hermiticity,
             kpoints: request.mesh_points,

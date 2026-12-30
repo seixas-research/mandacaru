@@ -15,19 +15,24 @@
 //! The matrices are those of the mean-field code, in the orthonormal frame where `S = 1`; every
 //! formula takes the metric `S` explicitly. The k-point hooks are in [`bloch`].
 pub mod bloch;
+pub mod gradient;
 pub mod hamiltonian;
 pub mod image_exchange;
 pub mod localize;
+mod multipliers;
 pub mod operators;
 pub mod partition;
 pub mod potential;
 pub mod spec;
+mod spinor;
 pub mod subsystem;
 
+pub use gradient::{relaxed_embedded_densities, EmbeddedResponse};
 pub use hamiltonian::{
     ActiveOptions, EmbeddedHamiltonian, HamiltonianReport, Swap, NEAR_DEGENERACY,
 };
 pub use localize::{LocalizationFrame, Localizer, PipekMezey, Population, Spade};
+pub(crate) use multipliers::{conjugate_gradient, localization_multipliers};
 pub use operators::{
     build_projector, complement_basis, huzinaga, identity_metric, manby_miller, Matrix,
     ProjectorKind, DEFAULT_LEVEL_SHIFT,
@@ -37,6 +42,8 @@ pub use partition::{
 };
 pub use potential::EmbeddingPotential;
 pub use spec::{EmbeddedProblem, EmbeddingSpec, ReferenceKind};
+pub(crate) use spinor::spinor_localization_multipliers;
+pub use spinor::{relaxed_embedded_spinor_densities, SpinorRecord};
 pub use subsystem::EmbeddedState;
 
 use crate::real::MolecularReal;

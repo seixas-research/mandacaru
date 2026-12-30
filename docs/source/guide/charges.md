@@ -15,7 +15,7 @@ from mandacaru import Mandacaru
 
 cation = Atoms("H2", positions=[[2.5, 2.5, 2.2], [2.5, 2.5, 2.9]], cell=[5, 5, 5])
 cation.set_initial_magnetic_moments([0.5, 0.5])    # one unpaired electron
-cation.calc = Mandacaru(method="dft", xc="pbe", basis="NAO-AE",
+cation.calc = Mandacaru(method="dft", xc="pbe", basis="NAO",
                         grid_spacing=0.35, charge=1)
 cation.get_potential_energy()
 
@@ -83,10 +83,17 @@ density and `field.augmentation_charge` is the charge inside the augmentation
 spheres that the grid does not see ([Visualization](visualization.md)). The
 field can be integrated over any region of your own choosing.
 
-(charges-not-available)=
+(charges-per-atom)=
 ## Per-atom charges and moments
 
-Atomic partial charges (Hirshfeld, Voronoi, Bader), per-atom magnetic moments,
-and the `charges` and `magmoms` columns of an extended-XYZ file are not yet
-available; see [not yet available](#not-yet-available). There is no
-`atoms.get_charges()`.
+After a converged run, `calc.get_partial_charges(method)` returns the atomic partial charges
+in e, with `"bader"` (the default), `"hirshfeld"`, `"voronoi"` or `"mulliken"`, and
+`atoms.get_charges()` gives the Bader ones. `charge_analysis=` computes the listed partitions
+after every calculation into `calc.results["partial_charges"]`
+([the option](#options-reference)). `atoms.get_magnetic_moments()` returns the moment of each
+atom in Bohr magnetons, from the Hirshfeld partition of the spin density and the PAW spheres
+(zeros for a closed shell). A plane-wave calculation raises `ValueError`
+([not yet available](#not-yet-available)).
+
+`examples/electric_field/02_h2o_partial_charges_and_efield.py` compares the partitions, and
+`examples/open_shell/01_uhf_ghf_and_noncollinear.py` reads the per-atom moments of O2.

@@ -1,5 +1,5 @@
 //! The energy and analytic nuclear gradient of one excited state of a Kohn-Sham molecule of the
-//! all-electron numerical-orbital basis (`NAO-AE`, adiabatic LDA or PBE, closed shell singlet or
+//! all-electron numerical-orbital basis (`NAO`, adiabatic LDA or PBE, closed shell singlet or
 //! triplet, or unrestricted; Tamm-Dancoff or Casida), from the atom-centered engine.
 //!
 //! The Lagrangian of Furche and Ahlrichs (J. Chem. Phys. 117, 7433 (2002)) in the spin-orbital
@@ -102,8 +102,8 @@ struct ExactExchange<R: MolecularReal> {
 }
 
 impl<R: MolecularReal> ExactExchange<R> {
-    fn new(integrals: &MolecularIntegrals<R>, reference: &MeanField<R>) -> Result<Option<Self>> {
-        let (omega, fraction, eri) = match reference.functional.as_deref() {
+    fn new(integrals: &MolecularIntegrals<R>, name: Option<&str>) -> Result<Option<Self>> {
+        let (omega, fraction, eri) = match name {
             None => (0., 1., R::whole_eri(integrals)?),
             Some(name) => {
                 let Some(screening) = integrals.screening(name)? else {
@@ -295,7 +295,7 @@ pub(super) fn state_gradient<R: MolecularReal>(
         _ => None,
     };
     let x_kernel = fine_kernel.as_ref().or(kernel.as_ref());
-    let exchange = ExactExchange::new(integrals, reference)?;
+    let exchange = ExactExchange::new(integrals, name)?;
     let hubbard = AtomicHubbard::new(integrals)?;
     // The rVV10 nonlocal correlation: the engine of its coarse rule, the response of its pair sum
     // and its curve along the transition density.
@@ -350,7 +350,18 @@ pub(super) fn state_gradient<R: MolecularReal>(
         }
         Ok(out)
     };
-    let fock1 = |c: [&DMatrix<R>; 2]| fock_on(engine, kernel.as_ref(), c);
+    // The reaction field of a solvated reference: the excitation kernel holds it frozen, the
+    // orbitals respond through it and it has its own derivative along the relaxed density.
+    let reaction = integrals.reaction_about(&ground[0] + &ground[1]);
+    let fock1 = |c: [&DMatrix<R>; 2]| -> Result<[DMatrix<R>; 2]> {
+        let mut out = fock_on(engine, kernel.as_ref(), c)?;
+        if let Some(reaction) = &reaction {
+            let v = reaction.response(&integrals.context, engine, &(c[0] + c[1]))?;
+            out[0] += &v;
+            out[1] += v;
+        }
+        Ok(out)
+    };
     // The third-order Fock along the transition density.
     let fock2 = |c: [&DMatrix<R>; 2]| -> Result<[DMatrix<R>; 2]> {
         let mut out = match x_kernel {
@@ -425,7 +436,47 @@ pub(super) fn state_gradient<R: MolecularReal>(
                 .map(|(i, a)| -r[(i, a)]),
         );
     }
-    let (z, z_residual, z_iterations) = z_vector(&*hessian, &rhs, z_tolerance::<R>(), 500)?;
+    let (z, z_residual, z_iterations) = match &reaction {
+        None => z_vector(&*hessian, &rhs, z_tolerance::<R>(), 500)?,
+        Some(reaction) => {
+            // The orbital Hessian gains the reaction field of the change of the density.
+            let spins = if unrestricted { 2 } else { 1 };
+            let extra = |z: &DVector<R>| -> Result<DVector<R>> {
+                let mut total = DMatrix::<R>::zeros(m, m);
+                let mut first = 0;
+                for s in 0..spins {
+                    let block = DMatrix::from_row_slice(
+                        o[s],
+                        v[s],
+                        &z.as_slice()[first..first + o[s] * v[s]],
+                    );
+                    total += symmetric(&co[s] * block * cv[s].transpose());
+                    first += o[s] * v[s];
+                }
+                if !unrestricted {
+                    total *= two;
+                }
+                let field = reaction.response(&integrals.context, engine, &total)?;
+                let mut out = Vec::with_capacity(z.len());
+                for s in 0..spins {
+                    let block = co[s].transpose() * &field * &cv[s];
+                    out.extend(
+                        (0..o[s])
+                            .flat_map(|i| (0..v[s]).map(move |a| (i, a)))
+                            .map(|at| block[at]),
+                    );
+                }
+                Ok(DVector::from_vec(out))
+            };
+            let reacting = crate::excitations::gradient::Reacting {
+                hessian: &*hessian,
+                extra: &extra,
+            };
+            // The field's derivative comes from continuum solves of their own residual.
+            let tolerance = z_tolerance::<R>().larger(R::constant(1e-7));
+            z_vector(&reacting, &rhs, tolerance, 500)?
+        }
+    };
     drop(hessian);
     let zs: [DMatrix<R>; 2] = if unrestricted {
         let split = o[0] * v[0];
@@ -485,6 +536,21 @@ pub(super) fn state_gradient<R: MolecularReal>(
     add_into(&mut hf, &h0, one);
     add_into(&mut pulay, &p0g, one);
     add_into(&mut grid, &g0g, one);
+    // The solvent: the derivative of the solvation energy at the ground density and that of the
+    // derivative along the relaxed difference density.
+    if let Some(reaction) = &reaction {
+        add_into(
+            &mut hf,
+            &reaction.explicit(integrals, engine, reaction.density())?,
+            one,
+        );
+        let p_total = &p_r[0] + &p_r[1];
+        add_into(
+            &mut hf,
+            &reaction.explicit_along(integrals, engine, &p_total)?,
+            one,
+        );
+    }
     // The one-body part along the relaxed difference density, with the overlap term of `W`.
     // The `+U` terms depend on the geometry through the overlap alone: their derivative joins the
     // energy-weighted density as for the ground state.
@@ -531,40 +597,21 @@ pub(super) fn state_gradient<R: MolecularReal>(
     add_into(&mut grid, &x_g, half);
     // The exchange-correlation terms: the fields of the ground state against the density of the
     // direction, and the changed fields against the density of the ground state.
-    let zeros = DMatrix::<R>::zeros(m, m);
-    let place = |s: usize, d: &DMatrix<R>| -> [DMatrix<R>; 2] {
-        if s == 0 {
-            [d.clone(), zeros.clone()]
-        } else {
-            [zeros.clone(), d.clone()]
-        }
-    };
     let mut field_pass = |engine: &crate::atom_centered::Engine<R>,
                           fields: &XcFieldSet<R>,
                           densities: [&DMatrix<R>; 2],
                           weight_energy: Option<&[R]>,
                           factor: R|
      -> Result<()> {
-        let none = vec![R::ZERO; engine.grid.len()];
-        for s in 0..2 {
-            let spins = place(s, densities[s]);
-            let eps = match (s, weight_energy) {
-                (0, Some(e)) => e,
-                _ => none.as_slice(),
-            };
-            let (pu, gr) = engine_gradient::field_gradient(
-                engine,
-                basis,
-                &spins,
-                &fields.scalar[s],
-                &fields.vector[s],
-                &fields.kinetic[s],
-                eps,
-            )?;
-            add_into(&mut pulay, &pu, factor);
-            add_into(&mut grid, &gr, factor);
-        }
-        Ok(())
+        field_gradient_pass(
+            engine,
+            basis,
+            fields,
+            densities,
+            weight_energy,
+            factor,
+            (&mut pulay, &mut grid),
+        )
     };
     if let Some(kernel) = &kernel {
         let ground_fields = kernel.ground_fields(engine)?;
@@ -642,39 +689,14 @@ pub(super) fn state_gradient<R: MolecularReal>(
         // The exchange energy's derivative and that of its cross term between two sets joined
         // as columns: the fit's when the exchange is fitted (a quadratic form of the density,
         // so the cross term is the joint set's less the two alone).
-        let whole = |sets: &[DMatrix<R>], weight: R| -> Result<(Vec<R>, Vec<R>)> {
-            if !fitted {
-                return exchange_gradient(engine, basis, sets, weight, fraction, omega);
-            }
-            let filled: Vec<DMatrix<R>> = sets.iter().filter(|x| x.ncols() > 0).cloned().collect();
-            if filled.is_empty() {
-                return Ok((vec![R::ZERO; 3 * atoms], vec![R::ZERO; 3 * atoms]));
-            }
-            let ctx = &integrals.context;
-            fitted_exchange_gradient(ctx, engine, basis, &filled, weight, fraction, omega)
+        let derivative = ExchangeDerivative {
+            integrals,
+            engine,
+            fraction,
+            omega,
         };
-        let cross = |sets: &[DMatrix<R>], split: &[usize]| -> Result<(Vec<R>, Vec<R>)> {
-            if !fitted {
-                return exchange_gradient_cross(engine, basis, sets, split, fraction, omega);
-            }
-            let first: Vec<DMatrix<R>> = sets
-                .iter()
-                .zip(split)
-                .map(|(x, &s)| x.columns(0, s).into_owned())
-                .collect();
-            let second: Vec<DMatrix<R>> = sets
-                .iter()
-                .zip(split)
-                .map(|(x, &s)| x.columns(s, x.ncols() - s).into_owned())
-                .collect();
-            let (mut p, mut g) = whole(sets, R::ONE)?;
-            for part in [&first, &second] {
-                let (a, b) = whole(part, R::ONE)?;
-                add_into(&mut p, &a, -R::ONE);
-                add_into(&mut g, &b, -R::ONE);
-            }
-            Ok((p, g))
-        };
+        let whole = |sets: &[DMatrix<R>], weight: R| derivative.whole(sets, weight);
+        let cross = |sets: &[DMatrix<R>], split: &[usize]| derivative.cross(sets, split);
         let (p, g) = whole(&occupied, spin_weight)?;
         add_into(&mut pulay, &p, one);
         add_into(&mut grid, &g, one);
@@ -835,4 +857,341 @@ pub(super) fn state_gradient<R: MolecularReal>(
         z_residual,
         z_iterations,
     })
+}
+
+/// The XC fields `fields` against the density changes `densities` of the two spins (and the energy
+/// density `weight_energy` against the partition weights), added to `pulay` and `grid` times
+/// `factor`.
+fn field_gradient_pass<R: MolecularReal>(
+    engine: &crate::atom_centered::Engine<R>,
+    basis: &mandacaru_basis::Basis,
+    fields: &XcFieldSet<R>,
+    densities: [&DMatrix<R>; 2],
+    weight_energy: Option<&[R]>,
+    factor: R,
+    (pulay, grid): (&mut [R], &mut [R]),
+) -> Result<()> {
+    let zeros = DMatrix::<R>::zeros(densities[0].nrows(), densities[0].ncols());
+    let place = |s: usize, d: &DMatrix<R>| -> [DMatrix<R>; 2] {
+        if s == 0 {
+            [d.clone(), zeros.clone()]
+        } else {
+            [zeros.clone(), d.clone()]
+        }
+    };
+    let none = vec![R::ZERO; engine.grid.len()];
+    for s in 0..2 {
+        let spins = place(s, densities[s]);
+        let eps = match (s, weight_energy) {
+            (0, Some(e)) => e,
+            _ => none.as_slice(),
+        };
+        let (pu, gr) = engine_gradient::field_gradient(
+            engine,
+            basis,
+            &spins,
+            &fields.scalar[s],
+            &fields.vector[s],
+            &fields.kinetic[s],
+            eps,
+        )?;
+        add_into(pulay, &pu, factor);
+        add_into(grid, &gr, factor);
+    }
+    Ok(())
+}
+
+/// The explicit derivative of the exact-exchange energy of orbital sets (of the fit when the
+/// exchange is fitted).
+struct ExchangeDerivative<'a, R: MolecularReal> {
+    integrals: &'a MolecularIntegrals<R>,
+    engine: &'a crate::atom_centered::Engine<R>,
+    fraction: f64,
+    omega: f64,
+}
+
+impl<R: MolecularReal> ExchangeDerivative<'_, R> {
+    /// The derivative of the exchange energy of `sets` (per spin), `weight` each: the fit's when
+    /// the exchange is fitted (a quadratic form of the density, so the cross term is the joint
+    /// set's less the two alone).
+    fn whole(&self, sets: &[DMatrix<R>], weight: R) -> Result<(Vec<R>, Vec<R>)> {
+        let integrals = self.integrals;
+        let (engine, basis) = (self.engine, &integrals.basis);
+        if !integrals.fitted() {
+            return exchange_gradient(engine, basis, sets, weight, self.fraction, self.omega);
+        }
+        let atoms = integrals.geometry.numbers().len();
+        let filled: Vec<DMatrix<R>> = sets.iter().filter(|x| x.ncols() > 0).cloned().collect();
+        if filled.is_empty() {
+            return Ok((vec![R::ZERO; 3 * atoms], vec![R::ZERO; 3 * atoms]));
+        }
+        let ctx = &integrals.context;
+        fitted_exchange_gradient(
+            ctx,
+            engine,
+            basis,
+            &filled,
+            weight,
+            self.fraction,
+            self.omega,
+        )
+    }
+
+    /// The derivative of the cross term `2 Q(D_A, D_B)` between the first `split[s]` columns of
+    /// each set and the rest of them.
+    fn cross(&self, sets: &[DMatrix<R>], split: &[usize]) -> Result<(Vec<R>, Vec<R>)> {
+        let (engine, basis) = (self.engine, &self.integrals.basis);
+        if !self.integrals.fitted() {
+            return exchange_gradient_cross(engine, basis, sets, split, self.fraction, self.omega);
+        }
+        let first: Vec<DMatrix<R>> = sets
+            .iter()
+            .zip(split)
+            .map(|(x, &s)| x.columns(0, s).into_owned())
+            .collect();
+        let second: Vec<DMatrix<R>> = sets
+            .iter()
+            .zip(split)
+            .map(|(x, &s)| x.columns(s, x.ncols() - s).into_owned())
+            .collect();
+        let (mut p, mut g) = self.whole(sets, R::ONE)?;
+        for part in [&first, &second] {
+            let (a, b) = self.whole(part, R::ONE)?;
+            add_into(&mut p, &a, -R::ONE);
+            add_into(&mut g, &b, -R::ONE);
+        }
+        Ok((p, g))
+    }
+}
+
+/// The Kohn-Sham operator of an all-electron molecule at one ground density: its first-order
+/// response and the explicit derivative of `E_KS[D] + tr[X F_KS[D]]` (with no one-body part for
+/// `X` and no `+U`). The embedded force of a variational state differentiates the whole system's
+/// and the active subsystem's.
+pub(crate) struct KsResponse<'a, R: MolecularReal> {
+    integrals: &'a MolecularIntegrals<R>,
+    name: String,
+    ground: [DMatrix<R>; 2],
+    kernel: Option<XcKernel<R>>,
+    exchange: Option<ExactExchange<R>>,
+    hubbard: Option<AtomicHubbard<'a, R>>,
+    nonlocal: Option<(f64, std::sync::Arc<crate::atom_centered::Engine<R>>)>,
+    nonlocal_response: Option<NonlocalResponse<R>>,
+}
+
+type Triple<R> = (Vec<R>, Vec<R>, Vec<R>);
+
+impl<'a, R: MolecularReal> KsResponse<'a, R> {
+    /// At the spin densities `ground` (atomic basis) of functional `name`.
+    pub(crate) fn new(
+        integrals: &'a MolecularIntegrals<R>,
+        name: &str,
+        ground: [DMatrix<R>; 2],
+    ) -> Result<Self> {
+        let engine = integrals
+            .atomic
+            .as_deref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let kernel = Some(engine.xc_kernel(name, &ground)?);
+        let exchange = ExactExchange::new(integrals, Some(name))?;
+        let hubbard = AtomicHubbard::new(integrals)?;
+        let nonlocal = match mandacaru_models::functional(name)?.nonlocal_b {
+            Some(b) => Some((
+                b,
+                crate::atom_centered::kohn_sham::nonlocal_engine(integrals)?,
+            )),
+            None => None,
+        };
+        let nonlocal_response = nonlocal
+            .as_ref()
+            .map(|(b, coarse)| NonlocalResponse::new(coarse.clone(), *b, &ground));
+        Ok(Self {
+            integrals,
+            name: name.to_string(),
+            ground,
+            kernel,
+            exchange,
+            hubbard,
+            nonlocal,
+            nonlocal_response,
+        })
+    }
+
+    /// This response without the exact exchange (a spinor state adds its own, over all four
+    /// spin blocks).
+    pub(crate) fn without_exchange(mut self) -> Self {
+        self.exchange = None;
+        self
+    }
+
+    /// The change of the two spins' Fock matrices along the changes `c` of their densities (atomic
+    /// basis, symmetric).
+    pub(crate) fn fock(&self, c: [&DMatrix<R>; 2]) -> Result<[DMatrix<R>; 2]> {
+        let engine = self
+            .integrals
+            .atomic
+            .as_deref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let hartree = engine.hartree_matrix(&(c[0] + c[1]))?;
+        let mut out = [hartree.clone(), hartree];
+        if let Some(kernel) = &self.kernel {
+            let [a, b] = kernel.apply(engine, c)?;
+            out[0] += a;
+            out[1] += b;
+        }
+        if let Some(exchange) = &self.exchange {
+            let [a, b] = exchange.fock(c);
+            out[0] += a;
+            out[1] += b;
+        }
+        if let Some(hubbard) = &self.hubbard {
+            let [a, b] = hubbard.fock(c, false)?;
+            out[0] += a;
+            out[1] += b;
+        }
+        if let Some(response) = &self.nonlocal_response {
+            let both = response.apply(&(c[0] + c[1]));
+            out[0] += &both;
+            out[1] += both;
+        }
+        Ok(out)
+    }
+
+    /// The `+U` overlap matrices `Z` (`tr[Z dS]`) of `E_U[D] + tr[X V_U[D]]`, per spin; `None`
+    /// without a `+U` request.
+    pub(crate) fn hubbard_overlap(&self, x: [&DMatrix<R>; 2]) -> Result<Option<[DMatrix<R>; 2]>> {
+        let Some(hubbard) = &self.hubbard else {
+            return Ok(None);
+        };
+        let zero = DMatrix::zeros(x[0].nrows(), x[0].ncols());
+        Ok(Some(hubbard.overlap_response(
+            [&self.ground[0], &self.ground[1]],
+            x,
+            [&zero, &zero],
+            [&zero, &zero],
+        )?))
+    }
+
+    /// The Hellmann-Feynman, Pulay and grid parts (three per atom) of the explicit derivative of
+    /// `E_KS[D] + tr[X (F_KS[D] - h)]` at fixed atomic-orbital coefficients: `occupied` are the
+    /// ground density's orbitals per spin (`D = C C^T`), `x` the changes per spin.
+    pub(crate) fn explicit(
+        &self,
+        occupied: [&DMatrix<R>; 2],
+        x: [&DMatrix<R>; 2],
+    ) -> Result<Triple<R>> {
+        let integrals = self.integrals;
+        let engine = integrals
+            .atomic
+            .as_deref()
+            .ok_or_else(|| invalid("the integrals carry no atom-centered engine"))?;
+        let basis = &integrals.basis;
+        let m = integrals.m();
+        let atoms = integrals.geometry.numbers().len();
+        let (half, one) = (R::constant(0.5), R::ONE);
+        let ground = &self.ground;
+        let (mut hf, mut pulay, mut grid) = engine_gradient::gradient_with_field(
+            engine,
+            basis,
+            Some(&self.name),
+            ground,
+            &[],
+            integrals.electric_field,
+        )?;
+        // The Hartree energy `(X|D)` is the polarization of the gradient of a density.
+        let hartree =
+            |t: &DMatrix<R>| engine_gradient::hartree_gradient(engine, basis, &(t * half));
+        let d_total = &ground[0] + &ground[1];
+        let x_total = x[0] + x[1];
+        let (plus_p, plus_g) = hartree(&(&d_total + &x_total))?;
+        let (minus_p, minus_g) = hartree(&(&d_total - &x_total))?;
+        add_into(&mut pulay, &plus_p, half);
+        add_into(&mut pulay, &minus_p, -half);
+        add_into(&mut grid, &plus_g, half);
+        add_into(&mut grid, &minus_g, -half);
+        if let Some(kernel) = &self.kernel {
+            let fields = kernel.ground_fields(engine)?;
+            let along = kernel.first_fields(engine, x)?;
+            field_gradient_pass(
+                engine,
+                basis,
+                &fields,
+                x,
+                Some(&along.energy),
+                one,
+                (&mut pulay, &mut grid),
+            )?;
+            field_gradient_pass(
+                engine,
+                basis,
+                &along,
+                [&ground[0], &ground[1]],
+                None,
+                one,
+                (&mut pulay, &mut grid),
+            )?;
+        }
+        if let Some((b, coarse)) = &self.nonlocal {
+            let coarse = &**coarse;
+            let curve = nonlocal_curve(coarse, *b, ground, &x_total);
+            field_gradient_pass(
+                coarse,
+                basis,
+                &curve.ground,
+                x,
+                Some(&curve.first.energy),
+                one,
+                (&mut pulay, &mut grid),
+            )?;
+            field_gradient_pass(
+                coarse,
+                basis,
+                &curve.first,
+                [&ground[0], &ground[1]],
+                None,
+                one,
+                (&mut pulay, &mut grid),
+            )?;
+            add_into(&mut grid, &curve.force_first, one);
+            let (p, g) = engine_gradient::nonlocal_gradient(coarse, basis, *b, ground)?;
+            add_into(&mut pulay, &p, one);
+            add_into(&mut grid, &g, one);
+        }
+        if let Some(exchange) = &self.exchange {
+            let derivative = ExchangeDerivative {
+                integrals,
+                engine,
+                fraction: exchange.fraction,
+                omega: exchange.omega,
+            };
+            let sets = [occupied[0].clone(), occupied[1].clone()];
+            let (p, g) = derivative.whole(&sets, one)?;
+            add_into(&mut pulay, &p, one);
+            add_into(&mut grid, &g, one);
+            let parts: Vec<(DMatrix<R>, DMatrix<R>)> = x
+                .iter()
+                .map(|x| signed_sets(x))
+                .collect::<Result<Vec<_>>>()?;
+            for (sign, part) in [(one, 0), (-one, 1)] {
+                let joint: Vec<DMatrix<R>> = (0..2)
+                    .map(|s| {
+                        let b = if part == 0 { &parts[s].0 } else { &parts[s].1 };
+                        let o = occupied[s].ncols();
+                        let mut joint = DMatrix::zeros(m, o + b.ncols());
+                        joint.columns_mut(0, o).copy_from(occupied[s]);
+                        joint.columns_mut(o, b.ncols()).copy_from(b);
+                        joint
+                    })
+                    .collect();
+                let split = [occupied[0].ncols(), occupied[1].ncols()];
+                let (p, g) = derivative.cross(&joint, &split)?;
+                add_into(&mut pulay, &p, sign);
+                add_into(&mut grid, &g, sign);
+            }
+        }
+        hf.truncate(3 * atoms);
+        pulay.truncate(3 * atoms);
+        grid.truncate(3 * atoms);
+        Ok((hf, pulay, grid))
+    }
 }

@@ -11,19 +11,16 @@
 //! (K (R_P - S_P) | grad chi^q_P)`. The pairs at `q = 0` are those of the Gamma fit with the
 //! weights of their k-point ([`super::ri`]).
 use super::{
-    bloch,
-    ewald::Electrostatics,
     exchange::Terms,
-    lattice::KPoint,
-    ri::{Bands, Partner},
+    ri::{Bands, Partner, METRIC_FLOOR},
     ri_k::{reduced, WaveTables},
     ri_mesh::MeshPairs,
-    ri_virial::image_virial_phased,
     solid::{Solid, State},
 };
 use crate::{atom_centered::engine::column_scaled, real::MolecularReal};
-use mandacaru_math::{gemm::real_product, Result};
+use mandacaru_math::{gemm::real_product, linalg::eigen, Result};
 use nalgebra::DMatrix;
+use num_complex::Complex;
 use std::borrow::Cow;
 
 /// The grid points handled at once by the streamed sums.
@@ -262,7 +259,6 @@ impl<R: MolecularReal> Solid<R> {
             .ok_or_else(|| crate::invalid("the basis asks for no density fit"))?;
         let naux = fit.orbitals.len();
         let zeros = || DMatrix::<R>::zeros(naux, n);
-        let (chi, grad) = self.wave_basis(q)?;
         // `Phi_P = K_q chi^q_P` from its weighted table, and the inverse metric `R R^dagger`.
         let phi = self.unweighted(&tables.phi_w);
         let (rr, ri) = (&tables.root.0, &tables.root.1);
@@ -341,37 +337,14 @@ impl<R: MolecularReal> Solid<R> {
                 }
             }
         }
-        self.wave_tail((es, q), (&chi, &grad, &phi), (r_sum, gamma), stress, terms)
-    }
-
-    /// The auxiliary functions of the wave vector `q` at the grid points and their gradients (real
-    /// and imaginary parts, `naux x points`).
-    pub(super) fn wave_basis(&self, q: [f64; 3]) -> Result<(Planes<R>, Vec<Planes<R>>)> {
-        let n = self.grid.len();
-        let fit = self
-            .fit
-            .as_ref()
-            .ok_or_else(|| crate::invalid("the basis asks for no density fit"))?;
-        let naux = fit.orbitals.len();
-        let point = [KPoint {
-            fraction: q,
-            weight: 1.,
-        }];
-        let sums = bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &point)?;
-        let zeros = || DMatrix::<R>::zeros(naux, n);
-        let chi: Planes<R> = (
-            sums[0].value.re.clone(),
-            sums[0].value.im.clone().unwrap_or_else(zeros),
-        );
-        let grad: Vec<Planes<R>> = (0..3)
-            .map(|k| {
-                (
-                    sums[0].gradient[k].re.clone(),
-                    sums[0].gradient[k].im.clone().unwrap_or_else(zeros),
-                )
-            })
-            .collect();
-        Ok((chi, grad))
+        let gamma = floor_coupling_wave(tables, &r_sum, gamma)?;
+        self.wave_motion(
+            (es, q),
+            (&tables.phi_w.0, &tables.phi_w.1),
+            (r_sum, gamma),
+            stress,
+            terms,
+        )
     }
 
     /// A table weighted by the grid weights, without them.
@@ -388,87 +361,41 @@ impl<R: MolecularReal> Solid<R> {
         };
         (unweight(&weighted.0), unweight(&weighted.1))
     }
+}
 
-    /// The terms that follow from the grid functions `R_P` (`r_sum`) and the weights `Gamma` of
-    /// the metric (`S_P = sum_Q Gamma_PQ chi_Q`) of the pairs of one wave vector, added to `terms`
-    /// (everything but the action).
-    #[allow(clippy::type_complexity)]
-    pub(super) fn wave_tail(
-        &self,
-        (es, q): (&Electrostatics<R>, [f64; 3]),
-        (chi, grad, phi): (&Planes<R>, &[Planes<R>], &Planes<R>),
-        (r_sum, gamma): (Planes<R>, Planes<R>),
-        stress: bool,
-        terms: &mut Terms<R>,
-    ) -> Result<()> {
-        let n = self.grid.len();
-        let atoms = self.grid.rules.len();
-        let fit = self
-            .fit
-            .as_ref()
-            .ok_or_else(|| crate::invalid("the basis asks for no density fit"))?;
-        let naux = fit.orbitals.len();
-        let wave = es.wave(&self.grid, q);
-        // `S = Gamma chi`, `R - S`, `2 R - S` and `R - S / 2`.
-        let s_sum = product((&gamma.0, &gamma.1), (&chi.0, &chi.1));
-        let half = R::constant(0.5);
-        let two = R::constant(2.);
-        let y_sum: Planes<R> = (&r_sum.0 - &s_sum.0, &r_sum.1 - &s_sum.1);
-        let z_sum: Planes<R> = (&r_sum.0 * two - &s_sum.0, &r_sum.1 * two - &s_sum.1);
-        let omega_all = es.mean_wave(&self.grid, &wave, (&r_sum.0, &r_sum.1))?;
-        let psi_all = es.mean_wave(&self.grid, &wave, (&y_sum.0, &y_sum.1))?;
-        // The kernel is the mean of the map and its adjoint: the mean of the two orders.
-        let first =
-            es.fields_contract_wave(&self.grid, &wave, (&chi.0, &chi.1), (&z_sum.0, &z_sum.1));
-        let second =
-            es.fields_contract_wave(&self.grid, &wave, (&z_sum.0, &z_sum.1), (&chi.0, &chi.1));
-        for a in 0..atoms {
-            for g in 0..n {
-                for k in 0..3 {
-                    terms.field[a][g][k] += half * (first[a][g][k] + second[a][g][k]);
-                }
-            }
+/// [`super::ri`]'s floor coupling for a Hermitian metric: the weights `Gamma` (`conj(c^P) c^Q`)
+/// with the part that comes from the kept eigenvectors turning into the discarded ones. With
+/// `V = U l U^dagger` and `M_PQ = sum_g w R_P conj(Phi_Q)`, kept `a` and discarded `b`,
+/// `Gamma = conj(U) G U^T` with `G_ab = -(U^T M conj(U))_ab / (l_a - l_b)`.
+#[allow(clippy::type_complexity)]
+fn floor_coupling_wave<R: MolecularReal>(
+    tables: &WaveTables<R>,
+    r_sum: &Planes<R>,
+    gamma: Planes<R>,
+) -> Result<Planes<R>> {
+    let join = |re: &DMatrix<R>, im: &DMatrix<R>| {
+        Matrix::<R>::from_fn(re.nrows(), re.ncols(), |i, j| {
+            Complex::new(re[(i, j)], im[(i, j)])
+        })
+    };
+    let (values, vectors) = eigen(join(&tables.metric.0, &tables.metric.1))?;
+    let top = values.iter().copied().fold(R::ZERO, R::larger);
+    let floor = top * R::constant(METRIC_FLOOR);
+    let naux = values.len();
+    let (pr, pi) = (&tables.phi_w.0, &tables.phi_w.1);
+    let mix = join(
+        &(real_product(&r_sum.0, &pr.transpose()) + real_product(&r_sum.1, &pi.transpose())),
+        &(real_product(&r_sum.1, &pr.transpose()) - real_product(&r_sum.0, &pi.transpose())),
+    );
+    let turned = vectors.transpose() * mix * vectors.conjugate();
+    let mut coupling = Matrix::<R>::zeros(naux, naux);
+    for a in (0..naux).filter(|&a| values[a] > floor) {
+        for b in (0..naux).filter(|&b| values[b] <= floor) {
+            let v = -turned[(a, b)].unscale(values[a] - values[b]);
+            coupling[(a, b)] = v;
+            coupling[(b, a)] = v.conj();
         }
-        for p in 0..naux {
-            let atom = fit.orbitals[p].atom;
-            for g in 0..n {
-                terms.density[g] += phi.0[(p, g)] * y_sum.0[(p, g)]
-                    + phi.1[(p, g)] * y_sum.1[(p, g)]
-                    + chi.0[(p, g)] * omega_all.0[(p, g)]
-                    + chi.1[(p, g)] * omega_all.1[(p, g)];
-                let owner = self.grid.owner[g] as usize;
-                for k in 0..3 {
-                    let t = self.weight[g]
-                        * (psi_all.0[(p, g)] * grad[k].0[(p, g)]
-                            + psi_all.1[(p, g)] * grad[k].1[(p, g)]);
-                    terms.direct[atom][k] -= t;
-                    terms.direct[owner][k] += t;
-                }
-            }
-        }
-        if stress {
-            let h: Planes<R> = (&r_sum.0 - &s_sum.0 * half, &r_sum.1 - &s_sum.1 * half);
-            let cross = es.virial_cross_wave(&self.grid, &wave, (&h.0, &h.1), (&chi.0, &chi.1));
-            let rows = |m: &DMatrix<R>| -> Vec<Vec<R>> {
-                (0..naux)
-                    .map(|p| m.row(p).iter().copied().collect())
-                    .collect()
-            };
-            let (psi_re, psi_im) = (rows(&psi_all.0), rows(&psi_all.1));
-            let strain = image_virial_phased(
-                &self.grid,
-                &fit.orbitals,
-                &self.weight,
-                (&psi_re, Some((&psi_im, q))),
-                None,
-            )?;
-            for i in 0..3 {
-                for j in 0..3 {
-                    terms.virial[i][j] += cross[i][j];
-                    terms.direct_virial[i][j] += strain[i][j];
-                }
-            }
-        }
-        Ok(())
     }
+    let out = vectors.conjugate() * coupling * vectors.transpose();
+    Ok((gamma.0 + out.map(|z| z.re), gamma.1 + out.map(|z| z.im)))
 }

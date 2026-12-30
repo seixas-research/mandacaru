@@ -208,7 +208,7 @@ $$H = E_0 + \sum_k \epsilon_k \tilde n_k + \tfrac12\sum_\ell \lambda_\ell
 \Bigl(\sum_k g_{\ell k}\, \tilde n^{(\ell)}_k\Bigr)^2 .$$
 
 ```python
-calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, shots=20000,
+calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, shots=20000,
                  backend_provider="qiskit", measurement_scheme="double-factorized")
 ```
 
@@ -216,7 +216,7 @@ Everything numerical is Rust: the factorization, the Givens networks, the diagon
 observables and the assembly of the energy. The calculator measures the energy of the
 molecular Hamiltonian that the calculation built, so the energy equals the
 commuting-group energy up to the leaf truncation (leaves below `1e-8` of the largest weight
-are dropped; measured on the `NAO-AE` `SZ` basis, the discarded tensor norm is below
+are dropped; measured on the `NAO` `SZ` basis, the discarded tensor norm is below
 $10^{-16}$ for H$_2$ (4 bases) and LiH (7 bases)). `problem.factorized_measurement` reports
 the number of bases, the longest Givens network and the discarded tensor norm.
 
@@ -251,7 +251,7 @@ formed.
   basis appends its network to the ansatz, and a rotation of two neighboring modes is two
   commuting two-qubit Pauli rotations, four two-qubit gates before transpilation. The longest
   network is `problem.factorized_measurement["rotations"]` (6 for LiH in the three-orbital
-  `NAO-AE` `SZ` basis, so at most 24 more entanglers). On a processor this is the third wall, the fidelity wall,
+  `NAO` `SZ` basis, so at most 24 more entanglers). On a processor this is the third wall, the fidelity wall,
   not the second.
 * **The pool gradients of `adapt-vqe` stay on the commuting groups** while the Pauli strings of
   the commutators $[H, A_k]$ fit the `observables` budget (the commutator is not diagonal in any

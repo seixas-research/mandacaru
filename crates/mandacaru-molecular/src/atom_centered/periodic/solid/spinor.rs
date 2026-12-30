@@ -175,6 +175,13 @@ pub(in crate::atom_centered::periodic) fn assemble<R: MolecularReal>(
     out
 }
 
+/// The spinors of a single Fock build ([`Solid::spinor_fock_of`]) and what it returns.
+pub(super) struct Fixed<'a, R: MolecularReal> {
+    orbitals: &'a Matrix<R>,
+    occupied: usize,
+    built: Option<(Matrix<R>, R)>,
+}
+
 /// What the analytic forces of a converged spinor crystal differentiate: the spinors (`2m` per
 /// k-point), their levels and filling, the Hartree potential, the potentials and fluxes of the
 /// four-component exchange-correlation functional and its energy density at the points, and the
@@ -439,6 +446,40 @@ impl<R: MolecularReal> Solid<R> {
         starts: &[[f64; 3]],
         cycle: Option<(&[Matrix<R>], R)>,
     ) -> Result<(Output, SpinorState<R>)> {
+        self.solve_spinor_run(basis, options, starts, cycle, None)
+    }
+
+    /// The Fock matrix (`2m x 2m`), the electronic energy (no ion-ion term) and the point fields
+    /// of the time-reversal symmetric state that fills the first `occupied` of the spinors
+    /// `orbitals` (`2m x 2m`, S-orthonormal and complete, so that the exact exchange forms its
+    /// operator between all of them), at Gamma: one Fock build of [`Self::solve_spinor_pass`].
+    pub(super) fn spinor_fock_of(
+        &self,
+        basis: &Basis,
+        options: &Options,
+        orbitals: &Matrix<R>,
+        occupied: usize,
+    ) -> Result<(Matrix<R>, R, SpinorState<R>)> {
+        let mut fixed = Fixed {
+            orbitals,
+            occupied,
+            built: None,
+        };
+        let (_, state) = self.solve_spinor_run(basis, options, &[], None, Some(&mut fixed))?;
+        let (fock, energy) = fixed
+            .built
+            .ok_or_else(|| invalid("the spinor Fock build ran no iteration"))?;
+        Ok((fock, energy, state))
+    }
+
+    fn solve_spinor_run(
+        &self,
+        basis: &Basis,
+        options: &Options,
+        starts: &[[f64; 3]],
+        cycle: Option<(&[Matrix<R>], R)>,
+        mut fixed: Option<&mut Fixed<'_, R>>,
+    ) -> Result<(Output, SpinorState<R>)> {
         let magnetic_start = starts.iter().any(|v| v.iter().any(|c| c.abs() > 1e-12));
         if self.flip.is_some() || (self.sym.is_some() && magnetic_start && !self.axial) {
             return Err(invalid(
@@ -451,7 +492,7 @@ impl<R: MolecularReal> Solid<R> {
         let definition = mandacaru_models::functional(&options.functional)?;
         if definition.double_hybrid.is_some() {
             return Err(invalid(
-                "the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional is not built for a crystal",
+                "the periodic NAO engine has no second-order (MP2) correlation: a double-hybrid functional is not built for a crystal",
             ));
         }
         // A hybrid solves its exact exchange of one k-point on the plain point set (the pair
@@ -488,7 +529,7 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 if self.kpoints.len() != 1 && !self.fit_on_mesh() && !self.exact_on_mesh() {
                     return Err(invalid(
-                        "the periodic NAO-AE engine builds the exact exchange of one k-point (the mesh 1x1x1) only, or of a mesh by the Coulomb-metric density fit",
+                        "the periodic NAO engine builds the exact exchange of one k-point (the mesh 1x1x1) only, or of a mesh by the Coulomb-metric density fit",
                     ));
                 }
                 fraction
@@ -556,7 +597,9 @@ impl<R: MolecularReal> Solid<R> {
             .flat_map(|v| v.iter())
             .fold(0., |a: f64, v| a.max(v.abs()))
             .max(1e-12);
-        let mut fock = if options.guess.is_empty() {
+        let mut fock = if fixed.is_some() {
+            core.clone()
+        } else if options.guess.is_empty() {
             if options.solvent.is_some() {
                 let mut pre_opts = options.clone();
                 pre_opts.solvent = None;
@@ -662,13 +705,27 @@ impl<R: MolecularReal> Solid<R> {
             let mut coefficients = Vec::with_capacity(nk);
             levels.clear();
             for k in 0..nk {
+                if let Some(f) = fixed.as_deref() {
+                    coefficients.push(f.orbitals.clone());
+                    levels.push(vec![R::ZERO; m2]);
+                    continue;
+                }
                 let transformed = hermitian(&(x[k].adjoint() * &damped[k] * &x[k]));
                 let (values, vectors) = blocked_eigen(k, transformed)?;
                 coefficients.push(&x[k] * vectors);
                 levels.push(values.to_vec());
             }
-            let (occupations, mu) =
-                fill_spinor_bands(&levels, &weights, electrons, options, smeared, m2, global)?;
+            let (occupations, mu) = match fixed.as_deref() {
+                Some(f) => (
+                    vec![(0..m2)
+                        .map(|i| if i < f.occupied { R::ONE } else { R::ZERO })
+                        .collect::<Vec<R>>()],
+                    R::ZERO,
+                ),
+                None => {
+                    fill_spinor_bands(&levels, &weights, electrons, options, smeared, m2, global)?
+                }
+            };
             // The k-points whose little group the spinors keep sweep the points irreducible under
             // it; the others the whole grid.
             let active = if sym.is_some() && self.flip.is_none() {
@@ -1172,6 +1229,12 @@ impl<R: MolecularReal> Solid<R> {
                 + e_solvation
                 + R::constant(self.es.nuclear_repulsion)
                 - entropy;
+            if let Some(f) = fixed.as_deref_mut() {
+                let electronic =
+                    e_kin + e_en + e_so + e_h + xc.energy + e_exact + e_hubbard + e_solvation;
+                f.built = Some((next.swap_remove(0), electronic));
+                break;
+            }
             out.exact_exchange = e_exact.report();
             out.energy = total.report();
             out.solvation = solvation_eval.map(|s| s.state);

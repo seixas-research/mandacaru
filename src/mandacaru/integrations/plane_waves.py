@@ -206,18 +206,13 @@ def basis_report(driver, geometry, result):
 
 def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), header_written=False, scf_clock_times=()):
     """The blocks of a plane-wave run in ``targets``: ``[SYSTEM]``, ``[BASIS]``, ``[SCF SETUP]``, ``[SCF ITERATIONS]`` and ``[SCF SUMMARY]``."""
-    from ase.data import chemical_symbols
-
     from ..utils.logging import Logger
+    from .reporting import write_system
 
     solved = result._raw["plane_wave_basis"]
     with Logger(targets, n_qubits=None, append=True if header_written else None, banner=not header_written, advance_step=not header_written) as log:
         if not header_written:
-            log.write_system(
-                symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions,
-                units=geometry.units, cell=geometry.cell, pbc=geometry.pbc,
-                magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
-            )
+            write_system(log, geometry)
         log.write_basis(*basis_report(driver, geometry, result))
         log.write_block("SCF SETUP", {
             "functional": driver.xc,

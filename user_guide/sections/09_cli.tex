@@ -20,7 +20,7 @@ H 3.0000 2.2368 2.5228
 \end{shell}
 
 \begin{shell}
-mandacaru water.xyz --method rhf --basis NAO-AE
+mandacaru water.xyz --method rhf --basis NAO
 \end{shell}
 \begin{runoutput}
 {
@@ -33,7 +33,7 @@ mandacaru water.xyz --method rhf --basis NAO-AE
 With forces, a JSON report file and a run log:
 
 \begin{shell}
-mandacaru water.xyz --method dft --xc pbe --basis NAO-AE --grid-spacing 0.25 --forces --output water.json --txt water.log
+mandacaru water.xyz --method dft --xc pbe --basis NAO --grid-spacing 0.25 --forces --output water.json --txt water.log
 \end{shell}
 \begin{runoutput}
 {
@@ -69,7 +69,7 @@ Flag & Default & Sets \\
 \midrule
 \opt{--method} & \opt{dft} & the method \\
 \opt{--xc} & \opt{lda} & the functional of \opt{dft} \\
-\opt{--basis} & \opt{NAO-AE} & a basis name, without options \\
+\opt{--basis} & \opt{NAO} & a basis name, without options \\
 \opt{--grid-spacing} & \opt{0.2} & grid spacing in \AA \\
 \opt{--precision} & \opt{float64} & \opt{float64} or \opt{float32} \\
 \opt{--parallelization} & automatic & \opt{kpts=K,bands=B,threads=T} \\

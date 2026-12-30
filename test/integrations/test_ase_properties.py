@@ -209,7 +209,7 @@ def test_ase_get_charges_and_get_magnetic_moments(crystal):
     # Spin-unpolarized closed-shell molecule: zero magnetic moments.
     h2 = Atoms("H2", positions=[[0, 0, -0.37], [0, 0, 0.37]], cell=[6.0, 6.0, 6.0])
     h2.center()
-    h2.calc = Mandacaru(method="dft", xc="lda", basis={"name": "NAO-AE", "size": "SZ"}, trace=False)
+    h2.calc = Mandacaru(method="dft", xc="lda", basis={"name": "NAO", "size": "SZ"}, trace=False)
     h2.get_potential_energy()
     assert np.allclose(h2.get_magnetic_moments(), 0.0, atol=1e-12)
     assert np.allclose(h2.get_charges(), h2.calc.get_partial_charges("bader"))
@@ -218,7 +218,7 @@ def test_ase_get_charges_and_get_magnetic_moments(crystal):
     o2 = Atoms("O2", positions=[[0, 0, -0.6], [0, 0, 0.6]], cell=[6.0, 6.0, 7.0])
     o2.center()
     o2.set_initial_magnetic_moments([1.0, 1.0])
-    o2.calc = Mandacaru(method="dft", xc="lda", basis={"name": "NAO-AE", "size": "SZ"},
+    o2.calc = Mandacaru(method="dft", xc="lda", basis={"name": "NAO", "size": "SZ"},
                         grid_spacing=0.2, spin=True, trace=False)
     o2.get_potential_energy()
     m_o2 = o2.get_magnetic_moments()
@@ -270,11 +270,11 @@ def test_set_applies_validated_options_and_the_next_calculation_uses_them():
     the next energy is the one of a calculator built with the new option, never the old result."""
     def hydrogen(size):
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": size}, trace=False)
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO", "size": size}, trace=False)
         return atoms
     atoms = hydrogen("SZ")
     before = atoms.get_potential_energy()
-    finer = {"name": "NAO-AE", "size": "DZ"}
+    finer = {"name": "NAO", "size": "DZ"}
     changed = atoms.calc.set(basis=finer)
     assert changed == {"basis": finer} and atoms.calc.results == {}
     after = atoms.get_potential_energy()

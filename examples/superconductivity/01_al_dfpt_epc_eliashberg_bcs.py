@@ -1,7 +1,7 @@
-"""First-principles NAO-AE DFPT EPC, Migdal-Eliashberg, and BCS superconductivity on fcc Al + Pb benchmark.
+"""First-principles NAO DFPT EPC, Migdal-Eliashberg, and BCS superconductivity on fcc Al + Pb benchmark.
 
 Demonstrates:
-1. All-electron NAO-AE DFPT electron-phonon coupling on metallic fcc Al -> alpha^2 F(omega),
+1. All-electron NAO DFPT electron-phonon coupling on metallic fcc Al -> alpha^2 F(omega),
    Allen linewidths, lambda_{q,nu}, total lambda, omega_log, Debye temperature Theta_D,
    isotropic Migdal-Eliashberg equations, and first-principles BCS parameter approximation.
 2. Standalone isotropic Migdal-Eliashberg (Matsubara + Marsiglio-Schlossmann-Carbotte real-axis
@@ -19,12 +19,12 @@ from mandacaru import Mandacaru, solve_eliashberg
 out_dir = Path("superconductivity_output")
 out_dir.mkdir(exist_ok=True)
 
-# 1. First-principles NAO-AE DFPT + EPC + Migdal-Eliashberg + BCS on fcc Al
+# 1. First-principles NAO DFPT + EPC + Migdal-Eliashberg + BCS on fcc Al
 al = bulk("Al", "fcc", a=4.05)
 calc = Mandacaru(
     method="dft",
     xc="lda",
-    basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+    basis={"name": "NAO", "size": "SZ", "integration_level": 1},
     kpts={"size": (4, 4, 4), "gamma": True},
     smearing={"method": "fermi-dirac", "width": 0.4},
     symmetry=False,
@@ -42,7 +42,7 @@ sc_al = calc.get_superconductivity(
     fermi_velocity_ang_fs=20.2,
     fermi_bandwidth_ev=11.7,
 )
-print("=== First-Principles fcc Al (NAO-AE DFPT, 4x4x4 k / 2x2x2 q) ===")
+print("=== First-Principles fcc Al (NAO DFPT, 4x4x4 k / 2x2x2 q) ===")
 print(f"  N(E_F) [per spin] = {sc_al.spectrum['dos_ef_per_spin_ev']:.4f} states / eV / cell")
 print(f"  lambda            = {sc_al.lambda_ep:.4f}")
 print(f"  omega_log         = {sc_al.spectrum['omega_log_k']:.1f} K")

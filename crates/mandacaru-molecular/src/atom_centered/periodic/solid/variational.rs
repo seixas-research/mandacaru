@@ -4,8 +4,9 @@
 //! converged-state functional ([`super::super::gradient::derivatives_of`]) fed by a pseudo-state
 //! whose bands are the eigenvectors of one symmetric matrix of the atomic-orbital basis.
 use super::{Matrix, Solid, State};
+use crate::atom_centered::periodic::solvation::CrystalSolvationEval;
 use crate::cholesky_force::truncation_response;
-use crate::double_factorized::{pair_eri, DoubleFactorized};
+use crate::double_factorized::{pair_eri, response_eri, DoubleFactorized};
 use crate::integrals::unpack_pair;
 use crate::variational_gradient::{closed_shell, cphf};
 use crate::{atom_centered::periodic::gradient, invalid, real::MolecularReal};
@@ -14,7 +15,128 @@ use mandacaru_math::{product, Context, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
+/// The frozen reaction field of a solvated Hartree-Fock reference at Gamma, in the atomic
+/// orbitals.
+pub(super) struct ReferenceReaction<R: MolecularReal> {
+    /// The spin-summed density matrix of the reference.
+    pub density: DMatrix<R>,
+    /// The solvent's one-body potential of that density.
+    pub field: DMatrix<R>,
+    /// `G[D] - tr[D V]`: what the frozen potential leaves of the solvation free energy.
+    pub shift: R,
+    /// The continuum solution at that density.
+    pub eval: CrystalSolvationEval,
+}
+
 impl<R: MolecularReal> Solid<R> {
+    /// The reaction field of the solved `state` (Gamma, spin-restricted), `None` without a
+    /// solvent.
+    pub(super) fn reference_reaction(
+        &self,
+        state: &State<R>,
+    ) -> Result<Option<ReferenceReaction<R>>> {
+        let Some(eval) = &state.solvation else {
+            return Ok(None);
+        };
+        if std::mem::size_of::<R>() == 4 {
+            return Err(invalid(
+                "solvent= on a quantum method of a NAO crystal runs in float64 only: \
+                 use precision=\"float64\"",
+            ));
+        }
+        let c = &state.coefficients[0];
+        let mut weighted = c.clone();
+        for (i, mut column) in weighted.column_iter_mut().enumerate() {
+            column *= Complex::new(state.occupations[0][i], R::ZERO);
+        }
+        let density = (weighted * c.adjoint()).map(|z| z.re);
+        let density = (&density + density.transpose()) * R::constant(0.5);
+        let field = self.solvent_matrix(eval)?;
+        let shift = R::constant(eval.state.e_total) - density.component_mul(&field).sum();
+        Ok(Some(ReferenceReaction {
+            density,
+            field,
+            shift,
+            eval: eval.clone(),
+        }))
+    }
+
+    /// The atomic-orbital matrix of the potential of a continuum solution (or of its change):
+    /// the part on the atom-centered grid and the part through the box density.
+    pub(super) fn solvent_matrix(&self, eval: &CrystalSolvationEval) -> Result<DMatrix<R>> {
+        let Some(workspace) = self.solvation.get() else {
+            return Err(invalid("the reaction field of the ground state is missing"));
+        };
+        let n = self.grid.len();
+        let scalar: Vec<R> = eval.v_solv_atom.iter().map(|&v| R::constant(v)).collect();
+        let zero = vec![R::ZERO; n];
+        let vector = std::array::from_fn(|_| zero.clone());
+        let mut out = self
+            .potential_matrix(0, &scalar, &vector, &zero)
+            .map(|z| z.re);
+        out += workspace
+            .box_fock::<R>(0, &eval.box_potential)?
+            .map(|z| z.re);
+        Ok((&out + out.transpose()) * R::constant(0.5))
+    }
+
+    /// The derivative of the continuum solution at the density matrix `ground` along the density
+    /// matrix `x`, both real at Gamma: the potential, the gradient of the potential, the force on
+    /// the nuclei and the strain derivative. Central differences of two solves of the continuum
+    /// model, each to a residual far below the step, which moves the density by `relative` of its
+    /// largest element. `None` for a vanishing `x`.
+    pub(super) fn gamma_solvent_change(
+        &self,
+        ground: &DMatrix<R>,
+        x: &DMatrix<R>,
+        relative: R,
+    ) -> Result<Option<CrystalSolvationEval>> {
+        let Some(workspace) = self.solvation.get() else {
+            return Err(invalid("the reaction field of the ground state is missing"));
+        };
+        let largest = |a: &DMatrix<R>| a.iter().fold(R::ZERO, |m, v| m.larger(v.mag()));
+        let size = largest(x).report();
+        if size == 0. {
+            return Ok(None);
+        }
+        let step = R::constant(relative.report() * largest(ground).report() / size);
+        let at = |d: DMatrix<R>| -> Result<CrystalSolvationEval> {
+            let d = (&d + d.transpose()) * R::constant(0.5);
+            let complex = d.map(|v| Complex::new(v, R::ZERO));
+            let rho = self
+                .channel_density(std::slice::from_ref(&complex), false)?
+                .0;
+            workspace.evaluate(&self.ctx, self, &rho, &[complex], 1e-12)
+        };
+        let mut plus = at(ground + x * step)?;
+        let minus = at(ground - x * step)?;
+        let scale = 0.5 / step.report();
+        for (p, m) in plus
+            .v_solv_atom
+            .iter_mut()
+            .zip(&minus.v_solv_atom)
+            .chain(plus.box_potential.iter_mut().zip(&minus.box_potential))
+        {
+            *p = (*p - *m) * scale;
+        }
+        let rows = plus
+            .grad_v_solv_atom
+            .iter_mut()
+            .zip(&minus.grad_v_solv_atom)
+            .chain(plus.nuclear_forces.iter_mut().zip(&minus.nuclear_forces))
+            .chain(
+                plus.continuum_virial
+                    .iter_mut()
+                    .zip(&minus.continuum_virial),
+            );
+        for (p, m) in rows {
+            for k in 0..3 {
+                p[k] = (p[k] - m[k]) * scale;
+            }
+        }
+        Ok(Some(plus))
+    }
+
     /// The pseudo-state of the symmetric matrix `x` (real, atomic-orbital basis): its eigenvectors
     /// are the bands, its eigenvalues the occupations and every field of the state is zero.
     pub(super) fn pseudo_state(&self, x: &DMatrix<R>) -> Result<State<R>> {
@@ -78,7 +200,7 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>)> {
         if self.kpoints.len() != 1 {
             return Err(invalid(
-                "the variational force of a NAO-AE crystal is built at Gamma (fold the mesh into a supercell)",
+                "the variational force of a NAO crystal is built at Gamma (fold the mesh into a supercell)",
             ));
         }
         let atoms = self.grid.rules.len();
@@ -218,7 +340,7 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R)> {
         if self.kpoints.len() != 1 || state.channels != 1 {
             return Err(invalid(
-                "the variational force of a NAO-AE crystal is built at Gamma, spin-restricted",
+                "the variational force of a NAO crystal is built at Gamma, spin-restricted",
             ));
         }
         let m = self.m();
@@ -226,7 +348,7 @@ impl<R: MolecularReal> Solid<R> {
         let count = electrons.report().round() as usize;
         if (electrons.report() - count as f64).abs() > 1e-6 || count % 2 != 0 {
             return Err(invalid(
-                "the variational force of a NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
+                "the variational force of a NAO crystal needs a closed-shell solution with an even integer electron count (no smearing)",
             ));
         }
         // The orbitals of the model, whose densities these are.
@@ -241,14 +363,20 @@ impl<R: MolecularReal> Solid<R> {
         }
         let c_complex = c.clone();
         let c: DMatrix<R> = c.map(|z| z.re);
-        let h_ao = (&self.kinetic[0] + &self.nuclear[0]).map(|z| z.re);
+        // A solvated reference's reaction field is part of the model: its potential in the
+        // one-body operator, the rest of its free energy in the constant.
+        let reaction = self.reference_reaction(state)?;
+        let mut h_ao = (&self.kinetic[0] + &self.nuclear[0]).map(|z| z.re);
+        if let Some(reaction) = &reaction {
+            h_ao += &reaction.field;
+        }
         let one = c.transpose() * h_ao * &c;
         let two = self.pair_tensor(ctx, &c_complex)?;
         // `(pr|qs) = <pq|rs>`.
         let integral = |p: usize, r: usize, q: usize, s: usize| {
             two.as_slice()[((p * m + q) * m + r) * m + s].re
         };
-        let eri = pair_eri(ctx, m, integral)?;
+        let eri = response_eri(ctx, m, integral)?;
         // The two-body density the integrals are differentiated with, and what the model's energy
         // adds to the dense one at the solver's density.
         let (active_two, offset) = match factorized {
@@ -266,16 +394,48 @@ impl<R: MolecularReal> Solid<R> {
             }
         };
         let (vm, _) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
-        let nuclear = R::constant(self.es.nuclear_repulsion + vm * count as f64 / 2.);
+        let nuclear = R::constant(self.es.nuclear_repulsion + vm * count as f64 / 2.)
+            + reaction.as_ref().map_or(R::ZERO, |r| r.shift);
+        // The step of the continuum's central differences.
+        let relative = R::constant(1e-3);
+        let sym = |x: &DMatrix<R>| (x + x.transpose()) * R::constant(0.5);
+        // The response of the reaction field between the model's orbitals.
+        let respond = |x: &DMatrix<R>| -> Result<DMatrix<R>> {
+            let Some(reference) = &reaction else {
+                return Ok(DMatrix::zeros(m, m));
+            };
+            let change = &c * sym(x) * c.transpose();
+            Ok(
+                match self.gamma_solvent_change(&reference.density, &change, relative)? {
+                    Some(change) => c.transpose() * self.solvent_matrix(&change)? * &c,
+                    None => DMatrix::zeros(m, m),
+                },
+            )
+        };
+        let response: Option<cphf::Reaction<'_, R>> = match &reaction {
+            Some(_) => Some(&respond),
+            None => None,
+        };
         let identity = DMatrix::<R>::identity(m, m);
+        // The orbital response is that of the model's Fock operator `h + 2J - K`: the crystal's
+        // occupied levels also carry the isolated-hole constant `v_M` of its exchange, a constant
+        // of the idempotent density that no orbital rotation sees, so it is removed from their
+        // levels (as `spinor_model` does).
+        let shift = R::constant(vm);
+        let levels: Vec<R> = state.eigenvalues[0]
+            .iter()
+            .enumerate()
+            .map(|(p, e)| if p < count / 2 { *e - shift } else { *e })
+            .collect();
         let relaxed = closed_shell::relax(
             ctx,
             &closed_shell::ClosedShell {
+                reaction: response,
                 eri: &eri,
                 one: &one,
                 nuclear,
                 orbitals: &identity,
-                energies: &state.eigenvalues[0],
+                energies: &levels,
                 occupied: count / 2,
                 frozen: orbitals.0,
                 active: orbitals.1,
@@ -299,7 +459,6 @@ impl<R: MolecularReal> Solid<R> {
                 "the variational force of a crystal state that mixes exactly degenerate orbitals is not built",
             ));
         }
-        let sym = |x: &DMatrix<R>| (x + x.transpose()) * R::constant(0.5);
         let one_ao = &c * sym(&relaxed.gamma) * c.transpose();
         let weighted = -(&c * sym(&relaxed.sigma) * c.transpose());
         let forms: Vec<(R, DMatrix<R>)> = relaxed
@@ -307,13 +466,67 @@ impl<R: MolecularReal> Solid<R> {
             .iter()
             .map(|f| (f.lambda, &c * f.dense() * c.transpose()))
             .collect();
-        let (forces, sigma) = self.variational_forces(
+        // The reaction field moves with the atoms: the free energy of the reference density `D`
+        // plus `tr[X V[D]]` of the relaxed density `P = D + X`, whose explicit derivative is that
+        // of the free energy at `D` and its change along `X`.
+        let mut extra: Vec<(State<R>, gradient::Part)> = vec![];
+        let mut fields = vec![];
+        if let Some(reference) = &reaction {
+            let x = &one_ao - &reference.density;
+            let change = self.gamma_solvent_change(&reference.density, &x, relative)?;
+            // `D` moves in the potential of `D` and of the change, `X` in that of `D`.
+            let mut of_density = reference.eval.clone();
+            if let Some(change) = &change {
+                for (v, d) in of_density.v_solv_atom.iter_mut().zip(&change.v_solv_atom) {
+                    *v += *d;
+                }
+                for (g, d) in of_density
+                    .grad_v_solv_atom
+                    .iter_mut()
+                    .zip(&change.grad_v_solv_atom)
+                {
+                    for k in 0..3 {
+                        g[k] += d[k];
+                    }
+                }
+            }
+            for (density, eval) in [
+                (&reference.density, of_density),
+                (&x, reference.eval.clone()),
+            ] {
+                let mut pass = self.pseudo_state(density)?;
+                pass.scalar = vec![eval.v_solv_atom.iter().map(|&v| R::constant(v)).collect()];
+                pass.solvation = Some(eval);
+                extra.push((pass, gradient::Part::Field));
+            }
+            fields.push(reference.eval.clone());
+            fields.extend(change);
+        }
+        let (mut forces, mut sigma) = self.variational_forces_with(
             basis,
             &one_ao,
             &weighted,
             &forms,
             stress.then_some(count as f64),
+            extra,
         )?;
+        // The nuclei and the continuum at fixed density matrices, beside the grid's sweeps.
+        let volume = self.grid.cell.given_volume();
+        for field in &fields {
+            for (force, f) in forces.iter_mut().zip(&field.nuclear_forces) {
+                for k in 0..3 {
+                    force[k] += f[k];
+                }
+            }
+            if let Some(sigma) = &mut sigma {
+                let v = &field.continuum_virial;
+                for i in 0..3 {
+                    for j in 0..3 {
+                        sigma[i][j] += 0.5 * (v[i][j] + v[j][i]) / volume;
+                    }
+                }
+            }
+        }
         Ok((forces, sigma, relaxed.energy + offset, relaxed.stationarity))
     }
 }
@@ -325,7 +538,7 @@ impl<R: MolecularReal> Solid<R> {
 /// factorization of the tensor at the truncated leaves ([`truncation_response`]; fixed pivots and
 /// kept sets). Also returns `E_model - E_dense(Gamma')`, so that the relaxed energy of `Gamma'`
 /// plus it is the energy of the model.
-pub(super) fn factorized_density<R: MolecularReal>(
+pub(crate) fn factorized_density<R: MolecularReal>(
     ctx: &Context,
     factorized: &DoubleFactorized<R>,
     n: usize,

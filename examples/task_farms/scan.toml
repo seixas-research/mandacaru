@@ -1,0 +1,14 @@
+# A bond scan of H2: five points, one task each. See docs/source/guide/task_farms.md.
+[defaults]
+method = "rhf"
+basis = "PAW-LCAO"
+grid_spacing = 0.35
+memory_mb = 1024
+
+[scan]
+kind = "bond"
+geometry = "h2.json"
+atoms = [0, 1]
+start = 0.5
+stop = 2.5
+count = 5

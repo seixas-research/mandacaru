@@ -28,7 +28,7 @@ fn molecule(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -215,7 +215,7 @@ fn the_pair_matrix_built_on_the_wedge_is_the_whole_grid_matrix() {
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     let levels: Vec<Level> = numbers
         .iter()
@@ -397,7 +397,7 @@ fn the_float32_pair_matrix_built_on_the_wedge_is_the_float32_whole_grid_matrix()
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     let levels: Vec<Level> = numbers
         .iter()
@@ -436,7 +436,7 @@ fn the_short_range_pair_matrix_built_on_the_wedge_is_the_whole_grid_matrix() {
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     let levels: Vec<Level> = numbers
         .iter()
@@ -687,7 +687,7 @@ fn the_spinor_roots_of_a_closed_shell_carry_double_group_labels() {
 type Roots = Vec<(f64, String)>;
 
 /// The Tamm-Dancoff roots of `numbers` (positions in Angstrom, turned by `turn`) with spin-orbit
-/// (NAO-AE SZ) on the reference `reference` (`"hf"` or `"lda"`), and, with `rotations` (the
+/// (NAO SZ) on the reference `reference` (`"hf"` or `"lda"`), and, with `rotations` (the
 /// irreps of a spin triplet), the prediction of the spin-free roots: each singlet keeps its
 /// spatial irrep, and each triplet splits into its spatial irrep times those three.
 fn excitation_irreps(

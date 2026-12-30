@@ -42,21 +42,21 @@ def basis_specification(value):
         for key, val in spec.items():
             entry = val if isinstance(val, str) else dict(val).get("name")
             if lookup_family(entry) is not None:
-                raise ValueError(f"basis entry {key!r}: {entry!r} is not accepted per element; each entry of a per-element basis is 'NAO-AE' or a named Gaussian recipe (such as 'sto-3g'). "
+                raise ValueError(f"basis entry {key!r}: {entry!r} is not accepted per element; each entry of a per-element basis is 'NAO' or a named Gaussian recipe (such as 'sto-3g'). "
                                  "PAW-LCAO is one basis for every atom, with per-element choices in its options, e.g. basis={'name': 'PAW-LCAO', 'size': {'O': 'DZP', '*': 'SZ'}}")
         return {"name": "per_element", "elements": {_element_key(key): basis_specification(val) for key, val in spec.items()}}
     name = spec.pop("name")
-    if name == "NAO-AE":
-        from .models.radial import NAO_AE_DEFAULTS, ZETA_NAMES, resolve_zeta
-        if set(spec) - NAO_AE_DEFAULTS.keys():
-            raise TypeError(f"NAO-AE accepts {tuple(NAO_AE_DEFAULTS)}")
-        result = dict(NAO_AE_DEFAULTS, **spec)
+    if name == "NAO":
+        from .models.radial import NAO_DEFAULTS, ZETA_NAMES, resolve_zeta
+        if set(spec) - NAO_DEFAULTS.keys():
+            raise TypeError(f"NAO accepts {tuple(NAO_DEFAULTS)}")
+        result = dict(NAO_DEFAULTS, **spec)
         result["n_zeta"], result["n_polarization"] = size = resolve_zeta(result.pop("size"))
         if size not in ZETA_NAMES.values() or repr(result["diffuse"]) not in ("0", "1", "2"):
-            raise ValueError("NAO-AE size is SZ to QZ2P (1-4 zetas, 0-2 polarization shells) and diffuse is 0, 1 or 2")
+            raise ValueError("NAO size is SZ to QZ2P (1-4 zetas, 0-2 polarization shells) and diffuse is 0, 1 or 2")
         if result["spin_orbit"] and result["relativity"] != "scalar":
-            raise ValueError('NAO-AE spin_orbit=True needs relativity="scalar" (the ZORA spin-orbit term of the scalar-relativistic basis)')
-        result["onset"], result["width"], result["wall_radius"] = _native.nao_ae_wall_radii(result["onset"], result["width"])
+            raise ValueError('NAO spin_orbit=True needs relativity="scalar" (the ZORA spin-orbit term of the scalar-relativistic basis)')
+        result["onset"], result["width"], result["wall_radius"] = _native.nao_wall_radii(result["onset"], result["width"])
         return dict(name=name, **result)
     if name in ("per_element", "gaussian"):
         return dict(name=name, **spec)
@@ -78,7 +78,7 @@ class QubitEstimate:
     mapping: str
 
 
-def estimate_qubits(atoms, *, basis="NAO-AE", mapping="jordan_wigner", resources=None):
+def estimate_qubits(atoms, *, basis="NAO", mapping="jordan_wigner", resources=None):
     """Count the native basis without constructing molecular integrals."""
     import json
     from .structure import geometry_value

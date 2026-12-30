@@ -4,7 +4,7 @@
 //! SCF, the paramagnetic current neglected as the SCF neglects it). Its poles read no
 //! `grid_spacing`. The fields of the curve `D + t change` are linear in `t`, so the first and the
 //! second coefficients of the potentials, fluxes and kinetic potentials are the kernel's action
-//! and half the third derivative of the reduction ([`noncollinear_meta::second_change`]).
+//! and half the third derivative of the reduction ([`noncollinear_meta::second_change_on_series`]).
 use super::engine::{column_scaled, Engine};
 use super::spinor::XcFields;
 use crate::invalid;
@@ -207,7 +207,12 @@ impl<R: GridReal> SpinorMetaXc<R> {
             let Some((fields, packed)) = entry else {
                 continue;
             };
-            let p = noncollinear_meta::second_change(&functional, fields, &delta[g], [R::ZERO; 4])?;
+            let p = noncollinear_meta::second_change_on_series(
+                &functional,
+                fields,
+                &delta[g],
+                [R::ZERO; 4],
+            )?;
             Self::store(&mut out, g, &p);
             let dq = delta[g].to_array();
             let quadratic: R = (0..K)

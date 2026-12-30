@@ -8,7 +8,7 @@ separate method name.
 
 \opt{method="dft"} takes \opt{kpts}, smearing, band structures, densities of
 states, analytic forces and stress, and DFT+U through \opt{hubbard\_u}. The
-basis is \opt{NAO-AE}, PAW-LCAO or plane waves. ASE returns stress in
+basis is \opt{NAO}, PAW-LCAO or plane waves. ASE returns stress in
 eV/\AA$^3$; divide by \opt{ase.units.GPa} for GPa.
 
 \begin{python}
@@ -17,7 +17,7 @@ from mandacaru import Mandacaru
 
 si = bulk("Si", "diamond", a=5.43)
 si.calc = Mandacaru(method="dft", xc="lda",
-                    basis={"name": "NAO-AE", "size": "SZ"},
+                    basis={"name": "NAO", "size": "SZ"},
                     grid_spacing=0.3,
                     kpts={"size": (2, 2, 2), "gamma": True},
                     txt="si.log")

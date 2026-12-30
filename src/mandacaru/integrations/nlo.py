@@ -1,5 +1,5 @@
 """Calculator hand-offs for nonlinear optical properties: periodic Second-Harmonic Generation
-(``get_shg``, both ``PAW-LCAO`` and ``NAO-AE``) and molecular finite-field hyperpolarizability
+(``get_shg``, both ``PAW-LCAO`` and ``NAO``) and molecular finite-field hyperpolarizability
 (``get_hyperpolarizability``)."""
 
 from __future__ import annotations

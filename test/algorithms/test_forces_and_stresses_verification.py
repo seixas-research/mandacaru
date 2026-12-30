@@ -17,7 +17,7 @@ from mandacaru import Mandacaru
 def test_dft_molecule_unpolarized_analytic_forces():
     """Unpolarized H2 with DFT (PBE): analytic forces match numerical finite difference."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[6.0] * 3)
-    basis = {"name": "NAO-AE", "size": "SZ"}
+    basis = {"name": "NAO", "size": "SZ"}
     calc = Mandacaru(method="dft", xc="pbe", basis=basis, parallelization={"threads": 1})
     atoms.calc = calc
     analytic_forces = atoms.get_forces()
@@ -65,7 +65,7 @@ def test_dft_molecule_soc_analytic_forces():
 def test_dft_molecule_stress_raises_property_not_implemented():
     """Molecules have no periodic boundary conditions, so stress is not implemented."""
     atoms = Atoms("H2", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.74]], cell=[6.0] * 3)
-    atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "NAO-AE", "size": "SZ"})
+    atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "NAO", "size": "SZ"})
     with pytest.raises(PropertyNotImplementedError, match="periodic structures"):
         atoms.get_stress()
 

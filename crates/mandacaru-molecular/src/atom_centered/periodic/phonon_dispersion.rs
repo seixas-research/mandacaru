@@ -1,5 +1,5 @@
 //! Finite-$\mathbf{q}$ supercell phonon dispersion and real-space atomic-orbital
-//! electron–phonon coupling (AO-EPC) for all-electron `NAO-AE` crystals.
+//! electron–phonon coupling (AO-EPC) for all-electron `NAO` crystals.
 //!
 //! Performs a **single pass** of central-difference atomic displacements ($\pm h$) on an
 //! $N_1 \times N_2 \times N_3$ supercell (displacing only origin-cell atoms $\kappa \in 0..N_{\text{prim}}$,
@@ -490,7 +490,7 @@ pub(super) fn phonon_dispersion_and_epc_in<R: MolecularReal, T: GridReal>(
         }
         _ => {
             return Err(mandacaru_math::Error::Unsupported(
-                "supercell phonon dispersion + EPC requires collinear NAO-AE DFT".into(),
+                "supercell phonon dispersion + EPC requires collinear NAO DFT".into(),
             ))
         }
     };

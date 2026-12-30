@@ -54,7 +54,7 @@ fn check_origin(integrals: &MolecularIntegrals, label: &str) {
 #[test]
 fn an_origin_shift_moves_the_all_electron_integrals_by_the_identity() {
     let ctx = Context::new(Some(1), 128 << 20).unwrap();
-    check_origin(&hydrogen(&ctx), "NAO-AE H2");
+    check_origin(&hydrogen(&ctx), "NAO H2");
 }
 
 #[test]
@@ -116,7 +116,7 @@ fn check_antisymmetry(integrals: &MolecularIntegrals, label: &str, tolerance: f6
 #[test]
 fn the_gradient_integrals_are_antisymmetric() {
     let ctx = Context::new(Some(2), 512 << 20).unwrap();
-    check_antisymmetry(&hydrogen(&ctx), "NAO-AE H2", 1e-12);
+    check_antisymmetry(&hydrogen(&ctx), "NAO H2", 1e-12);
     check_antisymmetry(
         &paw_molecular_support::integrals(&ctx, &paw_molecular_support::H2, "raw"),
         "synthetic PAW H2",

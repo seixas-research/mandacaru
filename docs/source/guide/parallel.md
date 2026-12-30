@@ -212,7 +212,7 @@ atoms.calc = Mandacaru(method="dft", xc="pbe", basis={"name": "PAW-LCAO", "size"
   molecular Kohn-Sham route raise `NotImplementedError` when a checkpoint is
   asked.
 - Size, measured: the file of the molecular example in `examples/parallel`
-  (the H4 chain, `NAO-AE` `SZ`) is 8,143 bytes; the four-hydrogen chain of the checkpoint
+  (the H4 chain, `NAO` `SZ`) is 8,143 bytes; the four-hydrogen chain of the checkpoint
   tests has 123,541 bytes, mostly the history of the loop. A two-atom carbon
   crystal on 4 k-points and two spins has 1,289,104 bytes, of which the mixer
   history is most and the eigenvectors 0.65 percent.

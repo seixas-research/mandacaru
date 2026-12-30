@@ -260,6 +260,7 @@ fn relaxation(m: usize, ratio: f64, budget: Option<usize>) -> Result<Relaxation,
                 active_one: &active_one,
                 active_two: &active_two,
                 matrix_free_above: cphf::MATRIX_FREE_ABOVE,
+                reaction: None,
             },
         )
     });

@@ -105,7 +105,7 @@ pub struct Options {
     pub load_state: Option<std::path::PathBuf>,
     /// Optional implicit continuum solvent (SCCS-GPE reaction field).
     pub solvent: Option<mandacaru_periodic::solvation::SolventModel>,
-    /// Multi-level `NAO-AE` integration-grid SCF strategy (`Off`, `Cascadic`, or `VCycle`).
+    /// Multi-level `NAO` integration-grid SCF strategy (`Off`, `Cascadic`, or `VCycle`).
     pub multigrid_scf: crate::MultigridScf,
 }
 
@@ -362,7 +362,13 @@ mod density_quadrature;
 mod embedding;
 pub use embedding::EmbeddingReport;
 mod embedding_gradient;
+pub(crate) use embedding::diis_gamma;
 pub(crate) use embedding_gradient::Densities;
+pub(crate) use spinor_embedding::{
+    pair_population, partition_pairs, quaternion_of, quaternion_units, PairPartition,
+};
+pub(crate) use spinor_model::kramers_orthonormalize;
+pub(crate) use variational::factorized_density;
 mod field;
 mod finite_size;
 mod fitted;
@@ -375,6 +381,8 @@ pub(in crate::atom_centered::periodic) use kgroups::KGroup;
 pub(in crate::atom_centered::periodic) mod blocks;
 mod model;
 mod spinor;
+mod spinor_embedding;
+mod spinor_embedding_gradient;
 mod spinor_model;
 mod spinor_multigrid;
 pub(in crate::atom_centered::periodic) use spinor::assemble;
@@ -1270,7 +1278,7 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 if nk != 1 && !self.fit_on_mesh() && !self.exact_on_mesh() {
                     return Err(invalid(
-                        "the periodic NAO-AE engine builds the exact exchange of the whole k mesh (every mesh point kept, no symmetry reduction) or of a mesh by the Coulomb-metric density fit",
+                        "the periodic NAO engine builds the exact exchange of the whole k mesh (every mesh point kept, no symmetry reduction) or of a mesh by the Coulomb-metric density fit",
                     ));
                 }
                 fraction
@@ -1287,7 +1295,7 @@ impl<R: MolecularReal> Solid<R> {
         let definition = mandacaru_models::functional(&options.functional)?;
         if definition.double_hybrid.is_some() && !options.second_order {
             return Err(invalid(
-                "this route of the periodic NAO-AE engine has no second-order (MP2) correlation: a double-hybrid functional runs the energy of a restricted closed-shell crystal (collinear, on any k mesh)",
+                "this route of the periodic NAO engine has no second-order (MP2) correlation: a double-hybrid functional runs the energy of a restricted closed-shell crystal (collinear, on any k mesh)",
             ));
         }
         let nonlocal_b = definition.nonlocal_b;

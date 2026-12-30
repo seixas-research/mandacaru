@@ -98,6 +98,9 @@ pub struct ClosedShell<'a, R: MolecularReal = f64> {
     pub active_two: &'a [R],
     /// The occupied-virtual pair count above which the CPHF Hessian is not stored.
     pub matrix_free_above: usize,
+    /// The response of a solvent's frozen reaction field, in the canonical orbitals: `one` then
+    /// holds the potential of the reference density.
+    pub reaction: Option<cphf::Reaction<'a, R>>,
 }
 
 /// The relaxed densities in the canonical frame.
@@ -176,6 +179,7 @@ enum Reference<'a, R: MolecularReal> {
         c: &'a DMatrix<R>,
         o: usize,
         energies: &'a [R],
+        reaction: Option<cphf::Reaction<'a, R>>,
     },
     KohnSham {
         c: &'a DMatrix<R>,
@@ -203,7 +207,15 @@ impl<R: MolecularReal> Reference<'_, R> {
 
     fn fock_response(&self, x: &DMatrix<R>) -> Result<DMatrix<R>> {
         match self {
-            Self::HartreeFock { eri, c, .. } => Ok(fock_response(eri, c, x)),
+            Self::HartreeFock {
+                eri, c, reaction, ..
+            } => {
+                let mut out = fock_response(eri, c, x);
+                if let Some(reaction) = reaction {
+                    out += reaction(x)?;
+                }
+                Ok(out)
+            }
             Self::KohnSham { ground, .. } => Ok(&ground.fock1([x, x])?.0[0] * R::constant(0.5)),
         }
     }
@@ -215,14 +227,20 @@ impl<R: MolecularReal> Reference<'_, R> {
                 c,
                 o,
                 energies,
+                reaction,
             } => {
                 let hessian = cphf::Closed {
                     eri,
                     c,
                     o: *o,
                     energies,
+                    reaction: *reaction,
                 };
-                cphf::solve(&hessian, rhs, matrix_free_above)
+                if reaction.is_some() {
+                    cphf::resolved_conjugate_gradients(&hessian, rhs)
+                } else {
+                    cphf::solve(&hessian, rhs, matrix_free_above)
+                }
             }
             Self::KohnSham {
                 o, v, singlet, map, ..
@@ -410,6 +428,7 @@ fn relax_inner<R: MolecularReal>(
             c,
             o,
             energies: eps,
+            reaction: input.reaction,
         },
         Some((integrals, reference)) => {
             let model_kind = crate::excitations::gradient::check(
@@ -451,6 +470,15 @@ fn relax_inner<R: MolecularReal>(
         )));
     }
     let mut g = &fock * R::constant(2.);
+    // The frozen reaction field moves with the Hartree-Fock density `D`: the energy changes by
+    // `tr[(gamma - D) dV]`.
+    if let Some(reaction) = input.reaction {
+        let mut change = sym(&gamma_a);
+        for i in 0..o {
+            change[(i, i)] -= R::constant(2.);
+        }
+        add_density_response(&mut g, o, &reaction(&change)?, R::constant(1.));
+    }
     // Lambda: the coefficients of the fixed-orbital Fock matrix f^(x); sigma: of S^(x) in frame A.
     let mut lambda = DMatrix::<R>::zeros(m, m);
     let mut boys_gradient = None;

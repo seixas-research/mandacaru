@@ -1,4 +1,4 @@
-//! Double-Resonance (DR) Raman Spectroscopy for periodic `NAO-AE` crystals (graphene D, G, D',
+//! Double-Resonance (DR) Raman Spectroscopy for periodic `NAO` crystals (graphene D, G, D',
 //! 2D/G', 2D', D+D'' bands and laser-energy dispersion!).
 //!
 //! Implements the exact 4th-order Kramer–Heisenberg–Dirac (KHD) perturbation theory
@@ -712,7 +712,7 @@ fn turns<R: MolecularReal>(k: [f64; 3], r: [i32; 3]) -> R {
     k[0] * r[0] + k[1] * r[1] + k[2] * r[2]
 }
 
-/// End-to-end Double-Resonance Raman calculation for a periodic `NAO-AE` crystal!
+/// End-to-end Double-Resonance Raman calculation for a periodic `NAO` crystal!
 pub fn double_resonance_raman<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
@@ -762,7 +762,7 @@ pub fn double_resonance_raman<R: MolecularReal>(
             )?;
             let level = basis
                 .atomic_grid
-                .ok_or_else(|| invalid("double-resonance Raman requires NAO-AE basis"))?;
+                .ok_or_else(|| invalid("double-resonance Raman requires NAO basis"))?;
             let levels = problem
                 .numbers
                 .iter()
@@ -782,7 +782,7 @@ pub fn double_resonance_raman<R: MolecularReal>(
         }
         _ => {
             return Err(mandacaru_math::Error::Unsupported(
-                "double-resonance Raman requires a collinear semilocal NAO-AE DFT state".into(),
+                "double-resonance Raman requires a collinear semilocal NAO DFT state".into(),
             ))
         }
     };

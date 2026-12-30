@@ -60,19 +60,25 @@ impl<R: MolecularReal> Solid<R> {
     pub fn model(&self, ctx: &Context, state: &State<R>) -> Result<Model<R>> {
         if self.kpoints.len() != 1 || state.channels != 1 {
             return Err(invalid(
-                "the quantum model of a NAO-AE crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
+                "the quantum model of a NAO crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
             ));
         }
         let electrons: R = state.occupations[0].iter().copied().sum();
         let count = electrons.report().round();
         if (electrons.report() - count).abs() > 1e-6 || count as usize % 2 != 0 {
             return Err(invalid(
-                "the quantum model of a NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
+                "the quantum model of a NAO crystal needs a closed-shell solution with an even integer electron count (no smearing)",
             ));
         }
         let (c, unframed) = self.framed_model_orbitals(state)?;
-        let one_body = &self.kinetic[0] + &self.nuclear[0];
-        let mut model = self.model_in(ctx, &c, &one_body, count as usize, R::ZERO)?;
+        let mut one_body = &self.kinetic[0] + &self.nuclear[0];
+        // A solvated reference: its frozen reaction field is part of the model.
+        let mut extra = R::ZERO;
+        if let Some(reaction) = self.reference_reaction(state)? {
+            one_body += reaction.field.map(|v| Complex::new(v, R::ZERO));
+            extra = reaction.shift;
+        }
+        let mut model = self.model_in(ctx, &c, &one_body, count as usize, extra)?;
         model.unframed_levels = unframed;
         Ok(model)
     }
@@ -299,7 +305,7 @@ impl<R: MolecularReal> Solid<R> {
     pub fn second_order(&self, ctx: &Context, state: &State<R>, fraction: f64) -> Result<(R, R)> {
         if (self.kpoints.len() != 1 && !self.exact_on_mesh()) || state.channels != 1 {
             return Err(invalid(
-                "the second-order correlation of a NAO-AE crystal is built spin-restricted, at Gamma or on the whole k mesh",
+                "the second-order correlation of a NAO crystal is built spin-restricted, at Gamma or on the whole k mesh",
             ));
         }
         // The electrons per cell, and whole bands at every point (a metal fills the points of a
@@ -317,7 +323,7 @@ impl<R: MolecularReal> Solid<R> {
         });
         if partial || (electrons.report() - count).abs() > 1e-4 || count as usize % 2 != 0 {
             return Err(invalid(
-                "the second-order correlation of a NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
+                "the second-order correlation of a NAO crystal needs a closed-shell solution with an even integer electron count (no smearing)",
             ));
         }
         let (m, o) = (self.m(), count as usize / 2);

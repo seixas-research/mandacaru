@@ -16,6 +16,7 @@ mod device;
 pub mod farm;
 pub mod fft;
 pub mod files;
+pub mod nufft;
 pub mod gemm;
 pub mod geometry;
 pub mod grid;

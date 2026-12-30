@@ -86,7 +86,7 @@ fn real_symmetric_eigen<R: MolecularReal>(matrix: &Matrix<R>) -> Result<(Vec<R>,
 }
 
 /// Pulay DIIS extrapolation of a single Hermitian Fock matrix history.
-fn diis_gamma<R: MolecularReal>(history: &[(Matrix<R>, Matrix<R>)]) -> Matrix<R> {
+pub(crate) fn diis_gamma<R: MolecularReal>(history: &[(Matrix<R>, Matrix<R>)]) -> Matrix<R> {
     let n = history.len();
     let mut b = DMatrix::<R>::zeros(n + 1, n + 1);
     for i in 0..n {
@@ -115,7 +115,7 @@ fn diis_gamma<R: MolecularReal>(history: &[(Matrix<R>, Matrix<R>)]) -> Matrix<R>
 }
 
 /// Largest singular-value gap cut (matches `embedding::partition::largest_gap`).
-fn spade_gap_cut(sigma: &[f64], threshold: f64) -> usize {
+pub(super) fn spade_gap_cut(sigma: &[f64], threshold: f64) -> usize {
     match sigma.len() {
         0 => 0,
         1 => usize::from(sigma[0] * sigma[0] >= threshold),
@@ -198,7 +198,7 @@ impl<R: MolecularReal> Solid<R> {
         self.embedded_model_with_spec(ctx, options, state, active, &spec)
     }
 
-    /// Full projection-based embedding of a Gamma, spin-restricted, closed-shell `NAO-AE` crystal
+    /// Full projection-based embedding of a Gamma, spin-restricted, closed-shell `NAO` crystal
     /// state supporting Pipek-Mezey (`lowdin`/`mulliken`) and SPADE localization, Huzinaga and
     /// Manby-Miller level-shift projectors, embedded DFT-in-DFT SCF, strict complement-subspace
     /// projection (`gamma_B S C_A = 0`), and `frozen`/`active_orbitals` selection.
@@ -226,7 +226,7 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<(Model<R>, EmbeddingReport, Partition<R>)> {
         if self.kpoints.len() != 1 || state.channels != 1 {
             return Err(invalid(
-                "the embedding of a NAO-AE crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
+                "the embedding of a NAO crystal is built at Gamma, spin-restricted (fold the mesh into a supercell)",
             ));
         }
         if let Some(&bad) = active.iter().find(|&&a| a >= self.numbers.len()) {
@@ -245,7 +245,7 @@ impl<R: MolecularReal> Solid<R> {
                 .any(|&o| o > R::constant(1e-6) && (o - R::constant(2.)).mag() > R::constant(1e-6))
         {
             return Err(invalid(
-                "the embedding of a NAO-AE crystal needs a closed-shell solution (fixed filling)",
+                "the embedding of a NAO crystal needs a closed-shell solution (fixed filling)",
             ));
         }
         let x = self.orthogonalizer(0)?;

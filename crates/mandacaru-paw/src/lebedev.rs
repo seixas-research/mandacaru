@@ -2,11 +2,14 @@
 //! generators `(seed, weight)` with `0 <= seed[0] <= seed[1] <= seed[2]`. Four rules are kept, of
 //! degree 17, 23, 29 and 47 (110, 194, 302 and 770 points): the degrees that
 //! `local_split::invariant_angular_rule` asks for. The unit test holds each of them to a
-//! harmonic-integration error below 1e-14.
+//! harmonic-integration error below 1e-14. The atom-centered crystal grids also read degrees 59
+//! and 95 ([`sphere_rule`], tables in `fine`).
 // The tables are the stored orbit generators digit for digit: their
 // 1/sqrt(2) entries are quadrature data, not approximated constants.
 #![allow(clippy::approx_constant)]
 use nalgebra::{Matrix3, Vector3};
+
+mod fine;
 
 type OrbitTable = &'static [([f64; 3], f64)];
 
@@ -573,6 +576,11 @@ pub(super) fn octahedral_rule(
         30..=47 => LEBEDEV_47,
         _ => return None,
     };
+    Some(expand(table, frame))
+}
+
+/// Every point of the orbits of `table`, turned by `frame`.
+fn expand(table: OrbitTable, frame: &Matrix3<f64>) -> ([Vec<f64>; 3], Vec<f64>) {
     let mut directions = [Vec::new(), Vec::new(), Vec::new()];
     let mut weights = Vec::new();
     for &(seed, w) in table {
@@ -584,14 +592,19 @@ pub(super) fn octahedral_rule(
             weights.push(w);
         }
     }
-    Some((directions, weights))
+    (directions, weights)
 }
 
 /// The Lebedev rule of degree at least `degree` (the smallest of 17, 23, 29 and 47) on the unit
-/// sphere in the Cartesian frame: the directions and the weights, which sum to `4 pi`. `None` above
-/// degree 47. The public reader of the stored tables, for the atom-centered integration grids.
+/// sphere in the Cartesian frame: the directions and the weights, which sum to `4 pi`. Above
+/// degree 47 only 59 and 95 exactly are stored (the crystal grids); any other degree is `None`.
+/// The public reader of the stored tables, for the atom-centered integration grids.
 pub fn sphere_rule(degree: usize) -> Option<(Vec<[f64; 3]>, Vec<f64>)> {
-    let (directions, weights) = octahedral_rule(degree, &Matrix3::identity())?;
+    let (directions, weights) = match degree {
+        59 => expand(fine::LEBEDEV_59, &Matrix3::identity()),
+        95 => expand(fine::LEBEDEV_95, &Matrix3::identity()),
+        _ => octahedral_rule(degree, &Matrix3::identity())?,
+    };
     let points = (0..weights.len())
         .map(|k| [directions[0][k], directions[1][k], directions[2][k]])
         .collect();
@@ -604,6 +617,35 @@ mod tests {
     use mandacaru_math::angular;
     use nalgebra::{Matrix3, Rotation3, Vector3};
     use std::f64::consts::PI;
+
+    /// The crystal-grid rules against the exact integrals of even monomials,
+    /// `4 pi (a-1)!! (b-1)!! (c-1)!! / (a+b+c+1)!!`, up to their degree.
+    #[test]
+    fn the_fine_rules_integrate_monomials_up_to_their_degree() {
+        let odd_factorial = |n: u32| (1..=n).step_by(2).map(f64::from).product::<f64>();
+        let cases = [
+            (59, 1202, [[58, 0, 0], [20, 20, 18], [30, 28, 0]]),
+            (95, 3074, [[94, 0, 0], [32, 32, 30], [48, 46, 0]]),
+        ];
+        for (degree, points, monomials) in cases {
+            let (directions, weights) = super::sphere_rule(degree).unwrap();
+            assert_eq!(weights.len(), points);
+            for [a, b, c] in monomials {
+                let sum: f64 = directions
+                    .iter()
+                    .zip(&weights)
+                    .map(|(u, w)| w * u[0].powi(a) * u[1].powi(b) * u[2].powi(c))
+                    .sum();
+                let below = |n: i32| odd_factorial((n - 1).max(0) as u32);
+                let exact = 4.0 * PI * below(a) * below(b) * below(c)
+                    / odd_factorial((a + b + c + 1) as u32);
+                assert!(
+                    (sum / exact - 1.0).abs() < 1e-11,
+                    "degree {degree} monomial {a} {b} {c}: {sum:e} against {exact:e}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn lebedev_tables_integrate_harmonics_and_stay_octahedral() {

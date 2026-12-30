@@ -53,7 +53,7 @@ zero_sloc = 2959
 "basis/filtering.py" = { cmp = 3, nloops = 1, sloc = 108, category = "hand-off" }
 "basis/multizeta.py" = { addsub = 2, cmp = 1, sloc = 32, category = "hand-off" }
 "basis/relativity.py" = { sloc = 106, category = "hand-off" }
-"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 1, sloc = 1002 }
+"calculation.py" = { bi = 1, imp = 1, addsub = 3, cmp = 1, sloc = 996 }
 "circuits/profiling.py" = { imp = 4, sloc = 86 }
 "cli.py" = { arith = 1, arithmax = 1, sloc = 123 }
 "core/__init__.py" = { bi = 1, sloc = 38 }
@@ -66,7 +66,7 @@ zero_sloc = 2959
 "farm.py" = { bi = 1, aloops = 1, arith = 3, arithmax = 2, addsub = 4, cmp = 2, nloops = 1, sloc = 246 }
 "farm_scan.py" = { sloc = 83 }
 "farm_summary.py" = { dcomp = 1, bi = 1, arith = 1, arithmax = 1, addsub = 1, cmp = 1, tern = 1, sloc = 75 }
-"hubbard.py" = { bi = 1, sloc = 103 }
+"hubbard.py" = { bi = 1, sloc = 102 }
 "integrals/__init__.py" = { sloc = 2, category = "hand-off" }
 "integrals/grid.py" = { sloc = 70, category = "result-view" }
 "integrations/ase.py" = { sloc = 60 }
@@ -85,20 +85,20 @@ zero_sloc = 2959
 "integrations/history.py" = { addsub = 4, cmp = 8, nloops = 1, sloc = 92 }
 "integrations/kspace.py" = { cmp = 2, nloops = 1, sloc = 86 }
 "integrations/measurement_scheme.py" = { sloc = 36 }
-"integrations/nao_ae_bands.py" = { sloc = 16 }
-"integrations/nao_ae_crystal.py" = { sloc = 117 }
-"integrations/nao_ae_field.py" = { sloc = 21 }
-"integrations/nao_ae_forces.py" = { sloc = 28 }
-"integrations/nao_ae_spectrum.py" = { sloc = 15 }
+"integrations/nao_bands.py" = { sloc = 16 }
+"integrations/nao_crystal.py" = { sloc = 115 }
+"integrations/nao_field.py" = { sloc = 21 }
+"integrations/nao_forces.py" = { sloc = 28 }
+"integrations/nao_spectrum.py" = { sloc = 15 }
 "integrations/nlo.py" = { sloc = 72 }
 "integrations/orbital_fields.py" = { sloc = 42 }
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
 "integrations/paw_molecular.py" = { sloc = 76, category = "hand-off" }
 "integrations/plane_wave_analysis.py" = { sloc = 97 }
-"integrations/plane_waves.py" = { sloc = 144 }
+"integrations/plane_waves.py" = { sloc = 140 }
 "integrations/quasiparticle.py" = { sloc = 54 }
 "integrations/real_time.py" = { addsub = 1, sloc = 57 }
-"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 346 }
+"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 343 }
 "integrations/search.py" = { bi = 1, arith = 2, arithmax = 2, cmp = 6, nloops = 1, sloc = 136 }
 "integrations/setup_block.py" = { bi = 2, addsub = 1, sloc = 92 }
 "integrations/tapering.py" = { sloc = 13 }

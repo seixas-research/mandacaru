@@ -76,7 +76,7 @@ def eels_spectrum(calculation, q_fractional, energies=None, damping=0.5, **optio
     if not periodic:
         raise ValueError("get_eels_spectrum needs a periodic crystal")
     if state is calculation.result:
-        raise NotImplementedError("get_eels_spectrum is not built for a NAO-AE crystal; use PAW-LCAO")
+        raise NotImplementedError("get_eels_spectrum is not built for a NAO crystal; use PAW-LCAO")
     return EelsSpectrum(_native.Session.crystal_eels_spectrum(
         state, list(q_fractional), energies=energies, damping=damping,
         atomic_units=calculation._atomic_units, **options))

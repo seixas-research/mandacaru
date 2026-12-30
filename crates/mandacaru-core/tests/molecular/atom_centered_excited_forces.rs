@@ -1,5 +1,5 @@
 //! Excited-state energies and analytic forces of the all-electron numerical-orbital basis
-//! (`NAO-AE`, closed-shell LDA and PBE): the Lagrangian of the engine's own first- and third-order
+//! (`NAO`, closed-shell LDA and PBE): the Lagrangian of the engine's own first- and third-order
 //! kernels, checked by physics (a repulsive triplet pushes a bond apart, a bound singlet pulls a
 //! stretched bond in and pushes a compressed one out, the net force vanishes).
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -52,7 +52,7 @@ fn state_fitted(
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let spec = match fit {
         Some(method) => spec.replacen('{', &format!(r#"{{"fit":{{"method":"{method}"}},"#), 1),
         None => spec.to_string(),
@@ -209,7 +209,7 @@ fn the_single_root_of_a_minimal_basis_has_a_force() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-10,
@@ -335,7 +335,7 @@ fn spinor_root_against_restricted(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":1,"n_polarization":{polarization},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}}"#
+        r#"{{"name":"NAO","n_zeta":1,"n_polarization":{polarization},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}}"#
     );
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, &spec, "spectral", None).unwrap();
     let options = ScfOptions {
@@ -395,7 +395,7 @@ fn the_spinor_r2scan_triplet_of_hydrogen_is_the_restricted_triplet() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-10,
@@ -437,7 +437,7 @@ fn the_spinor_r2scan_singlet_of_hydrogen_pushes_the_bond_apart() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-9,
@@ -482,7 +482,7 @@ fn the_spinor_hse06_root_of_the_hydrogen_cation_has_the_unrestricted_force() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-9,
@@ -513,9 +513,47 @@ fn the_spinor_hse06_root_of_the_hydrogen_cation_has_the_unrestricted_force() {
     );
 }
 
+/// Without spin-orbit coupling the direction of the moment is free: the spin-flip root of H2+
+/// with `pbe` has the same force for a moment along (1, 1, 1) as along `z`, along the bond alone.
+#[test]
+fn the_spinor_pbe_force_does_not_depend_on_the_direction_of_the_moment() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![1, 1],
+        vec![[6., 6., 5.3], [6., 6., 6.7]],
+        [[12., 0., 0.], [0., 12., 0.], [0., 0., 12.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
+    let options = ScfOptions {
+        tolerance: 1e-9,
+        ..Default::default()
+    };
+    let mut request = Request::new(1);
+    request.approximation = Approximation::TammDancoff;
+    request.tolerance = 1e-8;
+    let each = 0.5 / 3f64.sqrt();
+    let tilted = integrals
+        .spinor_kohn_sham_noncollinear("pbe", 1, &[[each; 3]; 2], None, &options)
+        .unwrap();
+    let along = integrals.spinor_kohn_sham("pbe", 1, &options).unwrap();
+    assert!(tilted.converged && along.converged);
+    let [a, b] = [&tilted, &along].map(|s| excited_state(&integrals, s, &request, 0).unwrap());
+    let (a, b) = (a.gradient.total.as_slice(), b.gradient.total.as_slice());
+    assert!(b[2] > 0.1 && b[5] < -0.1, "{b:?}");
+    assert!(
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-7),
+        "{a:?} {b:?}"
+    );
+}
+
 /// A fully polarized spinor reference (H2+) with `r2scan`: the root that keeps the spin is the
-/// unrestricted route's lowest root, with its force, pushing the atoms apart. (The spin-flip root
-/// below it refuses by name: `test_nao_ae_response.py`.)
+/// unrestricted route's lowest root, with its force, pushing the atoms apart. (The force of the
+/// spin-flip root below it: `test_nao_response.py`.)
 #[test]
 fn the_spinor_r2scan_root_of_the_hydrogen_cation_has_the_unrestricted_force() {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
@@ -528,7 +566,7 @@ fn the_spinor_r2scan_root_of_the_hydrogen_cation_has_the_unrestricted_force() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-9,
@@ -574,7 +612,7 @@ fn the_spinor_hse06_singlet_of_hydrogen_pushes_the_bond_apart() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.8; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":2.0,"width":1.0,"wall_radius":3.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-9,
@@ -609,7 +647,7 @@ fn a_spinor_rvv10_reference_has_the_restricted_energy_and_force() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-9,

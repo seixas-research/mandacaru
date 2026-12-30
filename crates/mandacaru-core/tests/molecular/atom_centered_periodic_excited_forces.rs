@@ -1,4 +1,4 @@
-//! Excited-state forces of a NAO-AE crystal at Gamma (closed-shell local-density, Tamm-Dancoff
+//! Excited-state forces of a NAO crystal at Gamma (closed-shell local-density, Tamm-Dancoff
 //! singlet and triplet, with and without a `+U` shell or nonlocal correlation): the Lagrangian
 //! with its relaxed density and Z-vector on the grid of the cell, checked by physics. The lowest singlet and triplet of H2 are the repulsive
 //! `sigma_g -> sigma_u` states, so a stretched bond that the ground state pulls in is pushed
@@ -24,7 +24,7 @@ fn hydrogen(bond: f64) -> Problem {
             [a / 2., a / 2., a / 2. + bond / 2.],
         ],
         cell: [[a, 0., 0.], [0., a, 0.], [0., 0., a]],
-        spec: r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into(),
+        spec: r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into(),
         options: Options {
             functional: "lda".into(),
             tolerance: 1e-9,
@@ -206,6 +206,67 @@ fn request(tda: bool, root: usize, stress: bool) -> Request {
     }
 }
 
+/// A chain of H2 along x, `vacuum` Bohr of empty space across it (tightly confined basis).
+fn chain(vacuum: f64) -> Problem {
+    let mut problem = hydrogen(1.4);
+    problem.cell = [[4.9, 0., 0.], [0., vacuum, 0.], [0., 0., vacuum]];
+    problem.positions = vec![[0.; 3], [1.4, 0., 0.]];
+    problem.options.isolated = [false, true, true];
+    problem.spec = problem
+        .spec
+        .replace(r#""onset":4.0,"width":2.0,"wall_radius":6.0"#, TIGHT);
+    problem
+}
+
+#[test]
+fn the_excited_state_of_a_hydrogen_chain_pushes_its_bond_apart() {
+    let found = solve(&chain(20.), false);
+    // Atom 0 is driven away from atom 1 (at +x), and the chain has no transverse force.
+    let (first, second) = (found.forces[0], found.forces[1]);
+    assert!(first[0] < -0.05, "{first:?}");
+    assert!((first[0] + second[0]).abs() < 1e-6, "{first:?} {second:?}");
+    for k in 1..3 {
+        assert!(
+            first[k].abs() < 1e-6 && second[k].abs() < 1e-6,
+            "{first:?} {second:?}"
+        );
+    }
+    // The vacuum across a chain carries no interaction: the excitation does not see its size.
+    let ctx = Context::new(Some(2), 3 << 30).unwrap();
+    let wider = excited_forces::<f64>(
+        &ctx,
+        &chain(30.),
+        &Request {
+            derivatives: false,
+            ..request(true, 0, false)
+        },
+    )
+    .unwrap()
+    .1;
+    assert!((wider.omega - found.omega).abs() < 1e-8);
+}
+
+/// The exact exchange of a hybrid's excited state: the passes that share one set of pair solves.
+#[test]
+fn the_pbe0_excited_state_of_a_hydrogen_chain_pushes_its_bond_apart() {
+    let mut problem = chain(20.);
+    problem.options.functional = "pbe0".into();
+    let ctx = Context::new(Some(2), 3 << 30).unwrap();
+    let found = excited_forces::<f64>(&ctx, &problem, &request(true, 0, true))
+        .unwrap()
+        .1;
+    let (first, second) = (found.forces[0], found.forces[1]);
+    assert!(first[0] < -0.05, "{first:?}");
+    assert!((first[0] + second[0]).abs() < 1e-6, "{first:?} {second:?}");
+    // The chain is stressed along its axis alone.
+    let stress = found.stress.unwrap();
+    assert!(stress[0][0].abs() > 1e-6, "{stress:?}");
+    assert!(
+        stress[1][1].abs() < 1e-8 && stress[2][2].abs() < 1e-8,
+        "{stress:?}"
+    );
+}
+
 /// Without spin-orbit coupling of note (hydrogen) the spinor states are the three triplets and
 /// then the collinear singlet, whose force and stress the spinor route must give again.
 fn spinor_matches_singlet(tda: bool, a: f64, set: impl Fn(&mut Options)) {
@@ -263,10 +324,9 @@ fn spinor_singlet_force(a: f64, confinement: &str, set: impl Fn(&mut Options)) -
         o.tolerance = 1e-7;
         set(o);
     });
-    problem.spec = problem.spec.replace(
-        r#""onset":4.0,"width":2.0,"wall_radius":6.0"#,
-        confinement,
-    );
+    problem.spec = problem
+        .spec
+        .replace(r#""onset":4.0,"width":2.0,"wall_radius":6.0"#, confinement);
     let ctx = Context::new(Some(2), 3 << 30).unwrap();
     excited_forces::<f64>(&ctx, &problem, &request(true, 3, false))
         .unwrap()
@@ -300,10 +360,10 @@ fn the_nonlocal_correlation_enters_the_spinor_excited_state_force_of_a_hydrogen_
 
 #[test]
 fn hse06_enters_the_spinor_excited_state_force_of_a_hydrogen_cell() {
-    // The screened exchange is the costliest of these routes: the basis is confined further and
-    // the cube is wider, so that fewer lattice images overlap.
+    // The screened exchange is the costliest of these routes: the cube is small, because its
+    // long-range part is summed over reciprocal vectors whose number grows with the volume.
     let confinement = r#""onset":1.5,"width":1.0,"wall_radius":2.5"#;
-    check_inversion_pair(&spinor_singlet_force(5., confinement, |o| {
+    check_inversion_pair(&spinor_singlet_force(4., confinement, |o| {
         o.functional = "hse06".into()
     }));
 }

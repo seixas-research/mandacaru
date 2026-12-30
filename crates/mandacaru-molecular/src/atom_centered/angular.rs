@@ -4,9 +4,38 @@ use mandacaru_math::{Real, Result};
 use std::f64::consts::PI;
 
 /// A rule on the unit sphere: directions and weights that sum to `4 pi`.
+///
+/// A rule may be made of radial blocks, each a whole rule of its own on a slice of `direction`
+/// and `weight`: `blocks[i] = (radius, end)` is the slice that ends at `end` (and starts where the
+/// block before ends) for the shells of radius below `radius` (Bohr). A plain rule is one block.
 pub struct Sphere<R = f64> {
     pub direction: Vec<[R; 3]>,
     pub weight: Vec<R>,
+    pub blocks: Vec<(f64, usize)>,
+}
+
+impl<R> Sphere<R> {
+    /// One rule, serving every radius.
+    pub fn single(direction: Vec<[R; 3]>, weight: Vec<R>) -> Self {
+        let blocks = vec![(f64::INFINITY, weight.len())];
+        Self {
+            direction,
+            weight,
+            blocks,
+        }
+    }
+
+    /// The indices of the directions of the shell of radius `r` (Bohr).
+    pub fn shell(&self, r: f64) -> std::ops::Range<usize> {
+        let mut start = 0;
+        for &(radius, end) in &self.blocks {
+            if r < radius {
+                return start..end;
+            }
+            start = end;
+        }
+        0..0
+    }
 }
 
 impl Sphere {
@@ -15,39 +44,64 @@ impl Sphere {
         Sphere {
             direction: self.direction.iter().map(|d| d.map(R::constant)).collect(),
             weight: self.weight.iter().map(|&w| R::constant(w)).collect(),
+            blocks: self.blocks.clone(),
         }
     }
 }
 
-/// Degree of the product rule of a crystal at level 2 (36 x 72 = 2592 points).
-const PERIODIC_FINE: usize = 71;
-
 impl Sphere {
-    /// The angular rule of a crystal for a level of Lebedev degree `degree`, turned into the frame
-    /// `[e1, e2, e3]` when it is a product rule. Up to degree 29 it is the stored Lebedev rule; at
-    /// 47 (level 2) it is the product rule of degree [`PERIODIC_FINE`]. A crystal needs more
-    /// there than a molecule: the walls of the confined functions of many neighbors cross each
-    /// atom's spheres, and Lebedev 47 leaves frozen-phonon frequencies 8 to 14 % off.
-    pub fn periodic(degree: usize) -> Result<Self> {
-        if degree < 47 {
-            Self::new(degree)
-        } else {
-            let axes = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
-            Ok(Self::periodic_hexagonal(degree, axes))
+    /// `core` inside `radius` (Bohr), `outer` beyond.
+    fn shelled(radius: f64, core: Self, outer: Self) -> Self {
+        let mut direction = core.direction;
+        let mut weight = core.weight;
+        let inner = weight.len();
+        direction.extend(outer.direction);
+        weight.extend(outer.weight);
+        let blocks = vec![(radius, inner), (f64::INFINITY, weight.len())];
+        Self {
+            direction,
+            weight,
+            blocks,
         }
     }
 
-    /// The hexagonal rule that goes with [`Self::periodic`] for the same level.
-    pub fn periodic_hexagonal(degree: usize, frame: [[f64; 3]; 3]) -> Self {
-        let degree = if degree < 47 { degree } else { PERIODIC_FINE };
-        Self::hexagonal(degree, frame)
+    /// The angular rule of a crystal for a level of Lebedev degree `degree`. Level 0 (degree 23)
+    /// keeps the stored rule. A crystal needs more than a molecule at the other levels: the walls
+    /// of the confined functions of many neighbors cross each atom's spheres, and Lebedev 29 and
+    /// 47 leave frozen-phonon frequencies up to 56 and 11 % off. Within 1 Bohr of its own
+    /// nucleus a shell keeps the level's degree (the integrand is nearly spherical there);
+    /// beyond, level 1 takes Lebedev 59 and level 2 Lebedev 95. All are invariant under the
+    /// cubic group.
+    pub fn periodic(degree: usize) -> Result<Self> {
+        let outer = match degree {
+            29 => 59,
+            47 => 95,
+            _ => return Self::new(degree),
+        };
+        Ok(Self::shelled(1.0, Self::new(degree)?, Self::new(outer)?))
     }
 
-    /// The rule exact to at least `degree` (17, 23, 29 or 47 are kept).
+    /// The hexagonal rule that goes with [`Self::periodic`] for the same level: product rules,
+    /// of degree 29 inside 1 Bohr and beyond it 59 at level 1 and 71 at level 2.
+    pub fn periodic_hexagonal(degree: usize, frame: [[f64; 3]; 3]) -> Self {
+        let outer = match degree {
+            29 => 59,
+            47 => 71,
+            _ => return Self::hexagonal(degree, frame),
+        };
+        Self::shelled(
+            1.0,
+            Self::hexagonal(29, frame),
+            Self::hexagonal(outer, frame),
+        )
+    }
+
+    /// The rule exact to at least `degree` (17, 23, 29 or 47 are kept), or the finer rule of
+    /// degree 59 or 95.
     pub fn new(degree: usize) -> Result<Self> {
         let (direction, weight) = mandacaru_paw::lebedev::sphere_rule(degree)
-            .ok_or_else(|| invalid("no angular rule of that degree (at most 47)"))?;
-        Ok(Self { direction, weight })
+            .ok_or_else(|| invalid("no angular rule of that degree"))?;
+        Ok(Self::single(direction, weight))
     }
 
     /// A Gauss-Legendre in `cos(theta)` times uniform azimuthal `phi` product rule on the unit
@@ -78,7 +132,7 @@ impl Sphere {
                 weight.push(w);
             }
         }
-        Self { direction, weight }
+        Self::single(direction, weight)
     }
 }
 
@@ -129,10 +183,28 @@ pub fn count(lmax: usize) -> usize {
     (lmax + 1) * (lmax + 1)
 }
 
+/// `(N_lm, sqrt(2) N_lm)` of the real harmonics, `[l][m]`: they depend on the degree and order
+/// alone, and a Hartree map asks for the harmonics at every point of every atom.
+static NORMS: std::sync::LazyLock<[[(f64, f64); 32]; 32]> = std::sync::LazyLock::new(|| {
+    let mut table = [[(0., 0.); 32]; 32];
+    for (l, row) in table.iter_mut().enumerate() {
+        for (m, entry) in row.iter_mut().enumerate().take(l + 1) {
+            let mut ratio = 1.0f64;
+            for k in l - m + 1..=l + m {
+                ratio /= k as f64;
+            }
+            let norm = ((2 * l + 1) as f64 / (4. * PI) * ratio).sqrt();
+            *entry = (norm, norm * std::f64::consts::SQRT_2);
+        }
+    }
+    table
+});
+
 /// The orthonormal real harmonics `Y_lm(u)` of a unit vector, `l = 0..=lmax`, in the order
 /// `l^2 + l + m` (`m` from `-l` to `l`; `m < 0` the sine-like). `out` has `count(lmax)` entries.
 pub fn harmonics<R: Real>(lmax: usize, u: [R; 3], out: &mut [R]) {
     let [x, y, z] = u;
+    let norms = &*NORMS;
     // (x + i y)^m as (cos-like, sin-like) of the unit vector (the sin^m is inside).
     let (mut cm, mut sm) = (R::ONE, R::ZERO);
     let mut double_factorial = 1.0f64;
@@ -154,16 +226,12 @@ pub fn harmonics<R: Real>(lmax: usize, u: [R; 3], out: &mut [R]) {
                 / R::constant((l - m) as f64);
         }
         for l in m..=lmax {
-            let mut ratio = 1.0f64;
-            for k in l - m + 1..=l + m {
-                ratio /= k as f64;
-            }
-            let norm = ((2 * l + 1) as f64 / (4. * PI) * ratio).sqrt();
+            let (norm, doubled) = norms[l][m];
             let index = l * l + l;
             if m == 0 {
                 out[index] = R::constant(norm) * q[l];
             } else {
-                let scale = R::constant(norm * std::f64::consts::SQRT_2) * q[l];
+                let scale = R::constant(doubled) * q[l];
                 out[index + m] = scale * cm;
                 out[index - m] = scale * sm;
             }
@@ -181,8 +249,17 @@ pub fn harmonics_with_gradient<R: Real>(
     gradient: &mut [Vec<R>; 3],
 ) {
     let [x, y, z] = u;
+    let norms = &*NORMS;
     let n = count(lmax);
-    let mut raw = vec![[R::ZERO; 3]; n];
+    // On the stack up to degree 15: a force pass calls this at every point of every atom.
+    let mut small = [[R::ZERO; 3]; 256];
+    let mut large = Vec::new();
+    let raw: &mut [[R; 3]] = if n <= small.len() {
+        &mut small[..n]
+    } else {
+        large.resize(n, [R::ZERO; 3]);
+        &mut large
+    };
     let (mut cm, mut sm) = (R::ONE, R::ZERO);
     let (mut cm1, mut sm1) = (R::ZERO, R::ZERO);
     let mut double_factorial = 1.0f64;
@@ -214,17 +291,13 @@ pub fn harmonics_with_gradient<R: Real>(
             dq[l] = (a * (q[l - 1] + z * dq[l - 1]) - b * dq[l - 2]) / c;
         }
         for l in m..=lmax {
-            let mut ratio = 1.0f64;
-            for k in l - m + 1..=l + m {
-                ratio /= k as f64;
-            }
-            let norm = ((2 * l + 1) as f64 / (4. * PI) * ratio).sqrt();
+            let (norm, doubled) = norms[l][m];
             let index = l * l + l;
             if m == 0 {
                 value[index] = R::constant(norm) * q[l];
                 raw[index] = [R::ZERO, R::ZERO, R::constant(norm) * dq[l]];
             } else {
-                let scale = R::constant(norm * std::f64::consts::SQRT_2);
+                let scale = R::constant(doubled);
                 value[index + m] = scale * q[l] * cm;
                 value[index - m] = scale * q[l] * sm;
                 raw[index + m] = [
@@ -252,20 +325,26 @@ pub fn harmonics_with_gradient<R: Real>(
 mod tests {
     use super::*;
 
-    /// The level-2 rule of a crystal keeps the harmonics up to the level's multipole cutoff (16)
-    /// orthonormal and maps onto itself under a 4-fold turn and the inversion.
+    /// Beyond its inner radius the level-2 rule of a crystal keeps the harmonics up to the
+    /// level's multipole cutoff (16) orthonormal, and every block maps onto itself under the
+    /// three-fold turn about the cube diagonal, a four-fold turn and the inversion (the cubic
+    /// group).
     #[test]
-    fn the_periodic_fine_rule_integrates_multipoles_and_keeps_a_fourfold_axis() {
+    fn the_periodic_rules_integrate_multipoles_and_keep_the_cubic_group() {
+        let level1 = Sphere::periodic(29).unwrap();
+        assert_eq!(level1.shell(0.9), 0..302);
+        assert_eq!(level1.shell(1.1), 302..302 + 1202);
         let sphere = Sphere::periodic(47).unwrap();
-        assert_eq!(sphere.weight.len(), 36 * 72);
+        assert_eq!(sphere.shell(0.5), 0..770);
+        assert_eq!(sphere.shell(1.5), 770..770 + 3074);
         let n = count(16);
         let mut gram = vec![0.; n * n];
         let mut y = vec![0.; n];
-        for (&u, &w) in sphere.direction.iter().zip(&sphere.weight) {
-            harmonics(16, u, &mut y);
+        for d in sphere.shell(1.5) {
+            harmonics(16, sphere.direction[d], &mut y);
             for i in 0..n {
                 for j in 0..n {
-                    gram[i * n + j] += w * y[i] * y[j];
+                    gram[i * n + j] += sphere.weight[d] * y[i] * y[j];
                 }
             }
         }
@@ -274,12 +353,14 @@ mod tests {
             .fold(0., f64::max);
         assert!(worst < 1e-9, "{worst}");
         let generators = [
+            [[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]],
             [[0., -1., 0.], [1., 0., 0.], [0., 0., 1.]],
             [[-1., 0., 0.], [0., -1., 0.], [0., 0., -1.]],
         ];
         for s in generators {
             let map = crate::atom_centered::periodic::grid::direction_map(&sphere, &s).unwrap();
             for (i, &j) in map.iter().enumerate() {
+                assert_eq!(sphere.shell(0.5).contains(&i), j < 770);
                 assert!((sphere.weight[i] - sphere.weight[j as usize]).abs() < 1e-15);
             }
         }

@@ -100,7 +100,7 @@ _H2_RUN = """
         atoms.center(vacuum=3.0)
         return atoms
     atoms = _h2()
-    calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
+    calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"}, grid_spacing=0.4,
                      trace=False, profile=False, max_iterations=3)
     atoms.calc = calc
     atoms.get_total_energy()
@@ -125,7 +125,7 @@ _H2_RUN = """
 def h2_run():
     """An exact local ADAPT-VQE run on H2 (the driver keeps its ansatz)."""
     atoms = _h2()
-    calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4,
+    calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"}, grid_spacing=0.4,
                      trace=False, profile=False, max_iterations=3)
     atoms.calc = calc
     atoms.get_total_energy()
@@ -160,14 +160,14 @@ class TestRegistry:
 class TestDriverConfiguration:
     def test_hardware_requires_shots(self):
         with pytest.raises(ValueError, match="shots > 0"):
-            Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+            Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                       device="ibm-quantum")
         with pytest.raises(ValueError, match="shots > 0"):
-            Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, device="ibm_kingston",
+            Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, device="ibm_kingston",
                       trace=False)
 
     def test_ibm_device_configures_the_qiskit_provider(self):
-        driver = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+        driver = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                            device="ibm_kingston", shots=1024, trace=False,
                            backend_options={"instance": "crn:x"})
         assert driver._execute_circuits is True
@@ -178,10 +178,10 @@ class TestDriverConfiguration:
         assert provider.precision == pytest.approx(1 / 32)
 
     def test_exact_qiskit_path_is_unchanged(self):
-        driver = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+        driver = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                            trace=False)
         assert driver._execute_circuits is False and driver.provider is None
-        exact = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+        exact = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                           trace=False, execute_circuits=True)
         assert isinstance(exact.provider, QiskitProvider)
         assert exact._shots == 0 and exact.provider.shots == 0
@@ -189,7 +189,7 @@ class TestDriverConfiguration:
 
     def test_shots_refused_for_cirq(self):
         with pytest.raises(ValueError, match="Cirq currently supports exact"):
-            Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+            Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                       backend_provider="cirq", shots=100, trace=False)
 
 
@@ -347,7 +347,7 @@ class TestDriversEndToEnd:
         # run sits ~2 sigma from the tolerance and fails every so often.  The
         # test is about the shot-based path running end to end and landing near
         # the exact answer, not about the size of a particular noise draw.
-        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                                grid_spacing=0.4, trace=False, profile=False,
                                max_iterations=3, device="AER_simulator",
                                shots=4096, optimizer=COBYLA_OPT,
@@ -361,7 +361,7 @@ class TestDriversEndToEnd:
     def test_vqe_on_a_fake_ibm_backend(self):
         out = _isolated(_H2_RUN + """
     atoms = _h2()
-    atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.4, trace=False,
+    atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, grid_spacing=0.4, trace=False,
                            device="fake_manila", shots=4096,
                            optimizer={"method": "COBYLA", "maxiter": 20,
                                       "tol": 1e-12})

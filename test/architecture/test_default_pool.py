@@ -84,7 +84,7 @@ def test_an_unknown_pool_still_raises():
 def test_the_resolved_pool_reaches_the_solver_and_the_log(tmp_path):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
     atoms.center(vacuum=3.0)
-    atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False,
+    atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"}, trace=False,
                            profile=False, max_iterations=1, txt=str(tmp_path / "run.log"))
     atoms.get_total_energy()
     labels = atoms.calc.problem.pool_labels
@@ -97,7 +97,7 @@ def test_the_resolved_pool_reaches_the_solver_and_the_log(tmp_path):
 def test_the_singlet_pool_runs_through_the_calculator_and_reaches_the_log(tmp_path):
     atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
     atoms.center(vacuum=3.0)
-    atoms.calc = Mandacaru(method="adapt-vqe", pool="singlet", basis={"name": "NAO-AE", "size": "SZ"},
+    atoms.calc = Mandacaru(method="adapt-vqe", pool="singlet", basis={"name": "NAO", "size": "SZ"},
                            trace=False, profile=False, max_iterations=1,
                            txt=str(tmp_path / "run.log"))
     atoms.get_total_energy()
@@ -116,7 +116,7 @@ def test_the_singlet_pool_reaches_the_end_with_the_default_profile_and_says_why_
     default profile skips such a pool, and each iteration (and the result) says why."""
     atoms = Atoms("H4", positions=[[0, 0, 0.9 * k] for k in range(4)])
     atoms.center(vacuum=3.0)
-    atoms.calc = Mandacaru(method="adapt-vqe", pool="singlet", basis={"name": "NAO-AE", "size": "SZ"},
+    atoms.calc = Mandacaru(method="adapt-vqe", pool="singlet", basis={"name": "NAO", "size": "SZ"},
                            trace=False, max_iterations=3, txt=str(tmp_path / "run.log"))
     atoms.get_total_energy()
     assert atoms.calc.problem.num_qubits == 8

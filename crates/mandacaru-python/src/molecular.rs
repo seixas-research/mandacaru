@@ -186,15 +186,11 @@ where
             .collect(),
     )
 }
-/// Whether a resolved basis specification (JSON) is the all-electron `NAO-AE` one.
+/// Whether a resolved basis specification (JSON) is the all-electron `NAO` one.
 pub(crate) fn is_all_electron(basis_spec: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(basis_spec)
         .ok()
-        .and_then(|v| {
-            v.get("name")
-                .and_then(|n| n.as_str())
-                .map(|s| s == "NAO-AE")
-        })
+        .and_then(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s == "NAO"))
         .unwrap_or(false)
 }
 
@@ -1373,7 +1369,7 @@ impl PyMeanField {
         Ok(out[0])
     }
 
-    /// The scaled-ZORA levels and total-energy correction of a scalar-relativistic `NAO-AE`
+    /// The scaled-ZORA levels and total-energy correction of a scalar-relativistic `NAO`
     /// state (`MolecularIntegrals::scaled_zora`), in Hartree; raises for another basis.
     fn scaled_zora<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         with_held!(&self.held, (R, integrals, state) => {
@@ -1382,7 +1378,7 @@ impl PyMeanField {
             .map_err(error)?
             .ok_or_else(|| {
                 pyo3::exceptions::PyValueError::new_err(
-                    "the scaled ZORA correction needs a scalar-relativistic NAO-AE basis",
+                    "the scaled ZORA correction needs a scalar-relativistic NAO basis",
                 )
             })?;
         let out = PyDict::new(py);
@@ -2019,12 +2015,16 @@ impl PyMeanField {
     /// The Hamiltonian of the active subsystem of a projection-based embedding of this converged
     /// Kohn-Sham state (a dict, `mandacaru_molecular::embedding::EmbeddingSpec`'s keys), with the
     /// diagnostics of the partition, the projector and the energies (a dict). The embedding and
-    /// the Hamiltonian it returns are in the scalar of the molecule.
-    #[pyo3(signature=(spec, *, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false))]
+    /// the Hamiltonian it returns are in the scalar of the molecule. `two_body_truncation`
+    /// (Hartree) double-factorizes the models; a spin-blocked one keeps its dense tensor and says
+    /// so in a `RuntimeWarning`.
+    #[pyo3(signature=(spec, *, two_body_truncation=None, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false))]
+    #[allow(clippy::too_many_arguments)]
     fn embedded_model<'py>(
         &self,
         py: Python<'py>,
         spec: &Bound<'py, PyAny>,
+        two_body_truncation: Option<f64>,
         max_iterations: usize,
         tolerance: f64,
         diis: bool,
@@ -2042,10 +2042,24 @@ impl PyMeanField {
             symmetrize,
         };
         let context = self.held.context().clone();
+        let mut spin_blocked = false;
+        let mut spin_orbit = false;
         let (model, alternatives, diagnostics) = with_held!(&self.held, (R, integrals, state) => {
-            let problem = py
+            let mut problem = py
                 .detach(crate::cancel::pooled(&integrals.context, || integrals.embedded_problem(state, &spec, &options)))
                 .map_err(error)?;
+            if let Some(truncation) = two_body_truncation {
+                spin_orbit = problem.model.embedded.as_deref().is_some_and(|data| data.spinor.is_some());
+                spin_blocked = problem.model.spinor && !spin_orbit;
+                if !problem.model.spinor {
+                    let models = std::iter::once(&mut problem.model).chain(&mut problem.alternatives);
+                    for model in models {
+                        *model = py
+                            .detach(crate::cancel::pooled(&integrals.context, || model.double_factorize(&integrals.context, truncation)))
+                            .map_err(error)?;
+                    }
+                }
+            }
             let wrap = |model| PyModel {
                 context: context.clone(),
                 source: R::source(Arc::new(model)),
@@ -2053,13 +2067,21 @@ impl PyMeanField {
             let alternatives = problem.alternatives.into_iter().map(wrap).collect::<Vec<_>>();
             (wrap(problem.model), alternatives, problem.diagnostics)
         });
+        if spin_blocked {
+            let category = py.get_type::<pyo3::exceptions::PyRuntimeWarning>();
+            PyErr::warn(py, &category, c"two_body 'double-factorized' is not built for a spin-blocked embedded model (alpha and beta orbitals differ): the dense two-body tensor is used", 2)?;
+        }
+        if spin_orbit {
+            let category = py.get_type::<pyo3::exceptions::PyRuntimeWarning>();
+            PyErr::warn(py, &category, c"two_body 'double-factorized' is not yet built for the embedded model of a spin-orbit molecule (its orbitals are spinors): the dense two-body tensor is used", 2)?;
+        }
         Ok((
             model,
             alternatives,
             crate::request::json_value(py, &diagnostics.to_string())?,
         ))
     }
-    /// The implicit continuum solvation summary for a molecular `NAO-AE` run with `solvent=...`,
+    /// The implicit continuum solvation summary for a molecular `NAO` run with `solvent=...`,
     /// or `None` when solved in vacuum.
     #[pyo3(signature=(*, atomic_units=false))]
     fn solvation<'py>(
@@ -2068,7 +2090,7 @@ impl PyMeanField {
         atomic_units: bool,
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         with_held!(&self.held, (R, integrals, state) => {
-            match (integrals.solvent.as_ref(), state.solvation.as_ref()) {
+            match (integrals.solvent_workspace(), state.solvation.as_ref()) {
                 (Some(ws), Some(s)) => Ok(Some(crate::periodic::solvation_dict(
                     py,
                     &ws.model,

@@ -19,7 +19,8 @@ not the chemistry. The same reasoning is why a force calculation freezes its gri
 A helper that builds the grid once and evaluates the complex and each fragment on it is
 not yet available; see [not yet available](#not-yet-available). The counterpoise correction for
 the basis-set superposition error (ghost atoms carrying basis functions but no nucleus or
-electrons) exists for the all-electron `NAO-AE` basis only ([ghost atoms](nao_ae.md)).
+electrons) exists for the all-electron `NAO` basis only ([ghost atoms](nao.md));
+`examples/interaction_energy/01_counterpoise_he_dimer.py` applies it to the He dimer.
 
 Until the helper exists, two choices keep a hand-made difference honest:
 

@@ -1,5 +1,5 @@
 //! Self-consistent finite-$\mathbf{q}$ Sternheimer / Coupled-Perturbed Kohn–Sham (CPKS)
-//! linear-response solver for all-electron `NAO-AE` crystals.
+//! linear-response solver for all-electron `NAO` crystals.
 //!
 //! Solves for the self-consistent first-order density $\delta\rho_{\kappa\alpha}(\mathbf{r};\mathbf{q})$
 //! and screening potential $\delta V_{\text{Hxc},\kappa\alpha}(\mathbf{r};\mathbf{q})$ using:

@@ -15,7 +15,7 @@ tau = atoms.get_kinetic_energy_density()
 elf = atoms.get_elf()
 # On PAW-LCAO the density and tau are those of the smooth valence orbitals (the one-center charge is
 # reported apart as augmentation_charge), so the integral of tau is the kinetic energy of the smooth
-# orbitals, not an all-electron value; an all-electron basis ("NAO-AE") shows the oxygen 1s cusp here
+# orbitals, not an all-electron value; an all-electron basis ("NAO") shows the oxygen 1s cusp here
 # only as finely as grid_spacing resolves it.
 density = atoms.calc.volumetric_field("density")
 field = atoms.calc.volumetric_field("kinetic_energy_density")

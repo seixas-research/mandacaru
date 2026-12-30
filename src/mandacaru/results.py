@@ -108,7 +108,7 @@ class CalculationResult:
         return self._total(parts, "energy")
 
     def scaled_zora(self):
-        """Scaled-ZORA levels and total-energy correction (Hartree) of a ``relativity="scalar"`` NAO-AE state; forces follow the unscaled ZORA energy."""
+        """Scaled-ZORA levels and total-energy correction (Hartree) of a ``relativity="scalar"`` NAO state; forces follow the unscaled ZORA energy."""
         return self._raw["scaled_zora"] if "scaled_zora" in self._raw else self._reference.scaled_zora()
 
     def in_units(self, units):
@@ -556,7 +556,7 @@ class CalculationResult:
         """Partition electron density into atomic partial charges (Bader, Hirshfeld, or Voronoi) in Rust.
 
         ``grid`` or ``grid_spacing`` (Angstrom) set the grid Bader basins are traced on
-        (default: the calculation's output grid, 0.2 Angstrom for ``NAO-AE``)."""
+        (default: the calculation's output grid, 0.2 Angstrom for ``NAO``)."""
         if self.periodic is not None and grid_spacing is None:
             return self.periodic.partial_charges(method, interpolate=interpolate)
         return self._reference.partial_charges(
@@ -585,7 +585,7 @@ class CalculationResult:
         crystal (it has no volumetric field yet) ``NotImplementedError``.
 
         Sampled on ``grid``, or on a grid of ``grid_spacing`` Angstrom; the default is the
-        calculation's output grid (0.2 Angstrom for ``NAO-AE``, whose integrals are
+        calculation's output grid (0.2 Angstrom for ``NAO``, whose integrals are
         atom-centered; else the integration grid).
         """
         from .analysis.fields import SamplingGrid, VolumetricField
@@ -632,7 +632,7 @@ class CalculationResult:
     def forces(self, *, internal=False, project_translation=False, root=0):
         """Forces in eV/Angstrom, analytic.
 
-        A variational state (single-state or subspace eigenstate ``root``, PAW-LCAO and NAO-AE only) is
+        A variational state (single-state or subspace eigenstate ``root``, PAW-LCAO and NAO only) is
         differentiated with the response of its orbitals (canonical Hartree-Fock, MP2 natural
         orbitals, one CPHF solve) and the Lagrangian (Z-vector) correction of its residual
         parameter gradient; ``force_details`` reports ``stationarity``,
@@ -645,11 +645,11 @@ class CalculationResult:
         if type(root) is not int or root not in range(n_roots):
             raise ValueError(f"invalid root {root!r} (requires nonnegative index inside subspace range)")
         if self._problem is not None:
-            if self._raw.get("embedding") is not None:
-                raise NotImplementedError(
-                    "analytic forces of a projection-based embedded quantum state are not implemented"
-                )
             if "execution" in self._raw:
+                if self._raw.get("embedding") is not None:
+                    raise NotImplementedError(
+                        "analytic forces of a projection-based embedded quantum state measured on a device are not implemented"
+                    )
                 driver = getattr(self, "_device", lambda: None)()
                 if self._reference is None or self._model is None or driver is None:
                     raise ValueError("device forces need the molecular reference and the calculator that ran the circuit")

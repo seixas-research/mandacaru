@@ -120,6 +120,29 @@ pub struct RealTime {
     pub diamagnetic: f64,
     /// The Fock builds of the run.
     pub passes: usize,
+    /// `W = e_max - e_min` of the reference levels, the largest over the k-points that hold an
+    /// electron (Hartree): `dt W` sets the longest stable step.
+    pub width: f64,
+    /// The k-points propagated.
+    pub kpoints: usize,
+    /// The operations of the little group of the field the run used (1: none).
+    pub operations: usize,
+}
+
+/// `W` of [`RealTime::width`] from the levels and occupations of each block.
+fn level_width<R: MolecularReal>(levels: &[Vec<R>], occupations: &[Vec<R>]) -> f64 {
+    let mut width = 0f64;
+    for (values, occupied) in levels.iter().zip(occupations) {
+        if occupied.iter().all(|f| *f < R::constant(1e-7)) {
+            continue;
+        }
+        let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        for e in values {
+            (low, high) = (low.min(e.report()), high.max(e.report()));
+        }
+        width = width.max(high - low);
+    }
+    width
 }
 
 impl RealTime {
@@ -340,7 +363,7 @@ impl<R: MolecularReal> Solid<R> {
         let definition = mandacaru_models::functional(&options.functional)?;
         if definition.nonlocal_b.is_some() || definition.semilocal.meta() {
             return Err(invalid(
-                "the real-time propagation of a NAO-AE crystal is built for LDA, GGA and hybrid functionals (meta-GGA and rVV10 need the gauge-invariant kinetic density and the nonlocal kernel)",
+                "the real-time propagation of a NAO crystal is built for LDA, GGA and hybrid functionals (meta-GGA and rVV10 need the gauge-invariant kinetic density and the nonlocal kernel)",
             ));
         }
         let (omega, exact) = definition.screened_exchange.unwrap_or((0., 0.));
@@ -349,7 +372,7 @@ impl<R: MolecularReal> Solid<R> {
             && (self.kpoints.len() != 1 || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12))
         {
             return Err(invalid(
-                "the exact exchange of a NAO-AE crystal is built for the Gamma point: fold the mesh into a supercell",
+                "the exact exchange of a NAO crystal is built for the Gamma point: fold the mesh into a supercell",
             ));
         }
         // Two Fock builds per step at one geometry: the map of the Hartree potential keeps the
@@ -465,7 +488,8 @@ impl<R: MolecularReal> Solid<R> {
                 })
                 .collect())
         };
-        let volume = self.grid.cell.volume;
+        // The cell as given: the current per volume of the linear response.
+        let volume = self.grid.cell.given_volume();
         let inverse_volume = R::constant(1. / volume);
         let current_of = |c: &[Matrix<R>], a_val: R| -> [f64; 3] {
             let mut j = [R::ZERO; 3];
@@ -556,6 +580,9 @@ impl<R: MolecularReal> Solid<R> {
             electrons: electrons.report(),
             diamagnetic: diamagnetic.report(),
             passes,
+            width: level_width(&state.eigenvalues, &state.occupations),
+            kpoints: nk,
+            operations: self.sym.as_ref().map_or(1, |s| s.len()),
         })
     }
 }

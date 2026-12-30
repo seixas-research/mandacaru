@@ -214,14 +214,14 @@ def test_the_dunning_ladder_is_the_rule_the_recipe_parser_wrote():
     assert recipe.polarization == ((2, 2), (3, 1)) and recipe.tight == ((0, 2), (1, 2))
 
 
-def test_the_nao_ae_wall_is_the_scaled_onset_and_width_and_their_sum():
+def test_the_nao_wall_is_the_scaled_onset_and_width_and_their_sum():
     for onset, width in [(3.0, 1.0), (2.5, 0.7), (0.0, 2.0)]:
         scaled_onset, scaled_width = onset * ANGSTROM_TO_BOHR, width * ANGSTROM_TO_BOHR
-        assert _native.nao_ae_wall_radii(onset, width) == (
+        assert _native.nao_wall_radii(onset, width) == (
             scaled_onset, scaled_width, scaled_onset + scaled_width)
 
 
 @pytest.mark.parametrize("entry", ["PAW-LCAO", {"name": "PAW-LCAO", "size": "SZ"}])
 def test_a_paw_lcao_entry_of_a_per_element_basis_is_refused_by_name(entry):
-    with pytest.raises(ValueError, match="not accepted per element.*'NAO-AE' or a named Gaussian recipe"):
+    with pytest.raises(ValueError, match="not accepted per element.*'NAO' or a named Gaussian recipe"):
         basis_specification({"O": entry, "*": "sto-3g"})

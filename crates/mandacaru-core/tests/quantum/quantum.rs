@@ -7,7 +7,7 @@ use mandacaru_quantum::{optimizer, QuantumProblem, SolveOptions};
 fn context() -> Context {
     Context::new(Some(1), 64 * 1024 * 1024).unwrap()
 }
-/// H2 (0.74 Angstrom, NAO-AE SZ, jordan_wigner, with singles) built from its integrals; the
+/// H2 (0.74 Angstrom, NAO SZ, jordan_wigner, with singles) built from its integrals; the
 /// integrals are released, only the problem stays in the context.
 fn h2_problem(ctx: &Context, sector: bool, dense: bool) -> QuantumProblem {
     let geometry = Geometry::new(

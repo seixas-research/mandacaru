@@ -32,7 +32,7 @@ ENERGY_SPECS = {
     "nao": {"frozen": 1, "orbitals": 6},
 }
 MP2_SPEC = {"orbitals": 6, "method": "mp2"}
-BASES = {"paw": {"name": "PAW-LCAO", "size": "DZ"}, "nao": {"name": "NAO-AE", "size": "SZ"}}
+BASES = {"paw": {"name": "PAW-LCAO", "size": "DZ"}, "nao": {"name": "NAO", "size": "SZ"}}
 
 
 def _nh3():

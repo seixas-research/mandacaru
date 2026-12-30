@@ -135,7 +135,7 @@ fn two_body_request(spec: &Bound<'_, PyAny>) -> PyResult<request::TwoBody> {
 }
 
 /// A density fit (`two_body={"method": "ri-v" | "ri-lvl"}`) fits the exact exchange of an
-/// all-electron molecule: it needs `basis="NAO-AE"`, and a `dft` run needs a functional with
+/// all-electron molecule: it needs `basis="NAO"`, and a `dft` run needs a functional with
 /// exact exchange (a pure functional has none to fit).
 fn validate_fit(options: &Bound<'_, PyDict>, method: &str) -> PyResult<()> {
     let Some(spec) = options.get_item("two_body")?.filter(|s| !s.is_none()) else {
@@ -154,10 +154,10 @@ fn validate_fit(options: &Bound<'_, PyDict>, method: &str) -> PyResult<()> {
             .and_then(|n| n.extract::<String>().ok()),
         _ => None,
     };
-    if name.as_deref() != Some("NAO-AE") {
+    if name.as_deref() != Some("NAO") {
         return Err(PyValueError::new_err(
             "two_body methods \"ri-v\" and \"ri-lvl\" fit the exact exchange of an all-electron \
-             molecule: they need basis=\"NAO-AE\"",
+             molecule: they need basis=\"NAO\"",
         ));
     }
     if method == "dft" {
@@ -822,8 +822,8 @@ impl PySession {
         Ok(route.as_str())
     }
 
-    /// The `scf_options` of a molecular Kohn-Sham run with the point-group switch of the `NAO-AE`
-    /// basis (`mandacaru_basis::nao_ae::wedge_requested`): `symmetrize` is set when the wedge is
+    /// The `scf_options` of a molecular Kohn-Sham run with the point-group switch of the `NAO`
+    /// basis (`mandacaru_basis::nao::wedge_requested`): `symmetrize` is set when the wedge is
     /// swept and the options do not say; an explicit `symmetrize` is kept.
     fn wedge_scf_options<'py>(
         &self,
@@ -839,8 +839,8 @@ impl PySession {
         Ok(options)
     }
 
-    /// The basis recipe (JSON text) of a molecular `NAO-AE` run: `hubbard_u` attached and
-    /// `oriented_grid` set when the wedge is swept (`mandacaru_basis::nao_ae::molecular_spec`).
+    /// The basis recipe (JSON text) of a molecular `NAO` run: `hubbard_u` attached and
+    /// `oriented_grid` set when the wedge is swept (`mandacaru_basis::nao::molecular_spec`).
     #[pyo3(signature = (spec_json, hubbard_u, scf_options, symmetry, fit=None))]
     fn molecular_basis_spec(
         &self,
@@ -852,7 +852,7 @@ impl PySession {
     ) -> PyResult<String> {
         let spec = parse_spec(spec_json)?;
         let wedge = self.wedge(spec_json, scf_options, symmetry)?;
-        let mut out = mandacaru_basis::nao_ae::molecular_spec(&spec, hubbard_u, wedge);
+        let mut out = mandacaru_basis::nao::molecular_spec(&spec, hubbard_u, wedge);
         if let Some(text) = fit {
             out["fit"] = parse_spec(text)?;
         }
@@ -1683,7 +1683,7 @@ fn parse_spec(spec_json: &str) -> PyResult<serde_json::Value> {
 
 impl PySession {
     /// Whether the molecular run sweeps the wedge of the grid's point group
-    /// (`mandacaru_basis::nao_ae::wedge_requested`).
+    /// (`mandacaru_basis::nao::wedge_requested`).
     fn wedge(
         &self,
         spec_json: &str,
@@ -1694,7 +1694,7 @@ impl PySession {
             Some(value) => Some(value.is_truthy()?),
             None => None,
         };
-        Ok(mandacaru_basis::nao_ae::wedge_requested(
+        Ok(mandacaru_basis::nao::wedge_requested(
             self.capability.name,
             &parse_spec(spec_json)?,
             symmetrize,

@@ -1730,7 +1730,7 @@ pub fn molecular_xas<'py>(
     xas_result_to_pydict(
         py,
         &out,
-        format!("kohn-sham {functional} (NAO-AE molecular)"),
+        format!("kohn-sham {functional} (NAO molecular)"),
         functional,
         atomic_units,
     )

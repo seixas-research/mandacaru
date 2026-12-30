@@ -1,10 +1,10 @@
-//! Second-order nonlinear optical (NLO) properties of periodic all-electron `NAO-AE` crystals:
+//! Second-order nonlinear optical (NLO) properties of periodic all-electron `NAO` crystals:
 //! Second-Harmonic Generation (SHG) $\chi^{(2)}_{abc}(-2\omega; \omega, \omega)$ and its static
 //! limit in the length-gauge Sipe–Ghahramani sum-over-states formalism.
 //!
 //! Directly reuses the symmetry analysis, Reynolds rank-3 tensor projector, and Sipe–Ghahramani
 //! k-point accumulator from `mandacaru_periodic::optics::nlo`, driven by `Solid::momentum_matrices`
-//! on the converged `NAO-AE` Bloch states (or an optional denser NSCF $\mathbf{k}$-mesh).
+//! on the converged `NAO` Bloch states (or an optional denser NSCF $\mathbf{k}$-mesh).
 
 use super::{driver::Held, gw::with_full_mesh, lattice, solid::Solid};
 use crate::{invalid, real::MolecularReal};
@@ -20,7 +20,7 @@ use nalgebra::{DMatrix, Matrix3, Vector3};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
-/// Detect Cartesian point-group rotation matrices of a periodic `NAO-AE` crystal.
+/// Detect Cartesian point-group rotation matrices of a periodic `NAO` crystal.
 fn point_group_rotations<R: MolecularReal>(solid: &Solid<R>) -> Vec<Matrix3<f64>> {
     // Lattice columns = transpose of row-stored `solid.grid.cell.a`.
     let lattice = Matrix3::from_fn(|r, c| solid.grid.cell.a[c][r]);
@@ -55,7 +55,7 @@ fn point_group_rotations<R: MolecularReal>(solid: &Solid<R>) -> Vec<Matrix3<f64>
     vec![Matrix3::identity()]
 }
 
-/// Compute periodic `NAO-AE` Second-Harmonic Generation $\chi^{(2)}_{abc}(-2\omega; \omega, \omega)$
+/// Compute periodic `NAO` Second-Harmonic Generation $\chi^{(2)}_{abc}(-2\omega; \omega, \omega)$
 /// and its static limit on a converged [`Held`] crystal state.
 ///
 /// If `dense_mesh` is `Some([n1, n2, n3])`, performs one non-self-consistent pass onto that denser
@@ -155,7 +155,7 @@ pub fn shg<R: MolecularReal>(
                     }
                     _ => {
                         return Err(invalid(
-                        "dense NSCF k-mesh for NAO-AE SHG requires a semilocal/meta-GGA collinear state",
+                        "dense NSCF k-mesh for NAO SHG requires a semilocal/meta-GGA collinear state",
                     ));
                     }
                 }

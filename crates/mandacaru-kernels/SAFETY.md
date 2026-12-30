@@ -47,6 +47,15 @@ sizes and angular/derivative bounds before allocating independent outputs and
 entering unsafe kernels. The remaining raw functions (the one-center radial
 Coulomb) are validated by their `mandacaru-core` caller.
 
+## The AVX2 build of the plane-wave sums
+
+`mandacaru-kernels/src/planewave.rs` compiles its safe loops a second time with
+`#[target_feature(enable = "avx2")]` (x86-64 only). The one `unsafe` call is that of the
+AVX2 instance, taken only after `is_x86_feature_detected!("avx2")` reported the feature on the
+running processor; this is its whole contract. It passes no pointer and the loops keep their
+bounds checks. FMA is not enabled, so no multiplication is fused and the two builds give the
+same bits.
+
 ## Ownership, memory and threads
 
 Calculation contexts share atomic byte reservations across their clones.

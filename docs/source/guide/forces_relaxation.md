@@ -16,9 +16,9 @@ cusp, and it cannot: the energy is not converged with respect to the grid
 spacing near a core, and neither are its forces. Do not use them for geometry
 optimization or dynamics.
 
-**`NAO-AE` is the exception among the all-electron bases.** It is integrated on
+**`NAO` is the exception among the all-electron bases.** It is integrated on
 atom-centered grids that follow the atoms, and its forces are the analytic
-derivative of that discretized energy ([NAO-AE forces](#nao-ae-forces)): they
+derivative of that discretized energy ([NAO forces](#nao-forces)): they
 relax a molecule to the geometry of the all-electron functional, within the
 basis size's error (about 0.005 to 0.015 Å in a bond at `size="DZP"`, shrinking
 with the size).
@@ -35,15 +35,15 @@ relax: a converged optimizer is not evidence that the model has a minimum.
 | Calculation | Forces |
 | --- | --- |
 | `rhf`, `uhf`, `dft` with a Gaussian basis | analytic stationary gradient (converged, real, collinear state; `kinetic="spectral"`) |
-| `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`; restricted or unrestricted, `float64` or `float32`) with `basis="NAO-AE"` on a molecule | [analytic stationary gradient](#nao-ae-forces) on the atom-centered grid, with the exact-exchange terms of Hartree-Fock and the hybrids; no stress (isolated molecules only); `rvv10` raises `NotImplementedError` |
+| `rhf`, `uhf`, `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`; restricted or unrestricted, `float64` or `float32`) with `basis="NAO"` on a molecule | [analytic stationary gradient](#nao-forces) on the atom-centered grid, with the exact-exchange terms of Hartree-Fock and the hybrids; no stress (isolated molecules only); `rvv10` raises `NotImplementedError` |
 | `rhf`, `uhf`, `dft` with a PAW-LCAO basis | [analytic stationary gradient](#forces-paw-lcao) (real, collinear state; fractional occupations and `hubbard_u` included) |
 | `vqe`, `adapt-vqe`, `vasqa`, `valsqa` on the local state-vector simulator, PAW-LCAO basis | [analytic, with the orbital response and the Z-vector correction](#forces-variational); a [double-factorized](#forces-factorized) `two_body`, a [`dlpno-mp2`](#forces-dlpno) active space and [diffuse shells](#forces-diffuse) have their own conditions; a Z2-tapered register (`taper=True`, `vqe` and `adapt-vqe`) has the same force, its densities read through the lift to the fermionic register |
 | `vqe`, `adapt-vqe` on a spin-orbit PAW-LCAO dataset (a spinor reference), local state-vector simulator | [analytic, on the spinor model](#forces-variational-spinor), a frozen core and an active space of Kramers pairs included; a double-factorized spinor model has the force of its truncated energy (the dense force at `truncation` 0); `subspace-*`, the device force and `transfer=True` raise `NotImplementedError` |
 | `subspace-vqe`, `subspace-adapt-vqe`, `subspace-vasqa`, `subspace-valsqa` on the local state-vector simulator, PAW-LCAO basis | the same analytic force, of one eigenstate of the subspace: `result.forces(root=k)`; `get_forces()` returns root 0 |
 | `dft` with a spin-orbit PAW-LCAO dataset (`lda-fr`, `pbe-fr`) on a molecule | analytic spinor gradient in Rust for `lda`, `pbe`, `pbe+rvv10`, `r2scan` and `hse06`; stress raises `PropertyNotImplementedError` |
-| `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`, with or without `hubbard_u`) and `ghf` with noncollinear moments on `basis="NAO-AE"` (`spin_orbit=True` included) on a molecule | analytic spinor gradient in Rust: the collinear terms on the four Pauli channels (the kinetic-density potential of a meta-GGA, the exact exchange of the occupied spinors, the overlap response of the `+U` shells) and the derivative of the spin-orbit operator through the orbitals, the points and the free-atom potential's Hessian; `float64` and `float32`; stress raises |
+| `dft` (`lda`, `pbe`, `r2scan`, `pbe0`, `b3lyp`, `hse06`, with or without `hubbard_u`) and `ghf` with noncollinear moments on `basis="NAO"` (`spin_orbit=True` included) on a molecule | analytic spinor gradient in Rust: the collinear terms on the four Pauli channels (the kinetic-density potential of a meta-GGA, the exact exchange of the occupied spinors, the overlap response of the `+U` shells) and the derivative of the spin-orbit operator through the orbitals, the points and the free-atom potential's Hessian; `float64` and `float32`; stress raises |
 | `rhf`, `uhf`, `ghf`, `dft` (`lda`, `pbe`, `r2scan`, the rVV10 pairings, `hse06`, with or without `hubbard_u`; a spinor reference with `lda`, `pbe`, `r2scan`, the rVV10 pairings or, Kramers-unpolarized, `hse06`; `hubbard_u` included but with `hse06`) of a molecule with a PAW-LCAO basis and `excited_state=` | analytic gradient of one excited state, `E_0 + omega`; the references, the spinor limits and what raises are in [One excited state as the calculation](#excited-states-surface) |
-| `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron `NAO-AE` basis has it too (above); stress raises `PropertyNotImplementedError` |
+| `ghf` with a PAW-LCAO basis (a spin-orbit dataset or not) | analytic spinor Hartree-Fock gradient in Rust (the charge channel and the frozen-core exchange of the Hartree-Fock model, the spin-orbit projection term, and the exact exchange of the occupied spinors in the four spin blocks; a state of fractional occupation raises); an all-electron `NAO` basis has it too (above); stress raises `PropertyNotImplementedError` |
 | `vqe`, `adapt-vqe` with `shots > 0` or `execute_circuits=True` | [analytic, on the density matrices measured on the device](#forces-variational), with a propagated statistical error |
 | `vasqa`, `valsqa` on a circuit device | not available |
 | the quantum methods on a crystal (the Bloch supercell, [crystals](bloch.md)), PAW-LCAO basis | analytic, the gradient of the energy per cell in Rust, the supercell of a spin-orbit dataset included (its generalized Hartree-Fock reference and the quantum state, through the crystal's spinor force engine with the derivative of the folded spin-orbit term; [the spin-orbit crystal](#bloch-spin-orbit)); a circuit run (shots, a device) raises |
@@ -318,7 +318,7 @@ force differentiates the model that the energy reports. On a molecule:
 (forces-truncated-jumps)=
 **The truncated energy is piecewise smooth.** The dropped pairs are chosen by one error bound
 over all leaves, so along a path the number of kept pairs changes and the energy steps by the
-contribution of the pair that switches (bent water on `NAO-AE` `SZ` at 0.1 eV: 68 kept pairs
+contribution of the pair that switches (bent water on `NAO` `SZ` at 0.1 eV: 68 kept pairs
 become 67 between two geometries 0.001 angstrom apart, a step of about $2\times10^{-5}$ eV).
 The force is the derivative on the side of the geometry it is computed at; a finite difference
 taken across a switch is not. An optimizer or a molecular dynamics run that needs a smooth
@@ -400,7 +400,7 @@ The conditions, each a `NotImplementedError` naming it:
   differentiable). A frozen core and an active space of Kramers pairs
   ([the active space](active_space.md)) have the force of the state embedded in the whole
   spinor space (the response uses the full tensors);
-- an `NAO-AE` molecule with spin-orbit coupling (`relativity` and `spin_orbit` in the basis
+- an `NAO` molecule with spin-orbit coupling (`relativity` and `spin_orbit` in the basis
   dict) has the same force, the derivative of its spin-orbit projections on the atom-centered
   grid;
 - a model built with `active_space={"symmetry": True}` is refused (a spinor crystal's labeled
@@ -457,11 +457,11 @@ At force-grade settings (`pno_cutoff=0`, `full_domains=True`,
 `amplitude_tolerance <= 1e-12`, no `frozen` orbitals) the force equals the
 canonical MP2 selection's force within $10^{-5}$ eV/Å (H₄ and an H₅ doublet).
 With a frozen core or truncated pair natural orbitals it matches central
-differences of the energy: $3\times10^{-6}$ eV/Å on water (NAO-AE `SZ`, frozen
+differences of the energy: $3\times10^{-6}$ eV/Å on water (NAO `SZ`, frozen
 core), $1.2\times10^{-6}$ eV/Å on water (`DZ`, `pno_cutoff=1e-4`), and below
 $10^{-5}$ eV/Å on an H₃ doublet (`DZ`, `pno_cutoff=1e-4`, differences
 extrapolated to zero step). The force cannot be better than the Hartree-Fock
-force under it, which on NAO-AE has a grid floor ($9\times10^{-4}$ eV/Å on N$_2$
+force under it, which on NAO has a grid floor ($9\times10^{-4}$ eV/Å on N$_2$
 at integration level 1, the same with canonical MP2). The force refuses with `NotImplementedError` only
 when a PNO truncation cuts between a kept and a dropped PNO eigenvalue with
 relative gap below $10^{-8}$ (symmetric and open-shell systems often have such

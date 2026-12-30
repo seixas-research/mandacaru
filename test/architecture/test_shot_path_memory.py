@@ -393,7 +393,7 @@ class LeafLandscape(Landscape):
 
 
 def methane_fit_calculator(method, route, orbitals=ORBITALS, max_iterations=1, measurement_budget=MEASUREMENT_BUDGET, **options):
-    """Methane (all-electron NAO-AE, DZP) with the four lowest orbitals frozen and ``orbitals`` active
+    """Methane (all-electron NAO, DZP) with the four lowest orbitals frozen and ``orbitals`` active
     ones (50 qubits for 25, one alpha and one beta electron), the leaves of a density fit, measured
     in the double-factorized bases."""
     from ase.build import molecule
@@ -401,7 +401,7 @@ def methane_fit_calculator(method, route, orbitals=ORBITALS, max_iterations=1, m
     atoms = molecule("CH4")
     atoms.center(vacuum=4.0)
     atoms.calc = Mandacaru(
-        method=method, pool="fermionic", basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0, "points": 600},
+        method=method, pool="fermionic", basis={"name": "NAO", "size": "DZP", "integration_level": 0, "points": 600},
         grid_spacing=0.5, trace=False, active_space={"frozen": 4, "orbitals": orbitals},
         two_body={"method": route, "representation": "double-factorized", "truncation": 1e-2},
         measurement_scheme="double-factorized", shots=64, backend_provider="qiskit", max_iterations=max_iterations,

@@ -72,7 +72,7 @@ def test_a_gaussian_variational_force_raises_by_name():
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.1], [2.5, 2.5, 2.9]], cell=[5.] * 3)
     with Mandacaru(method="adapt-vqe", atoms=atoms, basis="STO-3G", grid_spacing=.5,
                    project_translation=False, parallelization={"threads": 1}):
-        with pytest.raises(NotImplementedError, match="PAW-LCAO and NAO-AE only"):
+        with pytest.raises(NotImplementedError, match="PAW-LCAO and NAO only"):
             atoms.get_forces()
 
 

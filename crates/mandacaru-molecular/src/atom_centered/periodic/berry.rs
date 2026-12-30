@@ -1,5 +1,5 @@
 //! Modern theory of polarization (King–Smith–Vanderbilt Berry phase) and Born effective charge
-//! tensors $Z^*_{\kappa,\alpha\beta}$ for periodic `NAO-AE` crystals.
+//! tensors $Z^*_{\kappa,\alpha\beta}$ for periodic `NAO` crystals.
 //!
 //! Conventions (atomic units):
 //! - Bloch sums in [`super::bloch`] use the periodic gauge
@@ -43,7 +43,7 @@ use rayon::prelude::*;
 
 type Matrix<R> = DMatrix<Complex<R>>;
 
-/// Request parameters for periodic `NAO-AE` Born effective charges.
+/// Request parameters for periodic `NAO` Born effective charges.
 #[derive(Clone, Debug)]
 pub struct PeriodicBornRequest {
     /// String mesh `(n1, n2, n3)` for Berry-phase polarization (if `None`, uses `problem.options.mesh`,
@@ -69,7 +69,7 @@ impl Default for PeriodicBornRequest {
     }
 }
 
-/// Result of a periodic `NAO-AE` Born effective charge calculation.
+/// Result of a periodic `NAO` Born effective charge calculation.
 #[derive(Clone, Debug)]
 pub struct PeriodicBornResult {
     /// Raw Born effective charge tensors `charges[atom][field_axis][disp_axis]` (units of $e$).
@@ -235,7 +235,7 @@ fn overlap_links_for_direction<R: MolecularReal>(
     totals
 }
 
-/// Evaluate the King–Smith–Vanderbilt Berry-phase polarization of a converged collinear `NAO-AE`
+/// Evaluate the King–Smith–Vanderbilt Berry-phase polarization of a converged collinear `NAO`
 /// state on a regular string mesh `size = [n1, n2, n3]`.
 pub fn polarization_from_state<R: MolecularReal>(
     ctx: &Context,
@@ -276,7 +276,7 @@ pub fn polarization_from_state<R: MolecularReal>(
             let cell = Cell::new(problem.cell)?;
             let level = basis
                 .atomic_grid
-                .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+                .ok_or_else(|| invalid("the periodic engine takes the NAO basis"))?;
             let levels = problem
                 .numbers
                 .iter()
@@ -390,15 +390,15 @@ pub fn polarization_from_held<R: MolecularReal>(
             state,
         } => polarization_from_state(ctx, problem, basis, solid, state, size),
         Held::Spinor { .. } => Err(mandacaru_math::Error::Unsupported(
-            "Berry-phase polarization for spinor NAO-AE crystals is not yet implemented".into(),
+            "Berry-phase polarization for spinor NAO crystals is not yet implemented".into(),
         )),
         Held::Folded { .. } | Held::Refold { .. } => Err(mandacaru_math::Error::Unsupported(
-            "Berry-phase polarization for k-mesh folded hybrid NAO-AE crystals requires an unreduced mesh".into(),
+            "Berry-phase polarization for k-mesh folded hybrid NAO crystals requires an unreduced mesh".into(),
         )),
     }
 }
 
-/// Solve a periodic `NAO-AE` crystal and evaluate its Berry-phase polarization on `size`.
+/// Solve a periodic `NAO` crystal and evaluate its Berry-phase polarization on `size`.
 pub fn polarization<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
@@ -406,7 +406,7 @@ pub fn polarization<R: MolecularReal>(
 ) -> Result<Polarization> {
     let (output, held) = solve_kept::<R>(ctx, problem)?;
     if !output.converged {
-        return Err(invalid("periodic NAO-AE SCF did not converge"));
+        return Err(invalid("periodic NAO SCF did not converge"));
     }
     polarization_from_held(ctx, problem, &held, size)
 }
@@ -445,7 +445,7 @@ fn displaced_problem(base: &Problem, atom: usize, axis: usize, delta: f64) -> Pr
 }
 
 /// Compute Born effective charge tensors $Z^*_{\kappa,\alpha\beta} = \Omega \, \partial P_\alpha / \partial u_{\kappa\beta}$
-/// for a periodic `NAO-AE` crystal via central finite differences of the Berry-phase polarization.
+/// for a periodic `NAO` crystal via central finite differences of the Berry-phase polarization.
 pub fn born_effective_charges<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
@@ -471,7 +471,7 @@ pub fn born_effective_charges<R: MolecularReal>(
 
     let (ground_out, ground_held) = solve_kept::<R>(ctx, problem)?;
     if !ground_out.converged {
-        return Err(invalid("equilibrium periodic NAO-AE SCF did not converge"));
+        return Err(invalid("equilibrium periodic NAO SCF did not converge"));
     }
     let ground_pol = polarization_from_held(ctx, problem, &ground_held, size)?;
     let volume = ground_pol.volume;

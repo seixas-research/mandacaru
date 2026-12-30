@@ -304,9 +304,6 @@ const DENSITY_MIXING: f64 = 0.3;
 const RESCUE_LADDERS: [(f64, f64); 2] = [(occupation::ANNEALING_START, 3.), (0.02, 1.5)];
 /// The narrowing factor below which the last-resort stage gives up shrinking a lost step.
 const MIN_RESCUE_STEP: f64 = 1.01;
-/// The largest density residual the float32 mixing stage accepts for level rounding (the narrow
-/// widths where the computed floor would exceed it).
-const FLOAT32_NOISE_CAP: f64 = 0.1;
 /// The best candidate of the starts of one width, with its Hartree and exchange-correlation
 /// energies, its `+U` energy and report, and the levels of its columns.
 type Best<R> = (
@@ -1020,14 +1017,16 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         // back and forth each iteration under the aufbau; the orbitals that overlap the last
         // density most are filled instead, so the hole stays in its irrep. None: the aufbau.
         let held: std::cell::RefCell<Option<Vec<Matrix<R>>>> = std::cell::RefCell::new(None);
-        let fill = |levels: Option<&[Vec<R>]>, c: &[Matrix<R>]| -> Result<(Vec<Vec<R>>, R)> {
+        // The third value is the largest change a shared occupation of a degenerate shell made.
+        let fill = |levels: Option<&[Vec<R>]>, c: &[Matrix<R>]| -> Result<(Vec<Vec<R>>, R, R)> {
+            let mut shells = R::ZERO;
             let mut occs = Vec::with_capacity(c.len());
             let mut entropy_sum = R::ZERO;
             let held = held.borrow();
             for (k, (c, &n)) in c.iter().zip(electrons).enumerate() {
                 match (&filling, levels) {
                     (Some(filling), Some(levels)) => {
-                        let (f, s) = occupation::occupations_and_entropy(
+                        let (f, s, spread) = occupation::occupations_entropy_shells(
                             &levels[k],
                             n,
                             filling.smearing,
@@ -1035,6 +1034,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                         )?;
                         occs.push(f);
                         entropy_sum += s;
+                        shells = shells.larger(spread);
                     }
                     _ => match held.as_ref() {
                         Some(previous) => occs.push(held_occupations(c, &previous[k], n)),
@@ -1045,7 +1045,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             let entropy = filling.as_ref().map_or(R::ZERO, |filling| {
                 -R::constant(filling.width) * R::constant(filling.degeneracy) * entropy_sum
             });
-            Ok((occs, entropy))
+            Ok((occs, entropy, shells))
         };
         let density = |c: &[Matrix<R>], f: &[Vec<R>]| -> Vec<Matrix<R>> {
             c.iter()
@@ -1064,7 +1064,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let start_levels = filling.as_ref().map(|f| f.levels);
         let mixing = filling.as_ref().and_then(|f| f.density_mixing);
         let mut c = start.to_vec();
-        let (mut filled, mut entropy) = fill(start_levels, &c)?;
+        let (mut filled, mut entropy, _) = fill(start_levels, &c)?;
         let mut d = project(density(&c, &filled));
         let mut history = vec![];
         let mut converged = false;
@@ -1077,7 +1077,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             if retry {
                 *held.borrow_mut() = None;
                 c = start.to_vec();
-                (filled, entropy) = fill(start_levels, &c)?;
+                (filled, entropy, _) = fill(start_levels, &c)?;
                 d = project(density(&c, &filled));
                 history = vec![];
             }
@@ -1154,24 +1154,26 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     .collect::<Result<Vec<_>>>()?;
                 let levels: Vec<Vec<R>> = solved.iter().map(|(e, _)| e.clone()).collect();
                 c = solved.into_iter().map(|(_, c)| c).collect();
-                // float32 levels carry their rounding unit times the largest level, which the
-                // occupation slope 1/(4 width) turns into a jitter of the output density: the
-                // mixing stage cannot ask its residual below four times that (float64 is not
-                // touched).
-                let noise = match &filling {
+                let span = levels
+                    .iter()
+                    .flatten()
+                    .fold(R::ZERO, |s, l| s.larger(l.mag()));
+                let levels = filling.as_ref().map(|_| levels);
+                let shells;
+                (filled, entropy, shells) = fill(levels.as_deref(), &c)?;
+                // The floor of the float32 density residual in the mixing stage: the change
+                // the shared occupation of a degenerate shell makes, and the rounding unit of
+                // the levels through the occupation slope f (1 - f) / width (float64 has none).
+                let floor = match &filling {
                     Some(filling) if mixing.is_some() && std::mem::size_of::<R>() == 4 => {
-                        let span = levels
+                        let slope = filled
                             .iter()
                             .flatten()
-                            .fold(R::ZERO, |s, l| s.larger(l.mag()));
-                        let noise = R::EPS * span / R::constant(filling.width);
-                        let cap = R::constant(FLOAT32_NOISE_CAP);
-                        Some(if noise > cap { cap } else { noise })
+                            .fold(R::ZERO, |m, &f| m.larger(f * (R::ONE - f)));
+                        Some(shells + R::EPS * span * slope / R::constant(filling.width))
                     }
                     _ => None,
                 };
-                let levels = filling.as_ref().map(|_| levels);
-                (filled, entropy) = fill(levels.as_deref(), &c)?;
                 let raw = density(&c, &filled);
                 let next = project(raw.clone());
                 // How far the orbitals' own density is from the group (zero without a projector).
@@ -1183,7 +1185,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     && residual.report() > crate::sphere_terms::SPHERE_RESTART_RESIDUAL
                 {
                     c = start.to_vec();
-                    (filled, entropy) = fill(start_levels, &c)?;
+                    (filled, entropy, _) = fill(start_levels, &c)?;
                     d = project(density(&c, &filled));
                     history = vec![];
                     mixer = Diis::<R>::new();
@@ -1242,14 +1244,25 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     continue;
                 }
                 let energy_tolerance = R::constant(options.tolerance).larger(unresolved);
-                let residual_tolerance = noise.map_or(tolerance, |noise| tolerance.larger(noise));
+                let residual_tolerance = floor.map_or(tolerance, |floor| tolerance.larger(floor));
+                // float32 mixing also stops where the residual no longer falls (less than 10 %
+                // over three iterations) within ten floors.
+                let stagnated = floor.is_some()
+                    && history.len() > 3
+                    && residual > history[history.len() - 4].residual * R::constant(0.9)
+                    && residual < residual_tolerance * R::constant(10.);
                 if live
                     && solv_live
                     && delta.is_some_and(|de: R| de.mag() < energy_tolerance)
                     && delta_free.is_some_and(|df: R| df.mag() < energy_tolerance)
-                    && residual < residual_tolerance
+                    && (residual < residual_tolerance || stagnated)
                     && gradient < tolerance
                     && asymmetry < tolerance.larger(R::constant(scf::SYMMETRIZE_TOLERANCE))
+                    // A residual above the threshold can also be that of a state that is not
+                    // self-consistent: the output density must then give the input's energy.
+                    && (floor.is_none()
+                        || residual < tolerance
+                        || (step(&d)?.1 - energy).mag() < energy_tolerance)
                 {
                     converged = true;
                     break;
@@ -1349,7 +1362,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         )
     }
 
-    /// Kohn-Sham DFT with explicit multi-level `NAO-AE` integration-grid strategy
+    /// Kohn-Sham DFT with explicit multi-level `NAO` integration-grid strategy
     /// (`MultigridScf::Off`, `Cascadic`, or `VCycle`).
     #[allow(clippy::too_many_arguments)]
     pub fn kohn_sham_multigrid(

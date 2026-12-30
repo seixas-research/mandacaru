@@ -73,7 +73,7 @@ def test_scf_retains_no_dense_hamiltonian_until_explicit_request(functional):
     # every other functional ends its SCF with none.
     holds_factors = functional in ("b3lyp", "pbe0")
     with Mandacaru(
-        method="dft", xc=functional, basis={"name": "NAO-AE", "size": "SZ"}, parallelization={"threads": 1}
+        method="dft", xc=functional, basis={"name": "NAO", "size": "SZ"}, parallelization={"threads": 1}
     ) as calc:
         result = calc.run(molecule())
         assert result.success
@@ -179,7 +179,7 @@ sys.meta_path.insert(0,Block())
 import numpy as np
 from mandacaru import Mandacaru, Geometry
 g=Geometry((1,1),np.array([[2.5,2.5,2.13],[2.5,2.5,2.87]]),np.eye(3)*5)
-for basis in ['NAO-AE','STO-3G']:
+for basis in ['NAO','STO-3G']:
     with Mandacaru(method='dft',xc='pbe',basis=basis,grid_spacing=.5,parallelization={'threads':1}) as c:
         r=c.run(g)
         assert r.success and not r.scf.has_model

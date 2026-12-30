@@ -703,7 +703,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             imaginary,
             weighted,
         };
-        let (hf, mut pulay, mut grid_term) =
+        let (mut hf, mut pulay, mut grid_term) =
             spinor_terms_with(engine, &self.basis, name, &densities, None, !fitted_coulomb)?;
         if fitted_coulomb {
             let (coulomb_pulay, coulomb_grid) =
@@ -784,6 +784,28 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             for i in 0..pulay.len() {
                 pulay[i] += nonlocal_pulay[i];
                 grid_term[i] += nonlocal_grid[i];
+            }
+        }
+        // The implicit solvent couples to the charge density alone.
+        // A solvated Hartree-Fock state on its own integrals carries the solvent in its reaction
+        // field.
+        let solvent = self
+            .solvent
+            .as_ref()
+            .or_else(|| self.reaction.as_ref().map(|r| &r.solvent));
+        if let Some(solvent) = solvent {
+            let half_charge = &densities.pauli[0] * half;
+            if let Some([solvent_hf, solvent_pulay, solvent_grid]) = self.atomic_solvent_gradient(
+                solvent,
+                engine,
+                std::slice::from_ref(&half_charge),
+                &densities.pauli[0],
+            )? {
+                for i in 0..pulay.len() {
+                    hf[i] += solvent_hf[i];
+                    pulay[i] += solvent_pulay[i];
+                    grid_term[i] += solvent_grid[i];
+                }
             }
         }
         let atoms = self.geometry.numbers().len();

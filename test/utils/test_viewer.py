@@ -161,7 +161,7 @@ class TestFromTheCalculator:
     def calc(self):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.6]], cell=[6, 6, 6])
         atoms.center()
-        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, grid_spacing=0.30,
+        atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"}, grid_spacing=0.30,
                                trace=False)
         atoms.get_potential_energy()
         return atoms.calc

@@ -12,7 +12,7 @@ lattice = Atoms("H", positions=[[0.0, 0.0, 0.0]],
                 cell=[2.6, 2.6, 9.0], pbc=[True, True, False])
 lattice.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space",
                          # One function per H on a coarse atom-centered grid: minutes.
-                         basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+                         basis={"name": "NAO", "size": "SZ", "integration_level": 0},
                          kpts={"size": (2, 2, 1), "gamma": True},
                          optimizer={"method": "SLSQP", "maxiter": 1000, "tol": 1e-12})
 print(lattice.calc.symmetry().summary())

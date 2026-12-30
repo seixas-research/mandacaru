@@ -17,12 +17,12 @@ complete table is written to ``test/.resource_report.txt``.
 Budget a default run must stay within (the report flags any breach; shrink the
 grid or the cell of the offending test rather than the limits):
 
-* every single test  < :data:`TEST_LIMIT_S` (60 s), or < :data:`HSE06_TEST_LIMIT_S`
-  (90 s) for a test involving the HSE06 functional (``hse06`` in its node id), or
-  < :data:`EMBEDDING_TEST_LIMIT_S` (90 s) for a projection-based embedding test
-  (``embedding`` in its node id), or < :data:`PAW_DATASET_TEST_LIMIT_S` (120 s) for a
-  PAW dataset test (a node id under ``test/pseudopotentials/``),
-* the whole session  < :data:`SESSION_LIMIT_S` (500 s),
+* every single test  < :data:`TEST_LIMIT_S` (90 s), or < :data:`HEAVY_TEST_LIMIT_S`
+  (240 s) for a test of a case expected to take longer (a :data:`HEAVY_MARKERS` word in
+  its node id: HSE06, spin-orbit or spinor, supercells, large systems, embedding), or
+  < :data:`PAW_DATASET_TEST_LIMIT_S` (240 s) for a PAW dataset test (a node id under
+  ``test/pseudopotentials/``),
+* the whole session  < :data:`SESSION_LIMIT_S` (900 s),
 * peak RSS           < :data:`RSS_LIMIT_GB` (4 GB), or < :data:`PAW_DATASET_RSS_LIMIT_GB`
   (6 GB) in a session that ran a PAW dataset test.
 
@@ -39,6 +39,7 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import os
+import re
 import resource
 import signal
 import sys
@@ -59,20 +60,31 @@ os.environ.pop("MANDACARU_PROPOSAL_DATA", None)
 #: feed it a fixed sequence) must not feed the harness's own timers.
 _now = time.perf_counter
 
-TEST_LIMIT_S = 60.0
-#: The per-test budget of a test involving the HSE06 functional.
-HSE06_TEST_LIMIT_S = 90.0
-#: The per-test budget of a projection-based embedding test (owner order 2026-12-16).
-EMBEDDING_TEST_LIMIT_S = 90.0
+#: The per-test budget (owner order 2026-12-29: "We will increase the time budget for testing,
+#: especially for cases that are expected to take longer, such as larger systems, calculations
+#: with SOC, HSE06, or supercells"; was 60 s).
+TEST_LIMIT_S = 90.0
+#: The per-test budget of a case expected to take longer (owner order 2026-12-29; it replaces
+#: the 90 s budgets of HSE06 and of projection-based embedding tests).
+HEAVY_TEST_LIMIT_S = 240.0
+#: Node-id substrings that mark such a case (matched case-insensitively): the HSE06
+#: functional, spin-orbit coupling (``spin_orbit``, ``spinor``), supercells, large systems
+#: and projection-based embedding.
+HEAVY_MARKERS = ("hse06", "spin_orbit", "spin-orbit", "spinor", "supercell", "large",
+                 "embedding")
+#: Node-id words (whole tokens between non-alphanumerics) that mark such a case: ``soc`` is too
+#: short to match as a substring.
+HEAVY_TOKENS = frozenset({"soc"})
 #: The per-test budget of a PAW dataset test, a node id under ``test/pseudopotentials/``
 #: (owner order 2026-12-17: "We'll increase the test execution time budget when testing PAWs
-#: and also increase the RAM memory limit within this budget").
-PAW_DATASET_TEST_LIMIT_S = 120.0
+#: and also increase the RAM memory limit within this budget"; 120 s, raised with the other
+#: long cases by the order of 2026-12-29).
+PAW_DATASET_TEST_LIMIT_S = 240.0
 #: The node-id prefix of a PAW dataset test.
 PAW_DATASET_SCOPE = "test/pseudopotentials/"
-#: The whole suite in one session, float32 cases included (raised from 360 s by the owner: the
-#: slow rows are already minimal interface checks whose cost is the calculation itself).
-SESSION_LIMIT_S = 500.0
+#: The whole suite in one session, float32 cases included (360 s, then 500 s by the owner; 900 s
+#: since the owner order of 2026-12-29 raised the test budgets).
+SESSION_LIMIT_S = 900.0
 RSS_LIMIT_GB = 4.0
 #: The peak RSS of a session that ran a PAW dataset test (owner order 2026-12-17), held at the
 #: machine's 6 GB budget for one run.
@@ -92,18 +104,23 @@ REPORT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 def limit_for(nodeid: str) -> float:
     """The per-test budget of ``nodeid``.
 
-    :data:`HSE06_TEST_LIMIT_S` when it involves HSE06, :data:`EMBEDDING_TEST_LIMIT_S`
-    when it is a projection-based embedding test, :data:`PAW_DATASET_TEST_LIMIT_S` when it
-    is a PAW dataset test, :data:`TEST_LIMIT_S` otherwise.
+    :data:`HEAVY_TEST_LIMIT_S` when it is a case expected to take longer
+    (:func:`is_heavy_test`), :data:`PAW_DATASET_TEST_LIMIT_S` when it is a PAW dataset test,
+    :data:`TEST_LIMIT_S` otherwise.
     """
-    name = nodeid.lower()
-    if "hse06" in name:
-        return HSE06_TEST_LIMIT_S
-    if "embedding" in name:
-        return EMBEDDING_TEST_LIMIT_S
+    if is_heavy_test(nodeid):
+        return HEAVY_TEST_LIMIT_S
     if is_paw_dataset_test(nodeid):
         return PAW_DATASET_TEST_LIMIT_S
     return TEST_LIMIT_S
+
+
+def is_heavy_test(nodeid: str) -> bool:
+    """Whether ``nodeid`` names a case expected to take longer (:data:`HEAVY_MARKERS`,
+    :data:`HEAVY_TOKENS`)."""
+    name = nodeid.lower()
+    return (any(marker in name for marker in HEAVY_MARKERS)
+            or not HEAVY_TOKENS.isdisjoint(re.split(r"[^a-z0-9]+", name)))
 
 
 def is_paw_dataset_test(nodeid: str) -> bool:
@@ -167,8 +184,8 @@ class ResourceLog:
         peak_gb = self.peak_rss / 1e9
         slowest = max((s for _n, s, _r in self.records), default=0.0)
         lines.append(f"tests: {len(self.records)}   slowest test: {slowest:.2f} s "
-                     f"(limit {TEST_LIMIT_S:.0f} s, {HSE06_TEST_LIMIT_S:.0f} s with HSE06, "
-                     f"{EMBEDDING_TEST_LIMIT_S:.0f} s for embedding, "
+                     f"(limit {TEST_LIMIT_S:.0f} s, {HEAVY_TEST_LIMIT_S:.0f} s for HSE06, "
+                     f"spin-orbit, supercell, large-system and embedding tests, "
                      f"{PAW_DATASET_TEST_LIMIT_S:.0f} s for PAW datasets)")
         lines.append(f"session wall time: {total:.2f} s (limit "
                      f"{SESSION_LIMIT_S:.0f} s)")
@@ -306,7 +323,7 @@ class H2Hamiltonian(NamedTuple):
 
 @pytest.fixture(scope="session")
 def h2_hamiltonian(tmp_path_factory):
-    """H2 in a 5 A box (NAO-AE SZ): its Hamiltonian file and energy.
+    """H2 in a 5 A box (NAO SZ): its Hamiltonian file and energy.
 
     One public-API run (``Mandacaru(method="adapt-vqe", save_hamiltonian=...)``)
     builds the file the quantum-method tests load; its reported energy is the
@@ -319,7 +336,7 @@ def h2_hamiltonian(tmp_path_factory):
     path = tmp_path_factory.mktemp("h2") / "h2_hamiltonian.parquet"
     geometry = Geometry((1, 1), np.array([[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]]),
                         np.eye(3) * 5)
-    with Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False,
+    with Mandacaru(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"}, trace=False,
                    max_iterations=1, save_hamiltonian=path,
                    parallelization={"threads": 1}) as calc:
         result = calc.run(geometry)

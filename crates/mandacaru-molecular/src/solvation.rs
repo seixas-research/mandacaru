@@ -1,6 +1,6 @@
 //! Implicit continuum solvation (SCCS-GPE + Poisson-Boltzmann electrolyte + cavitation) for
-//! all-electron `NAO-AE` molecules, plus the shared periodic 3D cubic B-spline interpolator used
-//! by both molecular and periodic `NAO-AE` solvation.
+//! all-electron `NAO` molecules, plus the shared periodic 3D cubic B-spline interpolator used
+//! by both molecular and periodic `NAO` solvation.
 //!
 //! Uses the cusp-free **Reaction-Field SCCS-GPE** decomposition
 //! $\phi_{\text{solv}} = \phi_{\text{vac}} + \phi_{\text{pol}}$
@@ -12,12 +12,239 @@ use crate::invalid;
 use mandacaru_basis::{Basis, RadialMemo};
 use mandacaru_math::{fft::Fft3, Context, Result, SpatialGrid, C64};
 use mandacaru_models::grid_xc::GridReal;
-use mandacaru_periodic::solvation::{solve_solvation_reaction_field, SolvationState, SolventModel};
+use mandacaru_periodic::solvation::{
+    reaction_field_adjoint, reaction_field_adjoint_tangent, reaction_field_tangent,
+    solve_solvation_reaction_field, ReactionFieldAdjoint, ReactionFieldChange, ReactionFieldResult,
+    SolvationState, SolventModel,
+};
 use nalgebra::{DMatrix, Matrix3, Vector3};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// The exponent of the nuclear core floor of the cavity density, and the squared radius it is cut at.
+const ALPHA_CORE: f64 = 8.0;
+const CORE_REACH2: f64 = 3.0;
+
+/// The relative residual of the reaction field behind a force, and of every adjoint solve.
+const ADJOINT_TOLERANCE: f64 = 1e-10;
+
+/// The relative residual of the reaction field whose differences give its response to the density.
+const RESPONSE_TOLERANCE: f64 = 1e-12;
+
+/// The reaction field a converged Hartree-Fock reference leaves in its integrals: the one-body
+/// operator holds the potential of the reference density and the constant the rest of the
+/// solvation free energy. The forces of a state on these integrals need the solvent's response to
+/// the density, taken by central differences of the potential and of the explicit gradient.
+pub struct ReactionField<R: crate::real::MolecularReal> {
+    pub(crate) solvent: std::sync::Arc<MolecularSolvation>,
+    /// The total density of the reference in the raw atomic-orbital basis.
+    pub(crate) density: DMatrix<R>,
+}
+
+impl<R: crate::real::MolecularReal> ReactionField<R> {
+    /// The explicit derivative (`3 * atoms`) of the solvation energy of the total density
+    /// `density` (raw atomic orbitals) at fixed coefficients.
+    pub(crate) fn explicit(
+        &self,
+        integrals: &crate::MolecularIntegrals<R>,
+        engine: &Engine<R>,
+        density: &DMatrix<R>,
+    ) -> Result<Vec<R>> {
+        // One spin entry is a closed shell's: each spin holds half of the density.
+        let spins = [density * R::constant(0.5)];
+        let mut out = vec![R::ZERO; 3 * engine.grid.centers.len()];
+        if let Some(parts) =
+            integrals.atomic_solvent_gradient(&self.solvent, engine, &spins, density)?
+        {
+            for part in &parts {
+                for (out, part) in out.iter_mut().zip(part) {
+                    *out += *part;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The derivative of [`Self::explicit`] at the reference density along `change`.
+    pub(crate) fn explicit_along(
+        &self,
+        integrals: &crate::MolecularIntegrals<R>,
+        engine: &Engine<R>,
+        change: &DMatrix<R>,
+    ) -> Result<Vec<R>> {
+        let (ctx, basis) = (&integrals.context, &integrals.basis);
+        let (base, along) =
+            self.solvent
+                .derivative(ctx, engine, Some(basis), &self.density, change)?;
+        let mut out = vec![R::ZERO; 3 * engine.grid.centers.len()];
+        let mut held = base.ok_or_else(|| invalid("the solvent kept no gradient"))?;
+        held.nuclear_gradient.iter_mut().for_each(|g| *g = [0.0; 3]);
+        held.length_gradient = [0.0; 3];
+        let along = along.ok_or_else(|| invalid("the solvent kept no gradient"))?;
+        // The explicit gradient is bilinear in the density and in the reaction field.
+        for (density, field) in [(change, &held), (&self.density, &along.eval)] {
+            let spins = [density * R::constant(0.5)];
+            let parts = integrals.solvent_terms(engine, &spins, density, field)?;
+            for part in &parts {
+                for (out, part) in out.iter_mut().zip(part) {
+                    *out += *part;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The reference density the field is taken about.
+    pub(crate) fn density(&self) -> &DMatrix<R> {
+        &self.density
+    }
+
+    /// The change of the solvation potential matrix (raw atomic orbitals) to first order in the
+    /// total density change `change`.
+    pub(crate) fn response(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        change: &DMatrix<R>,
+    ) -> Result<DMatrix<R>> {
+        let (_, along) = self
+            .solvent
+            .derivative(ctx, engine, None, &self.density, change)?;
+        let v = along
+            .ok_or_else(|| invalid("the solvent kept no potential"))?
+            .potential;
+        Ok((&v + v.transpose()) * R::constant(0.5))
+    }
+}
+
+/// What [`MolecularSolvation::derivative`] gives along a density change: the potential matrix's
+/// derivative and that of the evaluation behind it.
+struct Along<R: crate::real::MolecularReal> {
+    potential: DMatrix<R>,
+    eval: MolecularSolvationEval,
+}
+
+impl<R: crate::real::MolecularReal> crate::MolecularIntegrals<R> {
+    /// The solvent of a state on these integrals: attached to them, or held in the frozen
+    /// reaction field of a solvated Hartree-Fock reference; `None` in vacuum.
+    pub fn solvent_workspace(&self) -> Option<&MolecularSolvation> {
+        self.solvent
+            .as_deref()
+            .or_else(|| self.reaction.as_ref().map(|r| &*r.solvent))
+    }
+
+    /// The reaction field a response about the total density `density` (raw atomic orbitals)
+    /// moves: the frozen one of a solvated Hartree-Fock reference, else the one of the attached
+    /// solvent; `None` in vacuum.
+    pub(crate) fn reaction_about(&self, density: DMatrix<R>) -> Option<ReactionField<R>> {
+        match (&self.reaction, &self.solvent) {
+            (Some(reaction), _) => Some(ReactionField {
+                solvent: reaction.solvent.clone(),
+                density: reaction.density.clone(),
+            }),
+            (None, Some(solvent)) => Some(ReactionField {
+                solvent: solvent.clone(),
+                density,
+            }),
+            (None, None) => None,
+        }
+    }
+
+    /// The change of the reaction field's potential to first order in the total density change
+    /// `x`, both in the orthonormal basis; zero without a frozen reaction field.
+    pub(crate) fn reaction_response(&self, x: &DMatrix<R>) -> Result<DMatrix<R>> {
+        let (Some(reaction), Some(engine)) = (&self.reaction, &self.atomic) else {
+            return Ok(DMatrix::zeros(x.nrows(), x.ncols()));
+        };
+        let l = &self.lowdin;
+        let change = l * x * l.transpose();
+        let v = reaction.response(&self.context, engine, &change)?;
+        Ok(l.tr_mul(&v) * l)
+    }
+
+    /// Restricted, unrestricted or generalized Hartree-Fock in an implicit solvent: the converged
+    /// state and the integrals that hold its frozen reaction field, so that a Hamiltonian built
+    /// on them has the reference's energy at the reference determinant. `noncollinear` (the
+    /// moment vector of every atom, the charge and the electron count) starts a generalized run.
+    pub fn solvated_hartree_fock(
+        &self,
+        method: &str,
+        particles: [usize; 2],
+        noncollinear: Option<(&[[f64; 3]], i32, Option<usize>)>,
+        options: &crate::ScfOptions,
+    ) -> Result<(Self, crate::MeanField<R>)> {
+        if !matches!(method, "rhf" | "uhf" | "ghf") {
+            return Err(mandacaru_math::Error::Unsupported(format!(
+                "Hartree-Fock is 'rhf', 'uhf' or 'ghf', not {method:?}"
+            )));
+        }
+        if noncollinear.is_some() && method != "ghf" {
+            return Err(invalid(
+                "noncollinear initial moments (one vector per atom) require method='ghf'",
+            ));
+        }
+        let (Some(solvent), Some(engine)) = (&self.solvent, &self.atomic) else {
+            return Err(invalid("the integrals carry no implicit solvent"));
+        };
+        // The atom-centered routes hold the reaction field: a generalized run is the spinor one
+        // with all the exchange and no functional.
+        let mut state = match (method, noncollinear) {
+            ("ghf", Some((moments, charge, electrons))) => {
+                self.spinor_kohn_sham_noncollinear("hf", charge, moments, electrons, options)?
+            }
+            ("ghf", None) => self.spinor_kohn_sham("hf", particles[0] + particles[1], options)?,
+            _ => self.kohn_sham("hf", particles, method == "uhf", options)?,
+        };
+        // A Hartree-Fock state: its gradients and responses are not those of a functional.
+        state.functional = None;
+        let (l, m) = (&self.lowdin, self.m());
+        let mut total = DMatrix::<R>::zeros(m, m);
+        for density in &state.densities {
+            let part = if method == "ghf" {
+                (density.view((0, 0), (m, m)) + density.view((m, m), (m, m))).map(|v| v.re)
+            } else {
+                density.map(|v| v.re)
+            };
+            total += l * part * l.transpose();
+        }
+        if state.densities.len() == 1 && method != "ghf" {
+            total *= R::constant(2.);
+        }
+        let (energy, v_ao) = solvent.potential(&self.context, engine, &total)?;
+        let shift = energy - total.component_mul(&v_ao).sum();
+        let v = l.tr_mul(&v_ao) * l;
+        let m = self.m();
+        let mut dressed = self.converted::<R>()?;
+        for i in 0..m {
+            for j in 0..m {
+                dressed.one.as_mut_slice()[i * m + j] += v[(i, j)];
+            }
+        }
+        dressed.nuclear += shift;
+        state.electronic_energy -= shift;
+        dressed.solvent = None;
+        dressed.reaction = Some(std::sync::Arc::new(ReactionField {
+            solvent: solvent.clone(),
+            density: total,
+        }));
+        Ok((dressed, state))
+    }
+}
+
+/// The box's side of one density matrix.
+struct BoxState<R> {
+    d_phi: DMatrix<f64>,
+    rho_cav: Vec<f64>,
+    mask: Vec<bool>,
+    rho_atom: Vec<R>,
+    phi_vac: Vec<f64>,
+    grad_phi_vac: [Vec<f64>; 3],
+    net_charge: f64,
+    rf: ReactionFieldResult,
+    fft: Fft3,
+}
 
 /// Exact periodic 3D interpolating cubic B-spline on a uniform (possibly non-orthogonal) grid.
 ///
@@ -261,15 +488,23 @@ impl Drop for SolvationDefer<'_> {
 #[derive(Clone, Debug)]
 pub struct MolecularSolvationEval {
     pub state: SolvationState,
-    /// Total solvation potential `v_solv` interpolated onto the atom-centered grid points.
+    /// The exact derivative of the discrete solvation energy with respect to the density at every
+    /// atom-centered grid point, divided by the point's weight (but for the part taken through
+    /// the box density, which the potential matrix already holds).
     pub v_solv_atom: Vec<f64>,
-    /// Analytic spatial gradient `grad v_solv` at the atom-centered grid points (for moving-grid forces).
+    /// The derivative of the part of the energy that moves with the atom-centered points: half
+    /// the gradient of the splined polarization potential.
     pub grad_v_solv_atom: Vec<[f64; 3]>,
-    /// Explicit nuclear reaction-field energy gradient `-Z_A * grad phi_pol(R_A)` (Hartree/Bohr).
+    /// The energy gradient of the atoms' motion at a fixed density matrix and a fixed box beside
+    /// what moves with the atom-centered grid: nuclei, box-sampled orbitals and core floor, and
+    /// the multipoles of the vacuum potential (Hartree/Bohr); zero unless forces were asked for.
     pub nuclear_gradient: Vec<[f64; 3]>,
+    /// The derivative of the energy with respect to the box's edge lengths at a fixed origin,
+    /// point counts, atoms and density matrix (Hartree/Bohr); zero unless forces were asked for.
+    pub length_gradient: [f64; 3],
 }
 
-/// Implicit continuum solvation workspace attached to a molecular `NAO-AE` `MolecularIntegrals`.
+/// Implicit continuum solvation workspace attached to a molecular `NAO` `MolecularIntegrals`.
 pub struct MolecularSolvation {
     pub model: SolventModel,
     pub box_grid: SpatialGrid,
@@ -289,7 +524,7 @@ pub struct MolecularSolvation {
 
 impl MolecularSolvation {
     /// Build a padded Cartesian box around the molecule (`padding >= 7.0` Bohr, spacing ~0.35 Bohr)
-    /// and pre-evaluate the `NAO-AE` basis functions on the box grid once.
+    /// and pre-evaluate the `NAO` basis functions on the box grid once.
     pub fn new(
         _ctx: &Context,
         basis: &Basis,
@@ -373,6 +608,14 @@ impl MolecularSolvation {
         })
     }
 
+    /// Forget the last reaction field: the next solve starts from none, so that equal densities
+    /// give equal potentials bit for bit.
+    pub(crate) fn cold_start(&self) {
+        if let Ok(mut warm) = self.warm_phi_pol.lock() {
+            warm.clear();
+        }
+    }
+
     pub(crate) fn defer(&self) -> SolvationDefer<'_> {
         self.live.store(false, Ordering::Relaxed);
         SolvationDefer { live: &self.live }
@@ -397,10 +640,70 @@ impl MolecularSolvation {
         engine: &Engine<R>,
         total_ao: &DMatrix<R>,
     ) -> Result<(R, DMatrix<R>)> {
+        self.solve(
+            ctx,
+            engine,
+            total_ao,
+            None,
+            mandacaru_periodic::solvation::REACTION_TOLERANCE,
+        )
+    }
+
+    /// [`Self::evaluate`] with a tightly solved reaction field, the reported state of the last
+    /// evaluation left as it was.
+    pub(crate) fn potential<R: GridReal>(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        total_ao: &DMatrix<R>,
+    ) -> Result<(R, DMatrix<R>)> {
+        let kept = self.last_eval();
+        let out = self.solve(ctx, engine, total_ao, None, RESPONSE_TOLERANCE);
+        if let Ok(mut guard) = self.last_eval.lock() {
+            *guard = kept;
+        }
+        out
+    }
+
+    /// The forces' part of [`Self::evaluate`] at a converged density: the reaction field solved
+    /// tightly, with the explicit nuclear gradient in the returned evaluation, at a fixed box,
+    /// and the derivative with respect to the box's edges (the caller moves the box's faces
+    /// with the extreme atoms).
+    pub fn gradient<R: GridReal>(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        basis: &Basis,
+        total_ao: &DMatrix<R>,
+    ) -> Result<Option<MolecularSolvationEval>> {
+        self.solve(ctx, engine, total_ao, Some(basis), ADJOINT_TOLERANCE)?;
+        Ok(self.last_eval())
+    }
+
+    fn solve<R: GridReal>(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        total_ao: &DMatrix<R>,
+        forces: Option<&Basis>,
+        tolerance: f64,
+    ) -> Result<(R, DMatrix<R>)> {
         let m = engine.m();
         if !self.live.load(Ordering::Relaxed) {
             return Ok((R::ZERO, DMatrix::zeros(m, m)));
         }
+        self.solve_live(ctx, engine, total_ao, forces, tolerance)
+    }
+
+    /// The electrons, the vacuum potential and the solved reaction field on the box.
+    fn box_state<R: GridReal>(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        total_ao: &DMatrix<R>,
+        tolerance: f64,
+    ) -> Result<BoxState<R>> {
+        let m = engine.m();
         let n_box = self.box_points.len();
         let d_f64 = DMatrix::<f64>::from_fn(m, m, |i, j| total_ao[(i, j)].report());
         // 1. Electron density on the padded Cartesian box: n(g) = phi(g)^T D phi(g)
@@ -419,7 +722,6 @@ impl MolecularSolvation {
         // Short-range nuclear-core exclusion floor (zero at cavity boundary r >= 1.3 Bohr,
         // > rho_max inside r <= 0.81 Bohr of every real nucleus).
         let core_box = self.core_box.get_or_init(|| {
-            const ALPHA_CORE: f64 = 8.0;
             self.box_points
                 .par_iter()
                 .map(|p| {
@@ -431,7 +733,7 @@ impl MolecularSolvation {
                         let c = engine.grid.centers[ia];
                         let r2 =
                             (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
-                        if r2 < 3.0 {
+                        if r2 < CORE_REACH2 {
                             sum += (-ALPHA_CORE * r2).exp();
                         }
                     }
@@ -509,60 +811,207 @@ impl MolecularSolvation {
                 &grad_phi_vac,
                 net_charge,
                 start,
-                mandacaru_periodic::solvation::REACTION_TOLERANCE,
+                tolerance,
             )?;
             warm.clear();
             warm.extend_from_slice(&out.phi_pol);
             out
         };
+        Ok(BoxState {
+            d_phi,
+            rho_cav,
+            mask,
+            rho_atom,
+            phi_vac,
+            grad_phi_vac,
+            net_charge,
+            rf,
+            fft,
+        })
+    }
 
-        // 5. Cubic B-spline interpolation of v_solv and phi_pol back to the atom-centered grid & nuclei
+    /// [`Self::solve`] of a live solvent.
+    fn solve_live<R: GridReal>(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        total_ao: &DMatrix<R>,
+        forces: Option<&Basis>,
+        tolerance: f64,
+    ) -> Result<(R, DMatrix<R>)> {
+        let BoxState {
+            d_phi,
+            rho_cav,
+            mask,
+            rho_atom,
+            phi_vac,
+            grad_phi_vac,
+            net_charge,
+            rf,
+            mut fft,
+        } = self.box_state(ctx, engine, total_ao, tolerance)?;
+
+        // 5. Cubic B-spline interpolation of phi_pol back to the atom-centered grid & nuclei
         let shape = self.box_grid.index.shape();
-        let v_spline =
-            PeriodicSpline3D::new(ctx, shape, self.box_origin, self.box_cell, &rf.v_solv)?;
         let phi_spline =
             PeriodicSpline3D::new(ctx, shape, self.box_origin, self.box_cell, &rf.phi_pol)?;
 
         let n_atom = engine.grid.len();
-        let (v_solv_atom, grad_v_solv_atom): (Vec<f64>, Vec<[f64; 3]>) = (0..n_atom)
+        let (phi_atom, grad_phi_atom): (Vec<f64>, Vec<[f64; 3]>) = (0..n_atom)
             .into_par_iter()
-            .map(|g| v_spline.eval_value_and_grad_in_box(engine.grid.points[g]))
+            .map(|g| phi_spline.eval_value_and_grad_in_box(engine.grid.points[g]))
             .unzip();
+        let charge_atom: Vec<f64> = (0..n_atom)
+            .map(|g| (rho_atom[g] * engine.grid.weight[g]).report())
+            .collect();
 
         // Variationally exact electrostatic energy on the atom-centered grid + exact nuclei:
         //   E_el = 1/2 int_atom n(r) phi_pol(r) dr - 1/2 sum_A Z_A phi_pol(R_A)
         let e_el_elec: f64 = (0..n_atom)
-            .into_par_iter()
-            .map(|g| {
-                0.5 * (rho_atom[g] * engine.grid.weight[g]).report()
-                    * phi_spline.eval_in_box(engine.grid.points[g])
-            })
+            .map(|g| 0.5 * charge_atom[g] * phi_atom[g])
             .sum();
         let mut e_el_nuc = 0.0;
         let mut nuclear_gradient = Vec::with_capacity(engine.charges.len());
         for (ia, &za) in engine.charges.iter().enumerate() {
-            let (p_val, p_grad) = phi_spline.eval_value_and_grad(engine.grid.centers[ia]);
+            let (p_val, p_grad) = phi_spline.eval_value_and_grad_in_box(engine.grid.centers[ia]);
             e_el_nuc -= 0.5 * za * p_val;
-            // dE_solv / dR_A = -Z_A * grad phi_pol(R_A)
-            nuclear_gradient.push([-za * p_grad[0], -za * p_grad[1], -za * p_grad[2]]);
+            nuclear_gradient.push(std::array::from_fn(|k| -0.5 * za * p_grad[k]));
         }
         let e_el = e_el_elec + e_el_nuc;
         let ion_remainder = rf.state.e_total - rf.state.e_electrostatic - rf.state.e_cavitation;
         let e_total = e_el + rf.state.e_cavitation + ion_remainder;
 
-        let mut state = rf.state;
+        let mut state = rf.state.clone();
         state.e_electrostatic = e_el;
         state.e_total = e_total;
 
-        // Build AO potential matrix V_solv = phi * diag(w * v_solv) * phi^T
+        // 6. The exact derivatives of the discrete energy: the polarization potential enters it
+        //    through the spline at the atoms' points and nuclei, whose adjoint sources the
+        //    adjoint reaction field; that gives the derivatives with respect to the box density
+        //    and the vacuum potential, and the adjoint of the multipoles takes the latter back to
+        //    the atom-centered grid.
+        let inside = |p: [f64; 3]| {
+            (0..3).all(|d| {
+                let frac = (p[d] - self.box_origin[d]) / self.box_cell[(d, d)];
+                (0.0..1.0).contains(&frac)
+            })
+        };
+        let mut points = engine.grid.points.clone();
+        points.extend_from_slice(&engine.grid.centers);
+        let mut weights: Vec<f64> = charge_atom.iter().map(|q| 0.5 * q).collect();
+        weights.extend(engine.charges.iter().map(|z| -0.5 * z));
+        for (w, &p) in weights.iter_mut().zip(&points) {
+            if !inside(p) {
+                *w = 0.0;
+            }
+        }
+        let dphi = PeriodicSpline3D::adjoint(
+            ctx,
+            shape,
+            self.box_origin,
+            self.box_cell,
+            &points,
+            &weights,
+        )?;
+        let adjoint = reaction_field_adjoint(
+            &self.box_grid,
+            &mut fft,
+            &self.model,
+            &rho_cav,
+            &phi_vac,
+            &grad_phi_vac,
+            &rf,
+            net_charge,
+            &dphi,
+            tolerance.min(ADJOINT_TOLERANCE),
+        )?;
+        let vacuum = hartree::adjoint_at_points(
+            &engine.grid,
+            engine.lmax,
+            &self.box_points,
+            &mask,
+            &adjoint.phi_vac,
+            &adjoint.grad_phi_vac,
+        )?;
+        let v_solv_atom: Vec<f64> = (0..n_atom)
+            .map(|g| 0.5 * phi_atom[g] + vacuum[g].report() + adjoint.net_charge)
+            .collect();
+        let grad_v_solv_atom: Vec<[f64; 3]> =
+            grad_phi_atom.iter().map(|g| g.map(|v| 0.5 * v)).collect();
+        let mut length_gradient = [0.0; 3];
+        if let Some(basis) = forces {
+            // The box grows with the extremes of the atoms. Its points move by their fraction
+            // of the edge, which is moving every atom the other way past each point; the
+            // operator of the box strains; and the spline is sampled at another fraction.
+            let edge: [f64; 3] = std::array::from_fn(|d| self.box_cell[(d, d)]);
+            for d in 0..3 {
+                let along: Vec<f64> = self
+                    .box_points
+                    .iter()
+                    .map(|p| (p[d] - self.box_origin[d]) / edge[d])
+                    .collect();
+                let scaled =
+                    |v: &[f64]| -> Vec<f64> { v.iter().zip(&along).map(|(v, f)| v * f).collect() };
+                let weighted = ReactionFieldAdjoint {
+                    density: scaled(&adjoint.density),
+                    phi_vac: scaled(&adjoint.phi_vac),
+                    grad_phi_vac: std::array::from_fn(|k| scaled(&adjoint.grad_phi_vac[k])),
+                    net_charge: adjoint.net_charge,
+                    virial: adjoint.virial,
+                };
+                let electrons = hartree::point_potential_gradient(
+                    &engine.grid,
+                    engine.lmax,
+                    &rho_atom,
+                    &self.box_points,
+                    &mask,
+                    &weighted.phi_vac,
+                    &weighted.grad_phi_vac,
+                )?;
+                let sampled = self.box_gradient(basis, engine, &d_phi, &mask, &weighted);
+                let points: f64 = electrons
+                    .iter()
+                    .zip(&sampled)
+                    .map(|(a, b)| a[d] + b[d])
+                    .sum();
+                let mut spline = 0.0;
+                for (g, q) in charge_atom.iter().enumerate() {
+                    spline += 0.5
+                        * q
+                        * grad_phi_atom[g][d]
+                        * (engine.grid.points[g][d] - self.box_origin[d]);
+                }
+                for (ia, &za) in engine.charges.iter().enumerate() {
+                    let at = engine.grid.centers[ia];
+                    let (_, slope) = phi_spline.eval_value_and_grad_in_box(at);
+                    spline -= 0.5 * za * slope[d] * (at[d] - self.box_origin[d]);
+                }
+                length_gradient[d] = adjoint.virial[d][d] / edge[d] - points - spline / edge[d];
+            }
+            let electrons = hartree::point_potential_gradient(
+                &engine.grid,
+                engine.lmax,
+                &rho_atom,
+                &self.box_points,
+                &mask,
+                &adjoint.phi_vac,
+                &adjoint.grad_phi_vac,
+            )?;
+            let sampled = self.box_gradient(basis, engine, &d_phi, &mask, &adjoint);
+            for (a, g) in nuclear_gradient.iter_mut().enumerate() {
+                for k in 0..3 {
+                    g[k] += electrons[a][k] + sampled[a][k];
+                }
+            }
+        } else {
+            nuclear_gradient.iter_mut().for_each(|g| *g = [0.0; 3]);
+        }
+
+        // Build AO potential matrix V_solv = phi diag(w v) phi^T + phi_box diag(v_box) phi_box^T
         let weighted: Vec<R> = (0..n_atom)
             .map(|g| engine.grid.weight[g] * R::constant(v_solv_atom[g]))
             .collect();
-        let mut scaled_phi = engine.phi.clone();
-        for (mut col, &w) in scaled_phi.column_iter_mut().zip(&weighted) {
-            col *= w;
-        }
-        let v_mat = mandacaru_math::gemm::real_product(&scaled_phi, &engine.phi.transpose());
+        let v_mat = self.potential_matrix(engine, &weighted, &adjoint.density);
 
         if let Ok(mut guard) = self.last_eval.lock() {
             *guard = Some(MolecularSolvationEval {
@@ -570,8 +1019,372 @@ impl MolecularSolvation {
                 v_solv_atom,
                 grad_v_solv_atom,
                 nuclear_gradient,
+                length_gradient,
             });
         }
         Ok((R::constant(e_total), v_mat))
+    }
+
+    /// The derivative of the potential matrix and, with `basis`, of the forces' part of the
+    /// evaluation at the total density `total_ao` along `change`, with the evaluation at
+    /// `total_ao`: the linearized reaction field and its linearized adjoint, no step.
+    #[allow(clippy::type_complexity)]
+    fn derivative<R: GridReal + crate::real::MolecularReal>(
+        &self,
+        ctx: &Context,
+        engine: &Engine<R>,
+        basis: Option<&Basis>,
+        total_ao: &DMatrix<R>,
+        change: &DMatrix<R>,
+    ) -> Result<(Option<MolecularSolvationEval>, Option<Along<R>>)> {
+        let kept = self.last_eval();
+        self.solve(ctx, engine, total_ao, basis, ADJOINT_TOLERANCE)?;
+        let base = self.last_eval();
+        if let Ok(mut guard) = self.last_eval.lock() {
+            *guard = kept;
+        }
+        let BoxState {
+            d_phi,
+            rho_cav,
+            mask,
+            rho_atom,
+            phi_vac,
+            grad_phi_vac,
+            net_charge,
+            rf,
+            mut fft,
+        } = self.box_state(ctx, engine, total_ao, ADJOINT_TOLERANCE)?;
+        let m = engine.m();
+        let n_box = self.box_points.len();
+        let n_atom = engine.grid.len();
+        let d_change = DMatrix::<f64>::from_fn(m, m, |i, j| change[(i, j)].report());
+        let dd_phi = &d_change * &self.ao_box;
+        let drho_box: Vec<f64> = (0..n_box)
+            .into_par_iter()
+            .map(|g| {
+                let (mut at, mut along) = (0.0, 0.0);
+                for a in 0..m {
+                    at += self.ao_box[(a, g)] * d_phi[(a, g)];
+                    along += self.ao_box[(a, g)] * dd_phi[(a, g)];
+                }
+                // The density is cut at zero.
+                if at > 0.0 {
+                    along
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let drho_atom = engine.density(change);
+        let (dphi_vac, dgrad_phi_vac) = hartree::potential_and_gradient_at_points(
+            &engine.grid,
+            engine.lmax,
+            &drho_atom,
+            &self.box_points,
+            &mask,
+        )?;
+        let dnet_charge: f64 = drho_atom
+            .iter()
+            .zip(&engine.grid.weight)
+            .map(|(r, w)| (*r * *w).report())
+            .sum();
+        let moved = ReactionFieldChange {
+            density: &drho_box,
+            phi_vac: &dphi_vac,
+            grad_phi_vac: &dgrad_phi_vac,
+            net_charge: dnet_charge,
+        };
+        let drf = reaction_field_tangent(
+            &self.box_grid,
+            &mut fft,
+            &self.model,
+            &rho_cav,
+            &phi_vac,
+            &grad_phi_vac,
+            &rf,
+            &moved,
+            ADJOINT_TOLERANCE,
+        )?;
+        let shape = self.box_grid.index.shape();
+        let spline = |values: &[f64]| {
+            PeriodicSpline3D::new(ctx, shape, self.box_origin, self.box_cell, values)
+        };
+        let phi_spline = spline(&rf.phi_pol)?;
+        let dphi_spline = spline(&drf.phi_pol)?;
+        let at_points = |spline: &PeriodicSpline3D| -> (Vec<f64>, Vec<[f64; 3]>) {
+            (0..n_atom)
+                .into_par_iter()
+                .map(|g| spline.eval_value_and_grad_in_box(engine.grid.points[g]))
+                .unzip()
+        };
+        let (_, grad_phi_atom) = at_points(&phi_spline);
+        let (dphi_atom, dgrad_phi_atom) = at_points(&dphi_spline);
+        let charges = |rho: &[R]| -> Vec<f64> {
+            (0..n_atom)
+                .map(|g| (rho[g] * engine.grid.weight[g]).report())
+                .collect()
+        };
+        let (charge_atom, dcharge_atom) = (charges(&rho_atom), charges(&drho_atom));
+        let inside = |p: [f64; 3]| {
+            (0..3).all(|d| {
+                let frac = (p[d] - self.box_origin[d]) / self.box_cell[(d, d)];
+                (0.0..1.0).contains(&frac)
+            })
+        };
+        let mut points = engine.grid.points.clone();
+        points.extend_from_slice(&engine.grid.centers);
+        let weights = |electrons: &[f64], nuclei: f64| -> Vec<f64> {
+            let mut weights: Vec<f64> = electrons.iter().map(|q| 0.5 * q).collect();
+            weights.extend(engine.charges.iter().map(|z| nuclei * z));
+            for (w, &p) in weights.iter_mut().zip(&points) {
+                if !inside(p) {
+                    *w = 0.0;
+                }
+            }
+            weights
+        };
+        let adjoint_of = |w: &[f64]| {
+            PeriodicSpline3D::adjoint(ctx, shape, self.box_origin, self.box_cell, &points, w)
+        };
+        let source = adjoint_of(&weights(&charge_atom, -0.5))?;
+        let dsource = adjoint_of(&weights(&dcharge_atom, 0.0))?;
+        let adjoint = reaction_field_adjoint(
+            &self.box_grid,
+            &mut fft,
+            &self.model,
+            &rho_cav,
+            &phi_vac,
+            &grad_phi_vac,
+            &rf,
+            net_charge,
+            &source,
+            ADJOINT_TOLERANCE,
+        )?;
+        let dadjoint = reaction_field_adjoint_tangent(
+            &self.box_grid,
+            &mut fft,
+            &self.model,
+            &rho_cav,
+            &phi_vac,
+            &grad_phi_vac,
+            &rf,
+            net_charge,
+            &source,
+            &moved,
+            &drf,
+            &dsource,
+            ADJOINT_TOLERANCE,
+        )?;
+        let vacuum = hartree::adjoint_at_points(
+            &engine.grid,
+            engine.lmax,
+            &self.box_points,
+            &mask,
+            &dadjoint.phi_vac,
+            &dadjoint.grad_phi_vac,
+        )?;
+        let v_solv_atom: Vec<f64> = (0..n_atom)
+            .map(|g| 0.5 * dphi_atom[g] + vacuum[g].report() + dadjoint.net_charge)
+            .collect();
+        let grad_v_solv_atom: Vec<[f64; 3]> =
+            dgrad_phi_atom.iter().map(|g| g.map(|v| 0.5 * v)).collect();
+        let mut nuclear_gradient = vec![[0.0f64; 3]; engine.charges.len()];
+        let mut length_gradient = [0.0; 3];
+        if let Some(basis) = basis {
+            for (ia, &za) in engine.charges.iter().enumerate() {
+                let (_, slope) = dphi_spline.eval_value_and_grad_in_box(engine.grid.centers[ia]);
+                nuclear_gradient[ia] = std::array::from_fn(|k| -0.5 * za * slope[k]);
+            }
+            // The contraction of the atoms' motion with an adjoint field, bilinear in the
+            // density and the field.
+            let along = |field: &ReactionFieldAdjoint,
+                         dfield: &ReactionFieldAdjoint|
+             -> Result<(Vec<[f64; 3]>, Vec<[f64; 3]>)> {
+                let electrons = |rho: &[R], field: &ReactionFieldAdjoint| {
+                    hartree::point_potential_gradient(
+                        &engine.grid,
+                        engine.lmax,
+                        rho,
+                        &self.box_points,
+                        &mask,
+                        &field.phi_vac,
+                        &field.grad_phi_vac,
+                    )
+                };
+                let mut first = electrons(&rho_atom, dfield)?;
+                for (a, b) in first.iter_mut().zip(electrons(&drho_atom, field)?) {
+                    for k in 0..3 {
+                        a[k] += b[k];
+                    }
+                }
+                // The box's part has terms without the density: they are taken once.
+                let none = DMatrix::<f64>::zeros(m, n_box);
+                let mut second = self.box_gradient(basis, engine, &d_phi, &mask, dfield);
+                let moved = self.box_gradient(basis, engine, &dd_phi, &mask, field);
+                let fixed = self.box_gradient(basis, engine, &none, &mask, field);
+                for ((a, b), c) in second.iter_mut().zip(&moved).zip(&fixed) {
+                    for k in 0..3 {
+                        a[k] += b[k] - c[k];
+                    }
+                }
+                Ok((first, second))
+            };
+            let edge: [f64; 3] = std::array::from_fn(|d| self.box_cell[(d, d)]);
+            for d in 0..3 {
+                let share: Vec<f64> = self
+                    .box_points
+                    .iter()
+                    .map(|p| (p[d] - self.box_origin[d]) / edge[d])
+                    .collect();
+                let scaled = |f: &ReactionFieldAdjoint| {
+                    let times = |v: &[f64]| -> Vec<f64> {
+                        v.iter().zip(&share).map(|(v, f)| v * f).collect()
+                    };
+                    ReactionFieldAdjoint {
+                        density: times(&f.density),
+                        phi_vac: times(&f.phi_vac),
+                        grad_phi_vac: std::array::from_fn(|k| times(&f.grad_phi_vac[k])),
+                        net_charge: f.net_charge,
+                        virial: f.virial,
+                    }
+                };
+                let (electrons, sampled) = along(&scaled(&adjoint), &scaled(&dadjoint))?;
+                let contraction: f64 = electrons
+                    .iter()
+                    .zip(&sampled)
+                    .map(|(a, b)| a[d] + b[d])
+                    .sum();
+                let mut moved = 0.0;
+                for g in 0..n_atom {
+                    moved += 0.5
+                        * (dcharge_atom[g] * grad_phi_atom[g][d]
+                            + charge_atom[g] * dgrad_phi_atom[g][d])
+                        * (engine.grid.points[g][d] - self.box_origin[d]);
+                }
+                for (ia, &za) in engine.charges.iter().enumerate() {
+                    let at = engine.grid.centers[ia];
+                    let (_, slope) = dphi_spline.eval_value_and_grad_in_box(at);
+                    moved -= 0.5 * za * slope[d] * (at[d] - self.box_origin[d]);
+                }
+                length_gradient[d] =
+                    dadjoint.virial[d][d] / edge[d] - contraction - moved / edge[d];
+            }
+            let (electrons, sampled) = along(&adjoint, &dadjoint)?;
+            for (a, g) in nuclear_gradient.iter_mut().enumerate() {
+                for k in 0..3 {
+                    g[k] += electrons[a][k] + sampled[a][k];
+                }
+            }
+        }
+        let weighted: Vec<R> = (0..n_atom)
+            .map(|g| engine.grid.weight[g] * R::constant(v_solv_atom[g]))
+            .collect();
+        let potential = self.potential_matrix(engine, &weighted, &dadjoint.density);
+        let mut state = base.as_ref().map(|e| e.state.clone()).unwrap_or_default();
+        state.e_total = 0.0;
+        Ok((
+            base,
+            Some(Along {
+                potential,
+                eval: MolecularSolvationEval {
+                    state,
+                    v_solv_atom,
+                    grad_v_solv_atom,
+                    nuclear_gradient,
+                    length_gradient,
+                },
+            }),
+        ))
+    }
+
+    /// `phi diag(weighted) phi^T + phi_box diag(on_box) phi_box^T`.
+    fn potential_matrix<R: GridReal>(
+        &self,
+        engine: &Engine<R>,
+        weighted: &[R],
+        on_box: &[f64],
+    ) -> DMatrix<R> {
+        let mut scaled_phi = engine.phi.clone();
+        for (mut col, &w) in scaled_phi.column_iter_mut().zip(weighted) {
+            col *= w;
+        }
+        let mut v_mat = mandacaru_math::gemm::real_product(&scaled_phi, &engine.phi.transpose());
+        let mut scaled_box = self.ao_box.clone();
+        for (mut col, &v) in scaled_box.column_iter_mut().zip(on_box) {
+            col *= v;
+        }
+        let box_part = &scaled_box * self.ao_box.transpose();
+        v_mat += box_part.map(R::constant);
+        v_mat
+    }
+
+    /// The energy gradient of the box-sampled orbitals, the core floor and the nuclear point
+    /// charges of the vacuum potential moving with their atoms under the adjoint potentials.
+    /// `d_phi` is the density matrix times the orbitals on the box.
+    fn box_gradient<R: GridReal>(
+        &self,
+        basis: &Basis,
+        engine: &Engine<R>,
+        d_phi: &DMatrix<f64>,
+        mask: &[bool],
+        adjoint: &ReactionFieldAdjoint,
+    ) -> Vec<[f64; 3]> {
+        let atoms = engine.charges.len();
+        let n_box = self.box_points.len();
+        let chunk = 1024;
+        let parts: Vec<Vec<[f64; 3]>> = (0..n_box.div_ceil(chunk))
+            .into_par_iter()
+            .map(|block| {
+                let mut memo = RadialMemo::<f64>::default();
+                let mut out = vec![[0.0f64; 3]; atoms];
+                for g in block * chunk..((block + 1) * chunk).min(n_box) {
+                    let pt = self.box_points[g];
+                    let v = adjoint.density[g];
+                    if v != 0.0 {
+                        for (mu, orbital) in basis.orbitals.iter().enumerate() {
+                            let gradient = orbital.gradient_with(pt, &mut memo);
+                            for k in 0..3 {
+                                out[orbital.atom][k] -= 2.0 * v * gradient[k] * d_phi[(mu, g)];
+                            }
+                        }
+                    }
+                    for (a, &za) in engine.charges.iter().enumerate() {
+                        if za == 0.0 {
+                            continue;
+                        }
+                        let c = engine.grid.centers[a];
+                        let r: [f64; 3] = std::array::from_fn(|k| pt[k] - c[k]);
+                        let r2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
+                        if r2 < CORE_REACH2 {
+                            for k in 0..3 {
+                                out[a][k] += v * 2.0 * ALPHA_CORE * r[k] * (-ALPHA_CORE * r2).exp();
+                            }
+                        }
+                        if !mask[g] {
+                            continue;
+                        }
+                        // The vacuum potential of the point charge is -Z / |p - R|.
+                        let dist = r2.sqrt().max(1e-12);
+                        let inv3 = 1.0 / (dist * dist * dist);
+                        let dv: [f64; 3] = std::array::from_fn(|k| adjoint.grad_phi_vac[k][g]);
+                        let along = dv[0] * r[0] + dv[1] * r[1] + dv[2] * r[2];
+                        for k in 0..3 {
+                            out[a][k] -= za * inv3 * adjoint.phi_vac[g] * r[k];
+                            out[a][k] -= za * inv3 * (dv[k] - 3.0 * along * r[k] / (dist * dist));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut out = vec![[0.0f64; 3]; atoms];
+        for part in &parts {
+            for (a, b) in out.iter_mut().zip(part) {
+                for k in 0..3 {
+                    a[k] += b[k];
+                }
+            }
+        }
+        out
     }
 }

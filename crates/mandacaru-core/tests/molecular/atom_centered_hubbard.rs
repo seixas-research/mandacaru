@@ -1,4 +1,4 @@
-//! DFT+U on the all-electron numerical-orbital basis (`NAO-AE`): the correlated shell is the
+//! DFT+U on the all-electron numerical-orbital basis (`NAO`): the correlated shell is the
 //! Loewdin-orthonormalized valence radial function of the channel (the outermost occupied shell of
 //! that angular momentum, Br `p` is 4p). The on-site energy is never
 //! negative, so the minimum of the energy with `U` is not below the one without it (the 1s shell of
@@ -17,7 +17,7 @@ fn dihydrogen(ctx: &Context, request: Option<&str>) -> MolecularIntegrals {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     let integrals = MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None).unwrap();
     match request {
         Some(text) => integrals
@@ -70,7 +70,7 @@ fn dihydrogen_at(ctx: &Context, z: [f64; 2], request: &str) -> MolecularIntegral
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None)
         .unwrap()
         .with_atomic_hubbard(&Request::parse(request).unwrap())
@@ -197,7 +197,7 @@ fn water_with_u(ctx: &Context, u: f64) -> MolecularIntegrals {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     let request = format!(r#"{{"O": {{"l": "p", "U": {u}}}, "H": {{"l": "s", "U": {u}}}}}"#);
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None)
         .unwrap()
@@ -348,7 +348,7 @@ fn hydrogen_bromide(ctx: &Context, u: f64) -> MolecularIntegrals {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}"#;
     let request = format!(r#"{{"Br": {{"l": "p", "U": {u}}}}}"#);
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None)
         .unwrap()
@@ -411,7 +411,7 @@ fn the_d_shell_of_a_lanthanum_atom_is_the_partly_filled_5d_not_the_filled_4d() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None)
         .unwrap()
         .with_atomic_hubbard(&Request::parse(r#"{"La": {"l": "d", "U": 2.0}}"#).unwrap())
@@ -432,4 +432,37 @@ fn the_d_shell_of_a_lanthanum_atom_is_the_partly_filled_5d_not_the_filled_4d() {
     );
     assert!(electrons > 0.5 && electrons < 4., "{electrons}");
     assert!(state.hubbard_energy.unwrap() > 1e-3);
+}
+
+/// The scalar-relativistic actinium atom is 6d1 7s2: its `f` shell is the empty 5f, which the
+/// basis carries for `+U`, not the filled 4f of the core (14 electrons).
+#[test]
+fn the_f_shell_of_a_scalar_actinium_atom_is_the_empty_5f_not_the_filled_4f() {
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let geometry = Geometry::new(
+        vec![89],
+        vec![[7., 7., 7.]],
+        [[14., 0., 0.], [0., 14., 0.], [0., 0., 14.]],
+        [false; 3],
+        LengthUnit::Bohr,
+    )
+    .unwrap();
+    let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":12.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}"#;
+    let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None)
+        .unwrap()
+        .with_atomic_hubbard(&Request::parse(r#"{"Ac": {"l": "f", "U": 4.0}}"#).unwrap())
+        .unwrap();
+    let options = ScfOptions {
+        max_iterations: 100,
+        tolerance: 1e-6,
+        ..Default::default()
+    };
+    let state = integrals
+        .kohn_sham_smeared("lda", [45, 44], true, &options, "fermi-dirac", 0.005)
+        .unwrap();
+    assert!(state.converged);
+    let electrons: f64 = state.hubbard.as_ref().unwrap()[0].trace.iter().sum();
+    println!("Ac f electrons {electrons:.2e}");
+    assert!(electrons < 0.5, "{electrons}");
 }

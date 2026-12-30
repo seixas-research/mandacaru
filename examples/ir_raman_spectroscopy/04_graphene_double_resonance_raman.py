@@ -1,4 +1,4 @@
-"""Double-Resonance (DR) Raman Spectroscopy of Monolayer Graphene using NAO-AE DFT.
+"""Double-Resonance (DR) Raman Spectroscopy of Monolayer Graphene using NAO DFT.
 
 Computes the finite-q supercell phonon dispersion, real-space atomic-orbital
 electron-phonon coupling (AO-EPC) with exact moving-basis Pulay corrections,
@@ -31,7 +31,7 @@ graphene = Atoms(
 graphene.calc = Mandacaru(
     method="dft",
     xc="pbe",
-    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 0},
+    basis={"name": "NAO", "size": "DZP", "integration_level": 0},
     kpts={"size": (6, 6, 1), "gamma": True},
     smearing={"method": "fermi-dirac", "width": 0.136},
     periodic_scf_options={"tolerance": 1e-6},

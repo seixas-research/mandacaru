@@ -20,7 +20,7 @@ real_time
 crystal_spectra
 pseudopotentials
 basis_sets
-nao_ae
+nao
 open_shell
 finite_size
 ```

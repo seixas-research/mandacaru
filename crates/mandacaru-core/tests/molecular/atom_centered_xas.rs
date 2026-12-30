@@ -1,4 +1,4 @@
-//! All-electron `NAO-AE` XAS / XANES tests for both molecules (CO K-edge pi*/sigma* polarization
+//! All-electron `NAO` XAS / XANES tests for both molecules (CO K-edge pi*/sigma* polarization
 //! anisotropy, homonuclear N2 symmetry breaking, core-hole shift) and periodic crystals (Si K-edge
 //! with MOM core-hole SCF and spinor SOC L_{2,3}-edge splitting).
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -14,15 +14,15 @@ use mandacaru_periodic::optics::xas::{Broadening, XasRequest};
 
 const HA_TO_EV: f64 = 27.211_386_245_988;
 
-fn nao_ae_spec(size: u8, level: u8, relativity: &str) -> String {
+fn nao_spec(size: u8, level: u8, relativity: &str) -> String {
     let (zeta, pol) = (size + 1, size);
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     )
 }
 
 #[test]
-fn nao_ae_molecular_co_k_edge_anisotropy_and_hch_shift() {
+fn nao_molecular_co_k_edge_anisotropy_and_hch_shift() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     // CO along z-axis (bond length ~2.132 Bohr)
     let geometry = Geometry::new(
@@ -38,7 +38,7 @@ fn nao_ae_molecular_co_k_edge_anisotropy_and_hch_shift() {
         &ctx,
         geometry,
         grid,
-        &nao_ae_spec(1, 0, "scalar"),
+        &nao_spec(1, 0, "scalar"),
         "spectral",
         None,
     )
@@ -118,7 +118,7 @@ fn nao_ae_molecular_co_k_edge_anisotropy_and_hch_shift() {
 }
 
 #[test]
-fn nao_ae_molecular_n2_breaks_symmetry_for_hch1s() {
+fn nao_molecular_n2_breaks_symmetry_for_hch1s() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let geometry = Geometry::new(
         vec![7, 7],
@@ -133,7 +133,7 @@ fn nao_ae_molecular_n2_breaks_symmetry_for_hch1s() {
         &ctx,
         geometry,
         grid,
-        &nao_ae_spec(1, 0, "scalar"),
+        &nao_spec(1, 0, "scalar"),
         "spectral",
         None,
     )
@@ -169,7 +169,7 @@ fn nao_ae_molecular_n2_breaks_symmetry_for_hch1s() {
 /// A float32 molecule's XAS, ground state and with the constrained core-hole SCF, follows the
 /// float64 one: the carbon K edge of CO.
 #[test]
-fn nao_ae_molecular_float32_xas_follows_float64() {
+fn nao_molecular_float32_xas_follows_float64() {
     use mandacaru_math::storage::Precision;
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let geometry = Geometry::new(
@@ -181,7 +181,7 @@ fn nao_ae_molecular_float32_xas_follows_float64() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = nao_ae_spec(0, 0, "scalar");
+    let spec = nao_spec(0, 0, "scalar");
     let wide = MolecularIntegrals::<f64>::new(
         &ctx,
         geometry.clone(),
@@ -237,7 +237,7 @@ fn nao_ae_molecular_float32_xas_follows_float64() {
 }
 
 #[test]
-fn nao_ae_periodic_si_k_edge_and_spinor_l23_splitting() {
+fn nao_periodic_si_k_edge_and_spinor_l23_splitting() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     let a = 10.26; // Bohr (~5.43 A)
     let cell = [
@@ -252,7 +252,7 @@ fn nao_ae_periodic_si_k_edge_and_spinor_l23_splitting() {
         numbers: vec![14, 14],
         positions: positions.clone(),
         cell,
-        spec: nao_ae_spec(0, 0, "scalar"),
+        spec: nao_spec(0, 0, "scalar"),
         ghosts: vec![],
         options: Options {
             functional: "pbe".into(),

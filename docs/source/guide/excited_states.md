@@ -558,7 +558,7 @@ spin-flip states follow reconverged excitation energies to 3e-10 Ha/Bohr, and on
 (two up, one down) the spin-conserving state's force equals the unrestricted PBE one to
 9e-11 Ha/Bohr. A fully polarized state (no minority spin: every occupied spinor along one
 direction, such as H2+ with one electron) has its forces with GGA and hybrid functionals too,
-on PAW-LCAO and on `NAO-AE` ([all-electron NAO](nao_ae.md)).
+on PAW-LCAO and on `NAO` ([all-electron NAO](nao.md)).
 
 (excited-states-surface)=
 ## One excited state as the calculation: `excited_state=`
@@ -633,8 +633,9 @@ Kramers-unpolarized Kohn-Sham one (a closed shell, with or without spin-orbit co
 `"casida"`. A magnetized one (noncollinear initial moments, or an open-shell spinor state,
 a spin-orbit dataset included) has them with `xc="lda"`, `"pbe"`, `"pbe+rvv10"`, `"r2scan"`, `"r2scan+rvv10"`, or `"hse06"`. With
 `"r2scan"` at a fully polarized reference (no minority spin, such as H2+ with one electron)
-`NAO-AE` has them for a state that keeps the spin, and a spin-flip state, like any state on
-PAW-LCAO, raises `NotImplementedError` by name when
+`NAO` has them, for a state that keeps the spin and, at `precision="float64"`, for a
+spin-flip state (at `"float32"` a spin-flip state raises `ValueError`); any state on
+PAW-LCAO raises `NotImplementedError` by name when
 they are requested (the energy alone does not need the gradient). Where both spins flip (or the magnetization is
 noncollinear), `approximation="casida"` runs as the solve above, for the energy and
 the forces as for the other magnetized
@@ -675,8 +676,8 @@ the state-averaged energy and forces.
 - An all-electron basis: `NotImplementedError`; the gradient is the PAW-LCAO force
   contraction.
 - A `PAW-LCAO` crystal: `NotImplementedError`; a crystal's excitations are `get_excitations()`.
-  An all-electron (`NAO-AE`) crystal, collinear or spinor, has `excited_state=` with forces and
-  stress ([the all-electron guide](nao_ae.md)).
+  An all-electron (`NAO`) crystal, collinear or spinor, has `excited_state=` with forces and
+  stress ([the all-electron guide](nao.md)).
 - A collinear functional outside `lda`, `pbe`, `r2scan`, the rVV10 pairings (`pbe+rvv10`,
   `r2scan+rvv10`), and `hse06`: `NotImplementedError`. On a spinor reference, `hse06` runs at a Kramers-unpolarized
   reference (`lda`, `pbe`, `pbe+rvv10`, `r2scan`, and `r2scan+rvv10` also at a magnetized one).
@@ -717,7 +718,7 @@ Hartree part it is not zero by symmetry for a triplet. It is not added to `energ
 either, for the same reason. With `r2scan` and `hse06` the exchange-correlation part is not
 computed: `one_center_xc` is `None`, and the diagnostic is the Hartree part alone, a partial
 estimate (the run log says which columns it carries). On an all-electron
-basis (`NAO-AE`, Gaussian) and on a Hartree-Fock state, the kernel has no PAW pieces and
+basis (`NAO`, Gaussian) and on a Hartree-Fock state, the kernel has no PAW pieces and
 `one_center_hartree` and `one_center_xc` are `None`.
 
 A semilocal response works for every element the ground state supports. Hartree-Fock
@@ -832,7 +833,7 @@ calculation. Unknown option values raise `ValueError` and name the accepted ones
 | An unstable restricted reference: a Casida root with `omega^2 < 0` | `ValueError` naming the spin and a spin-unrestricted reference; the call never returns an imaginary root or switches to `approximation="tda"` |
 | An unrestricted reference that is not the lowest of its symmetry (a non-positive Tamm-Dancoff root or an imaginary Casida root) | `ValueError` advising to converge another state, for example from other initial magnetic moments |
 | A solve that does not reach `tolerance` in `max_iterations` | `RuntimeError` |
-| `excited_state=` where the reference has none: a `PAW-LCAO` crystal (a `NAO-AE` crystal, collinear or spinor, `rVV10` included, has it, following its root by index), a collinear functional beyond `lda`, `pbe`, `r2scan`, the rVV10 pairings, and `hse06` (or `hse06` at a magnetized spinor reference), a root with a degenerate partner (not a spinor reference), the `r2scan` forces of a fully polarized spinor reference (no minority spin) for a spin-flip state, or on PAW-LCAO | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf`, `uhf` and `ghf` ([`excited_state=`](#excited-states-surface)) |
+| `excited_state=` where the reference has none: a `PAW-LCAO` crystal (a `NAO` crystal, collinear or spinor, `rVV10` included, has it, following its root by index), a collinear functional beyond `lda`, `pbe`, `r2scan`, the rVV10 pairings, and `hse06` (or `hse06` at a magnetized spinor reference), a root with a degenerate partner (not a spinor reference), the `r2scan` forces of a fully polarized spinor reference (no minority spin) on PAW-LCAO, or for a spin-flip state at `precision="float32"` (`ValueError`) | `NotImplementedError`, and `ValueError` for a method other than `dft`, `rhf`, `uhf` and `ghf` ([`excited_state=`](#excited-states-surface)) |
 
 ## The run log
 

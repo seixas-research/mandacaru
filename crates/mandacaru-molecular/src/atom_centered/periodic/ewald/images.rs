@@ -48,7 +48,8 @@ pub(super) struct Images<R> {
     between: Vec<Between<R>>,
     harmonic: Vec<R>,
     /// The plane-wave tables of every point (`stride` pairs each, the three coordinates after one
-    /// another), as the reciprocal sums read them.
+    /// another), as the reciprocal sums of the float32 route read them; float64 transforms and
+    /// keeps none (`stride` is zero).
     stride: usize,
     waves: Vec<(R, R)>,
 }
@@ -73,7 +74,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let near = self.near_all(grid);
         let (n, atoms, nlm) = (near.len(), grid.rules.len(), count(self.lmax));
         let size = std::mem::size_of::<R>();
-        let stride: usize = self.reach.iter().map(|r| 2 * (*r as usize) + 1).sum();
+        let stride: usize = match size {
+            4 => self.reach.iter().map(|r| 2 * (*r as usize) + 1).sum(),
+            _ => 0,
+        };
         let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
         // The image geometry is formed in `R`: each image vector is narrowed once, and its
         // length and direction are `R` arithmetic.
@@ -164,8 +168,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             images.harmonic.extend(kept);
             images.start.push(images.between.len());
         }
-        let waves: Vec<Vec<(R, R)>> = self
-            .fractional
+        let tabled = if stride == 0 { 0 } else { n };
+        let waves: Vec<Vec<(R, R)>> = self.fractional[..tabled]
             .par_iter()
             .map(|f| {
                 (0..3)
@@ -211,6 +215,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let (nlm, atoms) = (images.nlm, images.atoms);
         let n = images.start.len() - 1;
         let radial: Vec<usize> = grid.rules.iter().map(|r| r.radial.len()).collect();
+        let transformed =
+            (images.stride == 0).then(|| self.at_points(rho_g, &(0..n).collect::<Vec<_>>()));
         (0..n)
             .into_par_iter()
             .with_min_len(64)
@@ -239,17 +245,21 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         total += y[lm] * s;
                     }
                 }
-                total += self.reciprocal_cached(
-                    &images.waves[i * images.stride..(i + 1) * images.stride],
-                    rho_g,
-                );
+                total += match &transformed {
+                    Some(values) => values[i],
+                    None => self.reciprocal_cached(
+                        &images.waves[i * images.stride..(i + 1) * images.stride],
+                        rho_g,
+                    ),
+                };
                 total - mean + constant
             })
             .collect()
     }
 
     /// The point sums of the adjoint: per block of 1024 points, the radial tables `t` and the
-    /// reciprocal sums of `y` (the density times the point weights), in the order of the blocks.
+    /// reciprocal sums of `y` (the density times the point weights; float32 only, empty
+    /// otherwise), in the order of the blocks.
     #[allow(clippy::type_complexity)]
     pub(super) fn adjoint_parts_cached(
         &self,
@@ -259,7 +269,11 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     ) -> Vec<(Vec<Vec<R>>, Vec<(R, R)>)> {
         let (nlm, atoms) = (images.nlm, images.atoms);
         let n = images.start.len() - 1;
-        let ng = self.gvectors.len();
+        let ng = if images.stride == 0 {
+            0
+        } else {
+            self.gvectors.len()
+        };
         let chunk = 1024;
         let offset = [
             0,
@@ -299,7 +313,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     }
                     let waves = &images.waves[i * images.stride..(i + 1) * images.stride];
                     let at = |k: usize, m: i32| waves[offset[k] + (m + self.reach[k]) as usize];
-                    for (ig, (m, _)) in self.gvectors.iter().enumerate() {
+                    for (ig, (m, _)) in self.gvectors.iter().take(ng).enumerate() {
                         let (c0, s0) = at(0, m[0]);
                         let (c1, s1) = at(1, m[1]);
                         let (c2, s2) = at(2, m[2]);

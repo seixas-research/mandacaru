@@ -124,7 +124,7 @@ class RealTime:
                      "worst_norm_error", "builds", "corrector_iterations", "propagator", "kick",
                      "gauge", "steps", "corrector_tolerance", "effective_corrector_tolerance",
                      "max_energy_drift", "electrons", "diamagnetic", "deficit", "symmetry",
-                     "momentum_residual", "kernel", "mesh", "kpoints", "diamagnetic_source"):
+                     "momentum_residual", "kernel", "mesh", "kpoints", "diamagnetic_source", "warning"):
             setattr(self, name, data.get(name))
         # The quantities with a unit, from the binding's atomic-unit keys.
         along = "current_density" if self.periodic else "length"

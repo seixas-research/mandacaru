@@ -1,4 +1,4 @@
-//! Automated crystal elastic constants $C_{ij}$ in Voigt notation for periodic `NAO-AE` DFT.
+//! Automated crystal elastic constants $C_{ij}$ in Voigt notation for periodic `NAO` DFT.
 //!
 //! Features:
 //! - Automatic space-group & point-group detection via [`mandacaru_periodic::space_group::detect`]
@@ -6,7 +6,7 @@
 //! - Both **Lagrangian** ($\mathbf{F} = (\mathbf{I} + 2\boldsymbol{\eta})^{1/2}$ with second
 //!   Piola–Kirchhoff stress) and **Eulerian** ($\mathbf{F} = \mathbf{I} + \boldsymbol{\eta}$)
 //!   strain conventions.
-//! - Primary **stress–strain** method using Mandacaru's analytical `NAO-AE` stress tensor, with
+//! - Primary **stress–strain** method using Mandacaru's analytical `NAO` stress tensor, with
 //!   optional fixed-cell internal atomic coordinate relaxation (`relax_ions = true`) to distinguish
 //!   clamped-ion vs. relaxed-ion $C_{ij}$.
 //! - Secondary **energy–strain** quadratic curvature method as a fallback / independent cross-check.
@@ -44,7 +44,7 @@ impl ElasticMethod {
     }
 }
 
-/// Request options for periodic `NAO-AE` elastic tensor calculation.
+/// Request options for periodic `NAO` elastic tensor calculation.
 #[derive(Clone, Debug)]
 pub struct ElasticRequest {
     pub method: ElasticMethod,
@@ -81,7 +81,7 @@ impl Default for ElasticRequest {
     }
 }
 
-/// Full output of a periodic `NAO-AE` elastic tensor calculation.
+/// Full output of a periodic `NAO` elastic tensor calculation.
 #[derive(Clone, Debug)]
 pub struct ElasticResult {
     /// Symmetric $6\times 6$ stiffness tensor $C_{ij}$ in atomic units (Hartree / Bohr³).
@@ -153,7 +153,7 @@ fn max_force_norm(forces: &[[f64; 3]]) -> f64 {
 }
 
 /// Fixed-cell internal atomic coordinate relaxation using damped BFGS / steepest-descent with
-/// backtracking line search on analytical `NAO-AE` forces.
+/// backtracking line search on analytical `NAO` forces.
 fn relax_internal_positions<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
@@ -291,7 +291,7 @@ fn relax_internal_positions<R: MolecularReal>(
 }
 
 /// Compute the symmetric $6\times 6$ elastic stiffness tensor $C_{ij}$, derived Voigt/Reuss/Hill
-/// mechanical moduli, and Born stability criteria for a 3D `NAO-AE` crystal.
+/// mechanical moduli, and Born stability criteria for a 3D `NAO` crystal.
 pub fn elastic_constants<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
@@ -353,7 +353,7 @@ pub fn elastic_constants<R: MolecularReal>(
     // Equilibrium evaluation (energy and stress).
     let (eq_out, eq_an) = solve_with_forces::<R>(ctx, problem, false, true)?;
     if !eq_out.converged {
-        return Err(invalid("equilibrium periodic NAO-AE SCF did not converge"));
+        return Err(invalid("equilibrium periodic NAO SCF did not converge"));
     }
     let eq_stress_3x3 = eq_an
         .and_then(|(_, s)| s)

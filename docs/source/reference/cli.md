@@ -45,7 +45,7 @@ and `method`. With `--forces` it gains `forces_ev_per_angstrom`, one row per ato
 | `geometry` (positional) | none | Geometry JSON, or any file ASE can read (needs the `ase` extra). Optional with `--load-hamiltonian` or `--load-crystal`. |
 | `--method` | `dft` | `method`: one of `rhf`, `uhf`, `ghf`, `dft`, `vqe`, `adapt-vqe`, `subspace-vqe`, `subspace-adapt-vqe`, `vasqa`, `valsqa`, `subspace-vasqa`, `subspace-valsqa`. See [the methods table](#methods-table). |
 | `--xc` | `lda` for `dft` | `xc`: `lda`, `pbe`, `reg-pbe`, `rpbe`, `pbesol`, `r2scan`, `hse06`, `b3lyp`, `pbe0`, `b2plyp`, `pbe0-dh`, `hse06-dh`, `pbe+rvv10`, `r2scan+rvv10` or `hse06+rvv10`. Only `dft` uses it; with another method the calculator raises `ValueError` ("does not use: xc"). |
-| `--basis` | `NAO-AE` | `basis`, as a name only (`NAO-AE`, `PAW-LCAO`, a Gaussian recipe such as `STO-3G`). A basis with options needs the Python interface. |
+| `--basis` | `NAO` | `basis`, as a name only (`NAO`, `PAW-LCAO`, a Gaussian recipe such as `STO-3G`). A basis with options needs the Python interface. |
 | `--grid-spacing` | `0.2` | `grid_spacing`, in angstrom. |
 | `--precision {float64,float32}` | `float64` | `precision` ([options](#options-reference)). |
 | `--parallelization kpts=K,bands=B,threads=T` | `threads` automatic | `parallelization`: the processor layout, `K * B * T` processors. Keys are comma-separated `KEY=N` pairs, each at most once; a missing key is 1. Not passed, the calculation runs on `{"threads": n}`, `n` from `MANDACARU_NUM_THREADS`, then `OMP_NUM_THREADS`, then the hardware. The keys and values are checked by the calculator ([Parallel layout](#dft-parallel-layout)). |

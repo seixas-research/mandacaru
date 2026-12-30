@@ -58,7 +58,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 return self.atomic_spinor_gradient(state);
             }
             return Err(mandacaru_math::Error::Unsupported(
-                "spinor forces need a PAW-LCAO or NAO-AE molecule: the generalized Hartree-Fock gradient of the other bases is not implemented"
+                "spinor forces need a PAW-LCAO or NAO molecule: the generalized Hartree-Fock gradient of the other bases is not implemented"
                     .into(),
             ));
         }

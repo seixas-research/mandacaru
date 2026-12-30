@@ -22,7 +22,7 @@ fn chain(spacing: f64, mesh: [usize; 3], symmetry: bool, u: Option<&str>) -> Pro
         ghosts: vec![],
         positions: vec![[c, c, 0.5], [c, c, 0.5 + spacing]],
         cell: [[3.6, 0., 0.], [0., 3.6, 0.], [0., 0., 2. * spacing]],
-        spec: r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
+        spec: r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
         options: Options {
             functional: "lda".into(),
             mesh,
@@ -223,7 +223,7 @@ fn a_spinor_hubbard_crystal_is_the_restricted_one_with_and_without_its_space_gro
     }
 }
 
-const RESPONSE_SPEC: &str = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+const RESPONSE_SPEC: &str = r#"{"name":"NAO","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
 
 #[test]
 fn the_linear_response_u_of_a_hydrogen_molecule_in_a_cell_is_the_molecular_one() {
@@ -299,7 +299,7 @@ fn a_d_shell_hubbard_crystal_has_the_same_energy_with_and_without_its_space_grou
             Some(r#"{"Cu": {"l": "d", "U": 5.0, "J": 0.9, "form": "liechtenstein"}}"#),
         );
         p.numbers = vec![29, 29];
-        p.spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#.to_string();
+        p.spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#.to_string();
         p.options.symmetry = symmetry;
         p.options.mesh = [1, 1, 1];
         p.options.smearing = 0.005;
@@ -720,7 +720,7 @@ fn chloride(bond: f64, u: Option<&str>, spinor: bool) -> Problem {
     let mut p = molecule(bond, u);
     p.numbers = vec![17, 1];
     p.positions = vec![[c, c, c - bond / 2.], [c, c, c + bond / 2.]];
-    p.spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}"#.to_string();
+    p.spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}"#.to_string();
     p.options.spinor = spinor;
     p.options.symmetry = false;
     p.options.tolerance = 1e-8;
@@ -854,7 +854,7 @@ fn a_hybrid_hubbard_crystal_on_a_k_mesh_reports_its_shells_per_cell() {
         let mut p = molecule(1.4, u);
         p.positions = vec![[3., 3., 2.3], [3., 3., 3.7]];
         p.cell = [[6., 0., 0.], [0., 6., 0.], [0., 0., 6.]];
-        p.spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#.to_string();
+        p.spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#.to_string();
         p.options.functional = "pbe0".into();
         p.options.mesh = mesh;
         p.options.symmetry = false;

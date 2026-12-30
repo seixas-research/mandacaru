@@ -20,9 +20,9 @@ from mandacaru.utils import parse_output
 from mandacaru.utils.logging import STDOUT
 
 
-def _nao_ae_sz():
+def _nao_sz():
     return {
-        "name": "NAO-AE",
+        "name": "NAO",
         "size": "SZ",
         "integration_level": 0,
         "points": 500,
@@ -42,7 +42,7 @@ def _mgo_atoms(scale=1.02):
     )
 
 
-def test_nao_ae_cell_relaxation_single_scf_live_log_and_workers_peak(tmp_path, capsys):
+def test_nao_cell_relaxation_single_scf_live_log_and_workers_peak(tmp_path, capsys):
     """Real ExpCellFilter + BFGS cell relaxation: one SCF per step, one timed [SCF ITERATIONS]
     table on both file and stdout (no [LIVE PROGRESS] duplication), one [PERFORMANCE] block per
     step, workers_peak > 0, and stress included in [FORCES]."""
@@ -51,7 +51,7 @@ def test_nao_ae_cell_relaxation_single_scf_live_log_and_workers_peak(tmp_path, c
     atoms.calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         kpts={"size": (2, 2, 2), "gamma": True},
         txt=out,
         trace=True,
@@ -89,7 +89,7 @@ def test_nao_ae_cell_relaxation_single_scf_live_log_and_workers_peak(tmp_path, c
         assert "self-consistent field (SCF)" in step["performance"]["stages_s"]
 
 
-def test_fast_sigint_cancellation_during_nao_ae_crystal(tmp_path):
+def test_fast_sigint_cancellation_during_nao_crystal(tmp_path):
     """Sending SIGINT mid-calculation must abort detached Rust SCF/gradient within ~2 seconds
     and leave a clean [STOPPED] marker with no duplicate [LIVE PROGRESS] header."""
     out = str(tmp_path / "cancelled.txt")
@@ -98,7 +98,7 @@ def test_fast_sigint_cancellation_during_nao_ae_crystal(tmp_path):
         method="dft",
         xc="lda",
         basis={
-            "name": "NAO-AE",
+            "name": "NAO",
             "size": "DZP",
             "integration_level": 1,
             "points": 600,
@@ -141,7 +141,7 @@ def test_atomic_units_ase_forces_and_inplace_mutation_invalidation():
     common = dict(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         kpts={"size": (1, 1, 1), "gamma": True},
         parallelization={"threads": 2},
         resources={"memory_limit_bytes": 1 << 30},
@@ -167,7 +167,7 @@ def test_trace_does_not_contaminate_fresh_file_step_counter(tmp_path, capsys):
     h2.center()
     h2.calc = Mandacaru(
         method="rhf",
-        basis={"name": "NAO-AE", "size": "SZ"},
+        basis={"name": "NAO", "size": "SZ"},
         txt=STDOUT,
         trace=True,
         parallelization={"threads": 1},
@@ -180,7 +180,7 @@ def test_trace_does_not_contaminate_fresh_file_step_counter(tmp_path, capsys):
     fresh = str(tmp_path / "fresh.txt")
     h2.calc = Mandacaru(
         method="rhf",
-        basis={"name": "NAO-AE", "size": "SZ"},
+        basis={"name": "NAO", "size": "SZ"},
         txt=fresh,
         trace=True,
         parallelization={"threads": 1},

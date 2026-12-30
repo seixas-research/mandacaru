@@ -1,7 +1,7 @@
 //! Atom-centered integration of an all-electron numerical-orbital basis: radial and angular rules
 //! per atom, a smooth partition of space among the atoms, a partitioned-multipole Hartree
 //! potential, and the one- and two-electron integrals by quadrature on that grid. The route of
-//! `basis="NAO-AE"`; the uniform grid of the other bases does not resolve a nuclear cusp.
+//! `basis="NAO"`; the uniform grid of the other bases does not resolve a nuclear cusp.
 pub mod angular;
 pub mod double_group;
 pub mod engine;

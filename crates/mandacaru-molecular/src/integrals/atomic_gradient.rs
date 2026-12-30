@@ -1,5 +1,5 @@
 //! The nuclear gradient of a converged determinant of an all-electron numerical-orbital molecule
-//! (`NAO-AE`), from the atom-centered engine.
+//! (`NAO`), from the atom-centered engine.
 use super::*;
 use crate::atom_centered::gradient;
 use crate::forces::Gradient;
@@ -107,7 +107,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 self.electric_field,
             )?
         };
-        if let Some(solv) = &self.solvent {
+        // A solvated Hartree-Fock state on its own integrals carries the solvent in its
+        // reaction field.
+        let solvent = self
+            .solvent
+            .as_ref()
+            .or_else(|| self.reaction.as_ref().map(|r| &r.solvent));
+        if let Some(solv) = solvent {
             let mut total_ao = spins[0].clone();
             for s in &spins[1..] {
                 total_ao += s;
@@ -115,47 +121,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             if restricted {
                 total_ao *= R::constant(2.);
             }
-            solv.evaluate(&self.context, engine, &total_ao)?;
-            if let Some(eval) = solv.last_eval() {
-                let v_atom: Vec<R> = eval.v_solv_atom.iter().map(|&v| R::constant(v)).collect();
-                let rho_total = engine.density(&total_ao);
-                let eps_solv: Vec<R> = rho_total
-                    .iter()
-                    .zip(&v_atom)
-                    .map(|(&r, &v)| r * v)
-                    .collect();
-                let empty_vec = [vec![], vec![], vec![]];
-                let (solv_pulay, mut solv_grid) = gradient::field_gradient(
-                    engine,
-                    basis,
-                    &spins,
-                    &v_atom,
-                    &empty_vec,
-                    &[],
-                    &eps_solv,
-                )?;
-                // Moving-grid derivative of the fixed-space solvation potential: when owner atom
-                // shifts by dR, point r_g shifts through grad v_solv(r_g), contributing
-                // +w_g * n(r_g) * grad v_solv(r_g) to owner's gradient (exact product-rule partner
-                // of the v_solv * grad n term inside `solv_grid`).
-                for (owner, atom) in engine.grid.atoms.iter().enumerate() {
-                    let count = atom.radial.len() * atom.angular;
-                    for g in atom.first..atom.first + count {
-                        let wr = engine.grid.weight[g] * rho_total[g];
-                        for k in 0..3 {
-                            solv_grid[3 * owner + k] +=
-                                wr * R::constant(eval.grad_v_solv_atom[g][k]);
-                        }
-                    }
-                }
+            if let Some([solv_hf, solv_pulay, solv_grid]) =
+                self.atomic_solvent_gradient(solv, engine, &spins, &total_ao)?
+            {
                 for i in 0..pulay.len() {
+                    hf[i] += solv_hf[i];
                     pulay[i] += solv_pulay[i];
                     grid_term[i] += solv_grid[i];
-                }
-                for (a, g) in eval.nuclear_gradient.iter().enumerate() {
-                    for k in 0..3 {
-                        hf[3 * a + k] += R::constant(g[k]);
-                    }
                 }
             }
         }
@@ -248,6 +220,89 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     }
 
     /// Adds the derivative of the nuclear repulsion (three values per atom) to `out`.
+    /// The solvation gradient at a fixed total density `total_ao` (`spins` its per-spin parts,
+    /// one for two equal spins), as its Hellmann-Feynman, Pulay and grid parts.
+    pub(crate) fn atomic_solvent_gradient(
+        &self,
+        solv: &crate::solvation::MolecularSolvation,
+        engine: &crate::atom_centered::Engine<R>,
+        spins: &[DMatrix<R>],
+        total_ao: &DMatrix<R>,
+    ) -> Result<Option<[Vec<R>; 3]>> {
+        let basis = &self.basis;
+        let Some(eval) = solv.gradient(&self.context, engine, basis, total_ao)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.solvent_terms(engine, spins, total_ao, &eval)?))
+    }
+
+    /// [`Self::atomic_solvent_gradient`] of a reaction field already evaluated: `[hf, pulay,
+    /// grid]` of the densities `spins` (summing to `total_ao`) in the field of `eval`.
+    pub(crate) fn solvent_terms(
+        &self,
+        engine: &crate::atom_centered::Engine<R>,
+        spins: &[DMatrix<R>],
+        total_ao: &DMatrix<R>,
+        eval: &crate::solvation::MolecularSolvationEval,
+    ) -> Result<[Vec<R>; 3]> {
+        let basis = &self.basis;
+        let v_atom: Vec<R> = eval.v_solv_atom.iter().map(|&v| R::constant(v)).collect();
+        let rho_total = engine.density(total_ao);
+        let eps_solv: Vec<R> = rho_total
+            .iter()
+            .zip(&v_atom)
+            .map(|(&r, &v)| r * v)
+            .collect();
+        let empty_vec = [vec![], vec![], vec![]];
+        let (solv_pulay, mut solv_grid) =
+            gradient::field_gradient(engine, basis, spins, &v_atom, &empty_vec, &[], &eps_solv)?;
+        // Moving-grid derivative of the fixed-space solvation potential: when owner atom
+        // shifts by dR, point r_g shifts through grad v_solv(r_g), contributing
+        // +w_g * n(r_g) * grad v_solv(r_g) to owner's gradient (exact product-rule partner
+        // of the v_solv * grad n term inside `solv_grid`).
+        for (owner, atom) in engine.grid.atoms.iter().enumerate() {
+            let count = atom.radial.len() * atom.angular;
+            for g in atom.first..atom.first + count {
+                let wr = engine.grid.weight[g] * rho_total[g];
+                for k in 0..3 {
+                    solv_grid[3 * owner + k] += wr * R::constant(eval.grad_v_solv_atom[g][k]);
+                }
+            }
+        }
+        let mut hf = vec![R::ZERO; solv_grid.len()];
+        for (a, g) in eval.nuclear_gradient.iter().enumerate() {
+            for k in 0..3 {
+                hf[3 * a + k] += R::constant(g[k]);
+            }
+        }
+        // The terms above are those of a box held in place. Its faces follow the extreme atoms
+        // of each axis: the origin with the lowest, the edge with the highest less the lowest.
+        // Moving the origin alone is moving every atom the other way, so its derivative is the
+        // sum of the gradient at a fixed box, with the opposite sign. Atoms that share an
+        // extreme (equal to 1e-8 Bohr) share its derivative.
+        let centers = &engine.grid.centers;
+        for k in 0..3 {
+            let net: R = (0..centers.len())
+                .map(|a| hf[3 * a + k] + solv_pulay[3 * a + k] + solv_grid[3 * a + k])
+                .sum();
+            let length = R::constant(eval.length_gradient[k]);
+            let lowest = centers.iter().map(|c| c[k]).fold(f64::INFINITY, f64::min);
+            let highest = centers
+                .iter()
+                .map(|c| c[k])
+                .fold(f64::NEG_INFINITY, f64::max);
+            for (extreme, derivative) in [(lowest, -net - length), (highest, length)] {
+                let at: Vec<usize> = (0..centers.len())
+                    .filter(|&a| (centers[a][k] - extreme).abs() < 1e-8)
+                    .collect();
+                for &a in &at {
+                    hf[3 * a + k] += derivative / R::constant(at.len() as f64);
+                }
+            }
+        }
+        Ok([hf, solv_pulay, solv_grid])
+    }
+
     pub(crate) fn add_nuclear_repulsion_gradient(&self, out: &mut [R]) {
         let atoms = self.geometry.numbers().len();
         let positions = self.geometry.positions();
@@ -348,6 +403,17 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
         self.add_nuclear_repulsion_gradient(&mut hf);
         self.add_electric_field_nuclear_gradient(&mut hf);
+        // The frozen reaction field: the free energy of the reference density D plus
+        // `tr[(P - D) V(D)]` of the relaxed density `P`, whose explicit derivative is the
+        // gradient at D and its change along `P - D`.
+        if let Some(reaction) = &self.reaction {
+            let change = sym(&densities.one) - &reaction.density;
+            let at = reaction.explicit(self, engine, &reaction.density)?;
+            let along = reaction.explicit_along(self, engine, &change)?;
+            for i in 0..3 * atoms {
+                hf[i] += at[i] + along[i];
+            }
+        }
         if let Some(cluster) = &densities.cluster_frame {
             for (g, c) in grid.iter_mut().zip(cluster.molecule()?) {
                 *g += *c;

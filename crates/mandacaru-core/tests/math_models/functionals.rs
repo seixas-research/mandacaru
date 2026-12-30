@@ -186,7 +186,7 @@ fn all_electron_species_is_constructed_without_python_and_respects_budget_lifeti
         LengthUnit::Bohr,
     )
     .unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":3,"n_polarization":2,"onset":2.5,"width":1.5,"wall_radius":4.0,"scale":1.0,"points":400,"r_max":12.0,"linear_dependence_tol":0.0001,"tail_norm":0.0001}"#;
+    let spec = r#"{"name":"NAO","n_zeta":3,"n_polarization":2,"onset":2.5,"width":1.5,"wall_radius":4.0,"scale":1.0,"points":400,"r_max":12.0,"linear_dependence_tol":0.0001,"tail_norm":0.0001}"#;
     let basis = Basis::build(&ctx, &geometry, spec).unwrap();
     assert!(basis.orbitals.len() > 5);
     for orbital in &basis.orbitals {

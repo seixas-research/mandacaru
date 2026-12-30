@@ -192,7 +192,7 @@ impl<R: MolecularReal> Solid<R> {
     ) -> Result<DensityQuadrature<R>> {
         let level = basis
             .atomic_grid
-            .ok_or_else(|| crate::invalid("the periodic engine takes the NAO-AE basis"))?;
+            .ok_or_else(|| crate::invalid("the periodic engine takes the NAO basis"))?;
         let levels = self
             .numbers
             .iter()

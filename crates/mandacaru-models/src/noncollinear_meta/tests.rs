@@ -726,3 +726,133 @@ fn the_float32_kernel_of_a_fully_polarized_spinor_state_holds_float64s() {
         }
     }
 }
+
+/// The second change of a collinear magnetized point along its own axis is the unrestricted
+/// r2SCAN's third derivative: the two spin channels along the curve, by the chain rule. Down to a
+/// minority density of 1e-3 of the charge, where the functional's derivatives change on a scale
+/// that a difference of the kernel does not resolve.
+#[test]
+fn the_second_change_of_a_collinear_state_is_the_unrestricted_third_derivative() {
+    let e = {
+        let v = [0.3, -0.5, 0.81];
+        let l = d3(v, v).sqrt();
+        v.map(|x| x / l)
+    };
+    let (n, gn, tau) = (0.3, [0.11, -0.07, 0.05], 0.12);
+    let (dn, dgn, dtau) = (0.013, [-0.02, 0.01, 0.03], 0.017);
+    let (ds, dgs, dt) = (-0.008, [0.012, 0.02, -0.01], 0.004);
+    let along = |v: f64| e.map(|x| x * v);
+    for minority in [0.3, 0.03, 1e-3] {
+        let s = n * (1. - 2. * minority);
+        let gs = gn.map(|v| v * (1. - 2. * minority) + 0.01 * minority);
+        let t = tau * (1. - 2.5 * minority);
+        let fields = MetaFields {
+            n,
+            m: along(s),
+            grad_n: gn,
+            grad_m: std::array::from_fn(|i| along(gs[i])),
+            tau,
+            t: along(t),
+        };
+        let change = MetaFields {
+            n: dn,
+            m: along(ds),
+            grad_n: dgn,
+            grad_m: std::array::from_fn(|i| along(dgs[i])),
+            tau: dtau,
+            t: along(dt),
+        };
+        let signs = [1., -1.];
+        let g: [[f64; 3]; 2] = signs.map(|x| std::array::from_fn(|i| 0.5 * (gn[i] + x * gs[i])));
+        let c: [[f64; 3]; 2] = signs.map(|x| std::array::from_fn(|i| 0.5 * (dgn[i] + x * dgs[i])));
+        let mut curve = [[0.; 3]; 7];
+        for (i, x) in signs.into_iter().enumerate() {
+            curve[i] = [0.5 * (n + x * s), 0.5 * (dn + x * ds), 0.];
+            curve[5 + i] = [0.5 * (tau + x * t), 0.5 * (dtau + x * dt), 0.];
+        }
+        curve[2] = [d3(g[0], g[0]), 2. * d3(g[0], c[0]), d3(c[0], c[0])];
+        curve[3] = [
+            d3(g[0], g[1]),
+            d3(g[0], c[1]) + d3(c[0], g[1]),
+            d3(c[0], c[1]),
+        ];
+        curve[4] = [d3(g[1], g[1]), 2. * d3(g[1], c[1]), d3(c[1], c[1])];
+        let r = R2scan.curve(curve).unwrap();
+        let flux: [[f64; 3]; 2] = std::array::from_fn(|spin| {
+            let own = [2, 4][spin];
+            std::array::from_fn(|i| {
+                2. * (r[own][2] * g[spin][i] + r[own][1] * c[spin][i])
+                    + r[3][2] * g[1 - spin][i]
+                    + r[3][1] * c[1 - spin][i]
+            })
+        });
+        let want = MetaPartials {
+            energy: 0.,
+            n: 0.5 * (r[0][2] + r[1][2]),
+            m: along(0.5 * (r[0][2] - r[1][2])),
+            flux_n: std::array::from_fn(|i| 0.5 * (flux[0][i] + flux[1][i])),
+            flux_m: std::array::from_fn(|i| along(0.5 * (flux[0][i] - flux[1][i]))),
+            tau: 0.5 * (r[5][2] + r[6][2]),
+            t: along(0.5 * (r[5][2] - r[6][2])),
+        };
+        let got = second_change_on_series(&R2scan, &fields, &change, [0.; 4]).unwrap();
+        let miss = worst(&got, &want);
+        eprintln!("minority {minority:e}: float64 {miss:.2e}");
+        assert!(miss < 1e-9, "minority {minority:e}: {miss:e}");
+    }
+}
+
+#[test]
+fn a_fully_polarized_spin_flip_has_a_symmetric_third_derivative_in_every_direction() {
+    // `T(y, y, d)` from the change `y` dotted with `d` equals `T(y, d, y)` from the changes
+    // `y + d` and `y - d` dotted with `y`, for a spin flip `y` and a change `d` that keeps full
+    // polarization; neither depends on the direction of the moment. The series takes its fourth
+    // partials by a difference, which leaves 2e-4; without the empty channel's slopes the two
+    // sides differ by more than half.
+    let f = R2scanRelativistic(false);
+    for (n, g) in [(1e-4, [3e-4, 2e-4, 1e-4]), (0.3, [0.02, 0.01, 0.3])] {
+        let tau = 1.5 * g.iter().map(|v: &f64| v * v).sum::<f64>() / (8. * n);
+        let mut values = vec![];
+        for direction in [[0., 0., 1.], [0.3, -0.5, 0.8], [1., 1., 1.]] {
+            let size = direction.iter().map(|v: &f64| v * v).sum::<f64>().sqrt();
+            let e: [f64; 3] = direction.map(|v| v / size);
+            let across = [e[2], 0., -e[0]];
+            let width = across.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let a = across.map(|v| v / width);
+            let (mut x, mut y, mut d) = ([0.; K], [0.; K], [0.; K]);
+            (x[0], x[16]) = (n, tau);
+            (d[0], d[16]) = (0.2 * n, 0.3 * tau);
+            for c in 0..3 {
+                (x[1 + c], x[4 + c], x[17 + c]) = (n * e[c], g[c], tau * e[c]);
+                (y[1 + c], y[17 + c]) = (0.4 * n * a[c], 0.3 * tau * a[c]);
+                (d[1 + c], d[4 + c], d[17 + c]) = (d[0] * e[c], 0.1 * g[c], d[16] * e[c]);
+                for i in 0..3 {
+                    (x[7 + 3 * i + c], d[7 + 3 * i + c]) = (g[i] * e[c], 0.1 * g[i] * e[c]);
+                    y[7 + 3 * i + c] = 0.2 * g[i] * a[c];
+                }
+            }
+            let change = |v: [f64; K]| {
+                let (at, v) = (MetaFields::from_array(x), MetaFields::from_array(v));
+                second_change_on_series(&f, &at, &v, [0.; 4])
+                    .unwrap()
+                    .to_array()
+            };
+            let dot = |u: [f64; K], v: [f64; K]| (0..K).map(|i| u[i] * v[i]).sum::<f64>();
+            let direct = dot(change(y), d);
+            let plus = change(std::array::from_fn(|i| y[i] + d[i]));
+            let minus = change(std::array::from_fn(|i| y[i] - d[i]));
+            let mixed = 0.25 * (dot(plus, y) - dot(minus, y));
+            assert!(
+                (direct - mixed).abs() < 1e-2 * direct.abs(),
+                "n {n:e} {direction:?}: {direct:e} {mixed:e}"
+            );
+            values.push(direct);
+        }
+        for value in &values {
+            assert!(
+                (value - values[0]).abs() < 1e-2 * values[0].abs(),
+                "{values:?}"
+            );
+        }
+    }
+}

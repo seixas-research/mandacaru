@@ -103,7 +103,7 @@ class TestPlacementInvariance:
         def energy(pos):
             atoms = Atoms("H2", positions=pos,
                           cell=[[8, 0, 0], [0, 8, 0], [0, 0, 8]], pbc=False)
-            atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+            atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                                    trace=False, max_iterations=6,
                                    convergence={"gradient": 1e-3})
             return atoms.get_total_energy()

@@ -14,18 +14,25 @@ use crate::atom_centered::{
     angular::{count, harmonics},
     hartree::{place_in, radial_poisson_in, Place},
 };
-use mandacaru_math::{smearing::Erfc, Result};
+use mandacaru_kernels::planewave::{self, Phases, Vectors, LANES};
+use mandacaru_math::{nufft::Nufft, smearing::Erfc, Result};
 use mandacaru_models::grid_xc::GridReal;
 use mandacaru_periodic::screened_exchange::gygi_baldereschi_screened_kernel;
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
+mod aux;
 mod batch;
 mod exact_many;
 mod images;
 mod long;
+mod metric;
+mod reciprocal;
+mod sources;
 mod wave;
 mod wave_gradient;
+pub(super) use metric::Radials;
+pub(super) use sources::ForceSources;
 pub use wave::Wave;
 
 /// The highest multipole of the Gaussian model.
@@ -49,6 +56,10 @@ fn gamma_half(l: usize) -> f64 {
 pub struct Electrostatics<R: GridReal + Erfc> {
     pub lmax: usize,
     pub(super) gvectors: Vec<([i32; 3], [f64; 3])>,
+    /// The same list, prepared for the batched sums over it.
+    vectors: Vectors,
+    /// The transforms between the points and the same list (float64).
+    nufft: Nufft,
     /// For each point, the atoms and offsets within reach: `(atom, point - center - T)`. Built at
     /// once for a plain grid; for an invariant one only on first use (the pair densities, the
     /// fields and the virial need every point).
@@ -76,6 +87,8 @@ pub struct Electrostatics<R: GridReal + Erfc> {
     /// The work of the exact exchange on this kernel: points at which a pair potential was
     /// evaluated, summed over the pairs.
     pub(super) exchange_points: std::sync::atomic::AtomicUsize,
+    /// The large tables of the long-range part not in use (vectors x a block of points).
+    long_buffers: std::sync::Mutex<Vec<Vec<R>>>,
     /// The divergence treatment of a screened exchange kernel: its `G = 0` value is the average of
     /// the kernel over the Voronoi sphere of the cell's one k-point (Gygi-Baldereschi), not the
     /// point limit `pi / omega^2`.
@@ -84,6 +97,26 @@ pub struct Electrostatics<R: GridReal + Erfc> {
     /// the images (`images`), and the tables built at their first use (`None`: over budget).
     cached: std::sync::atomic::AtomicBool,
     images: std::sync::OnceLock<Option<images::Images<R>>>,
+}
+
+/// The first of every run of identical densities and, per density, its place among them: a
+/// linear map gives identical densities identical results.
+pub(super) fn unique_densities<R: PartialEq>(rhos: &[&[R]]) -> (Vec<usize>, Vec<usize>) {
+    let mut unique: Vec<usize> = vec![];
+    let place = rhos
+        .iter()
+        .enumerate()
+        .map(|(i, rho)| {
+            unique
+                .iter()
+                .position(|&u| rhos[u] == *rho)
+                .unwrap_or_else(|| {
+                    unique.push(i);
+                    unique.len() - 1
+                })
+        })
+        .collect();
+    (unique, place)
 }
 
 /// What unfolds a sum over the irreducible points to the full one.
@@ -117,6 +150,80 @@ fn table(s: f64, n: i32) -> Vec<(f64, f64)> {
             (a.cos(), a.sin())
         })
         .collect()
+}
+
+/// The gradient at the offset `delta` from an atom of the potential of its radial remainder:
+/// `potential[lm * nodes + k]` on the nodes `radii` (`r` the same nodes as the atom's rule).
+fn remainder_gradient<R: GridReal>(
+    lmax: usize,
+    (potential, radii, r): (&[R], &[R], &[R]),
+    delta: [f64; 3],
+    (y, dy): (&mut [R], &mut [Vec<R>; 3]),
+) -> [R; 3] {
+    let nr = r.len();
+    let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    let u = delta.map(|c| R::constant(c / d.max(1e-30)));
+    crate::atom_centered::angular::harmonics_with_gradient(lmax, u, y, dy);
+    let site = place_in(radii, R::constant(d));
+    let dd = R::constant(d.max(1e-30));
+    let hermite_s = if let Place::Between(_, _) = site {
+        let interval = r
+            .partition_point(|&v| v <= R::constant(d))
+            .saturating_sub(1)
+            .min(nr - 2);
+        Some(crate::atom_centered::hartree::hermite(radii, interval, dd, true).2)
+    } else {
+        None
+    };
+    let mut field = [R::ZERO; 3];
+    for lm in 0..count(lmax) {
+        let l = (lm as f64).sqrt().floor() as usize;
+        let row = &potential[lm * nr..(lm + 1) * nr];
+        let (value, slope) = match site {
+            Place::Inside(ratio) => {
+                let f = row[0] * ratio.powi(l as i32);
+                (
+                    f,
+                    if l == 0 {
+                        R::ZERO
+                    } else {
+                        f * R::constant(l as f64) / dd
+                    },
+                )
+            }
+            Place::Outside(ratio) => {
+                let f = row[nr - 1] * ratio.powi(l as i32 + 1);
+                (f, -(f * R::constant((l + 1) as f64)) / dd)
+            }
+            Place::Between(first, c) => {
+                let s = hermite_s.unwrap();
+                let (mut value, mut slope) = (R::ZERO, R::ZERO);
+                for j in 0..6 {
+                    value += c[j] * row[first + j];
+                    slope += s[j] * row[first + j];
+                }
+                (value, slope)
+            }
+        };
+        for k in 0..3 {
+            field[k] += slope * y[lm] * u[k] + value / dd * dy[k][lm];
+        }
+    }
+    field
+}
+
+/// Sets the phases of the points `points` (`1..=L` of them; the other lanes repeat the first).
+fn set_phases<const L: usize>(
+    phases: &mut Phases<L>,
+    fractional: &[[f64; 3]],
+    reach: [i32; 3],
+    points: &[usize],
+) {
+    for lane in 0..L {
+        let f = fractional[points[if lane < points.len() { lane } else { 0 }]];
+        let t: [Vec<(f64, f64)>; 3] = std::array::from_fn(|i| table(f[i], reach[i]));
+        phases.set(lane, [&t[0], &t[1], &t[2]]);
+    }
 }
 
 impl<R: GridReal + Erfc> Electrostatics<R> {
@@ -221,8 +328,16 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 .collect();
             let _ = near.set(all);
         }
-        let (nuclear, nuclear_repulsion) =
-            nuclear(grid, &cell, &gvectors, &fractional, reach, charges, sym);
+        let vectors = Vectors::new(gvectors.iter().map(|(n, _)| *n), reach);
+        let nufft = Nufft::new(&gvectors.iter().map(|(n, _)| *n).collect::<Vec<_>>());
+        let (nuclear, nuclear_repulsion) = nuclear(
+            grid,
+            &cell,
+            (&gvectors, &vectors, &nufft),
+            (&fractional, reach),
+            charges,
+            sym,
+        );
         let lmodel = LMODEL.min(lmax);
         let nlm = count(lmax);
         let nmodel = count(lmodel);
@@ -255,8 +370,11 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let unfold = sym.map(|sym| unfold_tables(&cell, &gvectors, sym, lmax));
         Ok(Self {
             exchange_points: Default::default(),
+            long_buffers: Default::default(),
             lmax,
             gvectors,
+            vectors,
+            nufft,
             near,
             near_irr,
             unfold,
@@ -445,7 +563,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         use mandacaru_math::{fft::Fft3, C64};
         if self.cell.is_isolated() {
             return Err(crate::invalid(
-                "continuum solvation of a NAO-AE crystal is built for three periodic directions",
+                "continuum solvation of a NAO crystal is built for three periodic directions",
             ));
         }
         let np = points.len();
@@ -1116,7 +1234,6 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 let mut out = vec![R::ZERO; end - start];
                 let mut y = vec![R::ZERO; nlm];
                 for i in start..end {
-                    let g = points.map_or(i, |p| p[i] as usize);
                     let mut total = R::ZERO;
                     for &(a, delta) in &near[i] {
                         let a = a as usize;
@@ -1148,16 +1265,26 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                             total += y[lm] * value;
                         }
                     }
-                    total += self.reciprocal(&rho_g, g);
-                    out[i - start] = total - mean + constant;
-                    if let Some(long) = &long {
-                        out[i - start] -= long[g];
-                    }
+                    out[i - start] = total;
                 }
                 out
             })
             .collect();
-        Ok(blocks.into_iter().flatten().collect())
+        // The reciprocal sum of the model at all the points together.
+        let selected: Vec<usize> = (0..n)
+            .map(|i| points.map_or(i, |p| p[i] as usize))
+            .collect();
+        let recip = self.at_points(&rho_g, &selected);
+        Ok(blocks
+            .into_iter()
+            .flatten()
+            .zip(recip)
+            .zip(selected)
+            .map(|((near, r), g)| {
+                let v = near + r - mean + constant;
+                long.as_ref().map_or(v, |long| v - long[g])
+            })
+            .collect())
     }
 
     /// The gradient at every point of the potential of each atom's share of `rho` (images of the
@@ -1175,148 +1302,204 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         rho: &[R],
         sym: Option<&Symmetric>,
     ) -> Vec<Vec<[R; 3]>> {
+        self.hartree_fields_many_at(grid, &[rho], sym)
+            .pop()
+            .expect("one density, one set of fields")
+    }
+
+    /// [`Self::hartree_fields_at`] of every density of `rhos`, `out[density][atom][point]`, with
+    /// the bits of one density at a time: the images, harmonics, interpolation places and plane
+    /// waves of a point are formed once for all, and identical densities are mapped once.
+    pub fn hartree_fields_many_at(
+        &self,
+        grid: &PeriodicGrid<R>,
+        rhos: &[&[R]],
+        sym: Option<&Symmetric>,
+    ) -> Vec<Vec<Vec<[R; 3]>>> {
+        /// The densities of one pass over the points.
+        const TOGETHER: usize = 32;
+        let (unique, place) = unique_densities(rhos);
+        let mut done: Vec<Vec<Vec<[R; 3]>>> = Vec::with_capacity(unique.len());
+        for group in unique.chunks(TOGETHER) {
+            let rows: Vec<&[R]> = group.iter().map(|&i| rhos[i]).collect();
+            done.extend(self.fields_together(grid, &rows, sym));
+        }
+        place.iter().map(|&p| done[p].clone()).collect()
+    }
+
+    fn fields_together(
+        &self,
+        grid: &PeriodicGrid<R>,
+        rhos: &[&[R]],
+        sym: Option<&Symmetric>,
+    ) -> Vec<Vec<Vec<[R; 3]>>> {
         let near: &[Vec<(u32, [f64; 3])>] = match sym {
             Some(_) => &self.near_irr,
             None => self.near_all(grid),
         };
         let lmax = self.lmax;
         let nlm = count(lmax);
-        let nmodel = count(self.lmodel);
         let atoms = grid.rules.len();
         let n = near.len();
+        let nd = rhos.len();
         let point_of = |i: usize| sym.map_or(i, |s| s.irr[i] as usize);
-        let (potential, nodes, moments, _) = self.atom_potentials(grid, rho);
         let ng = self.gvectors.len();
-        // The model density's Fourier coefficients of each atom.
-        let mut per_atom = vec![vec![(R::ZERO, R::ZERO); ng]; atoms];
-        for ig in 0..ng {
-            for a in 0..atoms {
-                let (pc, ps) = self.phase[ig * atoms + a];
-                let (mut re, mut im) = (R::ZERO, R::ZERO);
-                for lm in 0..nmodel {
-                    let l = (lm as f64).sqrt().floor() as usize;
-                    let coefficient = self.model[ig * nmodel + lm] * moments[a][lm];
-                    match l % 4 {
-                        0 => re += coefficient,
-                        1 => im -= coefficient,
-                        2 => re -= coefficient,
-                        _ => im += coefficient,
-                    }
+        let mut potentials = Vec::with_capacity(nd);
+        let mut nodes = vec![];
+        // The model density's Fourier coefficients of each density and atom.
+        let mut per_atom = Vec::with_capacity(nd);
+        for rho in rhos {
+            let (potential, radii, moments, _) = self.atom_potentials(grid, rho);
+            per_atom.push(self.hartree_coefficients(&moments));
+            potentials.push(potential);
+            nodes = radii;
+        }
+        // The coefficients of one vector beside one another: `[G * sets + density * atoms + atom]`.
+        let sets = nd * atoms;
+        let mut coefficients = vec![(R::ZERO, R::ZERO); ng * sets];
+        for (b, per_atom) in per_atom.iter().enumerate() {
+            for (a, row) in per_atom.iter().enumerate() {
+                for (ig, &value) in row.iter().enumerate() {
+                    coefficients[ig * sets + b * atoms + a] = value;
                 }
-                per_atom[a][ig] = (re * pc - im * ps, re * ps + im * pc);
             }
         }
-        let rows: Vec<Vec<[R; 3]>> = (0..n)
+        let components: Vec<[f64; 3]> = self.gvectors.iter().map(|(_, g)| *g).collect();
+        // Per point: `[density * atoms + atom]`, a batch of points at a time.
+        let rows: Vec<Vec<[R; 3]>> = (0..n.div_ceil(LANES))
             .into_par_iter()
             .map_init(
                 || {
                     (
                         vec![R::ZERO; nlm],
                         [vec![R::ZERO; nlm], vec![R::ZERO; nlm], vec![R::ZERO; nlm]],
+                        self.vectors.phases::<LANES>(),
                     )
                 },
-                |(y, dy), i| {
-                    let g = point_of(i);
-                    let mut total = vec![[R::ZERO; 3]; atoms];
+                |(y, dy, phases), batch| {
+                    let first = batch * LANES;
+                    let count = LANES.min(n - first);
+                    let mut lanes = vec![[[R::ZERO; LANES]; 3]; sets];
                     if mandacaru_math::context::is_globally_cancelled() {
-                        return total;
+                        return vec![vec![[R::ZERO; 3]; sets]; count];
                     }
-                    for &(a, delta) in &near[i] {
-                        let a = a as usize;
-                        let rule = &grid.rules[a];
-                        let nr = rule.radial.len();
-                        let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
-                            .sqrt();
-                        let u = delta.map(|c| R::constant(c / d.max(1e-30)));
-                        crate::atom_centered::angular::harmonics_with_gradient(lmax, u, y, dy);
-                        let site = place_in(&nodes[a], R::constant(d));
-                        let dd = R::constant(d.max(1e-30));
-                        // Hoist the radial interval search and Hermite derivative weights outside
-                        // the angular loop: they depend only on radius `d`, not on `(l, m)`.
-                        let hermite_s = if let Place::Between(_, _) = site {
-                            let interval = rule
-                                .radial
-                                .r
-                                .partition_point(|&v| v <= R::constant(d))
-                                .saturating_sub(1)
-                                .min(nr - 2);
-                            Some(
-                                crate::atom_centered::hartree::hermite(
-                                    &nodes[a], interval, dd, true,
-                                )
-                                .2,
-                            )
-                        } else {
-                            None
-                        };
-                        for lm in 0..nlm {
-                            let l = (lm as f64).sqrt().floor() as usize;
-                            let row = &potential[a][lm * nr..(lm + 1) * nr];
-                            let (value, slope) = match site {
-                                Place::Inside(ratio) => {
-                                    let f = row[0] * ratio.powi(l as i32);
-                                    (
-                                        f,
-                                        if l == 0 {
-                                            R::ZERO
-                                        } else {
-                                            f * R::constant(l as f64) / dd
-                                        },
+                    let mut at = [0usize; LANES];
+                    let mut totals = vec![[R::ZERO; 3]; sets];
+                    for lane in 0..count {
+                        let i = first + lane;
+                        at[lane] = point_of(i);
+                        totals.fill([R::ZERO; 3]);
+                        for &(a, delta) in &near[i] {
+                            let a = a as usize;
+                            let rule = &grid.rules[a];
+                            let nr = rule.radial.len();
+                            let d =
+                                (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                                    .sqrt();
+                            let u = delta.map(|c| R::constant(c / d.max(1e-30)));
+                            crate::atom_centered::angular::harmonics_with_gradient(lmax, u, y, dy);
+                            let site = place_in(&nodes[a], R::constant(d));
+                            let dd = R::constant(d.max(1e-30));
+                            // Hoist the radial interval search and Hermite derivative weights outside
+                            // the angular loop: they depend only on radius `d`, not on `(l, m)`.
+                            let hermite_s = if let Place::Between(_, _) = site {
+                                let interval = rule
+                                    .radial
+                                    .r
+                                    .partition_point(|&v| v <= R::constant(d))
+                                    .saturating_sub(1)
+                                    .min(nr - 2);
+                                Some(
+                                    crate::atom_centered::hartree::hermite(
+                                        &nodes[a], interval, dd, true,
                                     )
-                                }
-                                Place::Outside(ratio) => {
-                                    let f = row[nr - 1] * ratio.powi(l as i32 + 1);
-                                    (f, -(f * R::constant((l + 1) as f64)) / dd)
-                                }
-                                Place::Between(first, c) => {
-                                    let s = hermite_s.unwrap();
-                                    let (mut value, mut slope) = (R::ZERO, R::ZERO);
-                                    for j in 0..6 {
-                                        value += c[j] * row[first + j];
-                                        slope += s[j] * row[first + j];
-                                    }
-                                    (value, slope)
-                                }
+                                    .2,
+                                )
+                            } else {
+                                None
                             };
+                            for (b, potential) in potentials.iter().enumerate() {
+                                let total = &mut totals[b * atoms + a];
+                                for lm in 0..nlm {
+                                    let l = (lm as f64).sqrt().floor() as usize;
+                                    let row = &potential[a][lm * nr..(lm + 1) * nr];
+                                    let (value, slope) = match site {
+                                        Place::Inside(ratio) => {
+                                            let f = row[0] * ratio.powi(l as i32);
+                                            (
+                                                f,
+                                                if l == 0 {
+                                                    R::ZERO
+                                                } else {
+                                                    f * R::constant(l as f64) / dd
+                                                },
+                                            )
+                                        }
+                                        Place::Outside(ratio) => {
+                                            let f = row[nr - 1] * ratio.powi(l as i32 + 1);
+                                            (f, -(f * R::constant((l + 1) as f64)) / dd)
+                                        }
+                                        Place::Between(first, c) => {
+                                            let s = hermite_s.unwrap();
+                                            let (mut value, mut slope) = (R::ZERO, R::ZERO);
+                                            for j in 0..6 {
+                                                value += c[j] * row[first + j];
+                                                slope += s[j] * row[first + j];
+                                            }
+                                            (value, slope)
+                                        }
+                                    };
+                                    for k in 0..3 {
+                                        total[k] += slope * y[lm] * u[k] + value / dd * dy[k][lm];
+                                    }
+                                }
+                            }
+                        }
+                        for (to, from) in lanes.iter_mut().zip(&totals) {
                             for k in 0..3 {
-                                total[a][k] += slope * y[lm] * u[k] + value / dd * dy[k][lm];
+                                to[k][lane] = from[k];
                             }
                         }
                     }
-                    let f = self.fractional[g];
-                    let tables: [Vec<(f64, f64)>; 3] =
-                        std::array::from_fn(|i| table(f[i], self.reach[i]));
-                    for (ig, (m, gv)) in self.gvectors.iter().enumerate() {
-                        let (c0, s0) = tables[0][(m[0] + self.reach[0]) as usize];
-                        let (c1, s1) = tables[1][(m[1] + self.reach[1]) as usize];
-                        let (c2, s2) = tables[2][(m[2] + self.reach[2]) as usize];
-                        let (c01, s01) = (c0 * c1 - s0 * s1, c0 * s1 + s0 * c1);
-                        let (c, s) = (c01 * c2 - s01 * s2, c01 * s2 + s01 * c2);
-                        let (c, s) = (R::constant(c), R::constant(s));
-                        for (a, t) in total.iter_mut().enumerate() {
-                            let (cr, ci) = per_atom[a][ig];
-                            let amount = -(cr * s + ci * c);
-                            for k in 0..3 {
-                                t[k] += amount * R::constant(gv[k]);
-                            }
-                        }
-                    }
-                    total
+                    set_phases(phases, &self.fractional, self.reach, &at[..count]);
+                    planewave::gradients(
+                        &self.vectors,
+                        phases,
+                        &components,
+                        &coefficients,
+                        &mut lanes,
+                    );
+                    (0..count)
+                        .map(|lane| {
+                            lanes
+                                .iter()
+                                .map(|t| std::array::from_fn(|k| t[k][lane]))
+                                .collect()
+                        })
+                        .collect::<Vec<_>>()
                 },
             )
+            .flatten_iter()
             .collect();
-        let mut fields: Vec<Vec<[R; 3]>> = (0..atoms)
-            .map(|a| rows.iter().map(|r| r[a]).collect())
+        let mut fields: Vec<Vec<Vec<[R; 3]>>> = (0..nd)
+            .map(|b| {
+                (0..atoms)
+                    .map(|a| rows.iter().map(|r| r[b * atoms + a]).collect())
+                    .collect()
+            })
             .collect();
         if let Some(set) = self.long_set(None) {
-            let row = nalgebra::DMatrix::<R>::from_row_slice(1, rho.len(), rho);
             let one = nalgebra::DMatrix::<R>::from_element(1, grid.len(), R::ONE);
             let points: Vec<usize> = (0..n).map(point_of).collect();
-            let long = self.long_fields(grid, &set, (&row, None), (&one, None), &points);
-            for (field, long) in fields.iter_mut().zip(long) {
-                for (f, l) in field.iter_mut().zip(long) {
-                    for k in 0..3 {
-                        f[k] -= l[k];
+            // One density at a time, as its matrix products group the sums.
+            for (rho, fields) in rhos.iter().zip(fields.iter_mut()) {
+                let row = nalgebra::DMatrix::<R>::from_row_slice(1, rho.len(), rho);
+                let long = self.long_fields(grid, &set, (&row, None), (&one, None), &points);
+                for (field, long) in fields.iter_mut().zip(long) {
+                    for (f, l) in field.iter_mut().zip(long) {
+                        for k in 0..3 {
+                            f[k] -= l[k];
+                        }
                     }
                 }
             }
@@ -1342,28 +1525,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let sa = ALPHA.sqrt();
         let z: Vec<f64> = charges.to_vec();
         let n = sym.map_or(grid.len(), |s| s.irr.len());
-        // Precompute `(-f * z_a * cos(-G.R_a), -f * z_a * sin(-G.R_a))` once per (G, atom)
-        // instead of repeating `n * ng * atoms` trig evaluations inside the grid-point loop.
-        let recip_atom: Vec<Vec<(f64, f64)>> = self
-            .gvectors
-            .iter()
-            .map(|(_, gv)| {
-                let g2 = gv[0] * gv[0] + gv[1] * gv[1] + gv[2] * gv[2];
-                let f = 8. * PI / (self.cell.volume * g2)
-                    * (-g2 / (4. * ALPHA)).exp()
-                    * self.cell.kernel_factor(*gv, g2, None);
-                grid.rules
-                    .iter()
-                    .enumerate()
-                    .map(|(a, rule)| {
-                        let phase = -(gv[0] * rule.center[0]
-                            + gv[1] * rule.center[1]
-                            + gv[2] * rule.center[2]);
-                        (-f * z[a] * phase.cos(), -f * z[a] * phase.sin())
-                    })
-                    .collect()
-            })
-            .collect();
+        // `(-f z_a cos(-G.R_a), -f z_a sin(-G.R_a))` once per (G, atom), not per grid point.
+        let recip_atom = self.nuclear_coefficients(grid, charges);
         let rows: Vec<Vec<[f64; 3]>> = (0..n)
             .into_par_iter()
             .map(|i| {
@@ -1397,7 +1560,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     let (c2, s2) = tables[2][(m[2] + self.reach[2]) as usize];
                     let (c01, s01) = (c0 * c1 - s0 * s1, c0 * s1 + s0 * c1);
                     let (c, s) = (c01 * c2 - s01 * s2, c01 * s2 + s01 * c2);
-                    let per_a = &recip_atom[ig];
+                    let per_a = &recip_atom[ig * z.len()..(ig + 1) * z.len()];
                     for (a, &(cr, ci)) in per_a.iter().enumerate() {
                         let amount = -(cr * s + ci * c);
                         for k in 0..3 {
@@ -1543,16 +1706,20 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 }
             })
             .collect();
-        // The points, in blocks of fixed order.
+        // The points, in blocks of fixed order. The float32 route sums the reciprocal moments
+        // with them; float64 transforms them after.
         type Part<R> = ([[R; 3]; 3], R, Vec<[R; 8]>);
         let chunk = 256;
+        let single = std::mem::size_of::<R>() == 4;
+        let ng_block = if single { ng } else { 0 };
         let parts: Vec<Part<R>> = (0..n.div_ceil(chunk))
             .into_par_iter()
             .map(|block| {
                 let mut acc = [[R::ZERO; 3]; 3];
                 let mut total = R::ZERO;
                 // Per G: P_c, P_s, W_c[3], W_s[3].
-                let mut sums = vec![[R::ZERO; 8]; ng];
+                let mut sums = vec![[R::ZERO; 8]; ng_block];
+                let mut phases = self.vectors.phases::<1>();
                 let mut yl = vec![R::ZERO; nlm];
                 let mut dyl: [Vec<R>; 3] = std::array::from_fn(|_| vec![R::ZERO; nlm]);
                 for i in block * chunk..((block + 1) * chunk).min(n) {
@@ -1587,66 +1754,12 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     // The Hartree remainder of the atoms in reach.
                     for &(a, delta) in &near[i] {
                         let a = a as usize;
-                        let rule = &grid.rules[a];
-                        let nr = rule.radial.len();
-                        let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
-                            .sqrt();
-                        let u = delta.map(|c| R::constant(c / d.max(1e-30)));
-                        crate::atom_centered::angular::harmonics_with_gradient(
-                            lmax, u, &mut yl, &mut dyl,
+                        let field = remainder_gradient(
+                            lmax,
+                            (&potential[a], &nodes[a], &grid.rules[a].radial.r),
+                            delta,
+                            (&mut yl, &mut dyl),
                         );
-                        let site = place_in(&nodes[a], R::constant(d));
-                        let dd = R::constant(d.max(1e-30));
-                        let hermite_s = if let Place::Between(_, _) = site {
-                            let interval = rule
-                                .radial
-                                .r
-                                .partition_point(|&v| v <= R::constant(d))
-                                .saturating_sub(1)
-                                .min(nr - 2);
-                            Some(
-                                crate::atom_centered::hartree::hermite(
-                                    &nodes[a], interval, dd, true,
-                                )
-                                .2,
-                            )
-                        } else {
-                            None
-                        };
-                        let mut field = [R::ZERO; 3];
-                        for lm in 0..nlm {
-                            let l = (lm as f64).sqrt().floor() as usize;
-                            let row = &potential[a][lm * nr..(lm + 1) * nr];
-                            let (value, slope) = match site {
-                                Place::Inside(ratio) => {
-                                    let f = row[0] * ratio.powi(l as i32);
-                                    (
-                                        f,
-                                        if l == 0 {
-                                            R::ZERO
-                                        } else {
-                                            f * R::constant(l as f64) / dd
-                                        },
-                                    )
-                                }
-                                Place::Outside(ratio) => {
-                                    let f = row[nr - 1] * ratio.powi(l as i32 + 1);
-                                    (f, -(f * R::constant((l + 1) as f64)) / dd)
-                                }
-                                Place::Between(first, c) => {
-                                    let s = hermite_s.unwrap();
-                                    let (mut value, mut slope) = (R::ZERO, R::ZERO);
-                                    for j in 0..6 {
-                                        value += c[j] * row[first + j];
-                                        slope += s[j] * row[first + j];
-                                    }
-                                    (value, slope)
-                                }
-                            };
-                            for k in 0..3 {
-                                field[k] += slope * yl[lm] * u[k] + value / dd * dyl[k][lm];
-                            }
-                        }
                         for i in 0..3 {
                             for j in 0..3 {
                                 acc[i][j] += half * wr * field[i] * R::constant(delta[j] - o[j]);
@@ -1654,24 +1767,15 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         }
                     }
                     // The reciprocal sums.
-                    let f = self.fractional[g];
-                    let tables: [Vec<(f64, f64)>; 3] =
-                        std::array::from_fn(|i| table(f[i], self.reach[i]));
-                    for (ig, (m, _)) in self.gvectors.iter().enumerate() {
-                        let (c0, s0) = tables[0][(m[0] + self.reach[0]) as usize];
-                        let (c1, s1) = tables[1][(m[1] + self.reach[1]) as usize];
-                        let (c2, s2) = tables[2][(m[2] + self.reach[2]) as usize];
-                        let (c01, s01) = (c0 * c1 - s0 * s1, c0 * s1 + s0 * c1);
-                        let (c, s) = (c01 * c2 - s01 * s2, c01 * s2 + s01 * c2);
-                        let (c, s) = (R::constant(c), R::constant(s));
-                        let e = &mut sums[ig];
-                        e[0] += wr * c;
-                        e[1] += wr * s;
-                        for j in 0..3 {
-                            let oj = R::constant(o[j]);
-                            e[2 + j] += wr * c * oj;
-                            e[5 + j] += wr * s * oj;
-                        }
+                    if single {
+                        set_phases(&mut phases, &self.fractional, self.reach, &[g]);
+                        planewave::moments(
+                            &self.vectors,
+                            &phases,
+                            wr,
+                            o.map(R::constant),
+                            &mut sums,
+                        );
                     }
                 }
                 (acc, total, sums)
@@ -1690,6 +1794,32 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             for (a, b) in sums.iter_mut().zip(part) {
                 for k in 0..8 {
                     a[k] += b[k];
+                }
+            }
+        }
+        if !single {
+            // The same moments by transforms: the density, then its product with each offset.
+            let point = |i: usize| sym.map_or(i, |s| s.irr[i] as usize);
+            let weight = |i: usize| {
+                let g = point(i);
+                match sym {
+                    Some(s) => grid.weight[g] * R::constant(s.mult[i]) * rho[g],
+                    None => grid.weight[g] * rho[g],
+                }
+            };
+            for (e, (re, im)) in sums.iter_mut().zip(self.to_vectors(n, point, weight)) {
+                e[0] = re;
+                e[1] = -im;
+            }
+            for j in 0..3 {
+                let moment = self.to_vectors(n, point, |i| {
+                    let g = point(i);
+                    let centre = grid.rules[grid.owner[g] as usize].center;
+                    weight(i) * R::constant(grid.points[g][j] - centre[j])
+                });
+                for (e, (re, im)) in sums.iter_mut().zip(moment) {
+                    e[2 + j] = re;
+                    e[5 + j] = -im;
                 }
             }
         }
@@ -1788,6 +1918,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         // E^T y and the transposed reciprocal sum, by blocks of points in fixed order.
         let chunk = 1024;
         type Part<R> = (Vec<Vec<R>>, Vec<(R, R)>);
+        // The float32 route sums the reciprocal part with the blocks; float64 transforms it after.
+        let single = std::mem::size_of::<R>() == 4;
+        let ng_block = if single { ng } else { 0 };
         // A run that asked for the tables of the images reads them (the whole grid only); the
         // blocks below then have no point to visit.
         let cached = if sym.is_none() {
@@ -1808,7 +1941,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     .iter()
                     .map(|r| vec![R::ZERO; nlm * r.radial.len()])
                     .collect();
-                let mut recip = vec![(R::ZERO, R::ZERO); ng];
+                let (mut re, mut im) = (vec![R::ZERO; ng_block], vec![R::ZERO; ng_block]);
+                let mut phases = self.vectors.phases::<1>();
                 let mut yl = vec![R::ZERO; nlm];
                 for i in block * chunk..((block + 1) * chunk).min(count_points) {
                     let g = points.map_or(i, |p| p[i] as usize);
@@ -1850,20 +1984,12 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                             }
                         }
                     }
-                    let f = self.fractional[g];
-                    let tables: [Vec<(f64, f64)>; 3] =
-                        std::array::from_fn(|i| table(f[i], self.reach[i]));
-                    for (ig, (m, _)) in self.gvectors.iter().enumerate() {
-                        let (c0, s0) = tables[0][(m[0] + self.reach[0]) as usize];
-                        let (c1, s1) = tables[1][(m[1] + self.reach[1]) as usize];
-                        let (c2, s2) = tables[2][(m[2] + self.reach[2]) as usize];
-                        let (c01, s01) = (c0 * c1 - s0 * s1, c0 * s1 + s0 * c1);
-                        let (c, s) = (c01 * c2 - s01 * s2, c01 * s2 + s01 * c2);
-                        recip[ig].0 += weight * R::constant(c);
-                        recip[ig].1 -= weight * R::constant(s);
+                    if single {
+                        set_phases(&mut phases, &self.fractional, self.reach, &[g]);
+                        planewave::project(&self.vectors, &phases, weight, &mut re, &mut im);
                     }
                 }
-                (t, recip)
+                (t, re.into_iter().zip(im).collect())
             })
             .collect();
         let parts: Vec<Part<R>> = match cached {
@@ -1886,6 +2012,13 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 a.0 += b.0;
                 a.1 += b.1;
             }
+        }
+        if !single {
+            let point = |i: usize| points.map_or(i, |p| p[i] as usize);
+            recip = self.to_vectors(count_points, point, |i| match orbit {
+                Some(m) => y[point(i)] * R::constant(m[i]),
+                None => y[point(i)],
+            });
         }
         if let (Some(sym), Some(unfold)) = (sym, &self.unfold) {
             self.unfold_sums(grid, sym, unfold, &mut t, &mut recip);
@@ -2072,23 +2205,6 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             *out = (re * inverse, im * inverse);
         }
     }
-
-    /// `sum_G c_G cos(G.r) + s_G sin(G.r)` at point `g` for the real coefficient pairs.
-    fn reciprocal(&self, coefficients: &[(R, R)], g: usize) -> R {
-        let f = self.fractional[g];
-        let tables: [Vec<(f64, f64)>; 3] = std::array::from_fn(|i| table(f[i], self.reach[i]));
-        let at = |i: usize, n: i32| tables[i][(n + self.reach[i]) as usize];
-        let mut total = R::ZERO;
-        for (ig, (n, _)) in self.gvectors.iter().enumerate() {
-            let (c0, s0) = at(0, n[0]);
-            let (c1, s1) = at(1, n[1]);
-            let (c2, s2) = at(2, n[2]);
-            let (c01, s01) = (c0 * c1 - s0 * s1, c0 * s1 + s0 * c1);
-            let (c, s) = (c01 * c2 - s01 * s2, c01 * s2 + s01 * c2);
-            total += coefficients[ig].0 * R::constant(c) - coefficients[ig].1 * R::constant(s);
-        }
-        total
-    }
 }
 
 /// The electron potential energy of the point nuclei (zero cell average) at the points, and the
@@ -2096,9 +2212,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
 fn nuclear<R: GridReal + Erfc>(
     grid: &PeriodicGrid<R>,
     cell: &Cell,
-    gvectors: &[([i32; 3], [f64; 3])],
-    fractional: &[[f64; 3]],
-    reach: [i32; 3],
+    (gvectors, vectors, nufft): (&[([i32; 3], [f64; 3])], &Vectors, &Nufft),
+    (fractional, reach): (&[[f64; 3]], [i32; 3]),
     charges: &[f64],
     sym: Option<&Symmetric>,
 ) -> (Vec<R>, f64) {
@@ -2128,9 +2243,28 @@ fn nuclear<R: GridReal + Erfc>(
         Some(sym) => sym.irr.iter().map(|&p| p as usize).collect(),
         None => (0..n).collect(),
     };
+    // The reciprocal sum at all the points together (the float32 route sums it directly), then
+    // each point's erfc images.
+    let recip: Vec<f64> = if std::mem::size_of::<R>() == 4 {
+        selected
+            .par_chunks(LANES)
+            .map_init(
+                || vectors.phases::<LANES>(),
+                |phases, batch| {
+                    set_phases(phases, fractional, reach, batch);
+                    let sums = planewave::sum(vectors, phases, &coefficients);
+                    sums[..batch.len()].to_vec()
+                },
+            )
+            .flatten_iter()
+            .collect()
+    } else {
+        nufft.evaluate(&coefficients, selected.len(), |i| fractional[selected[i]])
+    };
     let values: Vec<R> = selected
-        .into_par_iter()
-        .map(|g| {
+        .par_iter()
+        .zip(recip)
+        .map(|(&g, recip)| {
             let p = grid.points[g];
             let mut direct = 0.;
             for (a, rule) in grid.rules.iter().enumerate() {
@@ -2144,17 +2278,6 @@ fn nuclear<R: GridReal + Erfc>(
                         direct += z[a] * libm::erfc(sa * d) / d;
                     }
                 }
-            }
-            let f = fractional[g];
-            let tables: [Vec<(f64, f64)>; 3] = std::array::from_fn(|i| table(f[i], reach[i]));
-            let mut recip = 0.;
-            for (ig, (m, _)) in gvectors.iter().enumerate() {
-                let (c0, s0) = tables[0][(m[0] + reach[0]) as usize];
-                let (c1, s1) = tables[1][(m[1] + reach[1]) as usize];
-                let (c2, s2) = tables[2][(m[2] + reach[2]) as usize];
-                let (c01, s01) = (c0 * c1 - s0 * s1, c0 * s1 + s0 * c1);
-                let (c, s) = (c01 * c2 - s01 * s2, c01 * s2 + s01 * c2);
-                recip += coefficients[ig].0 * c - coefficients[ig].1 * s;
             }
             // `recip` is minus the screened potential; the direct part is minus too.
             R::constant(-direct + recip + cell.background(PI * total_z / (ALPHA * cell.volume)))

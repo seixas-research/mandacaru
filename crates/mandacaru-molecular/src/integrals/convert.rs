@@ -86,6 +86,12 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             spin_orbit: Default::default(),
             electric_field: self.electric_field,
             solvent: self.solvent.clone(),
+            reaction: self.reaction.as_ref().map(|r| {
+                Arc::new(crate::solvation::ReactionField {
+                    solvent: r.solvent.clone(),
+                    density: r.density.map(|v| S::constant(v.widen())),
+                })
+            }),
             _matrices: ctx.reserve(product(&[m, m, 8, 12])?)?,
         })
     }

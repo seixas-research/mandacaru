@@ -15,7 +15,7 @@ from mandacaru.units import from_hartree
 from mandacaru.utils.citations import citation_keys
 
 #: The minimal all-electron basis: two orbitals for H2, so its exported problem stays small.
-SZ = {"name": "NAO-AE", "size": "SZ"}
+SZ = {"name": "NAO", "size": "SZ"}
 
 
 def h2():
@@ -128,10 +128,10 @@ def test_stretched_uhf_state_is_the_lower_broken_symmetry_solution():
 
 
 def test_gaussian_ghf_force_is_refused_by_name():
-    """The spinor Hartree-Fock gradient needs PAW-LCAO or NAO-AE: a Gaussian basis raises."""
+    """The spinor Hartree-Fock gradient needs PAW-LCAO or NAO: a Gaussian basis raises."""
     atoms = h2()
     atoms.calc = Mandacaru(method="ghf", basis="STO-3G", grid_spacing=0.35, trace=False)
-    with pytest.raises(NotImplementedError, match="spinor forces need a PAW-LCAO or NAO-AE"):
+    with pytest.raises(NotImplementedError, match="spinor forces need a PAW-LCAO or NAO"):
         atoms.get_forces()
 
 
@@ -141,7 +141,7 @@ def test_all_electron_analytic_forces_are_allowed_under_float32(method):
     forces = {}
     for precision in ("float64", "float32"):
         atoms = h2()
-        atoms.calc = Mandacaru(method=method, basis={"name": "NAO-AE", "size": "DZ"},
+        atoms.calc = Mandacaru(method=method, basis={"name": "NAO", "size": "DZ"},
                                precision=precision, parallelization={"threads": 1})
         forces[precision] = atoms.get_forces()
     scale = max(np.abs(forces["float64"]).max(), 10.0)
@@ -248,7 +248,7 @@ def test_a_projected_scf_names_its_point_group_in_the_run_log(tmp_path):
 
 
 def test_a_projected_kohn_sham_scf_names_its_point_group_in_the_run_log(tmp_path):
-    """A NAO-AE Kohn-Sham run takes the point group into its grid sweeps and projects no
+    """A NAO Kohn-Sham run takes the point group into its grid sweeps and projects no
     density: the same line of the log says so and names the group."""
     from mandacaru.utils.logging import reset_log
 

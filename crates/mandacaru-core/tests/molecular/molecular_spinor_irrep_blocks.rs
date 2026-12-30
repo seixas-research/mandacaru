@@ -23,7 +23,7 @@ fn molecule<R: MolecularReal>(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar"}}"#
     );
     MolecularIntegrals::<R>::new_in(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -138,7 +138,7 @@ fn a_spin_orbit_atom_keeps_every_partner_of_its_multiplets_by_irrep() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar","spin_orbit":true}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"scalar","spin_orbit":true}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-10,

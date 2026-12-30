@@ -6,14 +6,14 @@ read. The families are:
 
 | `basis=` | Family |
 | --- | --- |
-| `"NAO-AE"` | all-electron numerical atomic orbitals in sizes SZ to QZ2P ([NAO-AE](nao_ae.md)); the default |
+| `"NAO"` | all-electron numerical atomic orbitals in sizes SZ to QZ2P ([NAO](nao.md)); the default |
 | `"STO-3G"`, `"cc-pVDZ"`, `"def2-SVP"`, … | named Gaussian families, generated natively (below) |
 | `"PAW-LCAO"` | valence-only PAW basis ([PAW-LCAO bases](pseudopotentials.md)) |
 
 ```python
 from mandacaru import Mandacaru
 
-Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "DZP"})
+Mandacaru(method="rhf", basis={"name": "NAO", "size": "DZP"})
 ```
 
 The number of basis functions is the number of spatial orbitals, and every
@@ -44,7 +44,7 @@ Extra zetas supply the first, polarization shells at $l+1$ the second.
 | `QZ2P` | 4 | 2 |
 
 An explicit `(n_zeta, n_polarization)` pair works too. Sizes are
-case-insensitive. **The default `size` of `"NAO-AE"` and `"PAW-LCAO"` is `"DZP"`.**
+case-insensitive. **The default `size` of `"NAO"` and `"PAW-LCAO"` is `"DZP"`.**
 
 Polarization adds a whole $l+1$ shell: 3 functions for an s-valence atom, 5 for
 a p-valence atom, 7 for a d-valence one. The resulting counts:
@@ -146,9 +146,9 @@ matters and a minimal one on spectators keeps a large system inside a
 state-vector budget:
 
 ```python
-basis = {"O": {"name": "NAO-AE", "size": "DZP"},
-         "H": {"name": "NAO-AE", "size": "DZP"},
-         "*": {"name": "NAO-AE", "size": "SZ"}}   # every other element
+basis = {"O": {"name": "NAO", "size": "DZP"},
+         "H": {"name": "NAO", "size": "DZP"},
+         "*": {"name": "NAO", "size": "SZ"}}   # every other element
 Mandacaru(method="adapt-vqe", basis=basis)
 ```
 

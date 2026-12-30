@@ -164,7 +164,7 @@ pub struct RealTimePeriodic<'a> {
     pub diamagnetic: &'a [f64],
     pub deficit: &'a [f64],
     pub diamagnetic_source: &'a str,
-    pub momentum_residual: f64,
+    pub momentum_residual: Option<f64>,
     /// What the run used of the space group, as the run recorded it.
     pub symmetry: &'a str,
 }
@@ -180,24 +180,26 @@ pub struct RealTimeBlock<'a> {
     pub time_step: f64,
     pub steps: i64,
     pub duration: f64,
-    pub corrector_tolerance: f64,
-    pub effective_corrector_tolerance: f64,
-    pub corrector_iterations: i64,
+    pub corrector_tolerance: Option<f64>,
+    pub effective_corrector_tolerance: Option<f64>,
+    pub corrector_iterations: Option<i64>,
     pub builds: i64,
     pub kick: &'a str,
     pub gauge: &'a str,
     pub direction: &'a [f64],
     pub strength: f64,
-    pub width: f64,
-    pub step_width: f64,
-    pub step_width_bound: f64,
-    pub aliased_weight: f64,
-    pub kick_energy: f64,
-    pub energy_drift: f64,
-    pub max_energy_drift: &'a str,
+    pub width: Option<f64>,
+    pub step_width: Option<f64>,
+    pub step_width_bound: Option<f64>,
+    pub aliased_weight: Option<f64>,
+    pub kick_energy: Option<f64>,
+    pub energy_drift: Option<f64>,
+    pub max_energy_drift: Option<&'a str>,
     pub worst_norm_error: f64,
     pub periodic: Option<RealTimePeriodic<'a>>,
     pub seconds: f64,
+    /// A step longer than the stability bound that ran all the same.
+    pub warning: Option<&'a str>,
 }
 
 /// Render a `[REAL TIME]` block.
@@ -217,34 +219,55 @@ pub fn render_real_time(r: &RealTimeBlock<'_>) -> Vec<String> {
         format!("time_step_{}: {}", r.time_unit, general(r.time_step, 6)),
         format!("steps: {}", r.steps),
         format!("duration_{}: {}", r.time_unit, general(r.duration, 6)),
-        format!(
-            "corrector_tolerance: {}",
-            exponential(r.corrector_tolerance, 1)
-        ),
-        format!(
-            "effective_corrector_tolerance: {}",
-            exponential(r.effective_corrector_tolerance, 3)
-        ),
-        format!("corrector_iterations_max: {}", r.corrector_iterations),
+    ];
+    // An entry a route does not compute is left out.
+    keys.extend(
+        r.corrector_tolerance
+            .map(|v| format!("corrector_tolerance: {}", exponential(v, 1))),
+    );
+    keys.extend(
+        r.effective_corrector_tolerance
+            .map(|v| format!("effective_corrector_tolerance: {}", exponential(v, 3))),
+    );
+    keys.extend(
+        r.corrector_iterations
+            .map(|v| format!("corrector_iterations_max: {v}")),
+    );
+    keys.extend([
         format!("fock_builds: {}", r.builds),
         format!("kick: {}", r.kick),
         format!("gauge: {}", r.gauge),
         format!("direction: {dir}"),
         format!("strength_per_{}: {}", r.length_unit, general(r.strength, 6)),
         format!("reference: {reference}"),
-        format!("basis_width_{}: {}", r.energy_unit, fixed(r.width, 6)),
-        format!("step_width: {}", fixed(r.step_width, 4)),
-        format!("step_width_bound: {}", g(r.step_width_bound)),
-        format!("aliased_weight: {}", exponential(r.aliased_weight, 3)),
-        format!(
-            "kick_energy_{}: {}",
-            r.energy_unit,
-            exponential(r.kick_energy, 6)
-        ),
-        format!("energy_drift: {}", exponential(r.energy_drift, 3)),
-        format!("max_energy_drift: {}", r.max_energy_drift),
-        format!("worst_norm_error: {}", exponential(r.worst_norm_error, 3)),
-    ];
+    ]);
+    keys.extend(
+        r.width
+            .map(|v| format!("basis_width_{}: {}", r.energy_unit, fixed(v, 6))),
+    );
+    keys.extend(r.step_width.map(|v| format!("step_width: {}", fixed(v, 4))));
+    keys.extend(
+        r.step_width_bound
+            .map(|v| format!("step_width_bound: {}", g(v))),
+    );
+    keys.extend(
+        r.aliased_weight
+            .map(|v| format!("aliased_weight: {}", exponential(v, 3))),
+    );
+    keys.extend(
+        r.kick_energy
+            .map(|v| format!("kick_energy_{}: {}", r.energy_unit, exponential(v, 6))),
+    );
+    keys.extend(
+        r.energy_drift
+            .map(|v| format!("energy_drift: {}", exponential(v, 3))),
+    );
+    keys.extend(r.max_energy_drift.map(|v| format!("max_energy_drift: {v}")));
+    keys.push(format!(
+        "worst_norm_error: {}",
+        exponential(r.worst_norm_error, 3)
+    ));
+    keys.extend(r.warning.map(|v| format!("WARNING: {v}")));
     if let Some(p) = &r.periodic {
         let mesh = p
             .mesh
@@ -272,10 +295,10 @@ pub fn render_real_time(r: &RealTimeBlock<'_>) -> Vec<String> {
         keys.push(format!("diamagnetic_sum: {dia}"));
         keys.push(format!("diamagnetic_deficit: {def}"));
         keys.push(format!("diamagnetic_source: {}", p.diamagnetic_source));
-        keys.push(format!(
-            "momentum_residual: {}",
-            exponential(p.momentum_residual, 3)
-        ));
+        keys.extend(
+            p.momentum_residual
+                .map(|v| format!("momentum_residual: {}", exponential(v, 3))),
+        );
     }
     keys.push(format!("wall_time_s: {}", fixed(r.seconds, 2)));
 

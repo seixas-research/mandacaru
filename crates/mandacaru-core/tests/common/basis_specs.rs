@@ -4,10 +4,10 @@
 //! symmetry) use them.
 #![allow(dead_code)]
 
-macro_rules! nao_ae {
+macro_rules! nao {
     ($zeta:literal, $polarization:literal) => {
         concat!(
-            r#"{"name":"NAO-AE","n_zeta":"#,
+            r#"{"name":"NAO","n_zeta":"#,
             $zeta,
             r#","n_polarization":"#,
             $polarization,
@@ -17,11 +17,11 @@ macro_rules! nao_ae {
 }
 
 /// One function per occupied shell.
-pub const NAO_SZ: &str = nao_ae!("1", "0");
+pub const NAO_SZ: &str = nao!("1", "0");
 /// Two functions per valence shell (two on hydrogen).
-pub const NAO_DZ: &str = nao_ae!("2", "0");
+pub const NAO_DZ: &str = nao!("2", "0");
 /// Two functions per valence shell and one polarization shell (five on hydrogen).
-pub const NAO_DZP: &str = nao_ae!("2", "1");
+pub const NAO_DZP: &str = nao!("2", "1");
 
 /// One contracted function per occupied shell.
 pub const GTO_MINIMAL: &str = r#"{"name":"gaussian","recipe":{"core":[3],"valence":[3],"tight":[],"polarization":[],"polarization_h":[],"diffuse":[],"diffuse_h":[]}}"#;

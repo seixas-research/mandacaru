@@ -24,7 +24,7 @@ def test_a_molecule_without_a_cell_raises_on_paw_and_needs_none_all_electron():
     energies = []
     for cell in (None, [6.0, 6.0, 7.0]):
         atoms = _oxygen(cell)
-        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, trace=False)
+        atoms.calc = Mandacaru(method="rhf", basis={"name": "NAO", "size": "SZ"}, trace=False)
         energies.append(atoms.get_potential_energy())
     assert energies[0] == pytest.approx(energies[1], abs=1e-8)
 

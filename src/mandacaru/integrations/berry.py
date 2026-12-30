@@ -100,7 +100,7 @@ def _crystal(calculation):
         calculation.calculate(atoms, properties=("energy",))
     periodic = calculation.result.periodic
     if periodic is None:
-        raise NotImplementedError("Berry phases, curvature and polarization of a NAO-AE crystal are not built") if (calculation._basis_spec or {}).get("name") == "NAO-AE" else ValueError("Berry phases, curvature and polarization need a periodic crystal: a molecule has no Brillouin zone")
+        raise NotImplementedError("Berry phases, curvature and polarization of a NAO crystal are not built") if (calculation._basis_spec or {}).get("name") == "NAO" else ValueError("Berry phases, curvature and polarization need a periodic crystal: a molecule has no Brillouin zone")
     return periodic
 
 
@@ -211,8 +211,8 @@ def born_effective_charges(calculation, displacement=0.01, kpts=None, richardson
             f"acoustic_sum_rule must be one of {_ASR_MODES}; got {acoustic_sum_rule!r}"
         )
     step = _positive_step(displacement, "displacement")
-    # Route periodic NAO-AE, molecular mean-field, and variational quantum runs through properties_ext.
-    if calculation.capabilities.quantum or (calculation._basis_spec or {}).get("name") == "NAO-AE" or (
+    # Route periodic NAO, molecular mean-field, and variational quantum runs through properties_ext.
+    if calculation.capabilities.quantum or (calculation._basis_spec or {}).get("name") == "NAO" or (
         calculation.result is not None and calculation.result.periodic is None
     ) or (
         calculation.result is None and calculation._attached_atoms is not None and not any(calculation._attached_atoms.pbc)

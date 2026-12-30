@@ -21,7 +21,7 @@ use crate::atom_centered::periodic::response::gradient::{
 };
 use crate::atom_centered::periodic::solvation::CrystalSolvationEval;
 use crate::double_factorized::DoubleFactorized;
-use crate::embedding::EmbeddingSpec;
+use crate::embedding::{conjugate_gradient, localization_multipliers, EmbeddingSpec};
 use crate::variational_gradient::{extended_rdms, two_body_forms};
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
@@ -58,22 +58,24 @@ fn largest<R: MolecularReal>(x: &DMatrix<R>) -> R {
 }
 
 /// The ground density and functional a kernel and the grid passes read.
-struct Ground<'a, R: MolecularReal> {
-    state: &'a State<R>,
-    kind: Semilocal,
+pub(super) struct Ground<'a, R: MolecularReal> {
+    pub(super) state: &'a State<R>,
+    pub(super) kind: Semilocal,
     /// The converged point fields of the density.
-    pass: Pass<R>,
-    density: Density<R>,
+    pub(super) pass: Pass<R>,
+    pub(super) density: Density<R>,
     /// The rVV10 pair sum about this density.
-    nonlocal: Option<NonlocalGround<'a, R>>,
+    pub(super) nonlocal: Option<NonlocalGround<'a, R>>,
     /// The density matrix of the ground state.
-    matrix: DMatrix<R>,
+    pub(super) matrix: DMatrix<R>,
+    /// Whether the density is the charge of a spinor state, whose `+U` term is not this one.
+    pub(super) spinor: bool,
 }
 
 impl<R: MolecularReal> Solid<R> {
     /// A symmetric density matrix of the atomic orbitals as one block of S-orthonormal orbitals
     /// and their (signed) occupations, as the exact exchange of a block needs them.
-    fn decomposed(&self, x: &DMatrix<R>) -> Result<(Matrix<R>, Vec<R>)> {
+    pub(super) fn decomposed(&self, x: &DMatrix<R>) -> Result<(Matrix<R>, Vec<R>)> {
         let inverse_root = self.orthogonalizer(0)?;
         let root = self.overlap_k(0) * &inverse_root;
         let (values, vectors) = eigen(super::hermitian(&(root.adjoint() * complex(x) * &root)))?;
@@ -81,7 +83,7 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// Point density, gradient and kinetic density of a density matrix.
-    fn point_fields(
+    pub(super) fn point_fields(
         &self,
         x: &DMatrix<R>,
         gradient: bool,
@@ -89,7 +91,7 @@ impl<R: MolecularReal> Solid<R> {
         self.channel_density(&[complex(&sym(x))], gradient)
     }
 
-    fn spin_halves(&self, x: &DMatrix<R>, gradient: bool) -> Result<Density<R>> {
+    pub(super) fn spin_halves(&self, x: &DMatrix<R>, gradient: bool) -> Result<Density<R>> {
         let (rho, grad, tau) = self.point_fields(x, gradient)?;
         let half = R::constant(0.5);
         let scaled = |v: &[R]| -> Vec<R> { v.iter().map(|a| half * *a).collect() };
@@ -100,12 +102,8 @@ impl<R: MolecularReal> Solid<R> {
         })
     }
 
-    /// The derivative of the reaction field of the ground density along the density matrix `x`:
-    /// its potential (with the constant that aligns it to the bulk solvent), the gradient of the
-    /// potential, the force on the nuclei and the strain derivative, all on the atom-centered
-    /// grid; `None` in the gas phase. Central differences of two solves of the continuum model,
-    /// each to a residual far below the step.
-    fn solvent_response(
+    /// [`Solid::gamma_solvent_change`] of the ground density along `x`; `None` in the gas phase.
+    pub(super) fn solvent_response(
         &self,
         ground: &Ground<'_, R>,
         x: &DMatrix<R>,
@@ -113,51 +111,13 @@ impl<R: MolecularReal> Solid<R> {
         if ground.pass.solvation_eval.is_none() {
             return Ok(None);
         }
-        let Some(workspace) = self.solvation.get() else {
-            return Err(invalid("the reaction field of the ground state is missing"));
-        };
-        let size = largest(x).report();
-        if size == 0. {
-            return Ok(None);
-        }
         // The densities move by a thousandth of the largest ground matrix element.
-        let step = R::constant(1e-3 * largest(&ground.matrix).report() / size);
-        let at = |d: DMatrix<R>| -> Result<CrystalSolvationEval> {
-            let rho = self.point_fields(&d, false)?.0;
-            workspace.evaluate(&self.ctx, self, &rho, &[complex(&sym(&d))], 1e-12)
-        };
-        let mut plus = at(&ground.matrix + x * step)?;
-        let minus = at(&ground.matrix - x * step)?;
-        let scale = 0.5 / step.report();
-        for (p, m) in plus
-            .v_solv_atom
-            .iter_mut()
-            .zip(&minus.v_solv_atom)
-            .chain(plus.box_potential.iter_mut().zip(&minus.box_potential))
-        {
-            *p = (*p - *m) * scale;
-        }
-        let rows = plus
-            .grad_v_solv_atom
-            .iter_mut()
-            .zip(&minus.grad_v_solv_atom)
-            .chain(plus.nuclear_forces.iter_mut().zip(&minus.nuclear_forces))
-            .chain(
-                plus.continuum_virial
-                    .iter_mut()
-                    .zip(&minus.continuum_virial),
-            );
-        for (p, m) in rows {
-            for k in 0..3 {
-                p[k] = (p[k] - m[k]) * scale;
-            }
-        }
-        Ok(Some(plus))
+        self.gamma_solvent_change(&ground.matrix, x, R::constant(1e-3))
     }
 
     /// The point potentials of the functional's second derivative along the density `x`, with
     /// the derivative of the reaction field along it (whose box part has no point potential).
-    fn kernel_fields(
+    pub(super) fn kernel_fields(
         &self,
         ground: &Ground<'_, R>,
         x: &DMatrix<R>,
@@ -197,7 +157,7 @@ impl<R: MolecularReal> Solid<R> {
     /// What the rVV10 pair sum adds to the sweep of the response density `x` beside the
     /// potential against `x`: the weight derivative of the pair sum (added to the integrand of
     /// `state` with `sign`), and the explicit derivative of its pair distances (returned).
-    fn nonlocal_response(
+    pub(super) fn nonlocal_response(
         &self,
         ground: &Ground<'_, R>,
         x: &DMatrix<R>,
@@ -255,7 +215,7 @@ impl<R: MolecularReal> Solid<R> {
 
     /// `dF/dD . x`: the Hartree (or fitted), exchange-correlation, `+U` and exact-exchange
     /// response of the Kohn-Sham operator at the density of `ground`.
-    fn kernel(&self, ground: &Ground<'_, R>, x: &DMatrix<R>) -> Result<DMatrix<R>> {
+    pub(super) fn kernel(&self, ground: &Ground<'_, R>, x: &DMatrix<R>) -> Result<DMatrix<R>> {
         let x = sym(x);
         let n = self.grid.len();
         let (v, reaction) = self.kernel_fields(ground, &x)?;
@@ -285,7 +245,7 @@ impl<R: MolecularReal> Solid<R> {
         matrix += self
             .potential_matrix(0, &scalar, &v.v[0], &v.t[0])
             .map(|z| z.re);
-        if self.has_hubbard() {
+        if self.has_hubbard() && !ground.spinor {
             let v = self.hubbard_field(&x, ground.state.exchange_fraction, true)?;
             matrix += self.hubbard_fock(0, &v).map(|z| z.re);
         }
@@ -379,13 +339,14 @@ impl<R: MolecularReal> Solid<R> {
                 density,
                 nonlocal,
                 matrix,
+                spinor: false,
             },
         ))
     }
 
     /// A pass of the grid functional: the density matrix `x` in the point potentials `v` (the
     /// converged potential plus kernel fields), with the integrand `energy` of the weights.
-    fn field_pass(
+    pub(super) fn field_pass(
         &self,
         ground: &Ground<'_, R>,
         x: &DMatrix<R>,
@@ -665,12 +626,6 @@ impl<R: MolecularReal> Solid<R> {
         // The localization conditions `g(st) = 0` among the occupied orbitals.
         let spade = spec.options.localizer == "spade";
         let n_atoms = self.numbers.len();
-        let (root, root_vectors, root_values) = {
-            let (values, vectors) = mandacaru_math::linalg::checked_lower_symmetric(sym(&overlap))?;
-            let roots: Vec<R> = values.iter().map(|v| v.root()).collect();
-            let scaled = DMatrix::from_fn(m, m, |i, j| vectors[(i, j)] * roots[j]);
-            (&scaled * vectors.transpose(), vectors, roots)
-        };
         let lowdin = spade
             || matches!(
                 spec.options.population,
@@ -687,113 +642,15 @@ impl<R: MolecularReal> Solid<R> {
                 .map(|atom| self.function_atom.iter().map(|&a| a == atom).collect())
                 .collect()
         };
-        let projected = |x: &DMatrix<R>, rows: &[bool]| -> DMatrix<R> {
-            DMatrix::from_fn(x.nrows(), x.ncols(), |i, j| {
-                if rows[i] {
-                    x[(i, j)]
-                } else {
-                    R::ZERO
-                }
-            })
-        };
-        let operators: Vec<DMatrix<R>> = regions
-            .iter()
-            .map(|rows| {
-                if lowdin {
-                    sym(&(&root * projected(&root, rows)))
-                } else {
-                    sym(&projected(&overlap, rows))
-                }
-            })
-            .collect();
+        let overlap_weight = localization_multipliers(
+            &overlap,
+            &regions,
+            (lowdin, spade),
+            (na, nocc),
+            &basis_l,
+            &mut w,
+        )?;
         let occupied_l = basis_l.columns(0, nocc).into_owned();
-        let q: Vec<DMatrix<R>> = operators
-            .iter()
-            .map(|o| sym(&(occupied_l.transpose() * o * &occupied_l)))
-            .collect();
-        let pairs: Vec<(usize, usize)> = (0..nocc)
-            .flat_map(|s| (s + 1..nocc).map(move |u| (s, u)))
-            .filter(|&(s, u)| !spade || (s < na && u >= na))
-            .collect();
-        let np = pairs.len();
-        let mut z_loc = vec![R::ZERO; np];
-        if np > 0 {
-            let mut jacobian = DMatrix::<R>::zeros(np, np);
-            for (col, &(u, v)) in pairs.iter().enumerate() {
-                let mut theta = DMatrix::<R>::zeros(nocc, nocc);
-                theta[(u, v)] = R::ONE;
-                theta[(v, u)] = -R::ONE;
-                for qa in &q {
-                    let dq = qa * &theta - &theta * qa;
-                    for (row, &(s, o)) in pairs.iter().enumerate() {
-                        jacobian[(row, col)] += if spade {
-                            dq[(s, o)]
-                        } else {
-                            dq[(s, o)] * (qa[(s, s)] - qa[(o, o)])
-                                + qa[(s, o)] * (dq[(s, s)] - dq[(o, o)])
-                        };
-                    }
-                }
-            }
-            let rhs = DVector::from_fn(np, |i, _| {
-                let (s, u) = pairs[i];
-                -(w[(s, u)] - w[(u, s)])
-            });
-            let (values, vectors) =
-                mandacaru_math::linalg::checked_lower_symmetric(sym(&jacobian))?;
-            let top = values.iter().fold(R::ZERO, |m, v| m.larger(v.mag()));
-            let cut = top * R::constant(if single { 1e-4 } else { 1e-8 });
-            let mut z = DVector::<R>::zeros(np);
-            for (k, &value) in values.iter().enumerate() {
-                let v = vectors.column(k);
-                let along = v.dot(&rhs);
-                if value.mag() > cut {
-                    z += v * (along / value);
-                } else if along.mag() > R::constant(if single { 1e-2 } else { 1e-6 }) {
-                    return Err(invalid(
-                        "the energy depends on a flat direction of the localization: the embedded force is not defined",
-                    ));
-                }
-            }
-            z_loc = z.iter().copied().collect();
-        }
-        let mut overlap_weight = DMatrix::<R>::zeros(m, m);
-        for (atom, qa) in q.iter().enumerate() {
-            let mut grad = DMatrix::<R>::zeros(nocc, nocc);
-            for (&z, &(s, u)) in z_loc.iter().zip(&pairs) {
-                if spade {
-                    grad[(s, u)] += half * z;
-                    grad[(u, s)] += half * z;
-                } else {
-                    let d = half * z * (qa[(s, s)] - qa[(u, u)]);
-                    grad[(s, u)] += d;
-                    grad[(u, s)] += d;
-                    grad[(s, s)] += z * qa[(s, u)];
-                    grad[(u, u)] -= z * qa[(s, u)];
-                }
-            }
-            let image = basis_l.transpose() * &operators[atom] * &occupied_l * &grad * two_;
-            for p in 0..nocc {
-                for row in 0..m {
-                    w[(row, p)] += image[(row, p)];
-                }
-            }
-            let n = &occupied_l * &grad * occupied_l.transpose();
-            let rows = &regions[atom];
-            if lowdin {
-                let pn = projected(&(&root * &n), rows);
-                let z = &pn + pn.transpose();
-                let mut inner = root_vectors.transpose() * z * &root_vectors;
-                for i in 0..m {
-                    for j in 0..m {
-                        inner[(i, j)] /= root_values[i] + root_values[j];
-                    }
-                }
-                overlap_weight += sym(&(&root_vectors * inner * root_vectors.transpose()));
-            } else {
-                overlap_weight += sym(&projected(&n, rows));
-            }
-        }
 
         // The coupled-perturbed solve `A z = -(W_ar - W_ra)` over virtual-occupied pairs.
         let nv = m - nocc;
@@ -817,54 +674,23 @@ impl<R: MolecularReal> Solid<R> {
                 x[(a, r)] / (e_v[a] - f_oo[(r, r)]).larger(R::constant(0.05))
             })
         };
-        let dot = |a: &DMatrix<R>, b: &DMatrix<R>| a.dot(b);
         let floor = if ground_t.pass.solvation_eval.is_some() {
             1e-9
         } else {
             1e-11
         };
-        let tolerance = raised_tolerance::<R>(floor, 16);
-        let mut z = DMatrix::<R>::zeros(nv, nocc);
-        if nv > 0 && largest(&rhs) > R::ZERO {
-            let mut r = rhs.clone();
-            let mut s = precondition(&r);
-            let mut p = s.clone();
-            let mut rs = dot(&r, &s);
-            let mut best = largest(&r);
-            let mut stalled = 0;
-            for _ in 0..200 {
-                ctx.check_cancelled()?;
-                let ap = apply(&p)?;
-                let curvature = dot(&p, &ap);
-                if curvature <= R::ZERO {
-                    if largest(&r) <= tolerance.root() {
-                        break;
-                    }
-                    return Err(invalid(
-                        "the orbital Hessian of the Kohn-Sham state is not positive definite",
-                    ));
-                }
-                let step = rs / curvature;
-                z += &p * step;
-                r -= ap * step;
-                let size = largest(&r);
-                if size <= tolerance {
-                    break;
-                }
-                if size < best * R::constant(0.5) {
-                    (best, stalled) = (size, 0);
-                } else {
-                    stalled += 1;
-                    if (single || ground_t.pass.solvation_eval.is_some()) && stalled > 12 {
-                        break;
-                    }
-                }
-                s = precondition(&r);
-                let next = dot(&r, &s);
-                p = &s + p * (next / rs);
-                rs = next;
-            }
-        }
+        let z = if nv > 0 {
+            conjugate_gradient(
+                ctx,
+                &rhs,
+                apply,
+                precondition,
+                raised_tolerance::<R>(floor, 16),
+                single || ground_t.pass.solvation_eval.is_some(),
+            )?
+        } else {
+            DMatrix::<R>::zeros(nv, nocc)
+        };
         let z_ao = density_of(&z);
         // The explicit orbital derivative of `tr[Z F]` and its density dependence.
         let kernel_z = self.kernel(&ground_t, &z_ao)?;
@@ -1042,7 +868,7 @@ impl<R: MolecularReal> Solid<R> {
 }
 
 /// The integrand of the partition weights of a grid pass.
-enum Energy<R> {
+pub(super) enum Energy<R> {
     /// The converged energy density, signed.
     Own(R),
     /// The pass's potentials against its own density.

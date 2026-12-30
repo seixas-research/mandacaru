@@ -149,7 +149,7 @@ class Viewer3D:
 
     .. code-block:: python
 
-        atoms.calc = Mandacaru(method="adapt-vqe", basis="NAO-AE", grid_spacing=0.30)
+        atoms.calc = Mandacaru(method="adapt-vqe", basis="NAO", grid_spacing=0.30)
         atoms.get_potential_energy()
 
         viewer = Viewer3D(atoms.calc, quantity="natural_orbital", index=1,

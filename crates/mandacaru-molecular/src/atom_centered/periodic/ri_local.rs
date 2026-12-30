@@ -12,7 +12,7 @@
 use super::{
     exchange::{madelung, Terms},
     grid::Symmetric,
-    ri::{Tables, FIT_FLOOR},
+    ri::{Tables, METRIC_FLOOR},
     solid::{Solid, State},
 };
 use crate::atom_centered::engine::column_scaled;
@@ -88,9 +88,9 @@ pub(super) fn local_blocks<R: MolecularReal>(
             }
             let sub = DMatrix::from_fn(idx.len(), idx.len(), |i, j| metric[(idx[i], idx[j])]);
             // The map of a crystal is the mean of the Hartree map and its adjoint, so the blocks
-            // have the soft modes of the whole metric ([`super::ri::FIT_FLOOR`]): a Cholesky factor
+            // have the soft modes of the whole metric ([`super::ri::METRIC_FLOOR`]): a Cholesky factor
             // would keep them or not as the positions change.
-            let root = inverse_root_above(sub, R::constant(FIT_FLOOR))?;
+            let root = inverse_root_above(sub, R::constant(METRIC_FLOOR))?;
             let inverse = real_product(&root, &root.transpose());
             blocks.push(Some(LocalBlock { idx, inverse }));
         }
@@ -177,7 +177,7 @@ impl<R: MolecularReal> Solid<R> {
             ));
         }
         let chi = &bloch0.value.re;
-        let naux = tables.chi.nrows();
+        let naux = tables.phi.nrows();
         let t: Vec<DMatrix<R>> = (0..naux)
             .map(|p| {
                 let w: Vec<R> = tables.phi_w.row(p).iter().copied().collect();
@@ -318,7 +318,7 @@ impl<R: MolecularReal> Solid<R> {
         let degeneracy = R::constant(degeneracy);
         let es = self.exchange_es(omega);
         let tables = self.fit_tables(omega)?;
-        let naux = tables.chi.nrows();
+        let naux = tables.phi.nrows();
         let (vm, vir1) = if omega > 0. {
             (0., [[0.; 3]; 3])
         } else {

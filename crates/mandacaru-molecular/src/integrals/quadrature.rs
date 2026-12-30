@@ -1,6 +1,6 @@
-//! Where a molecule's orbitals are integrated. An all-electron `NAO-AE` basis integrates on the
+//! Where a molecule's orbitals are integrated. An all-electron `NAO` basis integrates on the
 //! atom-centered points of its engine and builds no uniform grid; every other basis integrates on
-//! its uniform grid. The uniform grid of a `NAO-AE` molecule is only the default of its sampled
+//! its uniform grid. The uniform grid of a `NAO` molecule is only the default of its sampled
 //! output ([`MolecularIntegrals::output_grid`]).
 use super::MolecularIntegrals;
 use crate::real::MolecularReal;

@@ -6,7 +6,7 @@ system to Kohn-Sham density functional theory. It is projection-based embedding 
 formulation of Manby and Miller, supporting both the **Huzinaga** projector (default) and the
 **Manby-Miller level-shift** projector (`"projector": "manby-miller"` / `"level-shift"`) to enforce
 orthogonality between the two subsystems, and the active subsystem is solved by any quantum method
-of `Mandacaru` (with `NAO-AE`, `PAW-LCAO`, or Gaussian bases).
+of `Mandacaru` (with `NAO`, `PAW-LCAO`, or Gaussian bases).
 
 ```python
 from ase import Atoms
@@ -148,9 +148,9 @@ Manby-Miller). For WF-in-DFT, the occupied environment subspace is projected out
 the complement basis (`γ_B S C_A = 0`), so both projectors prevent Pauli-violating excitations into
 occupied environment orbitals and yield consistent embedded WF-in-DFT Hamiltonians as `μ → ∞`.
 
-### Using `NAO-AE` with projection-based embedding
+### Using `NAO` with projection-based embedding
 
-Both molecular and periodic (`kpts` folded to Gamma) `NAO-AE` calculations support PBET with
+Both molecular and periodic (`kpts` folded to Gamma) `NAO` calculations support PBET with
 `"pipek-mezey"` (`"lowdin"` or `"mulliken"` populations) and `"spade"` localization, both
 `"huzinaga"` and `"manby-miller"` projectors, and `"frozen"` / `"active_orbitals"` selection.
 
@@ -161,7 +161,7 @@ from mandacaru import Mandacaru
 atoms = Atoms("H4", positions=[[0, 0, 0], [0, 0, 0.74], [0, 0, 3.5], [0, 0, 4.24]])
 atoms.calc = Mandacaru(
     method="vqe",
-    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
+    basis={"name": "NAO", "size": "DZP", "integration_level": 1},
     embedding={
         "active_atoms": [0, 1],
         "xc": "pbe",
@@ -172,6 +172,32 @@ atoms.calc = Mandacaru(
 )
 energy = atoms.get_potential_energy()
 ```
+
+**Forces of an embedded molecule.** `atoms.get_forces()` is analytic for a `NAO` molecule at
+`float64`, for `vqe` and `adapt-vqe` states on a restricted or an unrestricted
+(`"reference": "uks"`) embedding with `"pipek-mezey"` or `"spade"` localization. The energy of
+the whole system and of A, the localization and the canonical conditions of the model's orbitals
+are differentiated, with one coupled-perturbed solve of the Kohn-Sham response. Refused by name:
+a restricted open-shell reference (`"roks"`), a `"buffer"`, `float32`, PAW-LCAO and states
+measured on a device.
+
+**Double factorization.** `two_body={"representation": "double-factorized", "truncation": t}` applies
+to the model of a restricted embedding, with its force. An unrestricted embedding (alpha and beta
+orbitals differ) keeps the dense tensor and warns. The truncated energy jumps wherever the set of
+kept eigenpairs changes between geometries (about 1e-5 Ha for a water dimer at `t = 5e-2` Ha), and
+the force is the slope of the piece the geometry lies on: use a small `t`, or the dense tensor, for
+a relaxation or molecular dynamics.
+
+**Spin-orbit molecules.** With `basis={"name": "NAO", "relativity": "scalar", "spin_orbit": True}`
+a closed-shell molecule without initial moment vectors is embedded over spinors: the occupied space
+of the time-reversal symmetric Kohn-Sham state is partitioned in Kramers pairs, by a quaternion
+Pipek-Mezey rotation or by SPADE (`spade_electrons` counts electrons, `spade_orbitals` Kramers
+pairs), the embedded Kohn-Sham problem and the model are two-component, and `frozen` and
+`active_orbitals` count pairs. The energy and the analytic force are available at `float64`; where
+there is no spin-orbit strength (s shells) they are those of the collinear embedding. Refused by
+name: a magnetized or smeared state, a region that splits an atom, a `"buffer"`, an implicit
+solvent and `float32`. A `double-factorized` `two_body` is not yet built for the model of a
+spin-orbit molecule: it keeps the dense tensor and warns.
 
 On a k mesh every matrix has a block at each point, `F(k)`, `S(k)`, `γ_A(k)`, `γ_B(k)`, and
 
@@ -223,8 +249,8 @@ lattice.
 A crystal sampled on a k mesh is, for the exchange and the Coulomb kernel, its Born-von Karman
 supercell: the `n_1 x n_2 x n_3` Gamma-centered mesh and the supercell of that many cells are
 the same Kohn-Sham problem. `Mandacaru(..., kpts=mesh, embedding={...})` runs the embedding
-there. The active atoms index the supercell (those of the home cell are the first); the `NAO-AE`
-and the PAW-LCAO bases are supported (a `NAO-AE` crystal may be a chain, a layer or a bulk). `crystal_orbitals="real-space"` is the same route and stays
+there. The active atoms index the supercell (those of the home cell are the first); the `NAO`
+and the PAW-LCAO bases are supported (a `NAO` crystal may be a chain, a layer or a bulk). `crystal_orbitals="real-space"` is the same route and stays
 accepted; the embedded Hamiltonian is of one site of the mesh, so it carries no crystal momentum.
 
 ```python

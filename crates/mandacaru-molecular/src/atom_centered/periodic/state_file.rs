@@ -1,4 +1,4 @@
-//! The converged state of a NAO-AE crystal as a file: the Fock matrices of its last iteration (one
+//! The converged state of a NAO crystal as a file: the Fock matrices of its last iteration (one
 //! per k-point and spin block, real and imaginary parts interleaved, column-major) in one column
 //! of a Parquet table (`mandacaru-parquet`), with the identity of the problem it belongs to in the
 //! key-value metadata. A later run of the same problem starts its SCF from these matrices and
@@ -14,7 +14,7 @@ use mandacaru_math::{sha256::sha256, Context, Error, Result};
 use mandacaru_parquet::{read_metadata, read_table, write_table, Column, Table, WriteOptions};
 use std::{collections::BTreeMap, path::Path};
 
-const KIND: &str = "nao-ae-crystal-state";
+const KIND: &str = "nao-crystal-state";
 const COLUMN: &str = "fock";
 
 fn refused(path: &Path, what: &str) -> Error {
@@ -71,7 +71,7 @@ pub fn load(ctx: &Context, path: &Path, identity: &str) -> Result<StateBlocks> {
     let footer = read_metadata(ctx, path)?;
     let get = |key: &str| footer.metadata.get(key).map(String::as_str);
     if get("kind") != Some(KIND) {
-        return Err(refused(path, "it is not the state of a NAO-AE crystal"));
+        return Err(refused(path, "it is not the state of a NAO crystal"));
     }
     if get("identity") != Some(identity) {
         return Err(refused(

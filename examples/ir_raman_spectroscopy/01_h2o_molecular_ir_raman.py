@@ -1,8 +1,8 @@
-"""Water (H2O) molecule: IR and Raman spectroscopy with NAO-AE DFT.
+"""Water (H2O) molecule: IR and Raman spectroscopy with NAO DFT.
 
 Computes harmonic vibrational frequencies, Born effective charges (with Acoustic
 Sum Rule check), infrared (IR) intensities, and Placzek Raman activities and
-depolarization ratios for an isolated H2O molecule using all-electron NAO-AE DFT.
+depolarization ratios for an isolated H2O molecule using all-electron NAO DFT.
 Exports broadened spectra to CSV and plots IR and Raman spectra side by side.
 """
 
@@ -35,7 +35,7 @@ h2o.center(vacuum=4.0)
 calc = Mandacaru(
     method="dft",
     xc="pbe",
-    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
+    basis={"name": "NAO", "size": "DZP", "integration_level": 1},
     txt=os.path.join(DATA, "h2o_ir_raman.txt"),
 )
 h2o.calc = calc
@@ -50,7 +50,7 @@ spec = calc.get_ir_raman_spectrum(
     impose_asr=True,
 )
 
-print("H2O harmonic modes (NAO-AE PBE/DZP):")
+print("H2O harmonic modes (NAO PBE/DZP):")
 print(f"  Born charge ASR residual: {spec.sum_rule['residual']:.3e} e")
 print(
     f"{'mode':>4s}  {'freq (cm^-1)':>12s}  {'IR (km/mol)':>12s}  "
@@ -81,7 +81,7 @@ np.savetxt(
 fig, (ax_ir, ax_ram) = plt.subplots(2, 1, figsize=(7.0, 5.5), sharex=True)
 ax_ir.plot(grid, ir_curve, color="#1f4e79", lw=1.6)
 ax_ir.set_ylabel("IR intensity (arb. units)")
-ax_ir.set_title("H2O Molecular IR and Raman Spectra (NAO-AE PBE/DZP)")
+ax_ir.set_title("H2O Molecular IR and Raman Spectra (NAO PBE/DZP)")
 ax_ir.grid(alpha=0.25)
 
 ax_ram.plot(grid, ram_curve, color="#b03a2e", lw=1.6)

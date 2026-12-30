@@ -169,7 +169,7 @@ fn float32_spinor_mp2_and_the_double_group_active_space_are_the_float64_ones_to_
     );
 }
 
-/// Hydrogen bromide in NAO-AE SZ with scalar relativity and spin-orbit (Angstrom, 0.5 Angstrom
+/// Hydrogen bromide in NAO SZ with scalar relativity and spin-orbit (Angstrom, 0.5 Angstrom
 /// grid): `(converged, electronic energy, gradient)` of the spinor LDA in `R`.
 fn hydrogen_bromide<R: MolecularReal + Into<f64>>() -> (bool, f64, Vec<f64>) {
     let ctx = Context::new(Some(2), 2 << 30).unwrap();
@@ -183,7 +183,7 @@ fn hydrogen_bromide<R: MolecularReal + Into<f64>>() -> (bool, f64, Vec<f64>) {
     .unwrap();
     let step = 0.5 * 1.889_726_124_625_770_2;
     let grid = SpatialGrid::from_geometry(&geometry, [step; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"relativity":"scalar","spin_orbit":true}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"relativity":"scalar","spin_orbit":true}"#;
     let integrals =
         MolecularIntegrals::<R>::new_in(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let state = integrals

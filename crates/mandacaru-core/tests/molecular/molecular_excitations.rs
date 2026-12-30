@@ -226,7 +226,7 @@ fn the_reference_kernels_are_symmetric_stable_and_attractive() {
                 &integrals,
                 &state,
                 spin,
-                &format!("NAO-AE H2 {method} {spin:?}"),
+                &format!("NAO H2 {method} {spin:?}"),
             );
         }
     }
@@ -245,7 +245,7 @@ fn the_exchange_kernel_is_the_derivative_in_the_antisymmetric_channel() {
     // the imaginary part of the Fock difference is -K[A], the (A - B) kernel.
     let ctx = Context::new(Some(2), 256 << 20).unwrap();
     for (integrals, label) in [
-        (hydrogen(&ctx), "NAO-AE"),
+        (hydrogen(&ctx), "NAO"),
         (paw_hydrogen(&ctx, &[0, 1]), "PAW"),
     ] {
         for method in ["rhf", "lda"] {
@@ -1042,12 +1042,7 @@ fn the_all_electron_screened_hybrid_kernel_is_stable_and_its_exchange_exact() {
     let integrals = hydrogen(&ctx);
     let state = reference(&integrals, "hse06");
     for spin in [Spin::Singlet, Spin::Triplet] {
-        check_symmetric_channel(
-            &integrals,
-            &state,
-            spin,
-            &format!("NAO-AE H2 hse06 {spin:?}"),
-        );
+        check_symmetric_channel(&integrals, &state, spin, &format!("NAO H2 hse06 {spin:?}"));
     }
     let response = Response::new(&integrals, &state, Spin::Singlet, Kernel::Adiabatic).unwrap();
     let unit = DMatrix::from_element(1, 1, 1.);
@@ -1069,7 +1064,7 @@ fn the_velocity_form_follows_the_length_form_on_a_resolved_basis() {
     // <0|grad|n> = omega <0|r|n>. Triplets have neither moment.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     for (integrals, label, particles) in [
-        (hydrogen(&ctx), "NAO-AE H2", [1, 1]),
+        (hydrogen(&ctx), "NAO H2", [1, 1]),
         (paw_hydrogen(&ctx, &[0, 1]), "PAW H2", [1, 1]),
         (library_water(&ctx, "lda-sr"), "lda-sr water", [4, 4]),
     ] {
@@ -1353,10 +1348,10 @@ fn an_all_electron_closed_shell_through_the_unrestricted_path_is_a_singlet_and_a
 #[test]
 fn the_meta_gga_kernel_is_symmetric_stable_and_attractive() {
     // V1 for r2SCAN: the kinetic-density and product-rule gradient responses, restricted singlet
-    // and triplet on H2 (NAO-AE and synthetic PAW). The open shell is the next test.
+    // and triplet on H2 (NAO and synthetic PAW). The open shell is the next test.
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
     for (integrals, label) in [
-        (hydrogen(&ctx), "NAO-AE H2"),
+        (hydrogen(&ctx), "NAO H2"),
         (paw_hydrogen(&ctx, &[0, 1]), "PAW H2"),
     ] {
         let state = reference(&integrals, "r2scan");
@@ -1782,7 +1777,7 @@ fn one_electron_cis_and_tdhf_roots_are_the_one_electron_spectrum() {
     let ctx = Context::new(Some(1), 256 << 20).unwrap();
     for (label, integrals) in [
         ("PAW", paw_hydrogen(&ctx, &[0, 1])),
-        ("NAO-AE", hydrogen(&ctx)),
+        ("NAO", hydrogen(&ctx)),
     ] {
         let m = integrals.m();
         let one = DMatrix::from_row_slice(m, m, integrals.one.as_slice());

@@ -281,7 +281,7 @@ impl EmbeddingSpec {
         };
         let selection = match (map.get("spade_orbitals"), map.get("spade_electrons")) {
             (None | Some(Value::Null), None | Some(Value::Null)) => Selection::Auto,
-            (Some(_), Some(v)) if !v.is_null() => {
+            (Some(a), Some(v)) if !a.is_null() && !v.is_null() => {
                 return Err(invalid(
                     "give at most one of spade_orbitals and spade_electrons",
                 ))
@@ -595,6 +595,25 @@ where
                 spec.xc, state.functional
             )));
         }
+        if state.method == SpinRep::Spinor {
+            let (model, diagnostics, dft_in_dft_energy, record) =
+                self.embed_spinor_molecule(state, spec, scf)?;
+            let mut model = model;
+            model.embedded = Some(std::sync::Arc::new(super::EmbeddedResponse {
+                spec: spec.clone(),
+                functional: spec.xc.clone(),
+                kind: super::SpinKind::Restricted,
+                frozen: 0,
+                channels: Vec::new(),
+                spinor: Some(record),
+            }));
+            return Ok(EmbeddedProblem {
+                model,
+                alternatives: Vec::new(),
+                diagnostics,
+                dft_in_dft_energy,
+            });
+        }
         let reference = self.embedding_reference(state, spec, scf)?;
         let (embedding, partition_diagnostics) = if spec.options.localizer == "mlwf" {
             let (embedding, record) = self.embed_mlwf(state, &reference, spec, scf)?;
@@ -609,7 +628,21 @@ where
             ));
         }
         let hamiltonian = embedding.hamiltonian(self, &embedded, &spec.active)?;
-        let model = hamiltonian.dense_model(&self.context)?;
+        let record = |h: &EmbeddedHamiltonian<R>, model: &mut Model<R>| -> Result<()> {
+            // Only a molecule's model carries the embedding's orbitals to its force.
+            if self.atomic.is_some() && self.paw_supercell.is_none() {
+                model.embedded = Some(std::sync::Arc::new(super::EmbeddedResponse::new(
+                    &embedding,
+                    spec,
+                    h.report.frozen,
+                    &h.space,
+                    h.order.clone(),
+                )?));
+            }
+            Ok(())
+        };
+        let mut model = hamiltonian.dense_model(&self.context)?;
+        record(&hamiltonian, &mut model)?;
         let dft_in_dft_energy = embedding.dft_in_dft_energy(self, &embedded);
         let mut diagnostics = embedding.diagnostics(&hamiltonian, embedded.converged);
         // A JSON number is float64: the report is the outside interface.
@@ -633,7 +666,9 @@ where
                 },
                 "reference": other.report.reference_energy.widen(),
             }));
-            alternatives.push(other.dense_model(&self.context)?);
+            let mut alternative = other.dense_model(&self.context)?;
+            record(&other, &mut alternative)?;
+            alternatives.push(alternative);
         }
         diagnostics["candidates"] = json!(candidates);
         Ok(EmbeddedProblem {

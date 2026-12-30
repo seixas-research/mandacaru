@@ -44,8 +44,8 @@ class TestBasisArgumentIsHonored:
         _construct({"name": name, "size": "DZ"})
 
     def test_all_electron_names_stay_all_electron(self):
-        assert lookup_family("NAO-AE") is None
-        assert _construct("NAO-AE")._basis_spec is not None
+        assert lookup_family("NAO") is None
+        assert _construct("NAO")._basis_spec is not None
 
     @pytest.mark.parametrize("basis", ["PP", "PSEUDO", {"name": "pp",
                                                         "size": "DZ"}])

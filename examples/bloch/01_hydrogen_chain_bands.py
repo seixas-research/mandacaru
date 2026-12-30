@@ -13,7 +13,7 @@ chain = Atoms("H", positions=[[0.0, 0.0, 0.0]],
               cell=[1.0, 10.0, 10.0], pbc=[True, False, False])
 chain.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space",
                        # One function per H on a coarse atom-centered grid: minutes.
-                       basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+                       basis={"name": "NAO", "size": "SZ", "integration_level": 0},
                        kpts={"size": (4, 1, 1), "gamma": True})
 
 energy = chain.get_potential_energy()

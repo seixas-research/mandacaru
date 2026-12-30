@@ -191,4 +191,4 @@ See the scripts in `examples/gpu/`:
 
 - `examples/gpu/01_gpu_vs_cpu_analysis.py` — Side-by-side CPU vs GPU timing and telemetry summary.
 - `examples/gpu/02_quantum_vqe_gpu.py` — `VQE` and `ADAPT-VQE` in `float32` on GPU vs CPU.
-- `examples/gpu/03_periodic_dft_gpu.py` — Periodic `PAW-LCAO` and `NAO-AE` DFT on GPU vs CPU.
+- `examples/gpu/03_periodic_dft_gpu.py` — Periodic `PAW-LCAO` and `NAO` DFT on GPU vs CPU.

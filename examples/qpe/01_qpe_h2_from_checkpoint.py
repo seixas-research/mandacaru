@@ -12,7 +12,7 @@ CHECKPOINT = os.path.join(DATA, "h2_wavefunction.json")
 atoms = molecule("H2")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.25,
                        pool="fermionic",
                        checkpoint=CHECKPOINT)

@@ -19,7 +19,7 @@ pub struct Problem {
     pub positions: Vec<[f64; 3]>,
     /// One lattice vector per row (Bohr).
     pub cell: [[f64; 3]; 3],
-    /// The `NAO-AE` recipe, as the molecular route reads it.
+    /// The `NAO` recipe, as the molecular route reads it.
     pub spec: String,
     pub options: Options,
 }
@@ -42,7 +42,7 @@ impl Problem {
             .is_some()
         {
             return Err(mandacaru_math::Error::Unsupported(
-                "the forces and stress of a double-hybrid NAO-AE crystal need the analytic second-order gradient, which is not built: use a hybrid or a semilocal functional, or the energy"
+                "the forces and stress of a double-hybrid NAO crystal need the analytic second-order gradient, which is not built: use a hybrid or a semilocal functional, or the energy"
                     .into(),
             ));
         }
@@ -53,7 +53,7 @@ impl Problem {
     pub(super) fn require_periodic(&self, what: &str) -> Result<()> {
         if self.options.isolated.iter().any(|&i| i) {
             return Err(invalid(format!(
-                "{what} of a NAO-AE crystal is built for three periodic directions, not for a chain or a layer"
+                "{what} of a NAO crystal is built for three periodic directions, not for a chain or a layer"
             )));
         }
         Ok(())
@@ -430,7 +430,7 @@ fn fit_of(problem: &Problem) -> Result<bool> {
     Ok(mandacaru_basis::auxiliary::Fit::from_spec(&spec)?.is_some())
 }
 
-/// Build the `NAO-AE` basis and return `(basis, integration_level)` once per problem.
+/// Build the `NAO` basis and return `(basis, integration_level)` once per problem.
 fn build_crystal_basis(ctx: &Context, problem: &Problem) -> Result<(Basis, u8)> {
     let geometry = Geometry::new(
         problem.numbers.clone(),
@@ -447,7 +447,7 @@ fn build_crystal_basis(ctx: &Context, problem: &Problem) -> Result<(Basis, u8)> 
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
-        .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+        .ok_or_else(|| invalid("the periodic engine takes the NAO basis"))?;
     Ok((basis, level))
 }
 
@@ -546,7 +546,7 @@ fn crystal_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<(
     Ok((basis, solid))
 }
 
-/// Emit the canonical `[BASIS]` and `[SCF SETUP]` blocks once the NAO-AE basis and periodic
+/// Emit the canonical `[BASIS]` and `[SCF SETUP]` blocks once the NAO basis and periodic
 /// quadrature grid are built, immediately before SCF iteration 1.
 fn report_crystal_setup<R: MolecularReal>(
     ctx: &Context,
@@ -581,7 +581,7 @@ fn report_crystal_setup<R: MolecularReal>(
     ctx.report(|| {
         mandacaru_math::progress::Progress::new("setup")
             .text("section", "BASIS")
-            .text("name", "NAO-AE")
+            .text("name", "NAO")
             .text("size", &size)
             .count("integration_level", usize::from(level))
             .count("m_orbitals", m_orbitals)
@@ -710,7 +710,7 @@ fn built_along<R: MolecularReal>(
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
-        .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+        .ok_or_else(|| invalid("the periodic engine takes the NAO basis"))?;
     let levels = problem
         .numbers
         .iter()
@@ -796,7 +796,7 @@ pub fn solve_bands<R: MolecularReal>(
         .is_some()
     {
         return Err(invalid(
-            "the bands along a path of a NAO-AE crystal need the point fields of the state: a hybrid functional's exact exchange has none",
+            "the bands along a path of a NAO crystal need the point fields of the state: a hybrid functional's exact exchange has none",
         ));
     }
     let Built {
@@ -1080,7 +1080,7 @@ pub fn embedded_model<R: MolecularReal>(
     embedded_model_with_spec(ctx, problem, active, &spec)
 }
 
-/// Full projection-based embedding of a `NAO-AE` crystal according to `spec` (supports
+/// Full projection-based embedding of a `NAO` crystal according to `spec` (supports
 /// Pipek-Mezey and SPADE, Lowdin and Mulliken populations, Huzinaga and Manby-Miller projectors,
 /// and `frozen`/`active_orbitals`).
 pub fn embedded_model_with_spec<R: MolecularReal>(
@@ -1096,6 +1096,55 @@ pub fn embedded_model_with_spec<R: MolecularReal>(
         let (model, report) = model_of::<R>(ctx, problem, Some((active, spec)))?;
         Ok((model, report.ok_or_else(|| invalid("no embedding report"))?))
     })
+}
+
+/// The embedded spinor model of the crystal (the environment functional `problem.options`),
+/// optionally double-factorized with the calculation's active space applied
+/// (`factorization = (active_space, truncation)`), with the Kohn-Sham energy of the supercell.
+fn spinor_embedded_model<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    active: &[usize],
+    spec: &crate::embedding::EmbeddingSpec,
+    factorization: Option<(Option<&str>, f64)>,
+) -> Result<(
+    (crate::transform::Model<R>, f64),
+    super::solid::EmbeddingReport,
+)> {
+    let (f, state, energy) = solve_spinor_of::<R>(ctx, problem)?;
+    if let Some(&bad) = active.iter().find(|&&a| a >= f.atoms) {
+        return Err(invalid(format!(
+            "active atom {bad} is not an atom of the cell"
+        )));
+    }
+    let all: Vec<usize> = (0..f.copies)
+        .flat_map(|c| active.iter().map(move |&a| c * f.atoms + a))
+        .collect();
+    let (model, report) = f.solid.embedded_spinor_model(
+        ctx,
+        &f.basis,
+        &f.problem.options,
+        &state,
+        &all,
+        spec,
+        factorization,
+    )?;
+    Ok(((model, energy), report))
+}
+
+/// [`embedded_model_with_spec`] of a spin-orbit crystal with its model double-factorized
+/// (`(active_space, truncation)`).
+pub fn embedded_spinor_model_factorized<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+    active: &[usize],
+    spec: &crate::embedding::EmbeddingSpec,
+    factorization: (Option<&str>, f64),
+) -> Result<(
+    (crate::transform::Model<R>, f64),
+    super::solid::EmbeddingReport,
+)> {
+    ctx.install_pool(|| spinor_embedded_model::<R>(ctx, problem, active, spec, Some(factorization)))
 }
 
 /// The crystal of `problem` folded into its Gamma supercell and solved: the solid, its basis, the
@@ -1148,6 +1197,7 @@ pub fn quantum_model_with_finite_size<R: MolecularReal>(
         let mut hf = problem.clone();
         hf.options.functional = "hf".into();
         if hf.options.spinor {
+            refuse_spinor_solvent(&hf)?;
             let (f, state, energy) = fold_and_solve_spinor::<R>(ctx, &hf)?;
             let model = match factorization {
                 Some((active, truncation)) => f
@@ -1224,7 +1274,7 @@ fn fold_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<Supe
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
-        .ok_or_else(|| invalid("the periodic engine takes the NAO-AE basis"))?;
+        .ok_or_else(|| invalid("the periodic engine takes the NAO basis"))?;
     let levels = problem
         .numbers
         .iter()
@@ -1288,7 +1338,15 @@ fn fold_and_solve_spinor<R: MolecularReal>(
 ) -> Result<(Supercelled<R>, SpinorState<R>, f64)> {
     let mut problem = problem.clone();
     problem.options.functional = "hf".into();
-    let folded = fold_solid::<R>(ctx, &problem)?;
+    solve_spinor_of(ctx, &problem)
+}
+
+/// [`fold_and_solve_spinor`] with the functional of `problem`.
+fn solve_spinor_of<R: MolecularReal>(
+    ctx: &Context,
+    problem: &Problem,
+) -> Result<(Supercelled<R>, SpinorState<R>, f64)> {
+    let folded = fold_solid::<R>(ctx, problem)?;
     let (output, state) = folded.solid.solve_spinor_state(
         &folded.basis,
         &folded.problem.options,
@@ -1313,19 +1371,61 @@ pub fn quantum_spinor_forces<R: MolecularReal>(
     densities: (&[Complex<R>], &[Complex<R>]),
     factorized: Option<&crate::spinor_factorized::SpinorFactorized<R>>,
     stress: bool,
+    embedding: Option<&crate::embedding::EmbeddingSpec>,
 ) -> Result<(Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R)> {
     ctx.install_pool(|| {
-        let (f, state, _) = fold_and_solve_spinor::<R>(ctx, problem)?;
-        let (forces, sigma, energy, stationarity) = f.solid.relaxed_spinor_forces(
-            ctx, &f.basis, &state, orbitals, densities, factorized, stress,
-        )?;
+        let (forces, sigma, energy, stationarity, atoms, copies) = match embedding {
+            None => {
+                refuse_spinor_solvent(problem)?;
+                let (f, state, _) = fold_and_solve_spinor::<R>(ctx, problem)?;
+                let (a, b, c, d) = f.solid.relaxed_spinor_forces(
+                    ctx, &f.basis, &state, orbitals, densities, factorized, stress,
+                )?;
+                (a, b, c, d, f.atoms, f.copies)
+            }
+            Some(spec) => {
+                let mut reference = problem.clone();
+                reference.options.functional = spec.xc.clone();
+                let (f, state, _) = solve_spinor_of::<R>(ctx, &reference)?;
+                let crate::embedding::Region::Atoms(active) = &spec.options.region else {
+                    return Err(invalid(
+                        "the embedding of a NAO crystal names its active_atoms",
+                    ));
+                };
+                let all: Vec<usize> = (0..f.copies)
+                    .flat_map(|c| active.iter().map(move |&a| c * f.atoms + a))
+                    .collect();
+                let (a, b, c, d) = f.solid.embedded_spinor_forces(
+                    ctx,
+                    &f.basis,
+                    &f.problem.options,
+                    &state,
+                    (&all, spec),
+                    orbitals,
+                    densities,
+                    factorized,
+                    stress,
+                )?;
+                (a, b, c, d, f.atoms, f.copies)
+            }
+        };
         Ok((
-            per_cell(&forces, f.atoms, f.copies),
+            per_cell(&forces, atoms, copies),
             sigma,
             energy,
             stationarity,
         ))
     })
+}
+
+/// The spinor model of a quantum method holds no reaction field.
+fn refuse_spinor_solvent(problem: &Problem) -> Result<()> {
+    if problem.options.solvent.is_some() {
+        return Err(invalid(
+            "a quantum method on a spin-orbit crystal does not build an implicit solvent",
+        ));
+    }
+    Ok(())
 }
 
 /// The mean over the `copies` of the forces on the supercell's atoms.
@@ -1365,7 +1465,7 @@ pub fn quantum_forces<R: MolecularReal>(
             Some(spec) => {
                 let crate::embedding::Region::Atoms(active) = &spec.options.region else {
                     return Err(invalid(
-                        "the embedding of a NAO-AE crystal names its active_atoms",
+                        "the embedding of a NAO crystal names its active_atoms",
                     ));
                 };
                 // Every copy of the active atoms in the folded supercell.
@@ -1408,10 +1508,10 @@ fn model_of<R: MolecularReal>(
     Option<super::solid::EmbeddingReport>,
 )> {
     if problem.options.spinor {
-        if embedding.is_some() {
-            return Err(invalid(
-                "projection-based embedding of a spin-orbit crystal is not built: the partition is collinear",
-            ));
+        if let Some((active, spec)) = embedding {
+            let ((model, energy), report) =
+                spinor_embedded_model::<R>(ctx, problem, active, spec, None)?;
+            return Ok(((model, energy), Some(report)));
         }
         let (f, state, energy) = fold_and_solve_spinor::<R>(ctx, problem)?;
         return Ok(((f.solid.spinor_model(ctx, &f.basis, &state)?, energy), None));
@@ -1655,7 +1755,6 @@ pub fn excitations<R: MolecularReal>(
     problem: &Problem,
     request: &super::response::Request,
 ) -> Result<(Output, super::response::Response)> {
-    problem.require_periodic("linear response")?;
     let mesh = problem.options.mesh;
     let hybrid = mandacaru_models::functional(&problem.options.functional)?
         .screened_exchange
@@ -1904,7 +2003,6 @@ pub fn excited_forces<R: MolecularReal>(
     problem: &Problem,
     request: &super::response::gradient::Request,
 ) -> Result<(Output, super::response::gradient::Forces)> {
-    problem.require_periodic("excited-state forces")?;
     let mut built = built_on::<R>(ctx, problem, false, false)?;
     built.solid.time_reversal = false;
     // With the space group asked for, the response is solved on its irreducible points and the
@@ -1959,15 +2057,16 @@ pub fn excited_forces<R: MolecularReal>(
 }
 
 /// The solution and the real-time propagation of the crystal under a step of the vector
-/// potential (velocity gauge) on the whole k mesh (both `k` and `-k`). A hybrid functional on a
-/// k mesh takes its exact exchange over the pairs of the mesh; with a density fit or `fold_mesh`
-/// it runs on the Gamma supercell.
+/// potential (velocity gauge) on the whole k mesh (both `k` and `-k`). On a chain or a layer the
+/// Hartree potential is the truncated one of the SCF, the current is per volume of the cell as
+/// given (vacuum included, as in the linear response) and the mesh has one point across the
+/// vacuum. A hybrid functional on a k mesh takes its exact exchange over the pairs of the mesh;
+/// with a density fit or `fold_mesh` it runs on the Gamma supercell.
 pub fn real_time<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
     request: &super::solid::realtime::Request,
 ) -> Result<(Output, super::solid::realtime::RealTime)> {
-    problem.require_periodic("real-time propagation")?;
     let mesh = problem.options.mesh;
     let hybrid = mandacaru_models::functional(&problem.options.functional)?
         .screened_exchange

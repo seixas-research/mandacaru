@@ -32,22 +32,22 @@ use num_complex::Complex;
 /// The spinors of the model: their coefficients over the spin-blocked basis (`2m x 2M`, the model
 /// slot order), the Hartree-Fock orbital energies without the isolated-hole constant of the
 /// occupied levels, the occupied slots and `S^{1/2}` of the basis.
-struct Frame<R: MolecularReal> {
-    coefficients: Matrix<R>,
-    energies: Vec<R>,
-    occupied: Vec<bool>,
-    root: DMatrix<R>,
-    inverse: DMatrix<R>,
+pub(super) struct Frame<R: MolecularReal> {
+    pub(super) coefficients: Matrix<R>,
+    pub(super) energies: Vec<R>,
+    pub(super) occupied: Vec<bool>,
+    pub(super) root: DMatrix<R>,
+    pub(super) inverse: DMatrix<R>,
 }
 
 /// The two-electron integrals of the cell's Loewdin functions, which a double-factorized spinor
 /// model is truncated over.
-struct Loewdin<R: MolecularReal> {
+pub(super) struct Loewdin<R: MolecularReal> {
     /// `<ab|cd> = (ac|bd)`, `m^4`.
     tensor: mandacaru_math::Buffer<Complex<R>>,
-    factors: Eri<R>,
+    pub(super) factors: Eri<R>,
     /// The spinors of the model over the Loewdin functions (`2m x 2m`, unitary).
-    spinors: Matrix<R>,
+    pub(super) spinors: Matrix<R>,
 }
 
 /// `(forces, stress, energy of the relaxed densities, stationarity of the reference)`.
@@ -60,7 +60,7 @@ pub(crate) type SpinorForces<R> = (Vec<[f64; 3]>, Option<[[f64; 3]; 3]>, R, R);
 /// replacing one spinor of a pair by the reversal of the other alone would leave the frame not
 /// orthonormal. The first column of each pair is the next one (in level order) with at least a
 /// quarter of its weight outside the pairs already taken.
-fn kramers_orthonormalize<R: MolecularReal>(
+pub(crate) fn kramers_orthonormalize<R: MolecularReal>(
     x: &mut Matrix<R>,
     range: std::ops::Range<usize>,
 ) -> Result<()> {
@@ -120,7 +120,7 @@ impl<R: MolecularReal> Solid<R> {
     fn spinor_electrons(&self, state: &SpinorState<R>) -> Result<usize> {
         if self.kpoints.len() != 1 || state.magnetic {
             return Err(invalid(
-                "the quantum model of a spin-orbit NAO-AE crystal is built at Gamma on a time-reversal symmetric state (fold the mesh into a supercell; no start moment)",
+                "the quantum model of a spin-orbit NAO crystal is built at Gamma on a time-reversal symmetric state (fold the mesh into a supercell; no start moment)",
             ));
         }
         let electrons: R = state.occupations[0].iter().copied().sum();
@@ -131,13 +131,42 @@ impl<R: MolecularReal> Solid<R> {
         });
         if partial || (electrons.report() - count).abs() > 1e-6 || count as usize % 2 != 0 {
             return Err(invalid(
-                "the quantum model of a spin-orbit NAO-AE crystal needs a closed-shell solution with an even integer electron count (no smearing)",
+                "the quantum model of a spin-orbit NAO crystal needs a closed-shell solution with an even integer electron count (no smearing)",
             ));
         }
         Ok(count as usize)
     }
 
-    fn spinor_frame(&self, state: &SpinorState<R>) -> Result<Frame<R>> {
+    /// The spinors `c` (levels `labels` ascending within the first `electrons` and within the
+    /// rest) in the deterministic pair frame: degenerate clusters are split until only Kramers
+    /// pairs stay together, each pair fixed and the whole made exact Kramers partners, in the
+    /// Loewdin functions of the roots `(S^(1/2), S^(-1/2))` of the spin-blocked overlap.
+    pub(super) fn paired_frame(
+        &self,
+        mut c: Matrix<R>,
+        labels: &[R],
+        electrons: usize,
+        (root_c, inverse_c): (&Matrix<R>, &Matrix<R>),
+    ) -> Result<Matrix<R>> {
+        let n = c.ncols();
+        let found = clusters(
+            labels,
+            &[(0..electrons).collect(), (electrons..n).collect()],
+        )?;
+        let mut pairs = vec![];
+        for cluster in &found {
+            pairs.extend(self.split_spinor_cluster(&mut c, cluster)?);
+        }
+        let mut lowdin = root_c * &c;
+        for pair in pairs {
+            fix_pair(&mut lowdin, pair);
+        }
+        kramers_orthonormalize(&mut lowdin, 0..electrons)?;
+        kramers_orthonormalize(&mut lowdin, electrons..n)?;
+        Ok(inverse_c * lowdin)
+    }
+
+    pub(super) fn spinor_frame(&self, state: &SpinorState<R>) -> Result<Frame<R>> {
         let electrons = self.spinor_electrons(state)?;
         let m = self.m();
         let n = state.coefficients[0].ncols();
@@ -165,23 +194,12 @@ impl<R: MolecularReal> Solid<R> {
         let (root, inverse) = (power(1.), power(-1.));
         let complex = |a: &DMatrix<R>| a.map(|v| Complex::new(v, R::ZERO));
         let (root_c, inverse_c) = (blkdiag(&complex(&root)), blkdiag(&complex(&inverse)));
-        let mut c = state.coefficients[0].clone();
-        let labels = &state.eigenvalues[0];
-        let found = clusters(
-            labels,
-            &[(0..electrons).collect(), (electrons..n).collect()],
+        let c = self.paired_frame(
+            state.coefficients[0].clone(),
+            &state.eigenvalues[0],
+            electrons,
+            (&root_c, &inverse_c),
         )?;
-        let mut pairs = vec![];
-        for cluster in &found {
-            pairs.extend(self.split_spinor_cluster(&mut c, cluster)?);
-        }
-        let mut lowdin = &root_c * &c;
-        for pair in pairs {
-            fix_pair(&mut lowdin, pair);
-        }
-        kramers_orthonormalize(&mut lowdin, 0..electrons)?;
-        kramers_orthonormalize(&mut lowdin, electrons..n)?;
-        let c = &inverse_c * lowdin;
         let half = n / 2;
         // The model slot `j` holds the level `2j` (j < M) or `2 (j - M) + 1`.
         let source = |j: usize| {
@@ -297,7 +315,7 @@ impl<R: MolecularReal> Solid<R> {
     }
 
     /// The one-body operator of the spinor crystal at Gamma on the spin-blocked basis.
-    fn spinor_one_body(&self, basis: &Basis) -> Matrix<R> {
+    pub(super) fn spinor_one_body(&self, basis: &Basis) -> Matrix<R> {
         let m = self.m();
         let channels = self.spin_orbit_channels(basis);
         let c = &channels[0];
@@ -318,7 +336,7 @@ impl<R: MolecularReal> Solid<R> {
     /// [`Solid::pair_tensor`] of spinors (`2m x N`): the pair densities are summed over the two
     /// spin components, and the potentials of a batch of pairs are contracted with all the pair
     /// densities of one orbital by matrix products.
-    fn spinor_pair_tensor(
+    pub(super) fn spinor_pair_tensor(
         &self,
         ctx: &Context,
         c: &Matrix<R>,
@@ -409,11 +427,113 @@ impl<R: MolecularReal> Solid<R> {
         Ok(two)
     }
 
+    /// `<q b|c e> = (qc|be)` with `q` any spinor of `c` and `b`, `c`, `e` the spinors `used`
+    /// (`n t^3`, `q` slowest): all a gradient contracts, at the Poisson solves of the used pairs.
+    pub(super) fn spinor_pair_tensor_rows(
+        &self,
+        ctx: &Context,
+        c: &Matrix<R>,
+        used: &[usize],
+    ) -> Result<mandacaru_math::Buffer<Complex<R>>> {
+        let (orbitals, t, points) = (c.ncols(), used.len(), self.grid.len());
+        let _memory = ctx.reserve(product(&[
+            points,
+            4 * orbitals + 2 * t * t + 2 * orbitals * t,
+            std::mem::size_of::<R>(),
+        ])?)?;
+        let bands = self.spin_bands(c);
+        // As in `spinor_pair_tensor`: an imaginary part below this is zero.
+        let small = R::constant(1e-9);
+        let densities = |pairs: &[(usize, usize)]| -> (DMatrix<R>, DMatrix<R>) {
+            let mut re = DMatrix::<R>::zeros(points, pairs.len());
+            let mut im = DMatrix::<R>::zeros(points, pairs.len());
+            for (pr, pi) in &bands {
+                for (k, &(p, r)) in pairs.iter().enumerate() {
+                    for g in 0..points {
+                        re[(g, k)] += pr[(g, p)] * pr[(g, r)] + pi[(g, p)] * pi[(g, r)];
+                        im[(g, k)] += pr[(g, p)] * pi[(g, r)] - pi[(g, p)] * pr[(g, r)];
+                    }
+                }
+            }
+            for mut column in im.column_iter_mut() {
+                if !column.iter().any(|v| v.mag() > small) {
+                    column.fill(R::ZERO);
+                }
+            }
+            (re, im)
+        };
+        let half = R::constant(0.5);
+        let mean = |x: &[R]| -> Result<Vec<R>> {
+            let v = self.es.hartree(&self.grid, x)?;
+            let u = self.es.hartree_adjoint(&self.grid, x)?;
+            Ok(v.iter()
+                .zip(&u)
+                .enumerate()
+                .map(|(g, (a, b))| (*a + *b) * half * self.weight[g])
+                .collect())
+        };
+        let mut two = ctx.allocate::<Complex<R>>(product(&[orbitals, t, t, t])?)?;
+        let at = |q: usize, b: usize, c: usize, e: usize| ((q * t + b) * t + c) * t + e;
+        let left: Vec<(usize, usize)> = (0..orbitals)
+            .flat_map(|q| used.iter().map(move |&r| (q, r)))
+            .collect();
+        let (dr, di) = densities(&left);
+        let (dr, di) = (dr.transpose(), di.transpose());
+        for b in 0..t {
+            ctx.check_cancelled()?;
+            let batch: Vec<(usize, usize)> = (b..t).map(|e| (used[b], used[e])).collect();
+            let (re, im) = densities(&batch);
+            let mut vr = DMatrix::<R>::zeros(points, batch.len());
+            let mut vi = DMatrix::<R>::zeros(points, batch.len());
+            for k in 0..batch.len() {
+                let column: Vec<R> = re.column(k).iter().copied().collect();
+                vr.column_mut(k).copy_from_slice(&mean(&column)?);
+                if im.column(k).iter().any(|v| v.mag() > small) {
+                    let column: Vec<R> = im.column(k).iter().copied().collect();
+                    vi.column_mut(k).copy_from_slice(&mean(&column)?);
+                }
+            }
+            let rr = real_product(&dr, &vr);
+            let ii = real_product(&di, &vi);
+            let ri = real_product(&dr, &vi);
+            let ir = real_product(&di, &vr);
+            let values = two.as_mut_slice();
+            for (k, e) in (b..t).enumerate() {
+                for q in 0..orbitals {
+                    for r in 0..t {
+                        let row = q * t + r;
+                        values[at(q, b, r, e)] =
+                            Complex::new(rr[(row, k)] - ii[(row, k)], ri[(row, k)] + ir[(row, k)]);
+                        if e != b {
+                            values[at(q, e, r, b)] = Complex::new(
+                                rr[(row, k)] + ii[(row, k)],
+                                ir[(row, k)] - ri[(row, k)],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        Ok(two)
+    }
+
     fn spinor_model_of(&self, ctx: &Context, basis: &Basis, frame: &Frame<R>) -> Result<Model<R>> {
+        self.spinor_model_from(ctx, frame, &self.spinor_one_body(basis), R::ZERO)
+    }
+
+    /// The spinor model of the spinors of `frame` with the one-body operator `one_body` (spin-
+    /// blocked basis) and `extra` added to the constant.
+    pub(super) fn spinor_model_from(
+        &self,
+        ctx: &Context,
+        frame: &Frame<R>,
+        one_body: &Matrix<R>,
+        extra: R,
+    ) -> Result<Model<R>> {
         let c = &frame.coefficients;
         let n = c.ncols();
         let electrons = frame.occupied.iter().filter(|&&o| o).count();
-        let h = c.adjoint() * self.spinor_one_body(basis) * c;
+        let h = c.adjoint() * one_body * c;
         let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
         for p in 0..n {
             for q in 0..n {
@@ -428,6 +548,11 @@ impl<R: MolecularReal> Solid<R> {
         };
         let (vm, _) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
         let constant = R::constant(self.es.nuclear_repulsion + vm * electrons as f64 / 2.);
+        let constant = if extra == R::ZERO {
+            constant
+        } else {
+            constant + extra
+        };
         Model::new(
             ctx,
             n / 2,
@@ -451,7 +576,7 @@ impl<R: MolecularReal> Solid<R> {
         self.spinor_model_of(ctx, basis, &frame)
     }
 
-    fn loewdin(&self, ctx: &Context, frame: &Frame<R>) -> Result<Loewdin<R>> {
+    pub(super) fn loewdin(&self, ctx: &Context, frame: &Frame<R>) -> Result<Loewdin<R>> {
         let m = self.m();
         let functions: Matrix<R> = frame.inverse.map(|v| Complex::new(v, R::ZERO));
         let tensor = self.pair_tensor(ctx, &functions)?;
@@ -481,11 +606,30 @@ impl<R: MolecularReal> Solid<R> {
         truncation: f64,
     ) -> Result<Model<R>> {
         let frame = self.spinor_frame(state)?;
-        let mut dense = self.spinor_model_of(ctx, basis, &frame)?;
-        if let Some(specification) = active {
+        self.spinor_factorized_of(
+            ctx,
+            &frame,
+            (&self.spinor_one_body(basis), R::ZERO),
+            (None, active),
+            truncation,
+        )
+    }
+
+    /// The double-factorized spinor model of the spinors of `frame`, with the one-body operator
+    /// and the constant added, `active.0` then `active.1` applied as active spaces.
+    pub(super) fn spinor_factorized_of(
+        &self,
+        ctx: &Context,
+        frame: &Frame<R>,
+        (one_body, extra): (&Matrix<R>, R),
+        active: (Option<&str>, Option<&str>),
+        truncation: f64,
+    ) -> Result<Model<R>> {
+        let mut dense = self.spinor_model_from(ctx, frame, one_body, extra)?;
+        for specification in [active.0, active.1].into_iter().flatten() {
             dense = dense.with_active_space(ctx, specification)?;
         }
-        let parts = self.loewdin(ctx, &frame)?;
+        let parts = self.loewdin(ctx, frame)?;
         let (core, kept) = (&dense.frozen_indices, &dense.orbital_indices);
         let columns: Vec<usize> = core.iter().chain(kept).copied().collect();
         let orbitals = DMatrix::from_fn(parts.spinors.nrows(), columns.len(), |r, c| {
@@ -494,7 +638,7 @@ impl<R: MolecularReal> Solid<R> {
         let (factorized, terms) =
             SpinorFactorized::from_eri(ctx, &parts.factors, &orbitals, core.len(), truncation)?;
         let c = &frame.coefficients;
-        let h = c.adjoint() * self.spinor_one_body(basis) * c;
+        let h = c.adjoint() * one_body * c;
         let half = Complex::new(R::constant(0.5), R::ZERO);
         let h = (&h + h.adjoint()) * half;
         let size = kept.len();
@@ -508,6 +652,9 @@ impl<R: MolecularReal> Solid<R> {
         let (vm, _) = super::super::exchange::madelung(&self.grid.cell, &self.es.gvectors);
         let mut constant =
             R::constant(self.es.nuclear_repulsion + vm * electrons as f64 / 2.) + terms.constant;
+        if extra != R::ZERO {
+            constant += extra;
+        }
         constant += core.iter().map(|&i| h[(i, i)].re).sum::<R>();
         let rest = electrons - core.len();
         let mut model = Model::spinor_double_factorized(
@@ -528,7 +675,7 @@ impl<R: MolecularReal> Solid<R> {
     /// functions (in the layout of [`pair_density_forms`]) whose contraction with the change of
     /// the integrals is that of the truncated leaves, and the change of the energy-weighted
     /// density from the motion of the Loewdin functions the truncation is made over.
-    fn truncation_densities(
+    pub(super) fn truncation_densities(
         &self,
         ctx: &Context,
         frame: &Frame<R>,
@@ -777,7 +924,7 @@ mod tests {
             LengthUnit::Bohr,
         )
         .unwrap();
-        let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":200,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+        let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":200,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
         let basis = Basis::build(&ctx, &geometry, spec).unwrap();
         let levels: Vec<Level> = numbers
             .iter()

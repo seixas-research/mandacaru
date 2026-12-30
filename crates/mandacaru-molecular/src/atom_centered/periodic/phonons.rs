@@ -1,4 +1,4 @@
-//! Periodic $\Gamma$-point phonons, Infrared (IR), and Raman spectroscopy for `NAO-AE` crystals
+//! Periodic $\Gamma$-point phonons, Infrared (IR), and Raman spectroscopy for `NAO` crystals
 //! with explicit **Non-Analytical Correction (NAC)** support for LO–TO splitting in polar crystals.
 //!
 //! Pipeline (single-pass displaced states — zero redundant SCF solves!):
@@ -30,7 +30,7 @@ use mandacaru_math::{Context, Result};
 use nalgebra::DMatrix;
 use std::f64::consts::PI;
 
-/// Request options for periodic `NAO-AE` $\Gamma$-point phonon, IR, and Raman spectroscopy.
+/// Request options for periodic `NAO` $\Gamma$-point phonon, IR, and Raman spectroscopy.
 #[derive(Clone, Debug)]
 pub struct PeriodicSpectroscopyRequest {
     /// Atomic Cartesian displacement step (Bohr, default `0.01`).
@@ -73,7 +73,7 @@ impl Default for PeriodicSpectroscopyRequest {
     }
 }
 
-/// Complete periodic `NAO-AE` $\Gamma$-point phonon, IR, and Raman spectroscopy result.
+/// Complete periodic `NAO` $\Gamma$-point phonon, IR, and Raman spectroscopy result.
 #[derive(Clone, Debug)]
 pub struct PeriodicSpectroscopyResult {
     /// Cartesian $\Gamma$-point force-constant matrix $K$ ($3N\times 3N$, Ha/Bohr²).
@@ -174,7 +174,7 @@ fn static_dielectric_from_held<R: MolecularReal>(
             Ok(resp.static_tensor())
         }
         _ => Err(mandacaru_math::Error::Unsupported(
-            "periodic NAO-AE static dielectric tensor for IR/Raman requires a collinear crystal state"
+            "periodic NAO static dielectric tensor for IR/Raman requires a collinear crystal state"
                 .into(),
         )),
     }
@@ -189,7 +189,7 @@ fn displaced_problem(base: &Problem, atom: usize, axis: usize, delta: f64) -> Pr
     p
 }
 
-/// Compute periodic `NAO-AE` $\Gamma$-point phonons, IR intensities, and Raman activities
+/// Compute periodic `NAO` $\Gamma$-point phonons, IR intensities, and Raman activities
 /// (with optional Non-Analytical Correction for LO–TO splitting) in a single pass over displaced states.
 pub fn periodic_ir_raman<R: MolecularReal>(
     ctx: &Context,
@@ -230,7 +230,7 @@ pub fn periodic_ir_raman<R: MolecularReal>(
     eq_prob.options.load_state = None;
     let (eq_out, eq_held) = solve_kept::<R>(ctx, &eq_prob)?;
     if !eq_out.converged {
-        return Err(invalid("equilibrium periodic NAO-AE SCF did not converge"));
+        return Err(invalid("equilibrium periodic NAO SCF did not converge"));
     }
     let ground_pol = polarization_from_held(ctx, &eq_prob, &eq_held, berry_mesh)?;
     let volume = ground_pol.volume;

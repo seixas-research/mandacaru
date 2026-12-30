@@ -1,4 +1,4 @@
-//! High-efficiency Bethe–Salpeter Equation (BSE) for periodic all-electron `NAO-AE` crystals
+//! High-efficiency Bethe–Salpeter Equation (BSE) for periodic all-electron `NAO` crystals
 //! using RI-V auxiliary-basis static RPA screening $W(\mathbf{q}, 0)$ from [`super::gw`].
 //!
 //! Computes bound excitons (optical absorption enhancement & exciton binding energies) and the
@@ -44,7 +44,7 @@ const COUPLING_LIMIT: usize = 1000;
 /// Default Krylov subspace dimension for Haydock Lanczos optical spectra.
 const DEFAULT_KRYLOV: usize = 300;
 
-/// Configuration for a periodic `NAO-AE` BSE calculation.
+/// Configuration for a periodic `NAO` BSE calculation.
 #[derive(Clone, Debug)]
 pub struct BseRequest {
     /// Tamm–Dancoff approximation (`true`) or full resonant/antiresonant Casida (`false`).
@@ -77,7 +77,7 @@ impl Default for BseRequest {
     }
 }
 
-/// Complete periodic `NAO-AE` BSE output (exciton roots + optional Haydock spectrum hooks).
+/// Complete periodic `NAO` BSE output (exciton roots + optional Haydock spectrum hooks).
 pub struct BseSolution {
     pub response: Response,
     ctx: Context,
@@ -185,12 +185,12 @@ impl<'a> Symmetric<f64> for EmbeddedHermitian<'a> {
     }
 }
 
-/// Solve the periodic `NAO-AE` Bethe–Salpeter Equation on a converged [`Held`] crystal state.
+/// Solve the periodic `NAO` Bethe–Salpeter Equation on a converged [`Held`] crystal state.
 pub fn bse<R: MolecularReal>(held: &Held<R>, request: &BseRequest) -> Result<BseSolution> {
     Ok(bse_cached(held, request, None)?.0)
 }
 
-/// Solve periodic `NAO-AE` BSE, reusing a cached [`RiScreening`] (e.g., from [`super::gw::g0w0_cached`])
+/// Solve periodic `NAO` BSE, reusing a cached [`RiScreening`] (e.g., from [`super::gw::g0w0_cached`])
 /// when provided so chaining `G0W0 -> BSE (singlet/triplet/dielectric)` computes the RI-V screening once.
 pub fn bse_cached<R: MolecularReal>(
     held: &Held<R>,

@@ -11,7 +11,7 @@ use std::cell::{Cell, RefCell};
 fn context() -> Context {
     Context::new(Some(1), 64 << 20).unwrap()
 }
-/// H2 (0.74 Angstrom, NAO-AE SZ, jordan_wigner, number sector, with singles), built from its
+/// H2 (0.74 Angstrom, NAO SZ, jordan_wigner, number sector, with singles), built from its
 /// integrals.
 fn h2(ctx: &Context) -> QuantumProblem {
     let geometry = Geometry::new(

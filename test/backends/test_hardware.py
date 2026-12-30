@@ -29,7 +29,7 @@ class TestDeviceRegistry:
                       cell=[5.0] * 3)
         atoms.center()
         log = str(tmp_path / "output.txt")
-        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO-AE", "size": "SZ"},
+        atoms.calc = Mandacaru(method="adapt-vqe", pool="ceo", basis={"name": "NAO", "size": "SZ"},
                                max_iterations=1, txt=log,
                                trace=False)
         atoms.get_potential_energy()

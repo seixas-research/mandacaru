@@ -1,5 +1,5 @@
 //! The analytic gradient of one excited state of a spinor Kohn-Sham reference on the atom-centered
-//! engine of an all-electron molecule (`NAO-AE`; adiabatic LDA or PBE, a Kramers-unpolarized or a
+//! engine of an all-electron molecule (`NAO`; adiabatic LDA or PBE, a Kramers-unpolarized or a
 //! magnetized reference, with or without the ZORA spin-orbit term), Tamm-Dancoff or Casida.
 //!
 //! The Lagrangian is that of [`super::gradient`] (`omega = tr(F Delta) + [E''[T_p] + E''[T_q]] / 4`,
@@ -12,7 +12,7 @@
 //! `v_0 +- dv[P]`, and `G(D + T) + G(D - T) - 2 G(D)` with `v_0 +- dv[T] + d^2 v[T, T] / 2` (the
 //! energy per volume that weighs the motion of the points follows the same curve).
 use super::gradient::{check_meta_spin_flip, Diagnostics, SpinorGradient};
-use super::{invalid, per_type, project, Matrix, Spinor};
+use super::{invalid, per_type, project, real_column, spin_turn, Matrix, Spinor};
 use crate::atom_centered::{
     gradient as engine_gradient,
     kernel::XcFieldSet,
@@ -24,7 +24,8 @@ use crate::atom_centered::{
 };
 use crate::real::MolecularReal;
 use crate::{
-    excitations::gradient::z_vector, excitations::Excitations, MeanField, MolecularIntegrals,
+    excitations::gradient::z_vector, excitations::Approximation, excitations::Excitations,
+    MeanField, MolecularIntegrals,
 };
 use mandacaru_math::{raised_tolerance, Result};
 use mandacaru_models::noncollinear;
@@ -33,6 +34,18 @@ use num_complex::Complex;
 
 fn unsupported(what: &str) -> mandacaru_math::Error {
     mandacaru_math::Error::Unsupported(what.into())
+}
+
+/// The relative size of `(A + B) N` above which [`Spinor::turn_projection`] acts.
+const BROKEN_TURN: f64 = 1e-9;
+
+/// A root's amplitudes as the solve's projected problem holds them, and the multipliers of the
+/// spin turns: see [`Spinor::turn_projection`].
+struct Turned<R: MolecularReal> {
+    p: DMatrix<Complex<R>>,
+    q: DMatrix<Complex<R>>,
+    /// The Hermitian operators `i/2 sum_a c_a i sigma_a` of the multipliers of `p` and `q`.
+    multipliers: [Matrix<R>; 2],
 }
 
 /// The sum `sum_k c_k fields_k` of exchange-correlation field sets.
@@ -79,6 +92,67 @@ fn combine<R: MolecularReal>(terms: &[(R, &XcFields<R>)]) -> XcFields<R> {
 }
 
 impl<R: MolecularReal> Spinor<'_, R> {
+    /// The Casida solves (and Tamm-Dancoff where `i` closes the turns) hold `A + B` (and then
+    /// `A - B`) on the complement of the spin turns `N`, with `P = 1 - N N^T`. Where `(A + B) N`
+    /// vanishes on the excitation operator that is the operator itself. r2SCAN's transitions are
+    /// on a finer rule than the ground state, whose turns are then only approximately null
+    /// (`2e-5 Ha`), and `omega = (p P (A + B) P p + q (A - B) q) / 2` depends on the reference
+    /// through `N` as well. With `M` the three turns `(C_v^+ i sigma_a C_o)`, that dependence is
+    /// `-[b . dM^T p' + c . dM^T q']`, `b = M^+ (A + B) p'`, `c = M^+ (A - B) q'`, `p' = P p`
+    /// (`q' = q` where only `A + B` is projected). `None` where nothing is projected or `N` is
+    /// null to [`BROKEN_TURN`].
+    fn turn_projection(
+        &self,
+        x_op: &Self,
+        approximation: Approximation,
+        p: &DMatrix<Complex<R>>,
+        q: &DMatrix<Complex<R>>,
+    ) -> Result<Option<Turned<R>>> {
+        let casida = approximation == Approximation::Casida;
+        if self.rotations.is_empty() || !(casida || self.closed) {
+            return Ok(None);
+        }
+        let columns = |x: &[R]| DMatrix::from_column_slice(x.len(), 1, x);
+        let mut broken = R::ZERO;
+        for n in &self.rotations {
+            broken = RealField::max(broken, x_op.bare(&columns(n), true, false)?.norm());
+        }
+        if !(broken > per_type::<R>(BROKEN_TURN, 1e-3)) {
+            return Ok(None);
+        }
+        let (m, o, v) = (self.m, self.o, self.v);
+        let (co, cv) = (self.orbitals.columns(0, o), self.orbitals.columns(o, v));
+        let turns: Vec<Matrix<R>> = (0..3).map(|a| spin_turn::<R>(m, a)).collect();
+        let raw: Vec<Vec<R>> = turns
+            .iter()
+            .map(|k| real_column(&(cv.adjoint() * k * co).transpose()))
+            .collect();
+        let modes = DMatrix::from_fn(raw[0].len(), 3, |r, a| raw[a][r]);
+        // The pseudo-inverse keeps the directions `spin_rotations` keeps.
+        let floor = per_type::<R>(1e-12, 1e-6);
+        let inverse = (modes.transpose() * &modes)
+            .pseudo_inverse(floor)
+            .map_err(|_| invalid("the spin turns have no pseudo-inverse"))?;
+        let solve = |x: &DMatrix<R>| &inverse * (modes.transpose() * x);
+        let projected = |x: &DMatrix<Complex<R>>| {
+            let column = columns(&real_column(x));
+            let rest = &column - &modes * solve(&column);
+            self.amplitudes(rest.as_slice())
+        };
+        let p = projected(p);
+        let q = if self.closed { projected(q) } else { q.clone() };
+        let multiplier = |x: &DMatrix<Complex<R>>, plus: bool| -> Result<Matrix<R>> {
+            let c = solve(&x_op.bare(&columns(&real_column(x)), plus, !plus)?);
+            let mut sum = Matrix::<R>::zeros(2 * m, 2 * m);
+            for (a, k) in turns.iter().enumerate() {
+                sum += k * Complex::new(R::ZERO, R::constant(0.5) * c[a]);
+            }
+            Ok(sum)
+        };
+        let multipliers = [multiplier(&p, true)?, multiplier(&q, false)?];
+        Ok(Some(Turned { p, q, multipliers }))
+    }
+
     /// The AO-frame Pauli channel matrices (real, symmetric) of a Hermitian `2m x 2m` change in
     /// the orthonormal frame.
     fn atomic_channels(&self, x: &Matrix<R>) -> Vec<DMatrix<R>> {
@@ -535,7 +609,16 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
         // meta-GGA's finer rule); the ground state, the relaxed density and the Z-vector stay on
         // the SCF's.
         let x_op = Spinor::transition(integrals, reference)?;
-        let (p, q) = (&spinors.plus[state], &spinors.minus[state]);
+        let turned = op.turn_projection(
+            &x_op,
+            found.approximation,
+            &spinors.plus[state],
+            &spinors.minus[state],
+        )?;
+        let (p, q) = match &turned {
+            Some(t) => (&t.p, &t.q),
+            None => (&spinors.plus[state], &spinors.minus[state]),
+        };
         let (co, cv) = (op.orbitals.columns(0, o), op.orbitals.columns(o, v));
         let d = co * co.adjoint();
         let energies = Matrix::from_diagonal(&nalgebra::DVector::from_iterator(
@@ -551,7 +634,21 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
             * cv.adjoint()
             - co * (p.conjugate() * p.transpose() + q.conjugate() * q.transpose()) * co.adjoint())
             * half;
-        let (f_delta, _) = op.first_order_fock(&delta)?;
+        // The reaction field of a solvated reference: the excitation kernel holds it frozen,
+        // the spinors respond through it.
+        let reaction = integrals.reaction_about(op.ground_charge());
+        let field = |x: &Matrix<R>| -> Result<Matrix<R>> {
+            let mut full = Matrix::<R>::zeros(2 * m, 2 * m);
+            if let Some(reaction) = &reaction {
+                let charge = op.atomic_channels(x).swap_remove(0);
+                let v = reaction.response(&integrals.context, op.atomic_engine()?, &charge)?;
+                let v = integrals.lowdin.tr_mul(&v) * &integrals.lowdin;
+                noncollinear::assemble_into(&mut full, &[v.map(|x| Complex::new(x, R::ZERO))], m);
+            }
+            Ok(full)
+        };
+        let (mut f_delta, _) = op.first_order_fock(&delta)?;
+        f_delta += field(&delta)?;
         let mut firsts = vec![];
         let mut seconds = vec![];
         let mut g_d = f_delta;
@@ -568,6 +665,19 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
             seconds.push(second);
         }
         a0 += &d * &g_d;
+        // The turns are matrix elements of a spin operator alone: in the orthonormal frame they
+        // carry no overlap, so their term enters the orbital gradient and not the energy-weighted
+        // density.
+        let turn_term = turned.as_ref().map(|t| {
+            let mut sum = Matrix::<R>::zeros(2 * m, 2 * m);
+            for (x, multiplier) in [p, q].into_iter().zip(&t.multipliers) {
+                sum += op.change(&(x * Complex::<R>::i())) * multiplier;
+            }
+            sum
+        });
+        if let Some(t) = &turn_term {
+            a0 -= t;
+        }
         let r = (cv.adjoint() * (&a0 - a0.adjoint()) * co).transpose();
         let mut rhs = op.column(&r);
         let size = rhs.iter().map(|&x| x * x).sum::<R>().sqrt();
@@ -586,17 +696,33 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
             mode_action = RealField::max(mode_action, action.norm());
         }
         project(&op.rotations, &mut rhs);
-        let (column, z_residual, z_iterations) = z_vector(
-            &op,
-            &rhs,
-            crate::excitations::gradient::z_tolerance::<R>(),
-            500,
-        )?;
+        let tolerance = crate::excitations::gradient::z_tolerance::<R>();
+        let (column, z_residual, z_iterations) = match &reaction {
+            None => z_vector(&op, &rhs, tolerance, 500)?,
+            Some(_) => {
+                let extra = |x: &nalgebra::DVector<R>| -> Result<nalgebra::DVector<R>> {
+                    let v = field(&op.change(&op.amplitudes(x.as_slice())))?;
+                    let mut out = op.column(&(cv.adjoint() * v * co).transpose());
+                    project(&op.rotations, &mut out);
+                    Ok(nalgebra::DVector::from_vec(out))
+                };
+                let reacting = crate::excitations::gradient::Reacting {
+                    hessian: &op,
+                    extra: &extra,
+                };
+                // The field's derivative comes from continuum solves of their own residual.
+                z_vector(&reacting, &rhs, tolerance.larger(R::constant(1e-7)), 500)?
+            }
+        };
         let z = op.change(&op.amplitudes(&column));
-        let (f_z, _) = op.first_order_fock(&z)?;
+        let (mut f_z, _) = op.first_order_fock(&z)?;
+        f_z += field(&z)?;
         let a = a0 + &d * f_z + &z * &fock;
         let asymmetry = (&a - a.adjoint()).norm() / a.norm();
-        let w = (&a + a.adjoint()) * half;
+        let mut w = (&a + a.adjoint()) * half;
+        if let Some(t) = &turn_term {
+            w += (t + t.adjoint()) * half;
+        }
         let relaxed = &delta + &z;
         let real = |c: usize| noncollinear::component(&relaxed, m, c).map(|z| z.re).norm();
         let odd = (1..4).map(real).fold(R::ZERO, RealField::max) / real(0);
@@ -667,6 +793,15 @@ pub(in crate::excitations) fn state_gradient<R: MolecularReal>(
             seam_total[k] += ground_n[k];
             relaxed_exchange[k] += first_n[k];
             transition_exchange[k] += second_n[k];
+        }
+        // The ground state's gradient holds the solvent at the reference density; the relaxed
+        // density adds the derivative of that along it.
+        if let Some(reaction) = &reaction {
+            let charge = op.atomic_channels(&relaxed).swap_remove(0);
+            let along = reaction.explicit_along(integrals, op.atomic_engine()?, &charge)?;
+            for k in 0..size {
+                relaxed_exchange[k] += along[k];
+            }
         }
         let mut gradient = integrals.gradient(reference)?;
         let ground = gradient.total.as_slice().to_vec();

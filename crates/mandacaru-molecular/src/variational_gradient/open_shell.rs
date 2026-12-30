@@ -364,8 +364,26 @@ pub(super) fn relax<R: MolecularReal>(
     if let Some(g_mo) = &boys_g_mo {
         sigma_phi -= g_mo * R::constant(0.5);
     }
+    // A solvated Hartree-Fock reference: its frozen reaction field moves with the density `D`,
+    // and the energy changes by `tr[(gamma - D) dV]`.
+    let ortho_reaction = |x: &DMatrix<R>| integrals.reaction_response(x);
+    let reaction: Option<cphf::Reaction<'_, R>> = match &integrals.reaction {
+        Some(_) => Some(&ortho_reaction),
+        None => None,
+    };
+    let state_reaction = match reaction {
+        Some(reaction) => {
+            let mut change = &v * sym(&gamma) * v.transpose();
+            for s in 0..2 {
+                let occupied = c[s].columns(0, nocc[s]).into_owned();
+                change -= &occupied * occupied.transpose();
+            }
+            Some(reaction(&change)?)
+        }
+        None => None,
+    };
     // dP_phi = T_s Delta_s T_s^T: G_s[r, k] += -(T_s^T omega T_s)[r, k] for the occupied k.
-    let g_spin: Vec<DMatrix<R>> = (0..2)
+    let mut g_spin: Vec<DMatrix<R>> = (0..2)
         .map(|s| {
             let mapped = tmap[s].transpose() * &omega * &tmap[s];
             DMatrix::from_fn(m, m, |r, k| {
@@ -377,6 +395,16 @@ pub(super) fn relax<R: MolecularReal>(
             })
         })
         .collect();
+    if let Some(response) = &state_reaction {
+        for s in 0..2 {
+            let mapped = c[s].tr_mul(response) * &c[s];
+            for k in 0..nocc[s] {
+                for r in 0..m {
+                    g_spin[s][(r, k)] += R::constant(2.) * mapped[(r, k)];
+                }
+            }
+        }
+    }
     let mut sigma_spin: Vec<DMatrix<R>> = g_spin.iter().map(|g| -g * R::constant(0.5)).collect();
     let mut lambda_spin = [DMatrix::<R>::zeros(m, m), DMatrix::<R>::zeros(m, m)];
     // CPHF / CPKS over both spins' occupied-virtual rotations.
@@ -431,13 +459,18 @@ pub(super) fn relax<R: MolecularReal>(
             c: [&c[0], &c[1]],
             nocc,
             energies: [eps[0].as_slice(), eps[1].as_slice()],
+            reaction,
         };
         let open_pairs = hessian.pairs();
         let rhs = DVector::from_fn(open_pairs.len(), |row, _| {
             let (s, a, i) = open_pairs[row];
             g_spin[s][(a, i)] - g_spin[s][(i, a)]
         });
-        let (z, residual) = cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?;
+        let (z, residual) = if reaction.is_some() {
+            cphf::resolved_conjugate_gradients(&hessian, &rhs)?
+        } else {
+            cphf::solve(&hessian, &rhs, cphf::MATRIX_FREE_ABOVE)?
+        };
         for (row, &(s, a, i)) in open_pairs.iter().enumerate() {
             z_spin[s][(a, i)] = z[row];
             z_spin[s][(i, a)] = z[row];
@@ -454,7 +487,10 @@ pub(super) fn relax<R: MolecularReal>(
             ];
             let (jz0, kz0) = crate::scf::real_jk(&eri, m, &z_ortho[0]);
             let (jz1, kz1) = crate::scf::real_jk(&eri, m, &z_ortho[1]);
-            let jz = &jz0 + &jz1;
+            let mut jz = &jz0 + &jz1;
+            if let Some(reaction) = reaction {
+                jz += reaction(&(&z_ortho[0] + &z_ortho[1]))?;
+            }
             let kz = [kz0, kz1];
             [0, 1].map(|s| c[s].tr_mul(&(&jz - &kz[s])) * &c[s])
         }

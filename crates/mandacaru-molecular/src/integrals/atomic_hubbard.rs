@@ -11,11 +11,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// These integrals carrying the `hubbard_u` request: every atom of a named element gets the
     /// shell of the entry's angular momentum. An element the request names that the molecule
     /// lacks, or a channel its basis has no function of, raises (the request is never partly
-    /// applied). Only an `NAO-AE` basis has such shells.
+    /// applied). Only an `NAO` basis has such shells.
     pub fn with_atomic_hubbard(mut self, request: &Request) -> Result<Self> {
         if self.atomic.is_none() {
             return Err(invalid(
-                "the Loewdin shell of hubbard_u is built for the NAO-AE basis only",
+                "the Loewdin shell of hubbard_u is built for the NAO basis only",
             ));
         }
         if request.entries.is_empty() {

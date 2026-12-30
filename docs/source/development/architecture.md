@@ -34,7 +34,7 @@ dependency graph acyclic (`python scripts/check_architecture.py` checks the orde
 | `mandacaru-algebra` | The second-quantized algebra: fermion-to-qubit encodings, Pauli operators and terms, determinant bases, state amplitudes, sparse Hamiltonian matrices, crystal symmetry labels. |
 | `mandacaru-parquet` | The Parquet container (Thrift footer, PLAIN and dictionary pages, Snappy and ZSTD codecs, writer); its one third-party crate, `ruzstd`, is used only in `codec/zstd.rs`. Python reads and writes Hamiltonian caches and pseudopotential datasets through it ([Parquet files](#native-parquet)). |
 | `mandacaru-models` | Atoms, spherical Hartree and exchange-correlation models, the functional registry, nonlocal correlation, dispersion primitives, spin-orbit operators, Hubbard models, the real-time request. |
-| `mandacaru-basis` | Native basis generation: radial functions, NAO-AE, the diffuse shells of a PAW-LCAO basis and the box geometry that checks them. |
+| `mandacaru-basis` | Native basis generation: radial functions, NAO, the diffuse shells of a PAW-LCAO basis and the box geometry that checks them. |
 | `mandacaru-paw` | PAW dataset storage, generation and validation, the basis recipe shared by molecules and crystals, projector channels, augmentation, one-center terms, pair leaves. |
 | `mandacaru-periodic` | Crystal setup, SCF and spinors, forces and stress, Ewald sums, spectra, optics, Wannier functions, cRPA. |
 | `mandacaru-molecular` | Molecular integrals, RHF/UHF/GHF and Kohn-Sham, forces and geometry response, excitations and real time, orbital selection and MP2, molecular PAW-LCAO, the second-quantized model (`transform::Model`) and the supercell models built on the crystal engine. |

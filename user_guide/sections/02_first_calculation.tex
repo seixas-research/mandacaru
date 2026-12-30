@@ -11,7 +11,7 @@ from ase import Atoms
 from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
-atoms.calc = Mandacaru(method="rhf", basis="NAO-AE", grid_spacing=0.35)
+atoms.calc = Mandacaru(method="rhf", basis="NAO", grid_spacing=0.35)
 
 energy = atoms.get_potential_energy()
 print(f"E = {energy:.4f} eV")
@@ -27,7 +27,7 @@ What happens when you ask for the energy:
 
 \begin{enumerate}
   \item The cell and \opt{grid\_spacing} (in \AA, default 0.2) define a uniform
-    real-space grid. \opt{NAO-AE} integrals are formed on an atom-centered grid,
+    real-space grid. \opt{NAO} integrals are formed on an atom-centered grid,
     and the uniform grid carries the volumetric output. PAW-LCAO and Gaussian
     bases integrate on the uniform grid.
   \item Basis functions, integrals and the self-consistent field run in the Rust
@@ -48,7 +48,7 @@ the last one. A context manager closes the calculator, which releases its native
 memory and scratch folder:
 
 \begin{python}
-with Mandacaru(method="dft", xc="pbe", basis="NAO-AE", grid_spacing=0.35,
+with Mandacaru(method="dft", xc="pbe", basis="NAO", grid_spacing=0.35,
                parallelization={"threads": 2},
                resources={"memory_limit_bytes": 512 * 1024**2}) as calc:
     result = calc.run(atoms)
@@ -70,7 +70,7 @@ from mandacaru import estimate_qubits
 water = molecule("H2O")
 water.center(vacuum=3.0)
 for size in ("SZ", "DZP"):
-    estimate = estimate_qubits(water, basis={"name": "NAO-AE", "size": size})
+    estimate = estimate_qubits(water, basis={"name": "NAO", "size": size})
     print(size, estimate.n_spatial_orbitals, "orbitals,", estimate.n_qubits, "qubits")
 \end{python}
 \begin{runoutput}

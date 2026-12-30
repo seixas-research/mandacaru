@@ -1,6 +1,6 @@
 """Variational quantum simulation (VQE and ADAPT-VQE) with GPU acceleration.
 
-Runs LiH in the NAO-AE basis using `precision="float32"` with GPU routing enabled
+Runs LiH in the NAO basis using `precision="float32"` with GPU routing enabled
 (`resources={"device": True}`) and disabled (`resources={"device": False}`), verifying
 energy agreement and reporting the `[PERFORMANCE]` device kernel counts.
 
@@ -31,7 +31,7 @@ for method in ("vqe", "adapt-vqe"):
         t0 = time.perf_counter()
         calc = Mandacaru(
             method=method,
-            basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
+            basis={"name": "NAO", "size": "DZP", "integration_level": 1},
             active_space={"frozen": "auto", "orbitals": 3},
             precision="float32",
             resources={"device": use_gpu},

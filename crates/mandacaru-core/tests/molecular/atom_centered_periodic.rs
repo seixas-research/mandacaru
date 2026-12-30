@@ -1,4 +1,4 @@
-//! The periodic all-electron numerical-orbital engine (`NAO-AE` on a crystal): the cell functions
+//! The periodic all-electron numerical-orbital engine (`NAO` on a crystal): the cell functions
 //! of the lattice images sum to one, an isolated molecule in a large cell has the molecular
 //! energy, and a crystal binds.
 use mandacaru_basis::Basis;
@@ -30,7 +30,7 @@ fn integrals(
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
     let (zeta, pol) = (size + 1, size);
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{LEVEL}}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{LEVEL}}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -149,7 +149,7 @@ fn silicon(a: f64, level: u8, mesh: [usize; 3]) -> Problem {
         positions: vec![[0., 0., 0.], [a / 4., a / 4., a / 4.]],
         cell: [[0., h, h], [h, 0., h], [h, h, 0.]],
         spec: format!(
-            r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.5,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
+            r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.5,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
         ),
         options: Options {
             mesh,
@@ -372,7 +372,7 @@ fn h2_cell(a: f64, positions: Vec<[f64; 3]>, functional: &str) -> Problem {
         ghosts: vec![],
         positions,
         cell: [[a, 0., 0.], [0., a, 0.], [0., 0., a]],
-        spec: r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
+        spec: r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
         options: Options {
             functional: functional.into(),
             ..Default::default()
@@ -500,6 +500,46 @@ fn analytic_crystal_forces_with_a_k_mesh_follow_the_central_differences() {
     let mut problem = h2_cell(7.5, vec![[3.4, 3.9, 3.2], [3.7, 4.0, 4.4]], "lda");
     problem.options.mesh = [2, 1, 1];
     analytic_against_central_difference(&problem, 1e-5);
+}
+
+#[test]
+fn the_forces_of_a_supercell_chain_are_the_k_mesh_forces_of_its_primitive_cell() {
+    use mandacaru_molecular::atom_centered::periodic::driver::run;
+    // A tilted H2 per cell of a chain: four cells at Gamma against the cell at four k-points.
+    const CELLS: usize = 4;
+    let period = 4.9;
+    let mut primitive = confined(h2_cell(12., vec![[0.6, 6.0, 6.0], [2.0, 6.3, 6.0]], "lda"));
+    primitive.cell[0][0] = period;
+    primitive.options.isolated = [false, true, true];
+    let mut supercell = primitive.clone();
+    primitive.options.mesh = [CELLS, 1, 1];
+    supercell.cell[0][0] = period * CELLS as f64;
+    supercell.numbers = [1, 1].repeat(CELLS);
+    supercell.positions = (0..CELLS)
+        .flat_map(|n| {
+            primitive
+                .positions
+                .iter()
+                .map(move |p| [p[0] + period * n as f64, p[1], p[2]])
+        })
+        .collect();
+    let ctx = Context::new(Some(2), 2 << 30).unwrap();
+    let mesh = run::<f64>(&ctx, &primitive, true, false).unwrap();
+    let big = run::<f64>(&ctx, &supercell, true, false).unwrap();
+    assert!(mesh.0.converged && big.0.converged);
+    let (cell, forces) = (mesh.1.unwrap().forces, big.1.unwrap().forces);
+    // The bond is compressed: the two atoms of a cell push apart, the same in every cell.
+    assert!(cell[0][0] < -1e-3 && cell[1][0] > 1e-3, "{cell:?}");
+    let worst = (0..2 * CELLS)
+        .flat_map(|a| (0..3).map(move |k| (a, k)))
+        .map(|(a, k)| (forces[a][k] - cell[a % 2][k]).abs())
+        .fold(0., f64::max);
+    println!(
+        "energy {} {} force {cell:?} worst {worst}",
+        mesh.0.energy, big.0.energy
+    );
+    assert!((big.0.energy - CELLS as f64 * mesh.0.energy).abs() < 1e-5);
+    assert!(worst < 1e-5);
 }
 
 /// One stress component by central differences of the solved energy under a strain.
@@ -2107,7 +2147,7 @@ fn hexagonal_monolayer_pbe_symmetry_matches_plain_and_keeps_forces_symmetric() {
         ghosts: vec![],
         positions: positions.clone(),
         cell,
-        spec: r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into(),
+        spec: r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into(),
         options: Options {
             functional: "pbe".into(),
             mesh: [2, 2, 1],

@@ -125,7 +125,7 @@ fn an_all_electron_variational_force_is_refused_by_name_and_orbital_matching_fol
             "{error}"
         );
         assert!(
-            error.to_string().contains("PAW-LCAO and NAO-AE only"),
+            error.to_string().contains("PAW-LCAO and NAO only"),
             "{error}"
         );
         let mut reversed = DMatrix::identity(3, 3).map(|v| C64::new(v, 0.));

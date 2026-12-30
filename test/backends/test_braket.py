@@ -218,7 +218,7 @@ class TestDriverOnBraket:
 
         out = tmp_path / "output.txt"
         atoms = Atoms("H2", positions=[[3, 3, 2.63], [3, 3, 3.37]], cell=[6.0, 6.0, 6.0])
-        atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, atomic_units=True,
+        atoms.calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, atomic_units=True,
                                device="braket-local", shots=200, symmetry_verification=True,
                                optimizer={"method": "COBYLA", "maxiter": 3}, txt=str(out))
         atoms.get_potential_energy()

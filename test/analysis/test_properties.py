@@ -1,4 +1,4 @@
-"""Python end-to-end tests for Born effective charges (NAO-AE & quantum), crystal elastic constants,
+"""Python end-to-end tests for Born effective charges (NAO & quantum), crystal elastic constants,
 IR/Raman spectroscopy with Non-Analytical Correction (NAC), real-space LDOS, and simulated STM."""
 
 from __future__ import annotations
@@ -14,9 +14,9 @@ matplotlib.use("Agg")
 from mandacaru import Mandacaru
 
 
-def _nao_ae_sz():
+def _nao_sz():
     return {
-        "name": "NAO-AE",
+        "name": "NAO",
         "size": "SZ",
         "integration_level": 0,
         "points": 600,
@@ -49,7 +49,7 @@ def _bn_atoms():
 
 
 def test_born_effective_charges_molecular_periodic_and_quantum():
-    # 1. Molecular NAO-AE H2O (dipole derivative + finite-field force)
+    # 1. Molecular NAO H2O (dipole derivative + finite-field force)
     h2o = Atoms(
         symbols=["O", "H", "H"],
         positions=[[0.0, 0.0, 0.0], [0.0, 0.757, 0.586], [0.0, -0.757, 0.586]],
@@ -58,7 +58,7 @@ def test_born_effective_charges_molecular_periodic_and_quantum():
     calc_mol = Mandacaru(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         grid_spacing=0.8,
         parallelization={"threads": 4},
         resources={"memory_limit_bytes": 1 << 30},
@@ -72,12 +72,12 @@ def test_born_effective_charges_molecular_periodic_and_quantum():
     assert np.max(np.abs(z_dip["corrected"].sum(axis=0))) < 1e-12
     assert np.allclose(z_dip["charges"], z_ff["charges"], atol=3e-2)
 
-    # 2. Periodic NAO-AE MgO (Berry phase, insulating crystal -> zero smearing)
+    # 2. Periodic NAO MgO (Berry phase, insulating crystal -> zero smearing)
     mgo = _mgo_atoms()
     calc_mgo = Mandacaru(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         kpts={"size": (2, 2, 2), "gamma": True},
         periodic_scf_options={"width_ha": 0.0},
         parallelization={"threads": 4},
@@ -95,7 +95,7 @@ def test_born_effective_charges_molecular_periodic_and_quantum():
     lih.center(vacuum=3.5)
     calc_vqe = Mandacaru(
         method="vqe",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         active_space={"frozen": "auto", "orbitals": 2},
         grid_spacing=0.8,
         optimizer={"method": "BFGS", "maxiter": 150, "tol": 1e-9},
@@ -111,12 +111,12 @@ def test_born_effective_charges_molecular_periodic_and_quantum():
     assert z_q["charges"][0, 0, 0] > 0.3 and z_q["charges"][1, 0, 0] < -0.3
 
 
-def test_elastic_constants_periodic_nao_ae_mgo():
+def test_elastic_constants_periodic_nao_mgo():
     mgo = _mgo_atoms()
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         kpts={"size": (2, 2, 2), "gamma": True},
         parallelization={"threads": 4},
         resources={"memory_limit_bytes": 1 << 30},
@@ -138,7 +138,7 @@ def test_ir_raman_spectroscopy_with_nac_periodic_bn():
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         kpts={"size": (2, 2, 2), "gamma": True},
         parallelization={"threads": 4},
         resources={"memory_limit_bytes": 1 << 30},
@@ -170,7 +170,7 @@ def test_ldos_volumetric_export_and_stm_simulation(tmp_path):
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis=_nao_ae_sz(),
+        basis=_nao_sz(),
         kpts={"size": (2, 2, 1), "gamma": True},
         parallelization={"threads": 4},
         resources={"memory_limit_bytes": 1 << 30},
@@ -220,7 +220,7 @@ def test_h2o_normal_mode_trajectory_and_static_vectors(tmp_path):
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 0},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 0},
         txt=str(tmp_path / "h2o.txt"),
     )
     h2o.calc = calc

@@ -1,4 +1,4 @@
-//! The last-resort SCF stage of `NAO-AE` Kohn-Sham: reached only when no start and no annealing
+//! The last-resort SCF stage of `NAO` Kohn-Sham: reached only when no start and no annealing
 //! step converged, it mixes the density and ends on a state whose occupations are aufbau. The
 //! nickel atom (restricted, 3d and 4s nearly degenerate) reaches it: DIIS on the Fock matrix holds
 //! its densities above -1505.51 Ha, and the aufbau state lies at -1505.55 Ha.

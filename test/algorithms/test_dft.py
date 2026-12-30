@@ -18,7 +18,7 @@ from mandacaru import Mandacaru
 from mandacaru.units import from_hartree, to_hartree
 
 #: An all-electron basis with two functions per H atom.
-NAO_DZ = {"name": "NAO-AE", "size": "DZ"}
+NAO_DZ = {"name": "NAO", "size": "DZ"}
 #: The unconfined single-zeta PAW-LCAO basis: the first function is the
 #: dataset's own bound smooth partial wave, the reference atom's solution.
 PAW_SZ_FREE = {"name": "PAW-LCAO", "size": "SZ", "energy_shift": None}
@@ -83,7 +83,7 @@ class TestTheRun:
         expectation = from_hartree(
             np.vdot(state, operator.matrix() @ state).real, "eV")
         rhf = h2()
-        # The NAO-AE reference atom follows the functional, so RHF takes the run's resolved basis.
+        # The NAO reference atom follows the functional, so RHF takes the run's resolved basis.
         reference = atoms.calc._basis_spec.get("reference_functional")
         rhf.calc = Mandacaru(method="rhf", trace=False, basis={**NAO_DZ, "reference_functional": reference})
         assert expectation >= rhf.get_potential_energy() - 1e-6
@@ -116,14 +116,14 @@ class TestConvergence:
             assert atoms.calc.result.scf.n_iterations < 30
 
     @pytest.mark.parametrize("basis,atomic_units", [
-        ({"name": "NAO-AE", "size": "SZ"}, False),
+        ({"name": "NAO", "size": "SZ"}, False),
         ({"name": "PAW-LCAO", "size": "SZ"}, False),
         ({"name": "PAW-LCAO", "size": "SZ"}, True),
     ])
     def test_the_history_holds_every_iteration(self, basis, atomic_units):
         """One record per iteration, ending where the convergence test
         stopped and on the electronic energy the state reports."""
-        if basis["name"] == "NAO-AE":
+        if basis["name"] == "NAO":
             atoms = h2()
         else:
             from ase.build import molecule
@@ -146,7 +146,7 @@ class TestConvergence:
         # its energy comparison there (the energies before and after describe two Hamiltonians):
         # that row, and only that row after the first, has no change, a dash.
         dashes = [i for i, row in enumerate(rows) if row[2] is None]
-        if basis["name"] == "NAO-AE":
+        if basis["name"] == "NAO":
             assert dashes == [0]
         else:
             first_small = next(i for i, row in enumerate(rows) if row[3] < 1e-2)
@@ -1521,7 +1521,7 @@ def test_multigrid_vcycle_default_on_l2_molecule(tmp_path):
     from ase.build import molecule
 
     h2o = molecule("H2O")
-    basis = {"name": "NAO-AE", "size": "SZ", "integration_level": 2}
+    basis = {"name": "NAO", "size": "SZ", "integration_level": 2}
     c_auto = Mandacaru(method="dft", xc="pbe", basis=basis, txt=str(tmp_path / "h2o_l2_auto.txt"))
     c_off = Mandacaru(method="dft", xc="pbe", basis=basis, scf_options={"multigrid_scf": "off"},
                       txt=str(tmp_path / "h2o_l2_off.txt"))

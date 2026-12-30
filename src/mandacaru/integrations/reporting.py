@@ -8,7 +8,7 @@ options the calculator validated, and returns the block's lines in order.
 from types import SimpleNamespace
 from .. import _native
 from ..utils.logging import Logger, STDOUT
-from . import nao_ae_crystal, plane_waves
+from . import nao_crystal, plane_waves
 from .basis_report import basis_report
 
 
@@ -70,8 +70,19 @@ def write_record(driver, title, view):
 
 
 def write_hubbard_response(driver, resp):
-    """Append ``[HUBBARD RESPONSE]`` for a linear-response ``U`` measurement to the run log."""
-    write_property_block(driver, "[HUBBARD RESPONSE]", _native.run_log_hubbard_response(resp))
+    """Append ``[HUBBARD RESPONSE]`` for a linear-response ``U`` measurement to the run log.
+
+    A ``NAO`` crystal returns one row per element's shell (a list), every other route a
+    native ``HubbardResponse``.
+    """
+    if isinstance(resp, list):
+        fields = {
+            f"{row['symbol']} l={row['l']}": f"U = {row['u']:.6f} {row['unit']}, chi0 = {row['chi0']:.6f}, chi = {row['chi']:.6f} (1/Ha), shells = {row['shells']}, analytic = {row['analytic']}"
+            for row in resp
+        }
+    else:
+        fields = _native.run_log_hubbard_response(resp)
+    write_property_block(driver, "[HUBBARD RESPONSE]", fields)
 
 
 def write_stress(driver, stress):
@@ -84,11 +95,25 @@ def write_property_block(driver, header, fields):
     """Append a structured key-value property block to every active run-log target."""
     from ..utils.logging import append_block
 
-    targets = _targets(driver)
-    if not targets:
-        return
-    for target in targets:
+    for target in _targets(driver):
         append_block(target, header, fields)
+
+
+def write_system(log, geometry):
+    """Write the canonical ``[SYSTEM]`` block of ``geometry`` to ``log``."""
+    from ase.data import chemical_symbols
+
+    log.write_system(
+        symbols=[chemical_symbols[z] for z in geometry.numbers], positions=geometry.positions, units=geometry.units,
+        cell=geometry.cell, pbc=geometry.pbc, magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
+    )
+
+
+def write_solvation(log, result):
+    """Write the implicit-solvent block of ``result``, when it has one."""
+    if result.solvation is not None:
+        log._emit("")
+        log._emit(result.solvation.txt.rstrip())
 
 
 def write_optimization_summary(driver, atoms=None, fmax=None, optimizer=None, force=False, status=None):
@@ -265,15 +290,7 @@ def write_step_header(driver, geometry):
         return
     with Logger(targets, n_qubits=None) as log:
         if geometry is not None:
-            from ase.data import chemical_symbols
-
-            log.write_system(
-                symbols=[chemical_symbols[z] for z in geometry.numbers],
-                positions=geometry.positions,
-                units=geometry.units,
-                cell=geometry.cell, pbc=geometry.pbc,
-                magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
-            )
+            write_system(log, geometry)
 
 
 def _write_unframed(log, driver):
@@ -351,8 +368,8 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
     targets = _targets(driver)
     if not targets:
         return
-    if driver._plane_waves is not None or isinstance(result, nao_ae_crystal.NaoAeCrystalResult):
-        return (plane_waves if driver._plane_waves is not None else nao_ae_crystal).write_log(
+    if driver._plane_waves is not None or isinstance(result, nao_crystal.NaoCrystalResult):
+        return (plane_waves if driver._plane_waves is not None else nao_crystal).write_log(
             targets, driver, result, geometry, live_emitted=live_emitted,
             header_written=header_written, scf_clock_times=scf_clock_times,
         )
@@ -360,15 +377,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
     # A crystal has no register.
     with Logger(targets, n_qubits=driver.n_qubits if quantum else None, append=True if header_written else None, banner=not header_written, advance_step=not header_written) as log:
         if not header_written and geometry is not None:
-            from ase.data import chemical_symbols
-
-            log.write_system(
-                symbols=[chemical_symbols[z] for z in geometry.numbers],
-                positions=geometry.positions,
-                units=geometry.units,
-                cell=geometry.cell, pbc=geometry.pbc,
-                magmoms=(geometry.magnetic_moments if geometry.moment_vectors is None else geometry.moment_vectors),
-            )
+            write_system(log, geometry)
         if not preface_written:
             if "BASIS" not in live_emitted:
                 log.write_basis(*basis_report(driver, geometry))
@@ -411,9 +420,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
                 f"mp2_scaled_energy_{u}": dh["mp2_scaled_energy"],
             })
             log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_exact_exchange(driver.native_reference, u), **_native.run_log_hubbard(result._raw, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
-            if result.solvation is not None:
-                log._emit("")
-                log._emit(result.solvation.txt.rstrip())
+            write_solvation(log, result)
             ef_opts = getattr(driver, "_electric_field_options", None) or {}
             ef_info = getattr(result.periodic, "electric_field_info", None) if crystal is not None else None
             if ef_opts or ef_info is not None:

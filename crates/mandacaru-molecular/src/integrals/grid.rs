@@ -874,6 +874,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             spin_orbit: Default::default(),
             electric_field: None,
             solvent: None,
+            reaction: None,
             _matrices: matrices,
         })
     }

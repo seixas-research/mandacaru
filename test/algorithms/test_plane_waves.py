@@ -528,7 +528,7 @@ class TestTheFamily:
 
     def test_another_family_raises_naming_it(self):
         with pytest.raises(ValueError, match="family"):
-            Mandacaru(method="dft", basis={"name": "planewave", "cutoff_energy": 300.0, "family": "NAO-AE"})
+            Mandacaru(method="dft", basis={"name": "planewave", "cutoff_energy": 300.0, "family": "NAO"})
 
 
 class TestTheHubbardCorrection:

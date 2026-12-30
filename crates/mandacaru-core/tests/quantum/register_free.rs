@@ -230,7 +230,7 @@ fn landscape(requests: &[Request]) -> Response {
     )
 }
 
-/// The qubit-Hamiltonian document of H2 (0.74 Angstrom, NAO-AE SZ, jordan_wigner), built from its
+/// The qubit-Hamiltonian document of H2 (0.74 Angstrom, NAO SZ, jordan_wigner), built from its
 /// integrals.
 fn h2_document(ctx: &Context) -> Document {
     let geometry = Geometry::new(

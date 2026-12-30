@@ -210,7 +210,7 @@ def _basis_keys(name, options) -> list:
     """References for an all-electron basis name and its options."""
     upper = str(name).upper()
     keys = []
-    if upper == "NAO-AE":
+    if upper == "NAO":
         keys += ["Sankey1989", "Junquera2001"]
     elif upper == "PLANEWAVE":
         keys.extend(("Bloechl1994", "Kresse1999", "Davidson1975", "Olsen1990", "Teter1989", "Pulay1980", "Kerker1981", "Ewald1921"))
@@ -223,7 +223,7 @@ def _basis_keys(name, options) -> list:
     elif upper[:1].isdigit() and "G" in upper:
         # A Pople name: 6-31G(d), 6-311+G(2df,2p), 3-21G, ...
         keys += ["Slater1930", "Hehre1969", "Hehre1972"]
-    if upper == "NAO-AE" and options.get("size", DEFAULT_NAO_SIZE) != "SZ":
+    if upper == "NAO" and options.get("size", DEFAULT_NAO_SIZE) != "SZ":
         keys.append("Artacho1999")
     return keys
 

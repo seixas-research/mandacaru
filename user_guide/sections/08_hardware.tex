@@ -57,7 +57,7 @@ from mandacaru import Mandacaru
 atoms = molecule("H2")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="vqe",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.25,
                        mapping="parity_reduced",
                        device="fake_kingston",

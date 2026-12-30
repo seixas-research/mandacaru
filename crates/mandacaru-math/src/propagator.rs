@@ -91,6 +91,21 @@ impl Scheme {
             Self::Aetrs | Self::Midpoint => 1.,
         }
     }
+    /// Why a step of `time_step` (atomic units) is too long for a matrix of width `width`
+    /// (Hartree): `None` within [`Self::step_width_bound`]. A molecule refuses such a step with
+    /// this text; a crystal, which always ran it, warns with it.
+    pub fn step_warning(self, time_step: f64, width: f64) -> Option<String> {
+        let limit = self.step_width_bound();
+        (time_step * width > limit).then(|| {
+            format!(
+                "time_step = {} atomic units gives dt W = {:.3} with the basis width W = {width:.3} Hartree, \
+                 above the stability bound {limit} of propagator='{}'; lower time_step",
+                time_step,
+                time_step * width,
+                self.name()
+            )
+        })
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Midpoint => "midpoint",

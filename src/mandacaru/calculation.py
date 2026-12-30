@@ -19,7 +19,7 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError
 
 from . import _native, hubbard, spinor_pool
-from .integrations import filter_cap, nao_ae_crystal, plane_wave_analysis, plane_waves, transfer as xfer
+from .integrations import filter_cap, nao_crystal, plane_wave_analysis, plane_waves, transfer as xfer
 from .integrations.attached_atoms import WeakAttachedAtoms
 from .integrations.embedding import EmbeddingMixin
 from .integrations.ase_properties import ASEProperties
@@ -58,7 +58,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def __init__(
         self, method=DEFAULT_METHOD, *,
         atoms=None, hamiltonian=None, n_spatial_orbitals=None, num_particles=None, hamiltonian_format=None,
-        basis="NAO-AE", grid_spacing=0.2, precision="float64", grid=None, parallelization=None, resources=None,
+        basis="NAO", grid_spacing=0.2, precision="float64", grid=None, parallelization=None, resources=None,
         xc=None, vdw=None, spin=False, unrestricted=False, charge=0, n_electrons=None, scf_options=None,
         optimizer=None, mapping=None, active_space=None, embedding=None,
         load_hamiltonian=None, save_hamiltonian=None, native_model=None,
@@ -160,7 +160,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         if family is not None:
             family.validate_options({} if isinstance(basis, str) else {k: v for k, v in basis.items() if k != "name"})
         self._vdw, self._requested_xc, self._xc, self._mbd_options = vdw_norm, xc, ("lda" if xc is None else xc), _native.Session.mbd_options(xc=xc, vdw=vdw_norm, **{k: opts[k] for k in opts if k.startswith("mbd_")})
-        self._basis_spec = json.loads(_native.nao_ae_reference_functional(json.dumps(self._basis_spec), self._xc))
+        self._basis_spec = json.loads(_native.nao_reference_functional(json.dumps(self._basis_spec), self._xc))
         self._requested_unrestricted = bool(opts["spin"] or opts["unrestricted"])
         self._unrestricted, self._n_electrons = self._requested_unrestricted, opts["n_electrons"]
         self._scf_options = dict(opts["scf_options"] or {}, **_native.Session.excited_state_options(opts["excited_state"]))
@@ -260,7 +260,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             hubbard.require_crystal(self._hubbard_u, atoms.pbc, method=self._method)
         paw = None if load_crystal is not None else hubbard.paw_basis(self._hubbard_u, self._basis if self._plane_waves is None else plane_waves.dataset_basis(self._basis))
         if paw is not None and self._method != "dft" and self._embedding is not None:
-            raise NotImplementedError("hubbard_u on the environment of an embedding is built for a NAO-AE crystal; the PAW embedding has no +U")
+            raise NotImplementedError("hubbard_u on the environment of an embedding is built for a NAO crystal; the PAW embedding has no +U")
         if atoms is not None:
             hubbard.check_atoms(self._hubbard_u, self.context, atoms, paw, self._xc)
             if self._method == "dft" and any(atoms.pbc):
@@ -349,7 +349,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         """Return a native sampled molecular field.
 
         The field is sampled on ``grid``, or on a grid of ``grid_spacing`` Angstrom; give at most
-        one. The default is the calculation's output grid: for ``NAO-AE``, whose integrals are
+        one. The default is the calculation's output grid: for ``NAO``, whose integrals are
         atom-centered and ignore the constructor's ``grid_spacing``, a grid of 0.2 Angstrom (the
         cell's, or a box padded by 4 Angstrom around a molecule without a cell), else the
         integration grid.
@@ -397,7 +397,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         options = dict(n_cells=getattr(self, "n_supercells", 1), shells=None if shells is None else int(shells),
                        energy_per_cell=_native.energy_to_hartree(float(self.results.get("energy", 0.0)), "Ha" if self._atomic_units else "eV"))
         if route == "crystal":
-            values = _native.nao_ae_finite_size(self.context, source, self._supplied_model, scheme, rdm1, rdm2, **options)
+            values = _native.nao_finite_size(self.context, source, self._supplied_model, scheme, rdm1, rdm2, **options)
         else:
             values = _native.supercell_finite_size(source, has_so, scheme, rdm1, rdm2, **options)
         from .core.finite_size import CCMHCorrection, FiniteSizeCorrection, KZKCorrection
@@ -432,7 +432,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             self.context.release_freed_memory()
         if self._embedding is not None:
             if self._solvent_options:
-                raise NotImplementedError("solvent with an embedding is built for a NAO-AE crystal; the embedding of a molecule or of a PAW crystal has no reaction field")
+                raise NotImplementedError("solvent with an embedding is built for a NAO crystal; the embedding of a molecule or of a PAW crystal has no reaction field")
             return self._embedded_mean_field(geometry, particles)
         with self._stage("mean-field SCF (builds the two-body integrals)"):
             route, arg = self._session.resolve_mean_field_route(
@@ -440,6 +440,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 self._has_spin_orbit_dataset(geometry), (int(particles[0]), int(particles[1])), self._unrestricted, bool(self._scf_checkpoint),
             )
             wedge = self._session.wedge_scf_options(json.dumps(self._basis_spec), self._scf_options, self._periodic_symmetry)
+            if self._solvent_options and self.method not in ("dft", "ghf") and arg == "ghf":
+                raise NotImplementedError("a variational method on a spinor reference in an implicit solvent is not built: the response of the reaction field to the spinor orbitals is missing")
             if route == "spinor_noncollinear":
                 self.native_reference = self.integrals.spinor_kohn_sham_noncollinear(
                     self.xc, geometry.moment_vectors.tolist(), charge=self._charge, n_electrons=self._n_electrons, **wedge, **self._molecular_smearing)
@@ -681,8 +683,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         )
         result._device = weakref.ref(self)
         if self._supplied_model is not None and self._search_geometry is not None and any(self._search_geometry.pbc):
-            result._nao_ae_model = self._supplied_model
-            result._nao_ae_geometry = self._search_geometry
+            result._nao_model = self._supplied_model
+            result._nao_geometry = self._search_geometry
         if resumed is not None:
             self._resume_path = None
         if result.optimizer_failures:
@@ -694,10 +696,10 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         return result
 
     def _periodic(self, geometry):
-        if self._two_body_fit is not None and not nao_ae_crystal.is_route(self, geometry):
-            raise ValueError('two_body methods "ri-v" and "ri-lvl" are for molecules and NAO-AE crystals; this periodic system has no density fit')
-        if self._plane_waves is not None or nao_ae_crystal.is_route(self, geometry):
-            return (plane_waves if self._plane_waves is not None else nao_ae_crystal).solve(self, geometry)
+        if self._two_body_fit is not None and not nao_crystal.is_route(self, geometry):
+            raise ValueError('two_body methods "ri-v" and "ri-lvl" are for molecules and NAO crystals; this periodic system has no density fit')
+        if self._plane_waves is not None or nao_crystal.is_route(self, geometry):
+            return (plane_waves if self._plane_waves is not None else nao_crystal).solve(self, geometry)
         self._session.validate_periodic_entry("excited_state" in self._scf_options, self.xc)
         if self._load_crystal is not None:
             self.periodic_problem = self.context.load_crystal(str(self._load_crystal))
@@ -761,7 +763,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
     def _has_spin_orbit_dataset(self, value):
         from ase.data import chemical_symbols
 
-        if isinstance(self._basis_spec, dict) and self._basis_spec.get("name") == "NAO-AE":
+        if isinstance(self._basis_spec, dict) and self._basis_spec.get("name") == "NAO":
             return bool(self._basis_spec.get("spin_orbit"))  # the ZORA spin-orbit term of a relativity="scalar" basis
 
         dataset = getattr(self, "_paw_dataset", None)
@@ -795,7 +797,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             )
             self.results, self.n_supercells = {}, 1
             is_periodic = plane_waves.require_cell(self, value) or (value is not None and any(value.pbc))
-            route = nao_ae_crystal.route(self, value, self._session.validate_run(
+            route = nao_crystal.route(self, value, self._session.validate_run(
                 log_expressivity=log_expressivity, shots=float(self._shots),
                 symmetry_sector=self._symmetry_sector, has_geometry=value is not None, is_periodic=is_periodic,
                 has_load_crystal=self._load_crystal is not None,
@@ -854,8 +856,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 self.atoms = source.copy()
             self.result = hubbard.warn_shells(result)
             cells = self.n_supercells if (self.capabilities.quantum and is_periodic) else 1
-            periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None or nao_ae_crystal.is_route(self, value))) else None
-            particles = tuple(self.native_reference.num_particles) if (self.method in ("dft", "uhf", "ghf") and self.native_reference is not None and result.periodic is None and self._plane_waves is None and not nao_ae_crystal.is_route(self, value)) else None
+            periodic_magmom = result._raw["magnetic_moment"] if (self.method in ("dft", "uhf", "ghf") and (result.periodic is not None or self._plane_waves is not None or nao_crystal.is_route(self, value))) else None
+            particles = tuple(self.native_reference.num_particles) if (self.method in ("dft", "uhf", "ghf") and self.native_reference is not None and result.periodic is None and self._plane_waves is None and not nao_crystal.is_route(self, value)) else None
             self.results = self._session.run_results(float(result.energy_hartree), float(result.free_energy_hartree),
                                                      cells=cells, periodic_magmom=periodic_magmom, particles=particles)
             if self._charge_analysis:
@@ -937,15 +939,17 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 self.results.clear()
                 self.context.release_freed_memory()
             # Forces on a uniform-grid basis stay on one grid across geometries. The points of
-            # NAO-AE move with its atoms: no uniform grid is built for it.
+            # NAO move with its atoms: no uniform grid is built for it.
             if plan["need_force_grid"] and self._force_grid is None and (
-                self._basis_spec is None or self._basis_spec.get("name") != "NAO-AE"
+                self._basis_spec is None or self._basis_spec.get("name") != "NAO"
             ):
                 self._force_grid = (
                     self.integrals.grid if (reusable and self.integrals is not None) else self._grid(geometry)
                 ) or _native.SpatialGrid.from_geometry(geometry.native(), [to_bohr(float(self._grid_spacing))] * 3)
             result = self.result if reusable else self.run(geometry)
             did_compute = not reusable
+            # Where a NAO or plane-wave result keeps the derivatives it already holds (empty for the others).
+            held = result._raw.get("plane_wave_basis", result._raw) if isinstance(result, (nao_crystal.NaoCrystalResult, plane_waves.PlaneWaveResult)) else {}
             if plan["want_forces"]:
                 from .integrations.reporting import write_forces
 
@@ -978,31 +982,18 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                         from .pseudopotentials.diffuse import warn_if_cut
 
                         warn_if_cut(self._basis_report.get("diffuse_box"))
-                    had_cached = (
-                        (isinstance(result, nao_ae_crystal.NaoAeCrystalResult) and "forces_hartree_bohr" in result._raw)
-                        or (isinstance(result, plane_waves.PlaneWaveResult) and "forces_hartree_bohr" in result._raw.get("plane_wave_basis", {}))
-                    )
-                    if had_cached:
+                    if "forces_hartree_bohr" in held:
                         self.results["forces"] = result.forces(internal=plan["internal_forces"], project_translation=plan["project_translation"])
                     else:
                         with self._stage("nuclear gradient (forces)"):
                             self.results["forces"] = result.forces(internal=plan["internal_forces"], project_translation=plan["project_translation"])
                         did_compute = True
-                    if (
-                        "stress" not in self.results
-                        and isinstance(result, nao_ae_crystal.NaoAeCrystalResult)
-                        and "stress_hartree_bohr3" in result._raw
-                    ):
+                    if "stress" not in self.results and isinstance(result, nao_crystal.NaoCrystalResult) and "stress_hartree_bohr3" in held:
                         self.results["stress"] = result.stress()
                     write_forces(self, result, geometry, internal=plan["internal_forces"], translated=plan["project_translation"])
                 self._arm_exit_hook()
             if plan["want_stress"] and "stress" not in self.results:
-                had_cached_stress = (
-                    hasattr(result, "_crystal_stress")
-                    or (isinstance(result, nao_ae_crystal.NaoAeCrystalResult) and "stress_hartree_bohr3" in result._raw)
-                    or (isinstance(result, plane_waves.PlaneWaveResult) and "stress_hartree_bohr3" in result._raw.get("plane_wave_basis", {}))
-                )
-                if had_cached_stress:
+                if hasattr(result, "_crystal_stress") or "stress_hartree_bohr3" in held:
                     self.results["stress"] = result.stress()
                 else:
                     with self._stage("stress tensor"):
@@ -1100,8 +1091,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 spread_tolerance=None if spread_tolerance is None else float(spread_tolerance),
                 atomic_units=self._atomic_units,
             )
-            if isinstance(self.result, nao_ae_crystal.NaoAeCrystalResult):
-                resp = nao_ae_crystal.hubbard_response(self, self.result, alphas_ha[0], energy_scale, unit, self_consistent)
+            if isinstance(self.result, nao_crystal.NaoCrystalResult):
+                resp = nao_crystal.hubbard_response(self, self.result, alphas_ha[0], energy_scale, unit, self_consistent)
             elif self.result.periodic is not None:
                 resp = self.result.periodic.hubbard_response(
                     alphas=alphas_ha, self_consistent=bool(self_consistent), damping=float(damping),
@@ -1113,7 +1104,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                     raise NotImplementedError("self_consistent hubbard_response is only implemented for crystals")
                 resp = self.native_reference.hubbard_response(self._xc, alphas=alphas_ha, energy_scale=energy_scale, unit=unit)
             else:
-                raise ValueError("hubbard_response requires a converged DFT crystal or molecular PAW-LCAO or NAO-AE calculation")
+                raise ValueError("hubbard_response requires a converged DFT crystal or molecular PAW-LCAO or NAO calculation")
             from .integrations import reporting
 
             reporting.write_hubbard_response(self, resp)
@@ -1124,7 +1115,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             self.atoms = self.result = self._geometry = self.integrals = self.native_reference = self.problem = self.solver = self._force_grid = None
             self._supplied_model, self._embedded, self._nao_bloch, self._finite_size = self._user_supplied_model, None, None, None
             self._unrestricted = self._requested_unrestricted
-            self._last_nao_ae_state = self._last_force_geometry = self._transfer_seed = None
+            self._last_nao_state = self._last_force_geometry = self._transfer_seed = None
             self.__dict__.pop("_bloch_reference", None)
             self.__dict__.pop("_held", None)
             self.results = {}

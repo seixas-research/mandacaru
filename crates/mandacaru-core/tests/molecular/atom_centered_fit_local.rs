@@ -12,7 +12,7 @@ fn spec(size: (u8, u8), level: u8, method: Option<&str>) -> String {
     let (zeta, pol) = size;
     let fit = method.map_or(String::new(), |m| format!(r#","fit":{{"method":"{m}"}}"#));
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"reference_functional":"pbe"{fit}}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"reference_functional":"pbe"{fit}}}"#
     )
 }
 

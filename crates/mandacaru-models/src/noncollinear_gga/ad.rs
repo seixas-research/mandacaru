@@ -233,10 +233,17 @@ impl<T: GridReal> Real for Dual<T> {
         (kept, lit(clamp.indicator()))
     }
     fn clamp_unit(self) -> Self {
+        // A cosine passes one by rounding alone: only its value is clamped, its slope stays.
         if self.v > T::ONE {
-            Self::of_base(T::ONE)
+            Self {
+                v: T::ONE,
+                t: self.t,
+            }
         } else if self.v < -T::ONE {
-            Self::of_base(-T::ONE)
+            Self {
+                v: -T::ONE,
+                t: self.t,
+            }
         } else {
             self
         }
@@ -333,10 +340,11 @@ impl<T: GridReal + Scalar> Real for Taylor2<T> {
         (kept, lit(clamp.indicator()))
     }
     fn clamp_unit(self) -> Self {
+        // As for [`Dual`]: the series of the cosine stays.
         if self.c[0] > T::ONE {
-            Self::of_base(T::ONE)
+            Self::new([T::ONE, self.c[1], self.c[2]])
         } else if self.c[0] < -T::ONE {
-            Self::of_base(-T::ONE)
+            Self::new([-T::ONE, self.c[1], self.c[2]])
         } else {
             self
         }

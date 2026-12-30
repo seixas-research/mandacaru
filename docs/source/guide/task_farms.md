@@ -102,6 +102,8 @@ The rows are in the manifest's order whatever order the tasks finished in. A fai
 reported with its exit code and log paths and never stops the others; the command exits 1
 when any task did not finish, 0 otherwise.
 
+`examples/task_farms/` holds a bond-scan manifest and a script that runs it.
+
 (task-farm-scan)=
 ## A scan
 

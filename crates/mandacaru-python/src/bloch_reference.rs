@@ -1,4 +1,4 @@
-//! The reference of the Bloch views as Python holds it: the one a `NAO-AE` crystal hands out with
+//! The reference of the Bloch views as Python holds it: the one a `NAO` crystal hands out with
 //! its model, or the one formed from a supercell mean field on the molecular integrals.
 use crate::arrays::error;
 use crate::molecular::{Held, PyMeanField};

@@ -23,7 +23,7 @@ type Matrix<R = f64> = DMatrix<Complex<R>>;
 
 /// Why a requested mode cannot run, for the run log.
 pub(crate) const NO_HIERARCHY: &str =
-    "only the atom-centered (NAO-AE) engine has a hierarchy of integration grids";
+    "only the atom-centered (NAO) engine has a hierarchy of integration grids";
 pub(crate) const NO_COARSER_GRID: &str = "integration_level 0 has no coarser grid";
 /// The integer-occupation rerun from the density of a lightly smeared SCF.
 pub(crate) const SETTLED: &str =

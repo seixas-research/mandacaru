@@ -14,7 +14,7 @@ class Geometry:
     pbc: tuple[bool, bool, bool] = (False, False, False)
     units: str = "angstrom"
     magnetic_moments: np.ndarray | None = None
-    #: Indices of the ghost atoms of an all-electron numerical-orbital (``NAO-AE``) molecule or
+    #: Indices of the ghost atoms of an all-electron numerical-orbital (``NAO``) molecule or
     #: crystal: each carries its element's basis functions and no nucleus, electrons or relativistic
     #: potential. From ASE they are the true entries of the per-atom array ``"ghost"``.
     ghosts: tuple[int, ...] = ()

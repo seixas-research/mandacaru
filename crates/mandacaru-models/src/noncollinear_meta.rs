@@ -464,7 +464,15 @@ impl<S: Num> D<S> {
     /// minority density there, and the functional's slope in it is not continuous at zero;
     /// [`Clamp::of_density`]).
     fn clamp_density(self, noise: S::Base) -> (Self, S::Base) {
-        self.clamped(Clamp::of_density(self.v.re(), noise))
+        let clamp = Clamp::of_density(self.v.re(), noise);
+        let (mut kept, indicator) = self.clamped(clamp);
+        // The empty spin channel keeps the slopes of its value: a spin flip fills it at second
+        // order, and its kernel carries `f_{up,dn}`. Float64 only: the float32 kernel is
+        // unchanged while float32 work is paused.
+        if clamp == Clamp::Rounded && S::Base::TOLERANCE_UNIT == S::Base::ZERO {
+            kept.v = self.v - S::of_base(self.v.re());
+        }
+        (kept, indicator)
     }
     fn clamped(self, clamp: Clamp) -> (Self, S::Base) {
         let kept = match clamp {
@@ -968,6 +976,9 @@ pub fn evaluate<T: GridReal, P: MetaPoint<T>>(
     f: &P,
     fields: &MetaFields<T>,
 ) -> Result<MetaPartials<T>> {
+    if let Some(frame) = LocalFrame::of(fields) {
+        return Ok(frame.partials(&evaluate(f, &frame.reference(fields))?));
+    }
     let zero = T::ZERO;
     if fields.m == [zero; 3] && fields.grad_m == [[zero; 3]; 3] && fields.t == [zero; 3] {
         if !fields.n.is_finite_value()
@@ -1201,9 +1212,113 @@ fn unpolarized_hessian<T: GridReal, P: MetaPoint<T>>(
     Ok(out)
 }
 
+/// The local spin frame of a fully polarized point whose moment is off the `z` axis: the rotation
+/// (rows) taking the moment to `z`. There the empty channel is zero exactly, so the second and
+/// third derivatives are those of the collinear point, whatever the moment's direction.
+struct LocalFrame<T>([[T; 3]; 3]);
+
+impl<T: GridReal> LocalFrame<T> {
+    fn of(fields: &MetaFields<T>) -> Option<Self> {
+        // Float64 only, as the slopes of the empty channel (`Num::clamp_density`).
+        if T::TOLERANCE_UNIT > T::ZERO {
+            return None;
+        }
+        let e = fully_polarized_moment(fields)?;
+        if e[0] == T::ZERO && e[1] == T::ZERO {
+            return None;
+        }
+        let cross = |a: [T; 3], b: [T; 3]| -> [T; 3] {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        // The axis farthest from the moment.
+        let k = (1..3).fold(0, |k, a| if e[a].mag() < e[k].mag() { a } else { k });
+        let mut axis = [T::ZERO; 3];
+        axis[k] = T::ONE;
+        let a = cross(axis, e);
+        let size = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).root();
+        let a = a.map(|x| x / size);
+        Some(Self([a, cross(e, a), e]))
+    }
+
+    fn vector(&self, v: [T; 3]) -> [T; 3] {
+        std::array::from_fn(|i| running_sum((0..3).map(|a| self.0[i][a] * v[a])))
+    }
+
+    fn transposed(&self, v: [T; 3]) -> [T; 3] {
+        std::array::from_fn(|a| running_sum((0..3).map(|i| self.0[i][a] * v[i])))
+    }
+
+    fn fields(&self, x: &MetaFields<T>) -> MetaFields<T> {
+        MetaFields {
+            n: x.n,
+            m: self.vector(x.m),
+            grad_n: x.grad_n,
+            grad_m: x.grad_m.map(|v| self.vector(v)),
+            tau: x.tau,
+            t: self.vector(x.t),
+        }
+    }
+
+    /// [`Self::fields`] of the reference itself, the rounding across the moment dropped.
+    fn reference(&self, x: &MetaFields<T>) -> MetaFields<T> {
+        let along = |v: T| [T::ZERO, T::ZERO, v];
+        // The empty channel is zero to the rounding of the sums: set it to zero exactly.
+        MetaFields {
+            n: x.n,
+            m: along(x.n),
+            grad_n: x.grad_n,
+            grad_m: x.grad_n.map(along),
+            tau: x.tau,
+            t: along(x.tau),
+        }
+    }
+
+    /// Partials against local-frame fields, taken back to the frame of the fields.
+    fn back(&self, v: [T; K]) -> [T; K] {
+        let mut out = v;
+        for first in [1, 7, 10, 13, 17] {
+            let turned = self.transposed([v[first], v[first + 1], v[first + 2]]);
+            out[first..first + 3].copy_from_slice(&turned);
+        }
+        out
+    }
+
+    fn partials(&self, out: &MetaPartials<T>) -> MetaPartials<T> {
+        let v = self.back(out.to_array());
+        MetaPartials {
+            energy: out.energy,
+            n: v[0],
+            m: [v[1], v[2], v[3]],
+            flux_n: [v[4], v[5], v[6]],
+            flux_m: std::array::from_fn(|i| std::array::from_fn(|a| v[7 + 3 * i + a])),
+            tau: v[16],
+            t: [v[17], v[18], v[19]],
+        }
+    }
+
+    fn matrix(&self, h: [[T; K]; K]) -> [[T; K]; K] {
+        let rows: [[T; K]; K] = h.map(|row| self.back(row));
+        let columns: [[T; K]; K] =
+            std::array::from_fn(|c| self.back(std::array::from_fn(|r| rows[r][c])));
+        std::array::from_fn(|r| std::array::from_fn(|c| columns[c][r]))
+    }
+
+    fn tau2(&self, tau2: [T; 4]) -> [T; 4] {
+        let t = self.vector([tau2[1], tau2[2], tau2[3]]);
+        [tau2[0], t[0], t[1], t[2]]
+    }
+}
+
 /// The twenty-by-twenty symmetric matrix of second partials of the energy density at `fields`
 /// (the kernel; module docs), row-major in the order of [`MetaFields::to_array`].
 pub fn hessian<T: GridReal, P: MetaPoint<T>>(f: &P, fields: &MetaFields<T>) -> Result<[[T; K]; K]> {
+    if let Some(frame) = LocalFrame::of(fields) {
+        return Ok(frame.matrix(hessian(f, &frame.reference(fields))?));
+    }
     let zero = T::ZERO;
     let columns = |x: [T; K], frozen: Option<[T; 3]>| -> Result<[[T; K]; K]> {
         let point: [Grad<T>; K] = std::array::from_fn(|i| {
@@ -1673,6 +1788,131 @@ fn add_hessian_vec<T: GridReal, P: MetaPoint<T>>(
     Ok(())
 }
 
+/// A quantity and its first and second Taylor coefficients along a curve: the arithmetic of the
+/// second change. The point function enters through [`MetaPoint::curve`], so no step is taken.
+#[derive(Clone, Copy, Debug)]
+struct Series<T>([T; 3]);
+
+impl<T: GridReal> Add for Series<T> {
+    type Output = Self;
+    fn add(self, o: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] + o.0[i]))
+    }
+}
+impl<T: GridReal> Sub for Series<T> {
+    type Output = Self;
+    fn sub(self, o: Self) -> Self {
+        Self(std::array::from_fn(|i| self.0[i] - o.0[i]))
+    }
+}
+// The product of two series convolves their coefficients.
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl<T: GridReal> Mul for Series<T> {
+    type Output = Self;
+    fn mul(self, o: Self) -> Self {
+        let (a, b) = (self.0, o.0);
+        Self([
+            a[0] * b[0],
+            a[1] * b[0] + a[0] * b[1],
+            a[2] * b[0] + a[1] * b[1] + a[0] * b[2],
+        ])
+    }
+}
+// The quotient solves the product for its coefficients in turn.
+#[allow(clippy::suspicious_arithmetic_impl)]
+impl<T: GridReal> Div for Series<T> {
+    type Output = Self;
+    fn div(self, o: Self) -> Self {
+        let (a, b) = (self.0, o.0);
+        let q0 = a[0] / b[0];
+        let q1 = (a[1] - q0 * b[1]) / b[0];
+        let q2 = (a[2] - q1 * b[1] - q0 * b[2]) / b[0];
+        Self([q0, q1, q2])
+    }
+}
+impl<T: GridReal> Neg for Series<T> {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self(self.0.map(|x| -x))
+    }
+}
+
+impl<T: GridReal> Num for Series<T> {
+    type Base = T;
+    fn of_base(v: T) -> Self {
+        Self([v, T::ZERO, T::ZERO])
+    }
+    fn re(self) -> T {
+        self.0[0]
+    }
+    fn sqrt(self) -> Self {
+        let s0 = self.0[0].root();
+        if !(s0 > T::ZERO) {
+            return Self([s0, T::ZERO, T::ZERO]);
+        }
+        let k = lit::<T>(0.5) / s0;
+        let s1 = k * self.0[1];
+        Self([s0, s1, k * (self.0[2] - s1 * s1)])
+    }
+    fn partials<P: MetaPoint<T>>(f: &P, x: [Self; 7]) -> Result<(Self, [Self; 7])> {
+        let value = f.partials(x.map(|v| v.0[0]))?.0;
+        let r = f.curve(x.map(|v| v.0))?;
+        let v1 = running_sum((0..7).map(|j| r[j][0] * x[j].0[1]));
+        let v2 =
+            running_sum((0..7).map(|j| r[j][0] * x[j].0[2] + lit::<T>(0.5) * r[j][1] * x[j].0[1]));
+        Ok((Self([value, v1, v2]), r.map(Self)))
+    }
+    fn hessian<P: MetaPoint<T>>(f: &P, x: [Self; 7]) -> Result<MetaPointHessian<Self>> {
+        let [x0, x1, x2]: [[T; 7]; 3] = std::array::from_fn(|c| x.map(|v| v.0[c]));
+        let (value, p, h, third) = f.third(x0)?;
+        let (_, along) = <Self as Num>::partials(f, x)?;
+        let v1 = running_sum((0..7).map(|j| p[j] * x1[j]));
+        let v2 = running_sum((0..7).map(|j| p[j] * x2[j] + lit::<T>(0.5) * along[j].0[1] * x1[j]));
+        // The fourth partials contracted twice with `x1`: the central difference of the third
+        // ones along the curve's tangent, in the point function's own arguments (no frame, no
+        // clamp and no regime is crossed).
+        let groups = [[0, 1].as_slice(), &[2, 3, 4], &[5, 6]];
+        let mut rel = T::ZERO;
+        for group in groups {
+            let scale = group.iter().fold(T::TINY, |a, &j| max(a, x0[j].mag()));
+            rel = group.iter().fold(rel, |a, &j| max(a, x1[j].mag() / scale));
+        }
+        let mut fourth = [[T::ZERO; 7]; 7];
+        if rel > T::ZERO {
+            let step = T::META_STEP / rel;
+            let at = |sign: T| {
+                f.third(std::array::from_fn(|j| {
+                    let v = x0[j] + sign * step * x1[j];
+                    if matches!(j, 0 | 1 | 5 | 6) {
+                        max(v, T::ZERO)
+                    } else {
+                        v
+                    }
+                }))
+            };
+            let (plus, minus) = (at(T::ONE)?.3, at(-T::ONE)?.3);
+            let inv = lit::<T>(0.5) / step;
+            for i in 0..7 {
+                for j in 0..7 {
+                    fourth[i][j] =
+                        inv * running_sum((0..7).map(|k| (plus[i][j][k] - minus[i][j][k]) * x1[k]));
+                }
+            }
+        }
+        let second = std::array::from_fn(|i| {
+            std::array::from_fn(|j| {
+                Self([
+                    h[i][j],
+                    running_sum((0..7).map(|k| third[i][j][k] * x1[k])),
+                    running_sum((0..7).map(|k| third[i][j][k] * x2[k]))
+                        + lit::<T>(0.5) * fourth[i][j],
+                ])
+            })
+        });
+        Ok((Self([value, v1, v2]), along, second))
+    }
+}
+
 #[inline(never)]
 fn magnetized_second_change<T: GridReal, P: MetaPoint<T>>(
     f: &P,
@@ -1739,6 +1979,15 @@ pub fn second_change<T: GridReal, P: MetaPoint<T>>(
     change: &MetaFields<T>,
     tau2: [T; 4],
 ) -> Result<MetaPartials<T>> {
+    if let Some(frame) = LocalFrame::of(fields) {
+        let out = second_change(
+            f,
+            &frame.reference(fields),
+            &frame.fields(change),
+            frame.tau2(tau2),
+        )?;
+        return Ok(frame.partials(&out));
+    }
     let arr = if unpolarized(fields) {
         if T::TOLERANCE_UNIT > T::ZERO {
             unpolarized_second_change_by_curves(f, fields, change, tau2)?
@@ -1749,6 +1998,49 @@ pub fn second_change<T: GridReal, P: MetaPoint<T>>(
         magnetized_second_change(f, fields, change, tau2)?
     };
     Ok(partials_from_array(arr))
+}
+
+/// [`second_change`] with magnetized points differentiated by the reduction itself on series: no
+/// step is taken in the fields (the difference of [`hessian`] steps across a small minority
+/// density, where r2SCAN's derivatives change on a relative scale of 1e-4). Points where a unit
+/// vector of the reduction is undefined, or whose series leaves the range of the real type, take
+/// [`second_change`]. For the atom-centered kernel.
+pub fn second_change_on_series<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<MetaPartials<T>> {
+    if let Some(frame) = LocalFrame::of(fields) {
+        let out = second_change_on_series(
+            f,
+            &frame.reference(fields),
+            &frame.fields(change),
+            frame.tau2(tau2),
+        )?;
+        return Ok(frame.partials(&out));
+    }
+    if !unpolarized(fields) && regular(fields) {
+        if let Ok(out) = series_second_change(f, fields, change, tau2) {
+            return Ok(partials_from_array(out));
+        }
+    }
+    second_change(f, fields, change, tau2)
+}
+
+fn series_second_change<T: GridReal, P: MetaPoint<T>>(
+    f: &P,
+    fields: &MetaFields<T>,
+    change: &MetaFields<T>,
+    tau2: [T; 4],
+) -> Result<[T; K]> {
+    let (x0, x1) = (fields.to_array(), change.to_array());
+    let x: [Series<T>; K] = std::array::from_fn(|i| {
+        let x2 = if i >= 16 { tau2[i - 16] } else { T::ZERO };
+        Series([x0[i], x1[i], x2])
+    });
+    let d = lift(f, x, None)?.0.d;
+    Ok(std::array::from_fn(|i| d[i].0[2]))
 }
 
 /// The unit moment `m / |m|` of a fully polarized point: no minority density, the gradient and

@@ -1,4 +1,4 @@
-//! Linear response and real time of a NAO-AE crystal at `q = 0` (the optical response of the
+//! Linear response and real time of a NAO crystal at `q = 0` (the optical response of the
 //! insulating cell): the roots of the independent, Hartree and adiabatic kernels, the f-sum rule
 //! within the basis, the spin classes, and the k mesh against the Gamma supercell it folds into.
 use mandacaru_math::Context;
@@ -12,7 +12,7 @@ use mandacaru_molecular::atom_centered::periodic::{
 fn spec(size: u8) -> String {
     let (zeta, pol) = (size + 1, size);
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}}"#
     )
 }
 
@@ -187,7 +187,7 @@ fn a_shifted_hybrid_mesh_has_the_roots_of_every_momentum() {
     p.positions = vec![[1.6, 1.6, 0.3]];
     // A small cell: fewer plane waves in the exact exchange.
     p.cell = [[3.2, 0., 0.], [0., 3.2, 0.], [0., 0., 2.6]];
-    p.spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into();
+    p.spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into();
     let started = std::time::Instant::now();
     let mesh = respond(&p, Kernel::Adiabatic, true, false);
     let first = started.elapsed().as_secs_f64();

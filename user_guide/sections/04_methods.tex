@@ -43,7 +43,7 @@ from mandacaru import Mandacaru
 atoms = molecule("H2O")
 atoms.center(vacuum=3.0)
 atoms.calc = Mandacaru(method="dft", xc="pbe",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.25)
 print(f"E(PBE) = {atoms.get_potential_energy():.4f} eV")
 atoms.calc.close()
@@ -64,7 +64,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
 atoms.calc = Mandacaru(method="vqe",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.35,
                        mapping="parity_reduced",
                        optimizer={"method": "SLSQP", "maxiter": 200, "tol": 1e-10},
@@ -96,7 +96,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5, 5, 5])
 atoms.calc = Mandacaru(method="adapt-vqe",
-                       basis={"name": "NAO-AE", "size": "SZ"},
+                       basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.35,
                        convergence={"gradient": 1e-3, "energy": 1e-3},
                        max_iterations=10,

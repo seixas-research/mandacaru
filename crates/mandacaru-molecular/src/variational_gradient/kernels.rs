@@ -19,6 +19,8 @@ use nalgebra::DMatrix;
 pub struct Factors<'a, R: MolecularReal = f64> {
     base: &'a Eri<R>,
     correction: Option<&'a PairCorrection>,
+    /// The negative part of a signed factorization, factors of weight -1.
+    negative: &'a [DMatrix<R>],
     m: usize,
     count: usize,
 }
@@ -27,11 +29,14 @@ impl<'a, R: MolecularReal> Factors<'a, R> {
     /// The factors of `eri`: a Cholesky or translated base, with its separable corrections when
     /// it is augmented. A packed table has no factors and raises.
     pub fn new(eri: &'a Eri<R>) -> Result<Self> {
-        let (base, correction) = match eri {
+        let (base, correction, negative) = match eri {
             Eri::Augmented {
                 base, correction, ..
-            } => (&**base, Some(&**correction)),
-            other => (other, None),
+            } => (&**base, Some(&**correction), &[][..]),
+            Eri::Signed {
+                positive, negative, ..
+            } => (&**positive, None, negative.as_slice()),
+            other => (other, None, &[][..]),
         };
         let count = base.factor_count().ok_or_else(|| {
             Error::Unsupported(
@@ -43,6 +48,7 @@ impl<'a, R: MolecularReal> Factors<'a, R> {
         Ok(Self {
             base,
             correction,
+            negative,
             m: eri.m(),
             count,
         })
@@ -58,6 +64,10 @@ impl<'a, R: MolecularReal> Factors<'a, R> {
         for column in 0..self.count {
             let factor = self.base.factor(column).map(|v| v.widen());
             visit(R::ONE, PairFactor::Dense(&factor));
+        }
+        for factor in self.negative {
+            let factor = factor.map(|v| v.widen());
+            visit(-R::ONE, PairFactor::Dense(&factor));
         }
         if let Some(correction) = self.correction {
             for (weight, factor) in correction.iter() {

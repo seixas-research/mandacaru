@@ -213,7 +213,7 @@ class TestQuantumStateVector:
         energies, dtypes = {}, {}
         for precision in ("float64", "float32"):
             atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, .74]], cell=[6.] * 3)
-            with Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"},
+            with Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"},
                            precision=precision, parallelization={"threads": 1}) as calc:
                 atoms.calc = calc
                 energies[precision] = atoms.get_potential_energy() / HARTREE_TO_EV
@@ -313,7 +313,7 @@ class TestMemoryBudget:
     def _run(precision, limit):
         atoms = molecule("H2O")
         atoms.center(vacuum=4.0)
-        with Mandacaru(method="rhf", basis={"name": "NAO-AE", "size": "SZ"}, precision=precision,
+        with Mandacaru(method="rhf", basis={"name": "NAO", "size": "SZ"}, precision=precision,
                        parallelization={"threads": 1}, resources={"memory_limit_bytes": limit}) as calc:
             atoms.calc = calc
             energy = atoms.get_potential_energy()

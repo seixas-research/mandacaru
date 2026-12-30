@@ -509,7 +509,7 @@ class VdosResult:
 
 @dataclass(frozen=True)
 class DfptPhononResult:
-    """All-electron NAO-AE DFPT phonon q-mesh, real-space IFCs, dispersion, VDOS, and mode export."""
+    """All-electron NAO DFPT phonon q-mesh, real-space IFCs, dispersion, VDOS, and mode export."""
 
     cell_bohr: np.ndarray
     numbers: np.ndarray

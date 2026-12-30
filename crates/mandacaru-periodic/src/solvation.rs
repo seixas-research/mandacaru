@@ -405,7 +405,7 @@ fn nlpb_sinh_cosh_osm(x: f64) -> (f64, f64, f64) {
 /// The relative residual of the reaction field in a self-consistent run.
 pub const REACTION_TOLERANCE: f64 = 1e-7;
 
-/// Output of solving the cusp-free reaction-field SCCS-GPE for an all-electron `NAO-AE` density.
+/// Output of solving the cusp-free reaction-field SCCS-GPE for an all-electron `NAO` density.
 #[derive(Clone, Debug)]
 pub struct ReactionFieldResult {
     /// The potential of the cavitation energy alone (Hartree).
@@ -429,6 +429,12 @@ pub struct SolvationPotentials {
     pub phi_solv: Vec<f64>,
     pub state: SolvationState,
 }
+
+mod tangent;
+pub use tangent::{
+    reaction_field_adjoint_tangent, reaction_field_tangent, ReactionFieldChange,
+    ReactionFieldTangent,
+};
 
 /// SCCS cavity shape $s(\rho)$ and derivative $ds/d\rho$ (Andreussi et al. 2012).
 #[inline]
@@ -1055,7 +1061,7 @@ pub fn solve_solvation(
     })
 }
 
-/// Solve the cusp-free **Reaction-Field SCCS-GPE** for an all-electron (`NAO-AE`) system:
+/// Solve the cusp-free **Reaction-Field SCCS-GPE** for an all-electron (`NAO`) system:
 ///
 /// Decomposes $\phi_{\text{solv}} = \phi_{\text{vac}} + \phi_{\text{pol}}$, where $\phi_{\text{vac}}$
 /// is the exact all-electron vacuum electrostatic potential ($V_H + V_{\text{nuc}}$) and
@@ -1294,11 +1300,12 @@ pub fn solve_solvation_reaction_field(
     // Align bulk solvent potential plateau to zero when kappa == 0 (pure dielectric).
     let mut bulk_sum = 0.0;
     let mut bulk_weight = 0.0;
+    // The mean over the solvent, weighted by its fraction `1 - s`: a set of bulk points cut at
+    // a threshold would change in steps as the atoms move.
     for i in 0..n {
-        if s[i] < 0.01 {
-            bulk_sum += phi_vac[i] + phi_pol[i];
-            bulk_weight += 1.0;
-        }
+        let weight = 1.0 - s[i];
+        bulk_sum += weight * (phi_vac[i] + phi_pol[i]);
+        bulk_weight += weight;
     }
     let bulk_potential_plateau = if bulk_weight > 0.0 {
         bulk_sum / bulk_weight
@@ -1505,11 +1512,13 @@ pub fn reaction_field_adjoint(
     let mut eps = vec![1.0; n];
     let mut deps = vec![0.0; n];
     let mut s = vec![0.0; n];
+    let mut ds = vec![0.0; n];
     let mut s_ion = vec![0.0; n];
     let mut ds_ion = vec![0.0; n];
     for i in 0..n {
         let (si, dsi) = sccs_switch(rho_elec[i], model.rho_min, model.rho_max);
         s[i] = si;
+        ds[i] = dsi;
         let (sion, dsion) = if has_electrolyte {
             sccs_switch(
                 rho_elec[i],
@@ -1549,12 +1558,15 @@ pub fn reaction_field_adjoint(
     }
     // The plateau alignment of a pure dielectric: phi = phi0 - mean_bulk(phi_vac + phi0).
     if kappa2_eps0 == 0.0 {
-        let bulk: Vec<usize> = (0..n).filter(|&i| s[i] < 0.01).collect();
-        if !bulk.is_empty() {
-            let share = a.iter().sum::<f64>() / bulk.len() as f64;
-            for i in bulk {
-                a[i] -= share;
-                out.phi_vac[i] -= share;
+        let bulk_weight: f64 = s.iter().map(|s| 1.0 - s).sum();
+        if bulk_weight > 0.0 {
+            let share = a.iter().sum::<f64>() / bulk_weight;
+            for i in 0..n {
+                let weight = 1.0 - s[i];
+                a[i] -= weight * share;
+                out.phi_vac[i] -= weight * share;
+                // The weight moves with the density (`ds_i` is the slope of `s`).
+                out.density[i] += share * ds[i] * (phi_vac[i] + solved.phi_pol[i]);
             }
         }
     }

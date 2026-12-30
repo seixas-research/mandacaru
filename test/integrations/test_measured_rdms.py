@@ -22,7 +22,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-OPTIONS = dict(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False,
+OPTIONS = dict(method="vqe", basis={"name": "NAO", "size": "SZ"}, trace=False,
                optimizer={"method": "COBYLA", "maxiter": 40, "tol": 1e-6})
 
 

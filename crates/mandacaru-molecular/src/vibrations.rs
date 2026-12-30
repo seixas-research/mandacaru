@@ -1,4 +1,4 @@
-//! Molecular vibrational frequencies, Infrared (IR), and Raman spectroscopy for `NAO-AE` (and
+//! Molecular vibrational frequencies, Infrared (IR), and Raman spectroscopy for `NAO` (and
 //! general molecular bases).
 //!
 //! Computes:

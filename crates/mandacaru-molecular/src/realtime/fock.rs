@@ -274,7 +274,7 @@ impl<'a, R: MolecularReal> MolecularMap<'a, R> {
                 Theory::SpinorKohnSham { name, .. } => {
                     if self.integrals.atomic.is_some() {
                         return unsupported(
-                            "the frozen exchange-correlation of a spinor state on the NAO-AE \
+                            "the frozen exchange-correlation of a spinor state on the NAO \
                              basis (its Hartree matrix is the engine's multipole map)",
                         );
                     }

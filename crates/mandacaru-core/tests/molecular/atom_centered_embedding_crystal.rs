@@ -1,4 +1,4 @@
-//! The analytic force of a projection-embedded `NAO-AE` crystal at Gamma: a stretched hydrogen
+//! The analytic force of a projection-embedded `NAO` crystal at Gamma: a stretched hydrogen
 //! molecule (the active subsystem) next to a helium atom (the environment) is pulled together,
 //! with Hubbard `U` and rVV10 environments too, and with every atom active the force and stress
 //! are those of the Hartree-Fock crystal.
@@ -16,7 +16,7 @@ fn crystal(numbers: Vec<u8>, positions: Vec<[f64; 3]>, cell: [f64; 3]) -> Proble
         ghosts: vec![],
         positions,
         cell: [[cell[0], 0., 0.], [0., cell[1], 0.], [0., 0., cell[2]]],
-        spec: r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":30,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
+        spec: r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":30,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.to_string(),
         options: Options {
             tolerance: 1e-8,
             ..Default::default()

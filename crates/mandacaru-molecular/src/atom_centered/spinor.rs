@@ -32,7 +32,7 @@ type Matrix<R> = DMatrix<Complex<R>>;
 
 fn unsupported(what: &str) -> Error {
     Error::Unsupported(format!(
-        "{what} is not implemented for the spinor Kohn-Sham of the NAO-AE basis (LDA, PBE, r2SCAN, the hybrids, Hartree-Fock and DFT+U are)"
+        "{what} is not implemented for the spinor Kohn-Sham of the NAO basis (LDA, PBE, r2SCAN, the hybrids, Hartree-Fock and DFT+U are)"
     ))
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn check(name: &str) -> Result<()> {
 
 /// The exchange matrix `K^{st} = sum_L B_L D^{st} B_L` of the four spin blocks of the `2m x 2m`
 /// density `d` with the Cholesky factors `B_L` of the pair matrix (`K_pq = (pr|sq) D_rs`).
-fn spinor_exchange<R: MolecularReal>(
+pub(crate) fn spinor_exchange<R: MolecularReal>(
     eri: &crate::integrals::Eri<R>,
     m: usize,
     d: &Matrix<R>,

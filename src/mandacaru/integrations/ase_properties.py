@@ -4,7 +4,7 @@ import numpy as np
 from .. import _native
 from . import bloch as _bloch
 from . import kspace as _kspace
-from . import nao_ae_bands, nao_ae_spectrum, plane_wave_analysis, plane_waves
+from . import nao_bands, nao_spectrum, plane_wave_analysis, plane_waves
 from .orbital_fields import OrbitalFields
 
 
@@ -66,7 +66,7 @@ class ASEProperties(OrbitalFields):
         """Atomic partial charges (``"mulliken"``, ``"bader"``, ``"hirshfeld"``, or ``"voronoi"``) in e.
 
         Bader basins are traced on ``grid``, or a grid of ``grid_spacing`` Angstrom (default: the
-        calculation's output grid, 0.2 Angstrom for ``NAO-AE``). ``NAO-AE`` integrates the
+        calculation's output grid, 0.2 Angstrom for ``NAO``). ``NAO`` integrates the
         density on its atom-centered points, so its ``"hirshfeld"``, ``"voronoi"`` and
         ``"mulliken"`` charges depend on no grid.
 
@@ -567,7 +567,7 @@ class ASEProperties(OrbitalFields):
         calculation = self._calculation_owner()
         if calculation.result is None:
             raise RuntimeError("run a calculation before requesting electronic levels")
-        if (found := nao_ae_spectrum.levels(calculation)) is not None: return found
+        if (found := nao_spectrum.levels(calculation)) is not None: return found
         if _bloch.is_supercell(calculation):
             # The supercell mean field unfolded onto the mesh points, per primitive cell.
             points = _bloch.supercell(calculation)["kpoints"]
@@ -586,7 +586,7 @@ class ASEProperties(OrbitalFields):
         calculation = self._calculation_owner()
         if calculation.result is None:
             raise RuntimeError("run a calculation before requesting electronic levels")
-        if (level := nao_ae_spectrum.fermi(calculation)) is not None: return _native.to_user_units(float(level), "energy")
+        if (level := nao_spectrum.fermi(calculation)) is not None: return _native.to_user_units(float(level), "energy")
         if calculation.result.periodic is not None:
             return _native.to_user_units(float(self._periodic_snapshot()["fermi_level"]), "energy")
         if (reference := calculation.native_reference or calculation._nao_bloch) is None:
@@ -720,11 +720,11 @@ class ASEProperties(OrbitalFields):
         Raises ``NotImplementedError`` for a
         structure with no symmetry, for a molecule with initial magnetic moments, for positions
         that left the group, for a change of a crystal's cell and for a repeat into a supercell;
-        ``ValueError`` outside a PAW-LCAO or NAO-AE basis and for a selection of the atoms.
+        ``ValueError`` outside a PAW-LCAO or NAO basis and for a selection of the atoms.
         """
         calculation = self._calculation_owner()
-        if calculation._basis_spec is not None and calculation._basis_spec.get("name") != "NAO-AE":
-            raise ValueError("a symmetry constraint needs a PAW-LCAO or NAO-AE calculation: relaxation uses no other forces")
+        if calculation._basis_spec is not None and calculation._basis_spec.get("name") != "NAO":
+            raise ValueError("a symmetry constraint needs a PAW-LCAO or NAO calculation: relaxation uses no other forces")
         geometry, options = _kspace.detection_arguments(calculation)
         return _native.SymmetryConstraint(geometry, context=calculation.context, **options)
 
@@ -785,7 +785,7 @@ class ASEProperties(OrbitalFields):
         """
         from ase.spectrum.band_structure import BandStructure
 
-        if (found := nao_ae_bands.band_structure(calculation := self._calculation_owner(), path, npoints, correlated, _kspace.ase_path)) is not None: return found
+        if (found := nao_bands.band_structure(calculation := self._calculation_owner(), path, npoints, correlated, _kspace.ase_path)) is not None: return found
         is_supercell = _bloch.is_supercell(calculation)
         if correlated and not is_supercell:
             raise NotImplementedError("correlated band structure requires a periodic quantum supercell")
@@ -978,13 +978,13 @@ class ASEProperties(OrbitalFields):
         return ir_raman_spectrum(self._calculation_owner(), **options)
 
     def get_phonon_dispersion(self, q_points=None, **options):
-        """Finite-q supercell phonon dispersion for periodic NAO-AE DFT crystals."""
+        """Finite-q supercell phonon dispersion for periodic NAO DFT crystals."""
         from .properties_ext import phonon_dispersion
 
         return phonon_dispersion(self._calculation_owner(), q_points=q_points, **options)
 
     def get_dfpt_phonons(self, **options):
-        """All-electron NAO-AE DFPT phonons, real-space IFCs, dispersion, VDOS, and mode export."""
+        """All-electron NAO DFPT phonons, real-space IFCs, dispersion, VDOS, and mode export."""
         from .properties_ext import dfpt_phonons
 
         return dfpt_phonons(self._calculation_owner(), **options)
@@ -996,14 +996,14 @@ class ASEProperties(OrbitalFields):
         return vdos(self._calculation_owner(), **options)
 
     def get_superconductivity(self, **options):
-        """First-principles NAO-AE DFPT EPC, Migdal-Eliashberg, and BCS superconductivity."""
+        """First-principles NAO DFPT EPC, Migdal-Eliashberg, and BCS superconductivity."""
         from .properties_ext import superconductivity
 
         return superconductivity(self._calculation_owner(), **options)
 
     def get_double_resonance_raman(self, **options):
         """4th-order KHD Double-Resonance Raman spectrum (G, D, D', 2D/G' bands) for periodic
-        NAO-AE DFT crystals (e.g. graphene)."""
+        NAO DFT crystals (e.g. graphene)."""
         from .properties_ext import double_resonance_raman
 
         return double_resonance_raman(self._calculation_owner(), **options)
@@ -1022,7 +1022,7 @@ class ASEProperties(OrbitalFields):
 
     def get_shg(self, energies=None, damping=0.1, *, bands=None, scissor=0.0, symmetry=True, kpts=None):
         """Second-harmonic generation tensor ``chi^(2)(-2w; w, w)`` of an insulating crystal
-        (:class:`~mandacaru.analysis.nlo.ShgSpectrum`), supported for both ``PAW-LCAO`` and ``NAO-AE``."""
+        (:class:`~mandacaru.analysis.nlo.ShgSpectrum`), supported for both ``PAW-LCAO`` and ``NAO``."""
         from .nlo import shg
 
         return shg(

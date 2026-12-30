@@ -42,7 +42,7 @@ def lih():
 
 
 def adapt(**kwargs):
-    options = dict(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, pool="qubit",
+    options = dict(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"}, pool="qubit",
                    max_iterations=3, trace=False)
     options.update(kwargs)
     return Mandacaru(**options)
@@ -195,11 +195,11 @@ class TestAShotObjectiveGetsANoiseTolerantOptimizer:
     into ~10^6 Ha/rad of gradient noise."""
 
     def test_the_driver_follows_its_shots(self):
-        calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, shots=1000,
+        calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, shots=1000,
                          trace=False)
         assert calc.solver.optimizer.method == "SPSA"
         with pytest.raises(ValueError, match="shot noise"):
-            Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, shots=1000,
+            Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, shots=1000,
                       optimizer="SLSQP", trace=False).solver
 
 

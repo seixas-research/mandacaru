@@ -202,11 +202,11 @@ def basis_report(driver, geometry):
     from ase.data import chemical_symbols
 
     fields, tables = {}, {}
-    has_nao_ae_spec = driver._basis_spec is not None and driver._basis_spec.get("name") == "NAO-AE"
-    if geometry is not None and (driver.integrals is not None or driver._basis_report is not None or has_nao_ae_spec):
+    has_nao_spec = driver._basis_spec is not None and driver._basis_spec.get("name") == "NAO"
+    if geometry is not None and (driver.integrals is not None or driver._basis_report is not None or has_nao_spec):
         symbols = [chemical_symbols[z] for z in geometry.numbers]
         spec = driver._basis_spec
-        basis = driver._periodic_basis if (driver.integrals is None and not has_nao_ae_spec) else driver.basis
+        basis = driver._periodic_basis if (driver.integrals is None and not has_nao_spec) else driver.basis
         name = basis if isinstance(basis, str) else basis.get("name", "per_element")
         fields["name"] = "per-element" if name == "per_element" else str(name)
         supercell = driver.capabilities.quantum and any(geometry.pbc)
@@ -219,7 +219,7 @@ def basis_report(driver, geometry):
         if supercell and driver.integrals is not None:
             cells = _native.bloch_supercell(driver.integrals)
             fields["supercell"] = f"{' x '.join(str(n) for n in cells['mesh'])} (primitive cells: {cells['n_cells']}; basis_functions and s_min are the supercell's, functions are per primitive cell)"
-        elif supercell and has_nao_ae_spec:
+        elif supercell and has_nao_spec:
             fields["supercell"] = f"{' x '.join(str(n) for n in driver._kpts_spec['size'])} (primitive cells: {driver.n_supercells})"
         if driver.integrals is not None:
             fields["basis_functions"], fields["s_min"], rows = _functions(driver, symbols)

@@ -430,6 +430,7 @@ fn the_orbital_hessian_is_the_same_dense_blockwise_and_matrix_free() {
         c: &c,
         o,
         energies: &eps,
+        reaction: None,
     };
     check_hessian(&closed, "closed shell");
     // The dense Hessian is the response of unit rotations: H e_(b j) = [(J - K/2)(unit)]_(a i).
@@ -459,6 +460,7 @@ fn the_orbital_hessian_is_the_same_dense_blockwise_and_matrix_free() {
         c: [&c, &c_beta],
         nocc: [o, 1],
         energies: [&eps, &eps_beta],
+        reaction: None,
     };
     check_hessian(&open, "unrestricted");
 }

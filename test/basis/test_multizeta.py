@@ -177,21 +177,21 @@ class TestAnalyticGradient:
         assert np.abs(analytic - numeric).max() < 1e-7
 
 
-def test_a_nao_ae_basis_takes_the_reference_atom_of_the_calculation_functional():
+def test_a_nao_basis_takes_the_reference_atom_of_the_calculation_functional():
     import json
 
     from mandacaru import _native
 
-    def nao_ae_reference_functional(spec, xc):
-        return json.loads(_native.nao_ae_reference_functional(json.dumps(spec), xc))
+    def nao_reference_functional(spec, xc):
+        return json.loads(_native.nao_reference_functional(json.dumps(spec), xc))
 
-    spec = {"name": "NAO-AE", "relativity": "none", "reference_functional": None}
-    assert nao_ae_reference_functional(spec, "lda")["reference_functional"] == "lda"
+    spec = {"name": "NAO", "relativity": "none", "reference_functional": None}
+    assert nao_reference_functional(spec, "lda")["reference_functional"] == "lda"
     for xc in ("pbe", "r2scan", "hse06"):
-        assert nao_ae_reference_functional(spec, xc)["reference_functional"] == "pbe"
+        assert nao_reference_functional(spec, xc)["reference_functional"] == "pbe"
     # The gradient atom is also the scalar-relativistic one; a choice of the user stays.
-    assert nao_ae_reference_functional(dict(spec, relativity="scalar"), "pbe")["reference_functional"] == "pbe"
-    assert nao_ae_reference_functional(dict(spec, reference_functional="lda"), "pbe")["reference_functional"] == "lda"
-    assert nao_ae_reference_functional({"name": "STO-3G"}, "pbe") == {"name": "STO-3G"}
+    assert nao_reference_functional(dict(spec, relativity="scalar"), "pbe")["reference_functional"] == "pbe"
+    assert nao_reference_functional(dict(spec, reference_functional="lda"), "pbe")["reference_functional"] == "lda"
+    assert nao_reference_functional({"name": "STO-3G"}, "pbe") == {"name": "STO-3G"}
     nested = {"name": "per_element", "elements": {"8": spec}}
-    assert nao_ae_reference_functional(nested, "pbe")["elements"]["8"]["reference_functional"] == "pbe"
+    assert nao_reference_functional(nested, "pbe")["elements"]["8"]["reference_functional"] == "pbe"

@@ -1,4 +1,4 @@
-//! Linear-response excitations of the all-electron numerical-orbital basis (`NAO-AE`): the Fock
+//! Linear-response excitations of the all-electron numerical-orbital basis (`NAO`): the Fock
 //! matrices are those of the atom-centered SCF (the reference is stationary) and the Hartree and
 //! semilocal kernels are the second derivative of its energy on the same grid.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -25,7 +25,7 @@ fn hydrogen_with(ctx: &Context, spacing: f64, coarse: bool) -> MolecularIntegral
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [spacing; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":{points},"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
+        r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":{points},"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level}}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }
@@ -193,7 +193,7 @@ fn the_roots_of_a_polar_linear_molecule_carry_subgroup_irreps() {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.6; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1}"#;
     let integrals = MolecularIntegrals::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let options = ScfOptions {
         tolerance: 1e-10,

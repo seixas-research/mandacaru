@@ -7,6 +7,7 @@
 //! lattice restores the potential of an isolated hole: `E += f/2 v_M sum_i f_i n_i`.
 use super::{
     ewald::Electrostatics,
+    exchange_span::Shared,
     grid::{PeriodicGrid, Symmetric},
 };
 use super::{
@@ -198,7 +199,33 @@ impl<R: MolecularReal> Solid<R> {
             .zip(&complex)
             .flat_map(|((re, im), &c)| std::iter::once(re).chain(c.then_some(im)))
             .collect();
-        let densities = DMatrix::from_fn(rows.len(), grid.len(), |p, g| rows[p][g]);
+        // Identical densities (the real parts of the pairs (j, i) and (i, j)) are mapped once, and
+        // opposite ones (their imaginary parts) too: the map is linear, so it is odd to the bit.
+        let slices: Vec<&[R]> = rows.iter().map(|r| r.as_slice()).collect();
+        let mut unique: Vec<usize> = vec![];
+        let place: Vec<(usize, bool)> = slices
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                unique
+                    .iter()
+                    .enumerate()
+                    .find_map(|(p, &u)| {
+                        if slices[u] == *row {
+                            Some((p, false))
+                        } else if slices[u].iter().zip(*row).all(|(a, b)| *a == -*b) {
+                            Some((p, true))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| {
+                        unique.push(i);
+                        (unique.len() - 1, false)
+                    })
+            })
+            .collect();
+        let densities = DMatrix::from_fn(unique.len(), grid.len(), |p, g| slices[unique[p]][g]);
         let Some(many) = es.mean_potential_exact(grid, &densities, sweep)? else {
             return pairs
                 .iter()
@@ -208,7 +235,12 @@ impl<R: MolecularReal> Solid<R> {
         let points = many.ncols();
         es.exchange_points
             .fetch_add(points * pairs.len(), std::sync::atomic::Ordering::Relaxed);
-        let row = |p: usize| (0..points).map(|g| many[(p, g)]).collect::<Vec<R>>();
+        let row = |p: usize| {
+            let (at, opposite) = place[p];
+            (0..points)
+                .map(|g| if opposite { -many[(at, g)] } else { many[(at, g)] })
+                .collect::<Vec<R>>()
+        };
         let mut next = 0;
         Ok(complex
             .iter()
@@ -563,6 +595,52 @@ impl<R: MolecularReal> Solid<R> {
         sweep: Option<&Symmetric>,
         stress: bool,
     ) -> Result<Terms<R>> {
+        self.exchange_terms_with(state, sweep, stress, None)
+    }
+
+    /// The terms of several states of one kernel from one set of pair solves (the strain
+    /// derivative of all in the first); `None` when the states are to be solved one by one.
+    pub(super) fn shared_exchange_terms(
+        &self,
+        states: &[&State<R>],
+        stress: bool,
+    ) -> Result<Option<Vec<Terms<R>>>> {
+        if std::mem::size_of::<R>() != 8
+            || states.is_empty()
+            || self.fit_active()
+            || self.exact_on_mesh()
+        {
+            return Ok(None);
+        }
+        let Some(mut span) = self.exchange_span(states)? else {
+            return Ok(None);
+        };
+        let mut out = vec![];
+        for (index, state) in states.iter().enumerate() {
+            let shared = Shared {
+                span: &mut span,
+                state: index,
+            };
+            out.push(self.exchange_terms_with(state, None, stress, Some(shared))?);
+        }
+        if stress {
+            let v = span.virial(self, self.exchange_es(states[0].exchange_omega));
+            for i in 0..3 {
+                for j in 0..3 {
+                    out[0].virial[i][j] += v[i][j];
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
+    fn exchange_terms_with(
+        &self,
+        state: &State<R>,
+        sweep: Option<&Symmetric>,
+        stress: bool,
+        mut shared: Option<Shared<'_, R>>,
+    ) -> Result<Terms<R>> {
         if self.fit_active() {
             return self.fit_terms(state, sweep, stress);
         }
@@ -617,7 +695,14 @@ impl<R: MolecularReal> Solid<R> {
                         (re, im)
                     })
                     .collect();
-                let potentials = Self::pair_potentials_at(es, &self.grid, sweep, &pairs)?;
+                let coefficients: Vec<Vec<Complex<R>>> = match &shared {
+                    Some(s) => (0..used.len()).map(|ii| s.pair(b, ji, ii)).collect(),
+                    None => vec![],
+                };
+                let potentials = match &shared {
+                    Some(s) => coefficients.iter().map(|z| s.potential(z)).collect(),
+                    None => Self::pair_potentials_at(es, &self.grid, sweep, &pairs)?,
+                };
                 for (ii, ((re, im), (vr, vi))) in pairs.into_iter().zip(potentials).enumerate() {
                     let fi = state.occupations[b][used[ii]];
                     let gamma = -frac * fi * nj;
@@ -632,11 +717,18 @@ impl<R: MolecularReal> Solid<R> {
                         ai[(g, ii)] -= frac * nj * xi;
                         density[g] += gamma * (re[g] * vr[q] + im[g] * vi[q]);
                     }
-                    for (a, f) in es
-                        .hartree_fields_at(&self.grid, &re, sweep)
-                        .iter()
-                        .enumerate()
-                    {
+                    let (f_re, f_im) = match &shared {
+                        Some(s) => s.fields(&coefficients[ii]),
+                        None => (
+                            es.hartree_fields_at(&self.grid, &re, sweep),
+                            if imaginary {
+                                es.hartree_fields_at(&self.grid, &im, sweep)
+                            } else {
+                                vec![]
+                            },
+                        ),
+                    };
+                    for (a, f) in f_re.iter().enumerate() {
                         for (q, &g) in points.iter().enumerate() {
                             for k in 0..3 {
                                 field[a][g][k] += gamma * re[g] * f[q][k];
@@ -644,11 +736,7 @@ impl<R: MolecularReal> Solid<R> {
                         }
                     }
                     if imaginary {
-                        for (a, f) in es
-                            .hartree_fields_at(&self.grid, &im, sweep)
-                            .iter()
-                            .enumerate()
-                        {
+                        for (a, f) in f_im.iter().enumerate() {
                             for (q, &g) in points.iter().enumerate() {
                                 for k in 0..3 {
                                     field[a][g][k] += gamma * im[g] * f[q][k];
@@ -656,7 +744,9 @@ impl<R: MolecularReal> Solid<R> {
                             }
                         }
                     }
-                    if stress {
+                    if let (true, Some(s)) = (stress, shared.as_mut()) {
+                        s.strain(gamma, &coefficients[ii], imaginary);
+                    } else if stress {
                         // On the irreducible points when swept: the caller's average over the
                         // group completes the (invariant) sum over the pairs.
                         let v_re = es.virial_at(&self.grid, &re, &none, sweep);

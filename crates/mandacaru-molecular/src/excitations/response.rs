@@ -66,6 +66,11 @@ fn parts<R: MolecularReal>(eri: &Eri<R>) -> Result<Vec<Part<'_, R>>> {
                     "linear response needs factored Coulomb integrals, not a packed table".into(),
                 ));
             }
+            Eri::Signed { .. } => {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "linear response is not built for a signed Coulomb factorization".into(),
+                ));
+            }
         }
     }
     Ok(out)

@@ -18,7 +18,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[6, 6, 6])
 atoms.center()
-atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"},
+atoms.calc = Mandacaru(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"},
                        grid_spacing=0.35, txt="adapt.log")
 atoms.get_potential_energy()
 ```
@@ -167,7 +167,7 @@ The basis that ran, not the options that were typed. For an all-electron basis:
 
 ```text
 [BASIS]
-    name: NAO-AE
+    name: NAO
     family: all-electron
     options: {diffuse: 0, extra: None, integration_level: 1, linear_dependence_tol: 0.0001, n_polarization: 0, n_zeta: 1, onset: 5.66917837387731, points: 4000, r_max: 25.0, reference_functional: lda, relativity: none, scale: 1.0, spin_orbit: False, tail_norm: 0.0001, valence_tail: 0.01, wall_radius: 7.558904498503081, width: 1.8897261246257702}
     basis_functions: 2
@@ -179,7 +179,7 @@ The basis that ran, not the options that were typed. For an all-electron basis:
         H       2      1
 ```
 
-`options` follows `family` when the basis has options (above, the `NAO-AE` `SZ` basis of H$_2$,
+`options` follows `family` when the basis has options (above, the `NAO` `SZ` basis of H$_2$,
 lengths in Bohr), as the native engine received them, defaults resolved. `basis_functions` is the number of
 basis functions of the whole system, and `functions` counts them per element.
 `s_min` is the smallest eigenvalue of the overlap matrix of those functions on the grid (with the
@@ -353,7 +353,7 @@ introduce. The cut and the count are written on every tapered run, zero included
 whose dropped 1-norm exceeds 1e-6 Hartree is refused by name instead. The line adds the
 count of pool generators dropped as symmetry-changing (`; dropped generators: G
 symmetry-changing pool generator(s)`) only when there are any; "dropped terms" are always
-Hamiltonian terms and "dropped generators" always pool generators. For water in the `NAO-AE` `SZ`
+Hamiltonian terms and "dropped generators" always pool generators. For water in the `NAO` `SZ`
 basis (frozen oxygen 1s, six active orbitals) the engine finds four generators:
 `4 qubit(s) removed from a 12-qubit register`, the two particle-number parities and two
 spatial Z2s (the two mirrors), with no term dropped. A
@@ -626,8 +626,8 @@ basis, projects its density when `scf_options={"symmetrize": True}`:
     scf_symmetrization: density projected at every iteration onto the point group C2v, order 4
 ```
 
-A `NAO-AE` Kohn-Sham molecule projects nothing: it sweeps the grid on the wedge of the group
-([NAO-AE basis](../guide/nao_ae.md)), by default as well as with `symmetrize=True`, and the line
+A `NAO` Kohn-Sham molecule projects nothing: it sweeps the grid on the wedge of the group
+([NAO basis](../guide/nao.md)), by default as well as with `symmetrize=True`, and the line
 gives the group, its order and the points swept:
 
 ```text
@@ -904,7 +904,7 @@ Here `shots=500` and 13 measurement bases give 6,500 shots per growth step.
 
 The sample below and the iteration table after it are from runs with `pool="fermionic"`. The
 default pool of `adapt-vqe` is `ceo`, which prints `pool: ceo`, `pool_class: coupled exchange
-operators` and a larger `pool_size` (6 for H2 in the `NAO-AE` `SZ` basis, against 3), and whose
+operators` and a larger `pool_size` (6 for H2 in the `NAO` `SZ` basis, against 3), and whose
 `operator` column holds the coupled-operator label (see the `ceo` rows below).
 
 ```text

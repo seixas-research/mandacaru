@@ -43,7 +43,7 @@ def test_pool_rotations_match_independent_dense_exponentials_and_derivatives(poo
 def reference(tmp_path):
     atoms = Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5] * 3)
     with Mandacaru(
-        method="rhf", atoms=atoms, basis={"name": "NAO-AE", "size": "SZ"}, parallelization={"threads": 1}
+        method="rhf", atoms=atoms, basis={"name": "NAO", "size": "SZ"}, parallelization={"threads": 1}
     ) as calc:
         atoms.get_potential_energy()
         result = calc.result

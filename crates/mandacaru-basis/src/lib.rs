@@ -1,4 +1,4 @@
-//! Numerical (`NAO-AE`, PAW-LCAO) and Mandacaru Gaussian bases. Unit Slater fits are immutable
+//! Numerical (`NAO`, PAW-LCAO) and Mandacaru Gaussian bases. Unit Slater fits are immutable
 //! generated data; scaling, shell selection and sampling are native operations.
 // The largest angular momentum a basis function may have is `MAX_L`, owned by
 // `mandacaru_models::atom` (the lowest crate that needs it) and imported from there by every
@@ -10,7 +10,7 @@ pub mod confinement;
 pub mod diffuse;
 pub mod filter;
 pub mod ladders;
-pub mod nao_ae;
+pub mod nao;
 pub mod pao;
 mod hessian;
 pub mod radial;
@@ -92,16 +92,16 @@ pub struct Orbital {
 pub struct Basis {
     pub orbitals: Vec<Orbital>,
     /// The level (0, 1 or 2) of the atom-centered integration grid of an all-electron
-    /// numerical-orbital basis (`NAO-AE`), which no uniform grid integrates: `None` for every
+    /// numerical-orbital basis (`NAO`), which no uniform grid integrates: `None` for every
     /// other basis.
     pub atomic_grid: Option<u8>,
     /// The angular rules of the atom-centered grid are turned into the frame of the molecule's
-    /// point group (`"oriented_grid": true` in the `NAO-AE` specification).
+    /// point group (`"oriented_grid": true` in the `NAO` specification).
     pub oriented_grid: bool,
-    /// The free-atom potential of each atom of a scalar-relativistic `NAO-AE` basis (its atomic
+    /// The free-atom potential of each atom of a scalar-relativistic `NAO` basis (its atomic
     /// ZORA kinetic operator); empty when no atom is relativistic.
     pub zora: Vec<Option<Arc<AtomPotential>>>,
-    /// The density fit of the two-electron integrals (`"fit"` in the `NAO-AE` specification):
+    /// The density fit of the two-electron integrals (`"fit"` in the `NAO` specification):
     /// `None` keeps the pair-density route.
     pub fit: Option<auxiliary::Fit>,
     _memory: Vec<Reservation>,
@@ -386,12 +386,12 @@ impl Basis {
             .ok_or_else(|| invalid("basis needs a name"))?;
         let mut orbitals = Vec::new();
         let data = include_str!("../data/slater_fits.json");
-        let _fit_memory = ctx.reserve(if name == "NAO-AE" {
+        let _fit_memory = ctx.reserve(if name == "NAO" {
             0
         } else {
             product(&[data.len(), 24])?
         })?;
-        let fits: Value = if name == "NAO-AE" {
+        let fits: Value = if name == "NAO" {
             Value::Null
         } else {
             serde_json::from_str(data).map_err(|e| invalid(e.to_string()))?
@@ -400,7 +400,7 @@ impl Basis {
         let mut atomic_grid: Option<u8> = None;
         let mut oriented_grid = false;
         let mut fit = None;
-        let mut nao_ae_orbitals = 0;
+        let mut nao_orbitals = 0;
         let mut zora: Vec<Option<Arc<AtomPotential>>> = vec![None; geometry.numbers().len()];
         for (atom, (&z, &center)) in geometry
             .numbers()
@@ -423,26 +423,27 @@ impl Basis {
                 .as_str()
                 .ok_or_else(|| invalid("per-element basis needs a name"))?;
             let spec = atom_spec;
-            if name == "NAO-AE" {
-                let level = nao_ae::integration_level(spec)?;
+            if name == "NAO" {
+                let level = nao::integration_level(spec)?;
                 oriented_grid |= spec.get("oriented_grid") == Some(&Value::Bool(true));
                 if fit.is_none() {
                     fit = auxiliary::Fit::from_spec(spec)?;
                 }
                 if *atomic_grid.get_or_insert(level) != level {
-                    return Err(invalid("every NAO-AE atom needs the same integration_level"));
+                    return Err(invalid("every NAO atom needs the same integration_level"));
                 }
-                let (tables, potential) = self::nao_ae::build_species(ctx, z, spec)?;
+                let (tables, potential) = self::nao::build_species(ctx, z, spec)?;
                 // `"zora": false` (a Rust-side diagnostic, not a Python option) keeps the scalar shells
                 // and the plain kinetic operator, to separate the basis from the Hamiltonian.
-                zora[atom] = if geometry.is_ghost(atom) || spec.get("zora") == Some(&Value::Bool(false)) {
-                    None
-                } else {
-                    potential.map(Arc::new)
-                };
+                zora[atom] =
+                    if geometry.is_ghost(atom) || spec.get("zora") == Some(&Value::Bool(false)) {
+                        None
+                    } else {
+                        potential.map(Arc::new)
+                    };
                 for (l, table) in tables {
                     for m in -(l as i32)..=l as i32 {
-                        nao_ae_orbitals += 1;
+                        nao_orbitals += 1;
                         guards.push(ctx.reserve(2048)?);
                         orbitals.push(Orbital {
                             atom,
@@ -469,7 +470,7 @@ impl Basis {
                 }
             } else {
                 return Err(invalid(
-                    "native molecular bases are NAO-AE or a Gaussian recipe",
+                    "native molecular bases are NAO or a Gaussian recipe",
                 ));
             }
         }
@@ -479,9 +480,9 @@ impl Basis {
                 o.l
             )));
         }
-        if atomic_grid.is_some() && orbitals.len() != nao_ae_orbitals {
+        if atomic_grid.is_some() && orbitals.len() != nao_orbitals {
             return Err(invalid(
-                "NAO-AE is integrated on atom-centered grids and cannot be mixed with another basis",
+                "NAO is integrated on atom-centered grids and cannot be mixed with another basis",
             ));
         }
         if zora.iter().all(Option::is_none) {

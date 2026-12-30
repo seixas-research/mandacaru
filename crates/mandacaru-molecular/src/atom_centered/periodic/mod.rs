@@ -10,6 +10,7 @@ pub mod elastic;
 pub mod ewald;
 mod exact_k;
 mod exchange;
+mod exchange_span;
 mod flip;
 pub mod grid;
 pub mod gw;

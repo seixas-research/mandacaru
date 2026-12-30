@@ -12,7 +12,7 @@ from mandacaru import Mandacaru
 def setup():
     return Mandacaru(
         method="rhf",
-        basis={"name": "NAO-AE", "size": "DZ"},
+        basis={"name": "NAO", "size": "DZ"},
         grid_spacing=0.5,
         parallelization={"threads": 1},
         atoms=Atoms("H2", positions=[[2.5, 2.5, 2.13], [2.5, 2.5, 2.87]], cell=[5] * 3),
@@ -97,7 +97,7 @@ def test_symmetry_selection_keeps_atomic_p_multiplets_whole():
     with Mandacaru(
         method="rhf",
         atoms=atoms,
-        basis={"name": "NAO-AE", "size": "DZP"},
+        basis={"name": "NAO", "size": "DZP"},
         grid_spacing=0.3,
         parallelization={"threads": 1},
     ) as calc:
@@ -148,7 +148,7 @@ def test_threshold_and_occupied_count_preserve_frozen_density_and_hartree_fock_e
             gamma=np.zeros((4, 4), complex), model=frozen, quantity="density"
         )
         assert sum(values["occupations"]) == pytest.approx(2.0, abs=1e-12)
-        # The frozen density is the Hartree-Fock density, on the same grid. NAO-AE orbitals are
+        # The frozen density is the Hartree-Fock density, on the same grid. NAO orbitals are
         # orthonormal on their atom-centered grid, so the coarse uniform grid of the field
         # integrates the two electrons only to its quadrature error.
         full = reference.observables(quantity="density")
@@ -162,7 +162,7 @@ def test_quantum_result_retains_selected_orbitals_for_every_state_after_close(me
     with Mandacaru(
         method=method,
         atoms=atoms,
-        basis={"name": "NAO-AE", "size": "DZ"},
+        basis={"name": "NAO", "size": "DZ"},
         grid_spacing=0.5,
         active_space={"method": "mp2", "orbitals": 3},
         parallelization={"threads": 1},
@@ -199,7 +199,7 @@ def test_kohn_sham_mp2_and_dlpno_mp2_selection_produces_valid_occupations():
             method="dft",
             xc="lda",
             atoms=atoms,
-            basis={"name": "NAO-AE", "size": "DZ"},
+            basis={"name": "NAO", "size": "DZ"},
             grid_spacing=0.5,
             parallelization={"threads": 1},
         ) as calc:
@@ -218,7 +218,7 @@ def test_the_adapt_forces_of_water_in_localized_orbitals_are_mirror_images():
     """A C2v water with a ``dlpno-mp2`` active space (Boys-localized orbitals): the mirror that
     swaps the two hydrogens swaps their forces."""
     atoms = Atoms("OH2", positions=[[0, 0, 0.119], [0, 0.763, -0.477], [0, -0.763, -0.477]])
-    with Mandacaru(method="adapt-vqe", basis={"name": "NAO-AE", "size": "SZ"}, max_iterations=1,
+    with Mandacaru(method="adapt-vqe", basis={"name": "NAO", "size": "SZ"}, max_iterations=1,
                    active_space={"method": "dlpno-mp2", "frozen": 1, "orbitals": 4}, trace=False,
                    parallelization={"threads": 2}, atoms=atoms):
         forces = atoms.get_forces()
@@ -235,7 +235,7 @@ def test_the_adapt_forces_of_water_in_localized_orbitals_are_mirror_images():
 ])
 def test_the_boys_orbitals_of_dlpno_mp2_converge(symbols, positions, frozen, orbitals):
     atoms = Atoms(symbols, positions=positions)
-    with Mandacaru(method="rhf", atoms=atoms, basis={"name": "NAO-AE", "size": "SZ"},
+    with Mandacaru(method="rhf", atoms=atoms, basis={"name": "NAO", "size": "SZ"},
                    parallelization={"threads": 1}) as calc:
         atoms.get_potential_energy()
         selected = calc.native_reference.active_model(

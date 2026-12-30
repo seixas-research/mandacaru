@@ -1,5 +1,5 @@
 //! The analytic force of a variational state (VQE and ADAPT-VQE) on the all-electron
-//! numerical-orbital basis (`NAO-AE`): the one-body and Coulomb-form densities of the relaxed
+//! numerical-orbital basis (`NAO`): the one-body and Coulomb-form densities of the relaxed
 //! state differentiated on the atom-centered grid. A compressed hydrogen molecule is pushed
 //! apart with no net force, and a stretched lithium hydride bond is pulled together.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -17,7 +17,7 @@ fn integrals(ctx: &Context, numbers: &[u8], positions: &[[f64; 3]]) -> Molecular
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1500,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":1500,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
     MolecularIntegrals::new(ctx, geometry, grid, spec, "spectral", None).unwrap()
 }
 

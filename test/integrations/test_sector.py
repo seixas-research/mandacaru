@@ -11,7 +11,7 @@ from ase import Atoms
 
 from mandacaru import Mandacaru
 
-OPTIONS = {"basis": {"name": "NAO-AE", "size": "SZ"}, "trace": False, "atomic_units": True}
+OPTIONS = {"basis": {"name": "NAO", "size": "SZ"}, "trace": False, "atomic_units": True}
 
 
 def flags(sector, **options):

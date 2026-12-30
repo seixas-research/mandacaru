@@ -1491,7 +1491,7 @@ fn render_and_parse_output_round_trip_full_multi_block_log() {
         .unwrap(),
     );
 
-    let basis_fields = vec![("name".into(), "NAO-AE".into())];
+    let basis_fields = vec![("name".into(), "NAO".into())];
     let basis_tables = vec![(
         "orbitals".to_string(),
         vec![

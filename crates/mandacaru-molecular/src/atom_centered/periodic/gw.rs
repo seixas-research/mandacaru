@@ -1,5 +1,5 @@
 //! High-efficiency one-shot $G_0W_0$ quasiparticle energies, band structure, and DOS for periodic
-//! all-electron `NAO-AE` crystals using Coulomb-orthogonalized RI-V auxiliary-basis RPA screening
+//! all-electron `NAO` crystals using Coulomb-orthogonalized RI-V auxiliary-basis RPA screening
 //! and dielectric-eigenmode Godby–Needs plasmon-pole modeling (PPM).
 //!
 //! # Algorithm & Efficiency
@@ -15,7 +15,7 @@
 //! - Diagonalizing $\tilde\varepsilon(\mathbf{q}, 0) = I - \tilde\chi^0(\mathbf{q}, 0) = U \operatorname{diag}(d_I) U^\dagger$
 //!   simultaneously provides:
 //!   1. The exact static screened interaction $\tilde\varepsilon^{-1}(\mathbf{q}, 0)$ reused directly by
-//!      periodic `NAO-AE` BSE (`super::bse`).
+//!      periodic `NAO` BSE (`super::bse`).
 //!   2. Strictly positive-definite, rotationally invariant dielectric-eigenmode Godby–Needs plasmon poles
 //!      $(\Omega_I, R_I)$ that reproduce $\tilde W_c(\mathbf{q}, 0)$ exactly and reduce the $\Sigma_c(\omega)$
 //!      contraction from $O(N_{\text{aux}}^2)$ to $O(N_{\text{aux}})$.
@@ -73,7 +73,7 @@ impl<R: MolecularReal> std::ops::Deref for SolidRef<'_, R> {
     }
 }
 
-/// Unreduced full-mesh Bloch states of a converged periodic `NAO-AE` crystal, shared by
+/// Unreduced full-mesh Bloch states of a converged periodic `NAO` crystal, shared by
 /// periodic $G_0W_0$, BSE, and SHG.
 pub(crate) struct FullMeshData<'a, R: MolecularReal> {
     pub solid: SolidRef<'a, R>,
@@ -444,10 +444,10 @@ pub(crate) fn with_full_mesh<R: MolecularReal, T>(
             with_full_mesh(&solved, f)
         }
         Held::Collinear { solid, .. } if solid.grid.cell.is_isolated() => Err(invalid(
-            "G0W0, the Bethe-Salpeter equation and second-harmonic generation of a NAO-AE crystal are built for three periodic directions, not for a chain or a layer",
+            "G0W0, the Bethe-Salpeter equation and second-harmonic generation of a NAO crystal are built for three periodic directions, not for a chain or a layer",
         )),
         Held::Spinor { solid, .. } if solid.grid.cell.is_isolated() => Err(invalid(
-            "G0W0, the Bethe-Salpeter equation and second-harmonic generation of a NAO-AE crystal are built for three periodic directions, not for a chain or a layer",
+            "G0W0, the Bethe-Salpeter equation and second-harmonic generation of a NAO crystal are built for three periodic directions, not for a chain or a layer",
         )),
         Held::Collinear {
             basis,
@@ -556,7 +556,7 @@ fn build_full_mesh_collinear<'a, R: MolecularReal>(
                 }
             } else {
                 return Err(Error::Unsupported(
-                    "hybrid NAO-AE GW/BSE with IBZ point-group reduction requires symmetry=False"
+                    "hybrid NAO GW/BSE with IBZ point-group reduction requires symmetry=False"
                         .into(),
                 ));
             }
@@ -580,14 +580,14 @@ fn build_full_mesh_collinear<'a, R: MolecularReal>(
             });
             if fractional {
                 return Err(Error::Unsupported(
-                            "NAO-AE periodic GW/BSE/SHG requires an insulating crystal (no partial metallic occupations)"
+                            "NAO periodic GW/BSE/SHG requires an insulating crystal (no partial metallic occupations)"
                                 .into(),
                         ));
             }
             if let Some(prev) = count_ref {
                 if prev != n_occ {
                     return Err(Error::Unsupported(
-                                "NAO-AE periodic GW/BSE/SHG requires a constant number of occupied bands across the k-mesh"
+                                "NAO periodic GW/BSE/SHG requires a constant number of occupied bands across the k-mesh"
                                     .into(),
                             ));
                 }
@@ -597,7 +597,7 @@ fn build_full_mesh_collinear<'a, R: MolecularReal>(
         let n_occ = count_ref.unwrap_or(0);
         if n_occ == 0 || n_occ >= m {
             return Err(invalid(
-                "NAO-AE periodic GW/BSE/SHG requires at least one occupied and one unoccupied band",
+                "NAO periodic GW/BSE/SHG requires at least one occupied and one unoccupied band",
             ));
         }
         occ_count.push(n_occ);
@@ -642,7 +642,7 @@ fn build_full_mesh_spinor<'a, R: MolecularReal>(
             .all(|(a, b)| same_k(a.fraction, b.fraction));
     if !exact_match {
         return Err(Error::Unsupported(
-            "spinor NAO-AE GW/BSE/SHG currently requires symmetry=False on a full k-mesh".into(),
+            "spinor NAO GW/BSE/SHG currently requires symmetry=False on a full k-mesh".into(),
         ));
     }
     let full_solid = SolidRef::Borrowed(solid);
@@ -659,7 +659,7 @@ fn build_full_mesh_spinor<'a, R: MolecularReal>(
         if let Some(prev) = count_ref {
             if prev != n_occ {
                 return Err(Error::Unsupported(
-                    "spinor NAO-AE GW/BSE/SHG requires an insulating crystal".into(),
+                    "spinor NAO GW/BSE/SHG requires an insulating crystal".into(),
                 ));
             }
         }
@@ -668,7 +668,7 @@ fn build_full_mesh_spinor<'a, R: MolecularReal>(
     let n_occ = count_ref.unwrap_or(0);
     if n_occ == 0 || n_occ >= nb {
         return Err(invalid(
-            "spinor NAO-AE GW/BSE/SHG requires both occupied and unoccupied bands",
+            "spinor NAO GW/BSE/SHG requires both occupied and unoccupied bands",
         ));
     }
     let vxc = spinor_vxc_diagonal(&full_solid, state, &coeffs);
@@ -1223,7 +1223,7 @@ fn ppm_term(w: f64, eps_m: f64, occ: bool, om: f64, res: f64, eta: f64) -> (f64,
     (res * inv.re, -res * inv2.re)
 }
 
-/// Compute one-shot $G_0W_0$ quasiparticle energies for a converged periodic `NAO-AE` crystal.
+/// Compute one-shot $G_0W_0$ quasiparticle energies for a converged periodic `NAO` crystal.
 pub fn g0w0<R: MolecularReal>(held: &Held<R>, request: &GwRequest) -> Result<GwResult> {
     Ok(g0w0_cached(held, request, None)?.0)
 }
@@ -1608,9 +1608,9 @@ pub fn gw_band_structure<R: MolecularReal>(
             Held::Folded { held, .. } => return gw_band_structure(held, gw, k_points_frac),
             _ => {
                 return Err(Error::Unsupported(
-                "NAO-AE GW band interpolation is built for semilocal/meta-GGA collinear crystals"
-                    .into(),
-            ));
+                    "NAO GW band interpolation is built for semilocal/meta-GGA collinear crystals"
+                        .into(),
+                ));
             }
         };
 

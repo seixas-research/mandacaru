@@ -12,7 +12,7 @@
 //! (Madelung) term of the exact route is unchanged.
 use super::{
     bloch,
-    ewald::Electrostatics,
+    ewald::{Electrostatics, Radials},
     exchange::{madelung, Terms},
     grid::Symmetric,
     lattice::KPoint,
@@ -24,36 +24,46 @@ use crate::atom_centered::{
 };
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::{
-    auxiliary::{valence_l, AuxiliaryBasis, FitMethod},
+    auxiliary::{valence_l, AuxiliaryBasis, Compensation, FitMethod},
     Basis, Orbital,
 };
-use mandacaru_math::{gemm::real_product, Context, Result};
+use mandacaru_math::{gemm::real_product, linalg::real_eigen, Context, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Matrix<R> = DMatrix<Complex<R>>;
+
+/// The short-ranged potentials of the auxiliary functions (their densities less a Gaussian of
+/// the same multipole) as orbitals at the atoms, with the numbers of each species.
+type Short = (Vec<Orbital>, Vec<Vec<Compensation>>);
 
 /// The auxiliary basis of a crystal's basis: the densities as orbitals at the cell atoms, the
 /// atom of each, and the tables built per kernel.
 pub(super) struct Fit<R> {
     pub orbitals: Vec<Orbital>,
+    aux: AuxiliaryBasis,
+    centers: Vec<[f64; 3]>,
     /// The fit of a pair uses the auxiliary functions of its two atoms only (RI-LVL).
     pub local: bool,
     pub(super) atom: Vec<usize>,
     tables: Mutex<Vec<(u64, Arc<Tables<R>>)>>,
     /// The tables of each wave vector of a k mesh (see [`super::ri_k`]), by kernel and vector.
     pub(super) waves: Mutex<Vec<WaveKey<R>>>,
+    /// The short-ranged potentials and the radial data of the metric, built once.
+    short: OnceLock<Short>,
+    radials: OnceLock<Radials<R>>,
 }
 
 /// A wave vector's tables with the kernel (the bits of its range) and the vector (nanounits of
 /// the reciprocal basis) they were built for.
 pub(super) type WaveKey<R> = ((u64, [i64; 3]), Arc<super::ri_k::WaveTables<R>>);
 
-/// The auxiliary functions at the grid points and what the exchange needs of them.
+/// The potentials of the auxiliary functions at the grid points, their metric and what the
+/// exchange needs of them.
 pub(super) struct Tables<R> {
-    /// `chi_P(g)` (`naux x points`).
-    pub chi: DMatrix<R>,
+    /// `V_PQ`, the metric of the auxiliary functions, with no grid (see the `ewald` metric).
+    pub(super) metric: DMatrix<R>,
     /// `Phi_P(g) = K chi_P` (`naux x points`).
     pub phi: DMatrix<R>,
     /// `w_g Phi_P(g)`.
@@ -61,14 +71,12 @@ pub(super) struct Tables<R> {
     /// `R` with `R R^T = V^-1` (`naux x rank`), and that product.
     pub root: DMatrix<R>,
     pub inverse: DMatrix<R>,
-    /// The atom of each auxiliary function.
-    pub atom: Vec<usize>,
     /// The local blocks of a localized fit (see [`super::ri_local`]; empty otherwise).
     pub local: Vec<Option<super::ri_local::LocalBlock<R>>>,
 }
 
 impl<R: MolecularReal> Fit<R> {
-    /// Build an on-demand whole-cell RI-V auxiliary basis tuned for periodic `NAO-AE` $G_0W_0$
+    /// Build an on-demand whole-cell RI-V auxiliary basis tuned for periodic `NAO` $G_0W_0$
     /// and BSE (`l_max = 4`, `threshold = 1e-3`, or the user's explicit `basis.fit` options when
     /// specified), balancing sub-0.05 eV QP accuracy with high efficiency.
     pub(super) fn build_default(ctx: &Context, basis: &Basis, numbers: &[u8]) -> Result<Self> {
@@ -91,10 +99,14 @@ impl<R: MolecularReal> Fit<R> {
         let atom = orbitals.iter().map(|o| o.atom).collect();
         Ok(Self {
             orbitals,
+            aux,
+            centers,
             local: false,
             atom,
             tables: Mutex::new(vec![]),
             waves: Mutex::new(vec![]),
+            short: OnceLock::new(),
+            radials: OnceLock::new(),
         })
     }
 
@@ -127,12 +139,62 @@ impl<R: MolecularReal> Fit<R> {
         let atom = orbitals.iter().map(|o| o.atom).collect();
         Ok(Some(Self {
             orbitals,
+            aux,
+            centers,
             local,
             atom,
             tables: Mutex::new(vec![]),
             waves: Mutex::new(vec![]),
+            short: OnceLock::new(),
+            radials: OnceLock::new(),
         }))
     }
+}
+
+impl<R: MolecularReal> Fit<R> {
+    /// The short-ranged potentials for Gaussians of the exponent `alpha` (that of the cell).
+    fn short(&self, ctx: &Context, alpha: f64) -> Result<&Short> {
+        if let Some(held) = self.short.get() {
+            return Ok(held);
+        }
+        let (local, numbers) = self.aux.compensated(ctx, alpha)?;
+        let (_, potentials) = local.orbitals(&self.centers)?;
+        Ok(self.short.get_or_init(|| (potentials, numbers)))
+    }
+
+    fn radials(&self, ctx: &Context) -> Result<&Radials<R>> {
+        if let Some(held) = self.radials.get() {
+            return Ok(held);
+        }
+        let built = Radials::new(ctx, &self.aux)?;
+        Ok(self.radials.get_or_init(|| built))
+    }
+}
+
+/// The part of the metric's weight that comes from the floor of its pseudo-inverse: the kept
+/// eigenvectors turn into the discarded ones as the geometry changes. With `V = U l U^T`, kept
+/// `a` and discarded `b`, the first divided difference of `1/l` gives
+/// `Gamma_ab = -(U^T M U)_ab / (l_a - l_b)`, where `M_PQ = sum_g w R_P Phi_Q`.
+fn floor_coupling<R: MolecularReal>(tables: &Tables<R>, r_sum: &DMatrix<R>) -> Result<DMatrix<R>> {
+    let metric = tables.metric.clone();
+    let naux = metric.nrows();
+    let (values, vectors) = real_eigen(metric)?;
+    let top = values.last().copied().unwrap_or(R::ZERO);
+    let floor = top * R::constant(METRIC_FLOOR);
+    let mix = real_product(r_sum, &tables.phi_w.transpose());
+    let turned = real_product(&real_product(&vectors.transpose(), &mix), &vectors);
+    let mut coupling = DMatrix::<R>::zeros(naux, naux);
+    for a in (0..naux).filter(|&a| values[a] > floor) {
+        for b in (0..naux).filter(|&b| values[b] <= floor) {
+            let v = R::ZERO - turned[(a, b)] / (values[a] - values[b]);
+            coupling[(a, b)] = v;
+            coupling[(b, a)] = v;
+        }
+    }
+    Ok(real_product(
+        &real_product(&vectors, &coupling),
+        &vectors.transpose(),
+    ))
 }
 
 /// The values of a block's bands at the points: one `(re, im)` pair of `points x bands` planes per
@@ -169,6 +231,9 @@ pub(super) type Partner<R> = (Bands<R>, Vec<R>, R);
 /// The smallest eigenvalue of the metric of a crystal's fit that is kept, relative to the largest.
 pub(super) const FIT_FLOOR: f64 = 1e-4;
 
+/// The same floor for the grid-free metric of the Gamma fit, which carries no quadrature noise.
+pub(super) const METRIC_FLOOR: f64 = 1e-6;
+
 /// The grid points handled at once by the streamed sums.
 const CHUNK: usize = 1024;
 
@@ -178,7 +243,7 @@ impl<R: MolecularReal> Solid<R> {
         self.fit.is_some()
     }
 
-    /// The auxiliary functions at the points, their potentials under the kernel of `omega` and
+    /// The potentials of the auxiliary functions at the points under the kernel of `omega` and
     /// the inverse of their metric, built once per kernel.
     pub(super) fn fit_tables(&self, omega: f64) -> Result<Arc<Tables<R>>> {
         let fit = self
@@ -197,20 +262,27 @@ impl<R: MolecularReal> Solid<R> {
             .stage("exact-exchange factors (periodic density fit)");
         let es = self.exchange_es(omega);
         let (n, naux) = (self.grid.len(), fit.orbitals.len());
-        let _memory = self.ctx.reserve(6 * naux * n * std::mem::size_of::<R>())?;
-        let gamma = [KPoint {
-            fraction: [0.; 3],
-            weight: 1.,
-        }];
-        let sums = {
-            let _tables = self.ctx.stage("fit: auxiliary functions at the points");
-            bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &gamma)?
-        };
-        let chi = sums[0].value.re.clone();
-        drop(sums);
-        let phi = self.mean_many(es, &chi, None)?;
+        let _memory = self.ctx.reserve(4 * naux * n * std::mem::size_of::<R>())?;
+        let phi = self.lattice_potentials(es, fit)?;
         let phi_w = column_scaled(&phi, &self.weight);
-        let metric = symmetrized(real_product(&chi, &phi_w.transpose()));
+        let metric = {
+            let _metric = self.ctx.stage("fit: metric");
+            let (_, numbers) = fit.short(&self.ctx, es.fit_alpha())?;
+            let radials = fit.radials(&self.ctx)?;
+            symmetrized(
+                es.fit_metric(
+                    &self.grid,
+                    radials,
+                    &fit.aux,
+                    numbers,
+                    &fit.centers,
+                    None,
+                    None,
+                )
+                .metric,
+            )
+        };
+        let kept_metric = metric.clone();
         let local = if fit.local {
             super::ri_local::local_blocks(&metric, &fit.atom, self.grid.rules.len())?
         } else {
@@ -219,28 +291,191 @@ impl<R: MolecularReal> Solid<R> {
         let (root, inverse) = if fit.local {
             (DMatrix::zeros(0, 0), DMatrix::zeros(0, 0))
         } else {
-            // The map of a crystal is the mean of the Hartree map and its adjoint, which are
-            // not each other's transpose in their multipole truncation: the metric has modes of
-            // the size of that asymmetry (1e-6 of its top) that change sign with the geometry,
-            // and a mode kept at its small eigenvalue carries `t^2 / lambda` of the energy. The
-            // fit keeps the modes above a floor well over that noise, so its rank and energy do
-            // not jump with the positions.
-            let root = inverse_root_above(metric, R::constant(FIT_FLOOR))?;
+            // Nearly dependent auxiliary functions have eigenvalues at the noise of the
+            // three-center quadratures, and a mode kept at its small eigenvalue carries
+            // `t^2 / lambda` of the energy: the fit keeps the modes above a floor.
+            let root = inverse_root_above(metric, R::constant(METRIC_FLOOR))?;
             let inverse = real_product(&root, &root.transpose());
             (root, inverse)
         };
         let tables = Arc::new(Tables {
-            chi,
+            metric: kept_metric,
             phi,
             phi_w,
             root,
             inverse,
-            atom: fit.atom.clone(),
             local,
         });
         let mut held = fit.tables.lock().unwrap_or_else(|e| e.into_inner());
         held.push((key, tables.clone()));
         Ok(tables)
+    }
+
+    /// The potential of every auxiliary function of the crystal under the kernel of `es`, at
+    /// the points: the lattice sum of the potential of the Gaussian-compensated density (short
+    /// ranged, its cell mean removed) and the reciprocal sum of what was taken out.
+    fn lattice_potentials(&self, es: &Electrostatics<R>, fit: &Fit<R>) -> Result<DMatrix<R>> {
+        let _stage = self.ctx.stage("fit: lattice potentials");
+        let (potentials, numbers) = fit.short(&self.ctx, es.fit_alpha())?;
+        let gamma = [KPoint {
+            fraction: [0.; 3],
+            weight: 1.,
+        }];
+        let mut phi = {
+            let mut sums = bloch::build_orbitals::<R>(&self.ctx, potentials, &self.grid, &gamma)?;
+            sums.swap_remove(0).value.re
+        };
+        phi += es.fit_reciprocal(&fit.aux, numbers, &fit.centers, None).0;
+        let mut row = 0;
+        for atom in 0..fit.centers.len() {
+            let species = fit.aux.species_index(atom);
+            for (function, held) in fit
+                .aux
+                .species_of(atom)
+                .functions
+                .iter()
+                .zip(&numbers[species])
+            {
+                if function.l == 0 {
+                    let shift = es.fit_constant(held);
+                    for v in phi.row_mut(row).iter_mut() {
+                        *v += shift;
+                    }
+                }
+                row += 2 * function.l + 1;
+            }
+        }
+        Ok(phi)
+    }
+
+    /// [`Self::lattice_potentials`] and the metric at the wave vector `q` off the zone centre:
+    /// the potentials (real and imaginary parts) and the Hermitian metric.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn wave_potentials(
+        &self,
+        es: &Electrostatics<R>,
+        q: [f64; 3],
+    ) -> Result<((DMatrix<R>, DMatrix<R>), (DMatrix<R>, DMatrix<R>))> {
+        let fit = self
+            .fit
+            .as_ref()
+            .ok_or_else(|| invalid("the basis asks for no density fit"))?;
+        let (potentials, numbers) = fit.short(&self.ctx, es.fit_alpha())?;
+        let point = [KPoint {
+            fraction: q,
+            weight: 1.,
+        }];
+        let (mut re, mut im) = {
+            let _stage = self.ctx.stage("fit: lattice potentials");
+            let mut sums = bloch::build_orbitals::<R>(&self.ctx, potentials, &self.grid, &point)?;
+            let value = sums.swap_remove(0).value;
+            let im = value
+                .im
+                .unwrap_or_else(|| DMatrix::zeros(value.re.nrows(), value.re.ncols()));
+            (value.re, im)
+        };
+        let (a, b) = es.fit_reciprocal(&fit.aux, numbers, &fit.centers, Some(q));
+        re += a;
+        if let Some(b) = b {
+            im += b;
+        }
+        let _stage = self.ctx.stage("fit: metric");
+        let radials = fit.radials(&self.ctx)?;
+        let metric = es.fit_metric(
+            &self.grid,
+            radials,
+            &fit.aux,
+            numbers,
+            &fit.centers,
+            Some(q),
+            None,
+        );
+        let half = R::constant(0.5);
+        let a = symmetrized(metric.metric);
+        let b = metric
+            .imaginary
+            .map(|m| (&m - m.transpose()) * half)
+            .unwrap_or_else(|| DMatrix::zeros(a.nrows(), a.ncols()));
+        Ok(((re, im), (a, b)))
+    }
+
+    /// The terms of the pairs of the wave vector `q` off the zone centre that follow from the grid
+    /// functions `R_P` (`r_sum`) and the weights `Gamma` of the metric, added to `terms`: the
+    /// density weight and, with the motion of the potentials and of the metric, the forces and the
+    /// strain derivative.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn wave_motion(
+        &self,
+        (es, q): (&Electrostatics<R>, [f64; 3]),
+        phi_w: (&DMatrix<R>, &DMatrix<R>),
+        (r_sum, gamma): ((DMatrix<R>, DMatrix<R>), (DMatrix<R>, DMatrix<R>)),
+        stress: bool,
+        terms: &mut Terms<R>,
+    ) -> Result<()> {
+        let fit = self
+            .fit
+            .as_ref()
+            .ok_or_else(|| invalid("the basis asks for no density fit"))?;
+        let n = self.grid.len();
+        let (potentials, numbers) = fit.short(&self.ctx, es.fit_alpha())?;
+        let radials = fit.radials(&self.ctx)?;
+        for g in 0..n {
+            if self.weight[g] > R::ZERO {
+                for p in 0..phi_w.0.nrows() {
+                    terms.density[g] += (phi_w.0[(p, g)] * r_sum.0[(p, g)]
+                        + phi_w.1[(p, g)] * r_sum.1[(p, g)])
+                        / self.weight[g];
+                }
+            }
+        }
+        let metric = {
+            let _stage = self.ctx.stage("fit: metric derivative");
+            es.fit_metric(
+                &self.grid,
+                radials,
+                &fit.aux,
+                numbers,
+                &fit.centers,
+                Some(q),
+                Some((&gamma.0, Some(&gamma.1))),
+            )
+        };
+        let points: Vec<(usize, R)> = (0..n).map(|g| (g, R::ONE)).collect();
+        let (direct, images) = {
+            let _stage = self.ctx.stage("fit: motion, images of the potentials");
+            super::ri_virial::image_motion(
+                &self.grid,
+                potentials,
+                &self.weight,
+                (&r_sum.0, Some((&r_sum.1, q))),
+                &points,
+            )
+        };
+        let (reciprocal, lattice) = {
+            let _stage = self.ctx.stage("fit: motion, reciprocal potentials");
+            es.fit_potential_motion(
+                &self.grid,
+                &fit.aux,
+                numbers,
+                (&r_sum.0, Some((&r_sum.1, q))),
+                &points,
+                &self.weight,
+                stress,
+            )
+        };
+        for (atom, to) in terms.direct.iter_mut().enumerate() {
+            for k in 0..3 {
+                to[k] += direct[atom][k] + reciprocal[atom][k] + metric.forces[atom][k];
+            }
+        }
+        if stress {
+            for i in 0..3 {
+                for j in 0..3 {
+                    terms.direct_virial[i][j] += images[i][j] + lattice[i][j] + metric.virial[i][j];
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The exchange operator of one block by the density fit (not yet on the basis), added to
@@ -349,7 +584,7 @@ impl<R: MolecularReal> Solid<R> {
         let degeneracy = R::constant(degeneracy);
         let es = self.exchange_es(omega);
         let tables = self.fit_tables(omega)?;
-        let naux = tables.chi.nrows();
+        let naux = tables.phi.nrows();
         let (vm, vir1) = if omega > 0. {
             (0., [[0.; 3]; 3])
         } else if let Some((_, hole)) = &mesh {
@@ -477,25 +712,34 @@ impl<R: MolecularReal> Solid<R> {
         es: &Electrostatics<R>,
         (r_sum, gamma_pq): (DMatrix<R>, DMatrix<R>),
         (mut action, ao): (Vec<(DMatrix<R>, DMatrix<R>)>, Option<Vec<DMatrix<R>>>),
-        (mut density, mut virial): (Vec<R>, [[R; 3]; 3]),
+        (mut density, virial): (Vec<R>, [[R; 3]; 3]),
         sweep: Option<&Symmetric>,
         stress: bool,
     ) -> Result<Terms<R>> {
         let n = self.grid.len();
         let atoms = self.grid.rules.len();
-        let naux = tables.chi.nrows();
+        let naux = tables.phi.nrows();
         let mut field = vec![vec![[R::ZERO; 3]; n]; atoms];
-        // `S_P`, `R_P - S_P` and `2 R_P - S_P`.
-        let s_sum = real_product(&gamma_pq, &tables.chi);
-        let y_sum = &r_sum - &s_sum;
-        let z_sum = &r_sum * R::constant(2.) - &s_sum;
-        let grads = self.fit_gradients()?;
-        let mut psis: Vec<Vec<R>> = vec![];
-        let mut direct = vec![[R::ZERO; 3]; atoms];
-        let mut direct_virial = [[R::ZERO; 3]; 3];
-        let half = R::constant(0.5);
-        let omega_all = self.mean_many(es, &r_sum, sweep)?;
-        let psi_all = self.mean_many(es, &y_sum, sweep)?;
+        let fit = self.fit.as_ref().expect("the fit is active");
+        let gamma_pq = if tables.local.is_empty() {
+            gamma_pq + floor_coupling(tables, &r_sum)?
+        } else {
+            gamma_pq
+        };
+        let (_, numbers) = fit.short(&self.ctx, es.fit_alpha())?;
+        let from_metric = {
+            let _stage = self.ctx.stage("fit: metric derivative");
+            let radials = fit.radials(&self.ctx)?;
+            es.fit_metric(
+                &self.grid,
+                radials,
+                &fit.aux,
+                numbers,
+                &fit.centers,
+                None,
+                Some((&gamma_pq, None)),
+            )
+        };
         // The points the sums run over, each with the size of its orbit (the sweep's irreducible
         // points, whose group average completes the sums; every point otherwise).
         let points: Vec<(usize, R)> = match sweep {
@@ -507,78 +751,47 @@ impl<R: MolecularReal> Solid<R> {
                 .collect(),
             None => (0..n).map(|g| (g, R::ONE)).collect(),
         };
-        // The kernel is the mean of the Hartree map and its adjoint, and the two differ in their
-        // motion: `(a|dK b)` is not `(b|dK a)` for two different grid functions, so the field
-        // term is the mean of the two orders: `sum_P zp_P F[chi_P]` (`zp` the weight of the fit,
-        // `chi_P` the auxiliary function) and `sum_P chi_P F[zp_P]`.
-        let orders = {
-            let _fields = self.ctx.stage("fit: field contractions");
-            // Both orders share one pass over the images when the memory budget has room for
-            // every batch of the two, one batch at a time otherwise.
-            let batch = es.batch_of(n, naux);
-            let items = 2 * naux.div_ceil(batch);
-            let held = self
-                .ctx
-                .reserve(es.contract_bytes(&self.grid, (batch, items)));
-            es.fields_contract_pairs(
+        // `u_P = R_P` weights the motion of the potentials (the metric does not move on the
+        // grid, so nothing weights the motion of the auxiliary functions themselves).
+        let u = r_sum;
+        for &(g, _) in &points {
+            for p in 0..naux {
+                density[g] += tables.phi[(p, g)] * u[(p, g)];
+            }
+        }
+        let (mut direct, images) = {
+            let _stage = self.ctx.stage("fit: motion, images of the potentials");
+            let (potentials, _) = fit.short(&self.ctx, es.fit_alpha())?;
+            super::ri_virial::image_motion(
                 &self.grid,
-                &[(&tables.chi, &z_sum), (&z_sum, &tables.chi)],
-                sweep,
-                if held.is_ok() { usize::MAX } else { 1 },
+                potentials,
+                &self.weight,
+                (&u, None),
+                &points,
             )
         };
-        for (a, (f, h)) in orders[0].iter().zip(&orders[1]).enumerate() {
-            for g in 0..n {
-                for k in 0..3 {
-                    field[a][g][k] = half * (f[g][k] + h[g][k]);
-                }
-            }
-        }
-        for p in 0..naux {
-            let row = |m: &DMatrix<R>| -> Vec<R> { m.row(p).iter().copied().collect() };
-            let rp = row(&r_sum);
-            let sp = row(&s_sum);
-            let chi_p = row(&tables.chi);
-            let omega_p = row(&omega_all);
-            let psi_p = row(&psi_all);
-            for &(g, _) in &points {
-                density[g] += tables.phi[(p, g)] * (rp[g] - sp[g]) + chi_p[g] * omega_p[g];
-            }
-            for &(g, orbit) in &points {
-                let owner = self.grid.owner[g] as usize;
-                let wp = orbit * self.weight[g] * psi_p[g];
-                for k in 0..3 {
-                    let t = wp * grads[k][(p, g)];
-                    direct[tables.atom[p]][k] -= t;
-                    direct[owner][k] += t;
-                }
-            }
-            if stress {
-                psis.push(psi_p);
-            }
-        }
-        if stress {
-            // The strain derivative of the explicit image sums of the kernel:
-            // `sum_P B(R_P - S_P / 2, chi_P)` with `B(a, b) = v(a + b) - v(a) - v(b)`.
-            let _strain = self.ctx.stage("fit: strain contractions");
-            let cross =
-                es.virial_cross_many(&self.grid, &(&r_sum - &s_sum * half), &tables.chi, sweep);
-            for i in 0..3 {
-                for j in 0..3 {
-                    virial[i][j] += cross[i][j];
-                }
-            }
-            let fit = self.fit.as_ref().expect("the fit is active");
-            let strain = super::ri_virial::image_virial(
+        let (reciprocal, lattice) = {
+            let _stage = self.ctx.stage("fit: motion, reciprocal potentials");
+            es.fit_potential_motion(
                 &self.grid,
-                &fit.orbitals,
+                &fit.aux,
+                numbers,
+                (&u, None),
+                &points,
                 &self.weight,
-                &psis,
-                sweep,
-            )?;
+                stress,
+            )
+        };
+        for (atom, to) in direct.iter_mut().enumerate() {
+            for k in 0..3 {
+                to[k] += reciprocal[atom][k] + from_metric.forces[atom][k];
+            }
+        }
+        let mut direct_virial = [[R::ZERO; 3]; 3];
+        if stress {
             for i in 0..3 {
                 for j in 0..3 {
-                    direct_virial[i][j] += strain[i][j];
+                    direct_virial[i][j] = images[i][j] + lattice[i][j] + from_metric.virial[i][j];
                 }
             }
         }
@@ -645,19 +858,5 @@ impl<R: MolecularReal> Solid<R> {
             }
         }
         Ok(out)
-    }
-
-    /// The gradients of the auxiliary functions at the points: `[k]` is `naux x points`.
-    fn fit_gradients(&self) -> Result<[DMatrix<R>; 3]> {
-        let fit = self
-            .fit
-            .as_ref()
-            .ok_or_else(|| invalid("the basis asks for no density fit"))?;
-        let gamma = [KPoint {
-            fraction: [0.; 3],
-            weight: 1.,
-        }];
-        let sums = bloch::build_orbitals::<R>(&self.ctx, &fit.orbitals, &self.grid, &gamma)?;
-        Ok(std::array::from_fn(|k| sums[0].gradient[k].re.clone()))
     }
 }

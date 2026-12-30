@@ -67,13 +67,13 @@ rows = [
     ),
     timed_run(
         "LiH_ADAPT_VQE_f32_GPU", lih, method="adapt-vqe", precision="float32",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         active_space={"frozen": "auto", "orbitals": 2},
         resources={"device": True}, txt=str(DATA_DIR / "lih_adapt_f32_gpu.log"),
     ),
     timed_run(
         "LiH_ADAPT_VQE_f32_CPU", lih, method="adapt-vqe", precision="float32",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         active_space={"frozen": "auto", "orbitals": 2},
         resources={"device": False}, txt=str(DATA_DIR / "lih_adapt_f32_cpu.log"),
     ),

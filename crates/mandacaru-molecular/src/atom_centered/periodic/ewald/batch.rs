@@ -816,35 +816,6 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             .swap_remove(0)
     }
 
-    /// [`Self::fields_contract_many`] of every `(rho, weights)` pair in one pass over the images,
-    /// `together` batches of densities held at once.
-    pub(in super::super) fn fields_contract_pairs(
-        &self,
-        grid: &PeriodicGrid<R>,
-        pairs: &[(&DMatrix<R>, &DMatrix<R>)],
-        sweep: Option<&Symmetric>,
-        together: usize,
-    ) -> Vec<Vec<Vec<[R; 3]>>> {
-        self.contract_pairs(grid, pairs, (true, false), sweep, together)
-            .into_iter()
-            .map(|(field, _)| field)
-            .collect()
-    }
-
-    /// The bytes [`Self::fields_contract_pairs`] holds for `items` batches of `nb` densities
-    /// each and the shared geometry of one block of points.
-    pub(in super::super) fn contract_bytes(
-        &self,
-        grid: &PeriodicGrid<R>,
-        (nb, items): (usize, usize),
-    ) -> usize {
-        let radial: usize = grid.rules.iter().map(|r| r.radial.len()).sum();
-        let held = 2 * count(self.lmax) * radial + 2 * self.gvectors.len() * grid.rules.len();
-        let images = self.near_all(grid).iter().map(Vec::len).max().unwrap_or(0);
-        let shared = BLOCK * images * 4 * count(self.lmax);
-        (items * nb * held + shared) * std::mem::size_of::<R>()
-    }
-
     /// One image `(atom, delta)` of a point for the field contraction: what depends on the
     /// geometry alone, written into `into`.
     fn field_image(

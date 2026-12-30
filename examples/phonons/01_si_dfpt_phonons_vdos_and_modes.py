@@ -1,7 +1,7 @@
-"""All-electron NAO-AE DFPT phonons, VDOS, thermodynamics, and normal-mode export on diamond Si.
+"""All-electron NAO DFPT phonons, VDOS, thermodynamics, and normal-mode export on diamond Si.
 
 Demonstrates:
-1. Ground-state NAO-AE DFT on diamond silicon.
+1. Ground-state NAO DFT on diamond silicon.
 2. All-electron DFPT on a 2x2x2 q-mesh -> exact real-space IFCs -> dispersion & VDOS.
 3. Gaussian and Blochl linear-tetrahedron VDOS + Debye temperature + harmonic thermodynamics.
 4. Normal-mode visualization of the zone-center optical mode and X-point acoustic mode:
@@ -23,7 +23,7 @@ si = bulk("Si", "diamond", a=5.43)
 calc = Mandacaru(
     method="dft",
     xc="lda",
-    basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+    basis={"name": "NAO", "size": "SZ", "integration_level": 1},
     kpts={"size": (2, 2, 2), "gamma": True},
     symmetry=False,
     txt=str(out_dir / "output.txt"),

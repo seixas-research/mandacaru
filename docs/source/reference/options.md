@@ -160,12 +160,12 @@ bytes.
 
 ### `basis`
 
-*str or dict, default "NAO-AE"*
+*str or dict, default "NAO"*
 
 The basis. A name, a dict with a `"name"` key and options, or a
 mapping from element (symbol, atomic number or `"*"`) to such a name
-or dict, to mix bases per element. Names: `"NAO-AE"` (all-electron numerical
-orbitals; options `size` (as for `NAO`, default `"DZP"`),
+or dict, to mix bases per element. Names: `"NAO"` (all-electron numerical
+orbitals; options `size` (`SZ` to `QZ2P`, default `"DZP"`),
 `diffuse` (number of diffuse shells for anions, default 0), `onset` and `width` in Angstrom,
 `scale`, `extra`, `linear_dependence_tol`, `tail_norm`,
 `points`, `r_max`), a Gaussian recipe name such as `"STO-3G"` (no
@@ -206,7 +206,7 @@ Real-space grid spacing in Angstrom; must be positive and finite
 (`ValueError`). Used when no explicit `grid` is given. For the
 crystal route it sets the grid of the cell.
 
-It is **ignored for `NAO-AE`** (accepted, never an error; the run log says
+It is **ignored for `NAO`** (accepted, never an error; the run log says
 so): the integrals, energies, forces, charges, moments, response and
 excited states of that basis live on atom-centered grids, and no uniform
 grid is built for the calculation. Sampled fields are formed on a grid of
@@ -241,7 +241,7 @@ molecules with complex (spin-orbit or noncollinear) orbitals, in the
 augmentation terms of their Fock and two-electron matrices; DFT-in-DFT
 embedding, in the model handed to the solver; molecular core-level
 spectra, in the core-hole SCF; a PAW-LCAO crystal's Wannier functions; and
-the stress of a crystal measured on a circuit device. NAO-AE DFPT (phonons,
+the stress of a crystal measured on a circuit device. NAO DFPT (phonons,
 VDOS and superconductivity) runs at `"float32"` too, with float32 results.
 
 Refused with `ValueError`: `load_crystal` with a precision other than
@@ -350,8 +350,8 @@ chooses the default PAW-LCAO dataset folder (`pbe-sr` for PBE, HSE06
 and r2SCAN, `lda-sr` otherwise); a dataset generated with another
 functional triggers a warning. A PAW-LCAO crystal takes all of them
 except `reg-pbe` and the double hybrids, which raise
-`NotImplementedError`; for a `NAO-AE` crystal see
-[its guide](../guide/nao_ae.md). There
+`NotImplementedError`; for a `NAO` crystal see
+[its guide](../guide/nao.md). There
 `"hse06"` runs on the k mesh halved by time reversal alone (see
 `symmetry`), with or without spin-orbit coupling; its forces and
 stress are analytic (Rust).
@@ -490,10 +490,10 @@ Options of the molecular Hartree-Fock or Kohn-Sham SCF: `max_iterations`
 (default 300), `tolerance` (default 1e-9), `diis` (default
 `True`), `guesses` (default 3, how many staged starting guesses
 the SCF may try), `symmetrize` (default `False`, below) and `multigrid_scf`
-(default `"auto"`; the `NAO-AE` integration-grid strategy of a Kohn-Sham run:
+(default `"auto"`; the `NAO` integration-grid strategy of a Kohn-Sham run:
 `"off"`, `"cascadic"` or `"vcycle"`, with `"auto"` the V-cycle at
 `integration_level` 2 and single-level below; see
-[the NAO-AE guide](#nao-ae-levels)). A run with nothing to coarsen (Hartree-Fock,
+[the NAO guide](#nao-levels)). A run with nothing to coarsen (Hartree-Fock,
 `integration_level` 0, the reference of an excited state) takes `"cascadic"` or
 `"vcycle"` too: it runs on the target grid and the run log says why. An unknown key raises
 `TypeError` at `run()`. A crystal refuses it (`ValueError`); use
@@ -504,7 +504,7 @@ iteration, $P \leftarrow \frac{1}{|G|}\sum_R U_R P U_R^{\dagger}$, with the exac
 found at 1e-4 bohr (a nearly symmetric geometry can find only a subgroup and be projected
 less; the run log names the group and its order). It restricts the state, it does not clean noise: where the symmetric state is a
 saddle of the unconstrained problem the projected energy is higher. Where the
-plain state is already symmetric (water in the `NAO-AE` `SZ` basis) the energy does not
+plain state is already symmetric (water in the `NAO` `SZ` basis) the energy does not
 move. It is off by default
 because it changes the state wherever the plain SCF left the group. The projected state
 converges when the density, its change and the commutator with the totally symmetric part
@@ -525,7 +525,7 @@ molecule) is refused too, naming the operation and its deviation from orthogonal
 (there is no point group to project onto; a molecule with no symmetry has nothing to
 restore), and so is a molecule whose point group the log writes as `unresolved` (its
 operations are not a group: [the run log](#run-log-symmetry)). The run log writes a `scf_symmetrization` line, naming the group and its order,
-when the SCF uses the group; a `NAO-AE` Kohn-Sham molecule, which sweeps the wedge of its grid
+when the SCF uses the group; a `NAO` Kohn-Sham molecule, which sweeps the wedge of its grid
 instead of projecting, says so there ([the run log](#run-log-reference)).
 
 ### `optimizer`
@@ -585,7 +585,7 @@ raise `ValueError`. It builds the Hamiltonian
 itself, so it cannot be combined with `active_space`, `hamiltonian`, `load_hamiltonian`,
 `native_model`, `n_spatial_orbitals` or `num_particles`. The diagnostics are
 `result.embedding`; a periodic calculation with `kpts` is embedded in the Born-von Karman supercell of
-its mesh (`NAO-AE` or `PAW-LCAO`; `"mlwf"` is `PAW-LCAO`, at either precision)
+its mesh (`NAO` or `PAW-LCAO`; `"mlwf"` is `PAW-LCAO`, at either precision)
 ([embedding](../guide/embedding.md)).
 
 ### `active_space`
@@ -967,7 +967,7 @@ are read off the Hamiltonian as the mapping wrote it, by the search `taper=True`
 it ignores the roughly 1e-10 integral noise of a grid Hamiltonian (terms below 1e-8
 Hartree), drops the noise terms that break a symmetry it found, and reports them in
 `symmetry_sector["cut"]` and on the run log's `state_vector_backend` line. Measured on the
-`NAO-AE` `SZ` basis, H2 goes from 4 determinants to 2, and water (frozen oxygen 1s, six active
+`NAO` `SZ` basis, H2 goes from 4 determinants to 2, and water (frozen oxygen 1s, six active
 orbitals, four plus four electrons) from 225 to 65, with no term dropped. An
 `active_space={"symmetry": True}` run reports the irreps of
 a molecule's active orbitals (the `orbital_irreps` line of the run log), and an `adapt-vqe`
@@ -1017,7 +1017,7 @@ names each generator (`"alpha parity"`, `"beta parity"`, `"total parity"` or
 `"spatial"`; the row reduction can fold a number parity into a spatial generator, which
 then reads `"spatial"`), `spatial` counts the independent spatial ones, and `cut` gives
 `tolerance`, `dropped` and `norm` in Hartree. A run whose dropped 1-norm exceeds 1e-6
-Hartree is refused by name. Measured with the `NAO-AE` `SZ` basis and Jordan-Wigner: H2
+Hartree is refused by name. Measured with the `NAO` `SZ` basis and Jordan-Wigner: H2
 (0.74 Angstrom) goes from 4 qubits to 1. Water (frozen oxygen 1s,
 six active orbitals) goes from 12 qubits to 8, the two number parities plus two
 spatial Z2s (the two mirrors), with no term dropped. A spatial Z2 is found only when the
@@ -1232,7 +1232,7 @@ the qubit count: its problem is built register-free, from Pauli operators only (
 state vector, basis or matrix, up to 50 qubits), so the result has no state and
 density matrices, orbitals, `sparse=True` and the subspace methods refuse
 it with an error naming the operation. Forces are available for `vqe` and
-`adapt-vqe` on a molecule given as `atoms` (`PAW-LCAO` or `NAO-AE`): they are
+`adapt-vqe` on a molecule given as `atoms` (`PAW-LCAO` or `NAO`): they are
 taken from density matrices measured on the device, with a statistical error in
 `force_details` ([how](#forces-variational)). `vasqa` and `valsqa` have no
 force on a circuit device, and a supplied Hamiltonian has none anywhere. `sector="symmetry"` is refused too
@@ -1666,9 +1666,9 @@ Options of the periodic SCF: `max_iterations` (default 300),
 `tolerance` (default 1e-7), `density_tolerance` (default 1e-5),
 `smearing`, `width_ha` (the width in Hartree), `mixing` (default
 0.25), `history` (default 7, the mixing history length) and `eigensolver`.
-A `NAO-AE` crystal also takes `multigrid_scf` (`"auto"`, `"off"`,
+A `NAO` crystal also takes `multigrid_scf` (`"auto"`, `"off"`,
 `"cascadic"`, `"vcycle"`; an explicit mode runs, or the run log says why it
-could not; see [the NAO-AE guide](#nao-ae-levels)).
+could not; see [the NAO guide](#nao-levels)).
 An unknown key raises `TypeError` at `run()`. Ignored for molecules.
 
 ### `eigensolver`
@@ -1867,8 +1867,18 @@ the SCF converges to. Mutually exclusive with `save_state`, `checkpoint` and
 
 *str or dict, optional*
 
-An implicit continuum solvent for a periodic `method="dft"` calculation (the
-self-consistent continuum model with a density-dependent cavity). A preset name
+An implicit continuum solvent (the self-consistent continuum model with a
+density-dependent cavity), for `method="dft"` and, with `basis="NAO"`, for the
+Hartree-Fock and variational methods of a molecule (`"rhf"`, `"uhf"`, `"ghf"`,
+`"vqe"`, `"adapt-vqe"`; a variational method on a spinor reference takes no
+solvent), `"rhf"`, `"uhf"`, `"vqe"` and `"adapt-vqe"` of a bulk crystal,
+and the environment of a crystal embedding. A variational method holds the
+reaction field of its Hartree-Fock reference in the Hamiltonian; its forces (and,
+for a crystal, stress) include the response of that field. A variational method
+of a crystal takes a solvent at `precision="float64"` only and without
+spin-orbit coupling. The continuum box of a molecule is placed from the extremes of its
+coordinates, and the forces include the motion of the box with the atoms that
+set it. A preset name
 (`"water"`, `"ethanol"`, `"methanol"`, `"acetonitrile"`, `"dmso"`, `"chloroform"`,
 `"toluene"`, or `"vacuum"` for none) or a dict that starts from a preset (`"name"`,
 default water) and overrides `eps_static`, `eps_optical`, `surface_tension`,
@@ -1876,7 +1886,10 @@ default water) and overrides `eps_static`, `eps_optical`, `surface_tension`,
 `ValueError` when the calculation runs. The solvation terms come back as
 `result.solvation` (electrostatic, cavitation, ionic and total energy in eV, the
 cavity's surface area, the bulk potential plateau; `None` without a solvent) and as
-the `[IMPLICIT SOLVATION]` run-log block. The solvent is part of the identity of a
+the `[IMPLICIT SOLVATION]` run-log block; for a variational method of a molecule they
+are those of its Hartree-Fock reference, whose reaction field the Hamiltonian holds.
+The excited states of a molecule (`excited_state=`) and their forces run in a
+solvent too, with `"rhf"`, `"uhf"` and `"dft"`. The solvent is part of the identity of a
 state file (`save_state`).
 
 ### `solvent_optical_mode`
@@ -1928,7 +1941,7 @@ The Stern-layer scale factor applied to the cavity's density thresholds for the 
 
 A static external electric field in V/Angstrom, for `method="dft"`, `"rhf"`,
 `"uhf"` and `"ghf"`: a molecule, or a periodic `method="dft"` calculation with
-a PAW-LCAO basis. A `NAO-AE` crystal raises `NotImplementedError`, and a quantum
+a PAW-LCAO basis. A `NAO` crystal raises `NotImplementedError`, and a quantum
 method raises `ValueError`. A periodic calculation with a field cannot be saved
 with `save_state`.
 
@@ -1998,7 +2011,7 @@ wherever `exxdiv_treatment` is. Used by `method="dft"` only.
 
 *dict, optional*
 
-Make the calculation one excited state of a molecule:
+Make the calculation one excited state of a molecule or of an `NAO` crystal:
 `get_potential_energy` returns `E_0 + omega` (the ground state's
 energy plus the excitation energy of the root) and `get_forces` its
 analytic gradient (the relaxed, Z-vector Lagrangian), so an ASE
@@ -2013,21 +2026,14 @@ the state into each new geometry of a scan by the largest overlap of
 its transition density with the previous geometry's, so the state
 keeps its character where two roots cross (its index may then change;
 the run log's `[SCF SUMMARY]` states the root and the overlap). The
-reference is closed-shell or spin-polarized (collinear) Kohn-Sham
-PAW-LCAO with `xc="lda"`, `"pbe"`, `"r2scan"` or `"hse06"`,
-with or without `hubbard_u` (`"hse06"` with it raises), Hartree-Fock PAW-LCAO (`method="rhf"` or
-`"uhf"`: CIS for `"tda"`, TDHF for `"casida"`), or spinor Kohn-Sham
-(a spin-orbit dataset or noncollinear initial moments) with `xc="lda"` or
-`"pbe"` (`spin` unset; the forces need a closed shell or a
-magnetized reference with no spin-orbit dataset: a magnetized reference
-with a spin-orbit dataset, or with `xc="r2scan"` at full polarization (no
-minority spin, such as H2+), raises `NotImplementedError` by name; `"casida"` where both spins flip, a
-reference with electrons of both spins such as H3, has no size limit); other references
-raise `NotImplementedError` by name, a crystal included (among them a spinor
-`xc="hse06"`, `"r2scan"` or rVV10 reference and two-component Hartree-Fock,
-`method="ghf"`, whose excitation energies `get_excitations` gives but whose
-excited-state forces do not exist yet), as does a
-root within 1e-6 Ha of another (a multiplet has no single gradient),
+reference is a PAW-LCAO molecule (Kohn-Sham, Hartree-Fock with CIS for `"tda"`
+and TDHF for `"casida"`, two-component `method="ghf"`, closed shell, open shell
+or spinor), an all-electron (`NAO`) molecule, or an `NAO` crystal,
+collinear or spinor (energy, forces and stress; `examples/excited_states/07_nao_crystal_excited_forces.py`).
+The functionals and combinations each of these takes, and those that raise
+`NotImplementedError` by name (a `PAW-LCAO` crystal among them), are listed in
+[not yet available](#not-yet-available). A
+root within 1e-6 Ha of another raises (a multiplet has no single gradient),
 except on a spinor reference, where such a group takes the mean of its
 roots and their gradients (the state-averaged energy and forces).
 With `vdw="ts"` the dispersion of the ground state is added

@@ -1,6 +1,13 @@
 //! The partition of space among the atoms: the cell functions of Stratmann, Scuseria and Frisch
 //! (Chem. Phys. Lett. 257, 213 (1996)), exactly one near a nucleus and compactly supported.
+//!
+//! The compact support screens the atoms exactly: a factor of the cell of atom `a` is exactly one
+//! when the other atom is farther from the point than [`REACH`] times `a`, and the cell of `a` is
+//! exactly zero when `a` is farther than [`REACH`] times the nearest atom. Only those atoms are
+//! visited, with the bits of the products and sums over all of them.
 const SMOOTH: f64 = 0.64;
+/// `(1 + SMOOTH) / (1 - SMOOTH)`, with a margin for the rounding of the distances.
+const REACH: f64 = (1. + SMOOTH) / (1. - SMOOTH) * (1. + 1e-9);
 
 /// The step function of `mu` in `[-1, 1]`: one for `mu <= -a`, zero for `mu >= a`.
 pub(super) fn step(mu: f64) -> f64 {
@@ -25,6 +32,15 @@ pub(super) fn step_slope(mu: f64) -> f64 {
     -0.5 * slope / SMOOTH
 }
 
+/// The atoms that can matter at a point of distances `r` from the centers, in index order: those
+/// within `REACH^2` of the nearest, and the limit within which a cell is nonzero.
+fn near(r: impl Iterator<Item = f64> + Clone) -> (Vec<(usize, f64)>, f64) {
+    let nearest = r.clone().fold(f64::INFINITY, f64::min);
+    let own = REACH * nearest;
+    let others = REACH * own;
+    (r.enumerate().filter(|&(_, r)| r <= others).collect(), own)
+}
+
 /// The derivative of the normalized weight of atom `owner` at `point` with respect to every
 /// center `b` (three components each), the point being fixed in space (`moves == None`) or
 /// carried by center `moves` (a grid point of that atom).
@@ -43,31 +59,53 @@ pub(super) fn weight_derivatives(
     };
     // r_a, its unit vector from center a to the point.
     let rad: Vec<([f64; 3], f64)> = centers.iter().map(|c| unit(*c, point)).collect();
-    // The unnormalized cell P_a and its derivative with respect to center b.
-    let cell = |a: usize| -> (f64, Vec<[f64; 3]>) {
-        let mut factors = vec![];
-        for c in 0..n {
-            if c == a {
+    let (close, limit) = near(rad.iter().map(|r| r.1));
+    let mut total = 0.;
+    let mut dtotal = vec![[0.; 3]; n];
+    let mut own = (0., vec![[0.; 3]; n]);
+    // The derivative of one cell, nonzero only at the centers listed in `touched`.
+    let mut slope = vec![[0.; 3]; n];
+    let mut marked = vec![false; n];
+    let mut touched: Vec<usize> = vec![];
+    let mut factors: Vec<(usize, f64, f64)> = vec![];
+    for &(a, ra) in &close {
+        // A cell beyond the limit is exactly zero, and so is its derivative.
+        if ra > limit {
+            continue;
+        }
+        factors.clear();
+        for &(c, rc) in &close {
+            if c == a || rc > REACH * ra {
                 continue;
             }
-            let u = (rad[a].1 - rad[c].1) / distances[a][c];
-            factors.push((c, u));
+            let u = (ra - rc) / distances[a][c];
+            factors.push((c, u, step(u)));
         }
-        let value: f64 = factors.iter().map(|&(_, u)| step(u)).product();
-        let mut slope = vec![[0.; 3]; n];
-        for (index, &(c, u)) in factors.iter().enumerate() {
+        let value: f64 = factors.iter().map(|&(_, _, s)| s).product();
+        for (index, &(c, u, _)) in factors.iter().enumerate() {
+            let slope_u = step_slope(u);
+            if slope_u == 0. {
+                continue;
+            }
             let others: f64 = factors
                 .iter()
                 .enumerate()
                 .filter(|&(j, _)| j != index)
-                .map(|(_, &(_, v))| step(v))
+                .map(|(_, &(_, _, s))| s)
                 .product();
-            let ds = step_slope(u) * others;
+            let ds = slope_u * others;
             if ds == 0. {
                 continue;
             }
             let (e, _) = unit(centers[c], centers[a]);
-            for b in 0..n {
+            for b in [Some(a), Some(c), moves.filter(|&m| m != a && m != c)]
+                .into_iter()
+                .flatten()
+            {
+                if !marked[b] {
+                    marked[b] = true;
+                    touched.push(b);
+                }
                 for k in 0..3 {
                     let mut dra = 0.;
                     let mut drc = 0.;
@@ -93,22 +131,21 @@ pub(super) fn weight_derivatives(
                 }
             }
         }
-        (value, slope)
-    };
-    let mut total = 0.;
-    let mut dtotal = vec![[0.; 3]; n];
-    let mut own = (0., vec![[0.; 3]; n]);
-    for a in 0..n {
-        let (v, d) = cell(a);
-        total += v;
-        for b in 0..n {
-            for k in 0..3 {
-                dtotal[b][k] += d[b][k];
-            }
-        }
+        total += value;
         if a == owner {
-            own = (v, d);
+            own.0 = value;
         }
+        for &b in &touched {
+            for k in 0..3 {
+                dtotal[b][k] += slope[b][k];
+            }
+            if a == owner {
+                own.1[b] = slope[b];
+            }
+            slope[b] = [0.; 3];
+            marked[b] = false;
+        }
+        touched.clear();
     }
     (0..n)
         .map(|b| {
@@ -119,7 +156,6 @@ pub(super) fn weight_derivatives(
 
 /// The normalized weight of each atom at `point`, written to `out` (one entry per center).
 pub fn weights(centers: &[[f64; 3]], distances: &[Vec<f64>], point: [f64; 3], out: &mut [f64]) {
-    let n = centers.len();
     let r: Vec<f64> = centers
         .iter()
         .map(|c| {
@@ -129,12 +165,17 @@ pub fn weights(centers: &[[f64; 3]], distances: &[Vec<f64>], point: [f64; 3], ou
                 .sqrt()
         })
         .collect();
+    let (close, limit) = near(r.iter().copied());
+    out.fill(0.);
     let mut total = 0.;
-    for a in 0..n {
+    for &(a, ra) in &close {
+        if ra > limit {
+            continue;
+        }
         let mut cell = 1.;
-        for b in 0..n {
-            if a != b {
-                cell *= step((r[a] - r[b]) / distances[a][b]);
+        for &(b, rb) in &close {
+            if a != b && rb <= REACH * ra {
+                cell *= step((ra - rb) / distances[a][b]);
                 if cell == 0. {
                     break;
                 }

@@ -7,7 +7,7 @@
 //! carry the vector potential, so the current is the one of the momentum `p + A` (the response
 //! of [`super::super::super::response`] has the same velocity). The step is the enforced
 //! time-reversal scheme of the collinear propagation.
-use super::{RealTime, Request};
+use super::{level_width, RealTime, Request};
 use crate::atom_centered::periodic::bloch::Cx;
 use crate::atom_centered::periodic::solid::{
     fock::{average_scalar, average_vector},
@@ -34,12 +34,12 @@ impl<R: MolecularReal> Solid<R> {
         let definition = mandacaru_models::functional(&options.functional)?;
         if definition.nonlocal_b.is_some() || definition.semilocal.meta() {
             return Err(invalid(
-                "the real-time propagation of a spinor NAO-AE crystal is built for LDA, GGA and hybrid functionals (meta-GGA and rVV10 need the gauge-invariant kinetic density and the nonlocal kernel)",
+                "the real-time propagation of a spinor NAO crystal is built for LDA, GGA and hybrid functionals (meta-GGA and rVV10 need the gauge-invariant kinetic density and the nonlocal kernel)",
             ));
         }
         if self.has_hubbard() {
             return Err(invalid(
-                "the real-time propagation of a spinor NAO-AE crystal has no +U shells yet: use a crystal without hubbard_u",
+                "the real-time propagation of a spinor NAO crystal has no +U shells yet: use a crystal without hubbard_u",
             ));
         }
         let gradient = definition.semilocal.gradient();
@@ -49,7 +49,7 @@ impl<R: MolecularReal> Solid<R> {
             && (self.kpoints.len() != 1 || self.kpoints[0].fraction.iter().any(|f| f.abs() > 1e-12))
         {
             return Err(invalid(
-                "the exact exchange of a NAO-AE crystal is built for the Gamma point: fold the mesh into a supercell",
+                "the exact exchange of a NAO crystal is built for the Gamma point: fold the mesh into a supercell",
             ));
         }
         self.es.cache_images();
@@ -203,7 +203,8 @@ impl<R: MolecularReal> Solid<R> {
             }
             Ok(next)
         };
-        let volume = self.grid.cell.volume;
+        // The cell as given: the current per volume of the linear response.
+        let volume = self.grid.cell.given_volume();
         let inverse_volume = R::constant(1. / volume);
         let current_of = |c: &[Matrix<R>]| -> [f64; 3] {
             let mut j = [R::ZERO; 3];
@@ -285,6 +286,9 @@ impl<R: MolecularReal> Solid<R> {
             electrons: electrons.report(),
             diamagnetic: diamagnetic.report(),
             passes,
+            width: level_width(&state.eigenvalues, &state.occupations),
+            kpoints: nk,
+            operations: self.sym.as_ref().map_or(1, |s| s.len()),
         })
     }
 }

@@ -1,6 +1,6 @@
-//! All-electron `NAO-AE` X-ray Absorption Spectroscopy (XAS / XANES) for isolated molecules,
+//! All-electron `NAO` X-ray Absorption Spectroscopy (XAS / XANES) for isolated molecules,
 //! plus shared core-shell AO identification and Löwdin core-subspace localization helpers used by
-//! both molecular and periodic `NAO-AE` XAS.
+//! both molecular and periodic `NAO` XAS.
 //!
 //! Supports ground-state (`gs`, `gs1s`, `gs2p`, ...), half-core-hole Slater transition potential
 //! (`hch1s`, `hch2p`, ...), full-core-hole (`fch1s`, ...), and excited core-hole (`xch1s`, ...)
@@ -44,8 +44,8 @@ fn min_z_for_subshell(subshell: (usize, usize)) -> usize {
     }
 }
 
-/// Identify the exact AO indices of core subshell `(n_c, l_c)` on `absorbing_atom` in a `NAO-AE`
-/// basis. In `nao_ae::build_species`, minimal atomic shells are ordered first by ascending `n`
+/// Identify the exact AO indices of core subshell `(n_c, l_c)` on `absorbing_atom` in a `NAO`
+/// basis. In `nao::build_species`, minimal atomic shells are ordered first by ascending `n`
 /// for each `l`, with `2*l + 1` consecutive orbitals per shell.
 pub fn core_shell_ao_indices(
     basis: &Basis,
@@ -237,7 +237,7 @@ pub fn normalize_polarization(pol: Option<[f64; 3]>) -> Result<Option<[f64; 3]>>
 }
 
 /// Scaled-ZORA factor `1 / (1 + S_p)` for orthonormal-frame orbitals `c_ortho` (`m x ncols`)
-/// of a molecular `NAO-AE` engine (returns `1.0` for all orbitals when nonrelativistic).
+/// of a molecular `NAO` engine (returns `1.0` for all orbitals when nonrelativistic).
 fn scaled_zora_factors<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     c_ortho: &DMatrix<Complex<R>>,
@@ -364,7 +364,7 @@ impl<R: MolecularReal> Drop for SymmetryPause<'_, R> {
     }
 }
 
-/// Run a MOM-constrained core-hole SCF for a collinear molecular `NAO-AE` state, returning
+/// Run a MOM-constrained core-hole SCF for a collinear molecular `NAO` state, returning
 /// `(coefficients, eigenvalues, occupations)` per spin channel (orthonormal frame).
 #[allow(clippy::type_complexity)]
 fn run_collinear_core_hole_scf<R: MolecularReal>(
@@ -569,7 +569,7 @@ fn run_collinear_core_hole_scf<R: MolecularReal>(
     Ok((coeffs, energies, final_occs))
 }
 
-/// Compute all-electron molecular `NAO-AE` XAS / XANES spectrum (length gauge, with optional
+/// Compute all-electron molecular `NAO` XAS / XANES spectrum (length gauge, with optional
 /// MOM core-hole SCF, scaled-ZORA core energies, and spin-orbit $L_{2,3}$-edge splitting).
 pub fn molecular_xas<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
@@ -578,7 +578,7 @@ pub fn molecular_xas<R: MolecularReal>(
 ) -> Result<XasResult> {
     let Some(engine) = integrals.atomic.as_ref() else {
         return Err(Error::Unsupported(
-            "molecular XAS / XANES requires the all-electron NAO-AE basis (or a periodic PAW-LCAO box)".into(),
+            "molecular XAS / XANES requires the all-electron NAO basis (or a periodic PAW-LCAO box)".into(),
         ));
     };
     let numbers = integrals.geometry.numbers();
@@ -601,7 +601,7 @@ pub fn molecular_xas<R: MolecularReal>(
     let (coeffs, energies, occs) = if request.core_hole.hole > 0.0 {
         if spinor {
             return Err(Error::Unsupported(
-                "molecular NAO-AE spinor XAS currently supports ground-state ('gs'/'gs2p') SOC spectra; use collinear DFT for core-hole MOM SCF".into(),
+                "molecular NAO spinor XAS currently supports ground-state ('gs'/'gs2p') SOC spectra; use collinear DFT for core-hole MOM SCF".into(),
             ));
         }
         let _pause = SymmetryPause::new(engine);

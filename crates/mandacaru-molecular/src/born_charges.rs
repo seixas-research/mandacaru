@@ -1,4 +1,4 @@
-//! Born effective charge tensors $Z^*_{\kappa,\alpha\beta}$ for isolated molecules (`NAO-AE`,
+//! Born effective charge tensors $Z^*_{\kappa,\alpha\beta}$ for isolated molecules (`NAO`,
 //! `PAW-LCAO`, and Gaussian bases).
 //!
 //! Conventions (atomic units, elementary charge $e = 1$):

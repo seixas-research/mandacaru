@@ -32,7 +32,7 @@ calc = Mandacaru(
     xc="pbe",
     # A coarse k mesh keeps the response within its 3 GB limit and the run in minutes; raise it
     # (and check the memory) to converge the frequencies.
-    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
+    basis={"name": "NAO", "size": "DZP", "integration_level": 1},
     kpts={"size": (2, 2, 2), "gamma": True},
     smearing={"method": "fermi-dirac", "width": 0.0},
     txt=os.path.join(DATA, "bn_ir_raman_nac.txt"),

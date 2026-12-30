@@ -53,10 +53,7 @@ impl<R: MolecularReal + FiniteReal> DensityQuadrature<R> {
             let grid = PeriodicGrid {
                 cell: self.cell.clone(),
                 rules: vec![],
-                sphere: Sphere {
-                    direction: vec![],
-                    weight: vec![],
-                },
+                sphere: Sphere::single(vec![], vec![]),
                 images: vec![],
                 image_of: vec![],
                 points: chunk.to_vec(),
@@ -173,10 +170,8 @@ impl<R: MolecularReal + FiniteReal> DensityQuadrature<R> {
                     }
                     low = high;
                 }
-                let one_direction = Sphere {
-                    direction: vec![self.sphere.direction[d]],
-                    weight: vec![self.sphere.weight[d]],
-                };
+                let one_direction =
+                    Sphere::single(vec![self.sphere.direction[d]], vec![self.sphere.weight[d]]);
                 let table = rule_blocks(center, &ray, &one_direction, &self.images, a);
                 for (k, block) in table.iter().enumerate() {
                     if let Some(&(_, share, _)) = block.first() {

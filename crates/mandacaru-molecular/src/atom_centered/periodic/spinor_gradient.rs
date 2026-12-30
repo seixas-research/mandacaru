@@ -89,6 +89,9 @@ struct Prep<R: MolecularReal> {
     gradient: bool,
     nuclear_fields: Vec<Vec<[R; 3]>>,
     hartree_fields: Vec<Vec<[R; 3]>>,
+    /// The nuclear and Hartree fields contracted with the density (float64); the dense
+    /// fields above are then empty.
+    sources: Option<super::ewald::ForceSources<R>>,
     used: Vec<Vec<usize>>,
     wf: Vec<Vec<R>>,
     comp: Vec<[DMatrix<C<R>>; 2]>,
@@ -265,12 +268,22 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                 .flux
                 .first()
                 .is_some_and(|f| f.iter().all(|c| c.len() == n));
-            let nuclear_fields = if part.nuclear() {
+            let sources = solid.es.force_sources(
+                grid,
+                part.nuclear().then_some(&solid.charges[..]),
+                part.hartree().then_some(&state.adjoint_density[..]),
+                gsym,
+            );
+            let nuclear_fields = if sources.is_some() {
+                vec![]
+            } else if part.nuclear() {
                 solid.es.nuclear_fields_at(grid, &solid.charges, gsym)
             } else {
                 vec![vec![[R::ZERO; 3]; n]; atoms]
             };
-            let hartree_fields = if part.hartree() {
+            let hartree_fields = if sources.is_some() {
+                vec![]
+            } else if part.hartree() {
                 solid
                     .es
                     .hartree_fields_at(grid, &state.adjoint_density, gsym)
@@ -332,6 +345,7 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                 gradient,
                 nuclear_fields,
                 hartree_fields,
+                sources,
                 used,
                 wf,
                 comp,
@@ -342,7 +356,9 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
         .collect::<Result<Vec<_>>>()?;
     let sorted_images = sorted_images_by_atom(grid);
     let chunk = 256;
-    type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3]);
+    // A chunk's gradient and tensor, and per pass the weighted density at its points (empty
+    // where the fields are dense).
+    type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3], Vec<Vec<R>>);
     let tasks: Vec<(usize, usize)> = sets
         .iter()
         .enumerate()
@@ -430,6 +446,16 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                     })
                 })
                 .collect();
+            // The reciprocal part of the total field of the atoms at the chunk's points.
+            let totals: Vec<Option<&[[R; 3]]>> = preps
+                .iter()
+                .map(|p| {
+                    let source = p.sources.as_ref().filter(|_| set.global);
+                    source.map(|s| s.total_fields(first, count))
+                })
+                .collect();
+            let mut weighted: Vec<Vec<R>> = vec![vec![]; preps.len()];
+            let mut near = vec![[R::ZERO; 3]; atoms];
             for g in 0..count {
                 // The position in the sweep (the index of the fields) and the grid point.
                 let pos = first + g;
@@ -726,15 +752,31 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                     // the bands.
                     let rho_g = bands_rho.as_ref().map_or(rho_g, |r| r[point]);
                     let wr = w * rho_g;
-                    for j in 0..3 {
-                        let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
-                        for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
-                            nuc_total += prep.nuclear_fields[a][pos][j];
-                            hart_total += prep.hartree_fields[a][pos][j];
-                            dedr[a][j] -= wr * prep.nuclear_fields[a][pos][j]
-                                + half * wr * prep.hartree_fields[a][pos][j];
+                    if let (Some(source), Some(total)) = (&prep.sources, &totals[ip]) {
+                        let at = (pos, point);
+                        solid
+                            .es
+                            .near_fields(grid, source, at, sweep.is_some(), &mut near);
+                        weighted[ip].push(wr);
+                        for j in 0..3 {
+                            let mut field = total[g][j];
+                            for a in 0..atoms {
+                                field += near[a][j];
+                                dedr[a][j] -= wr * near[a][j];
+                            }
+                            dedr_other[owner][j] += wr * field;
                         }
-                        dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
+                    } else {
+                        for j in 0..3 {
+                            let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
+                            for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
+                                nuc_total += prep.nuclear_fields[a][pos][j];
+                                hart_total += prep.hartree_fields[a][pos][j];
+                                dedr[a][j] -= wr * prep.nuclear_fields[a][pos][j]
+                                    + half * wr * prep.hartree_fields[a][pos][j];
+                            }
+                            dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
+                        }
                     }
                     if let Some(solv) = &state.solvation {
                         for j in 0..3 {
@@ -782,13 +824,17 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                     dedr[a][k] += dedr_other[a][k];
                 }
             }
-            Ok((dedr, vir))
+            Ok((dedr, vir, weighted))
         })
         .collect();
     let mut total = vec![[R::ZERO; 3]; atoms];
     let mut vir = [[R::ZERO; 3]; 3];
+    let mut weighted: Vec<Vec<R>> = vec![vec![]; preps.len()];
     for part in parts {
-        let (d, v) = part?;
+        let (d, v, own) = part?;
+        for (all, chunk) in weighted.iter_mut().zip(own) {
+            all.extend(chunk);
+        }
         for a in 0..atoms {
             for k in 0..3 {
                 total[a][k] += d[a][k];
@@ -805,6 +851,19 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
         for (t, d) in total.iter_mut().zip(&ex.direct) {
             for k in 0..3 {
                 t[k] += d[k];
+            }
+        }
+    }
+    // Every atom's share of the reciprocal fields, against the density of the whole sweep
+    // (the global set, whose chunks come in the order of its points).
+    for (prep, weights) in preps.iter().zip(&weighted) {
+        if let Some(source) = prep.sources.as_ref().filter(|_| !weights.is_empty()) {
+            let sym = sets.iter().find(|s| s.global).and_then(|s| s.sym);
+            let fields = solid.es.contracted_fields(grid, source, sym, weights);
+            for (t, f) in total.iter_mut().zip(fields) {
+                for k in 0..3 {
+                    t[k] -= f[k];
+                }
             }
         }
     }

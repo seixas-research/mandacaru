@@ -14,7 +14,7 @@ from mandacaru import Mandacaru
 
 atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, .74]], cell=[5, 5, 5])
 atoms.center()
-atoms.calc = Mandacaru(method="dft", xc="r2scan", basis="NAO-AE", grid_spacing=.35,
+atoms.calc = Mandacaru(method="dft", xc="r2scan", basis="NAO", grid_spacing=.35,
                        parallelization={"threads": 2},
                        resources={"memory_limit_bytes": 512 * 1024**2})
 energy = atoms.get_potential_energy()   # eV, including nuclear repulsion

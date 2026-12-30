@@ -15,7 +15,7 @@ fn spec(size: u8) -> String {
     // Size index: 0 is SZ, 1 is DZP, 2 is TZ2P (zetas, polarization shells).
     let (zeta, pol) = (size + 1, size);
     format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{pol},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null}}"#
     )
 }
 
@@ -309,7 +309,7 @@ fn the_spinor_lift_of_a_half_turn_squares_to_minus_one() {
     assert_eq!(kinds, vec![OperationKind::Unitary, OperationKind::Unitary]);
 }
 
-/// The Kohn-Sham energy of aligned NAO-AE water through the molecular driver, with the point
+/// The Kohn-Sham energy of aligned NAO water through the molecular driver, with the point
 /// group imposed (`ScfOptions::symmetrize`: the projection and the sweeps over the wedge) or not.
 fn driver_water(symmetrize: bool, unrestricted: bool) -> (f64, usize, f64) {
     use mandacaru_math::SpatialGrid;
@@ -324,7 +324,7 @@ fn driver_water(symmetrize: bool, unrestricted: bool) -> (f64, usize, f64) {
     )
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
-    let spec = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1,"relativity":"none"}"#;
+    let spec = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":1,"relativity":"none"}"#;
     let integrals =
         MolecularIntegrals::<f64>::new(&ctx, geometry, grid, spec, "spectral", None).unwrap();
     let started = Instant::now();
@@ -461,7 +461,7 @@ fn spinor_molecule(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     );
     mandacaru_molecular::MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None)
         .unwrap()
@@ -690,7 +690,7 @@ fn water_force(
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
     let polarization = zeta - 1;
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":{zeta},"n_polarization":{polarization},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"none"}}"#
+        r#"{{"name":"NAO","n_zeta":{zeta},"n_polarization":{polarization},"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"none"}}"#
     );
     let integrals =
         MolecularIntegrals::<f64>::new(&ctx, geometry, grid, &spec, "spectral", None).unwrap();

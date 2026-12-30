@@ -112,6 +112,15 @@ pub enum Eri<R: MolecularReal = f64> {
         pivots: Buffer<usize>,
         kept: Vec<usize>,
     },
+    /// A pair matrix with negative eigenvalues, factored with their sign: the factored base of
+    /// its positive part minus the squares of the symmetric `m x m` matrices of its negative part,
+    /// `(pq|rs) = sum_P L^P_pq L^P_rs - sum_Q N^Q_pq N^Q_rs`, all in the scalar `R`.
+    Signed {
+        m: usize,
+        positive: Arc<Eri<R>>,
+        negative: Vec<DMatrix<R>>,
+        memory: Reservation,
+    },
 }
 /// The pivots of a fixed-pivot Cholesky factorization of the packed pair matrix (`pair(p, r)`
 /// indices of the orthonormal frame) and its triangle: `W[S,S] = T T^T` with `T` lower triangular
@@ -193,6 +202,11 @@ impl<R: MolecularReal> Eri<R> {
                 augmentation_rank: Some(correction.len()),
                 cholesky: base.report().cholesky,
             },
+            Self::Signed { positive, .. } => EriReport {
+                representation: "cholesky+signed",
+                augmentation_rank: None,
+                cholesky: positive.report().cholesky,
+            },
             Self::Packed { .. } => EriReport {
                 representation: "packed",
                 augmentation_rank: None,
@@ -217,7 +231,7 @@ impl<R: MolecularReal> Eri<R> {
             Self::Cholesky { rank, pivots, .. } => Some(&pivots.as_slice()[..*rank]),
             Self::Translated { stored, pivots, .. } => Some(&pivots.as_slice()[..*stored]),
             Self::Augmented { base, .. } => base.pivots(),
-            Self::Packed { .. } => None,
+            Self::Packed { .. } | Self::Signed { .. } => None,
         }
     }
     /// The fixed-pivot plan of a Cholesky base (through an augmentation): the packed pivot pairs
@@ -274,6 +288,9 @@ impl<R: MolecularReal> Eri<R> {
             Self::Packed { .. } => Err(mandacaru_math::Error::Unsupported(
                 "a packed Coulomb table has no pivots to differentiate".into(),
             )),
+            Self::Signed { .. } => Err(mandacaru_math::Error::Unsupported(
+                "a signed Coulomb factorization has no pivot plan to differentiate".into(),
+            )),
         }
     }
     /// The eigenvalues kept per orbit of a factorization stored per translation orbit.
@@ -281,7 +298,7 @@ impl<R: MolecularReal> Eri<R> {
         match self {
             Self::Translated { kept, .. } => Some(kept),
             Self::Augmented { base, .. } => base.kept(),
-            Self::Cholesky { .. } | Self::Packed { .. } => None,
+            Self::Cholesky { .. } | Self::Packed { .. } | Self::Signed { .. } => None,
         }
     }
     pub fn m(&self) -> usize {
@@ -289,7 +306,8 @@ impl<R: MolecularReal> Eri<R> {
             Self::Packed { m, .. }
             | Self::Cholesky { m, .. }
             | Self::Translated { m, .. }
-            | Self::Augmented { m, .. } => *m,
+            | Self::Augmented { m, .. }
+            | Self::Signed { m, .. } => *m,
         }
     }
     /// How many Cholesky factors a factored base has (`None` for a packed table or an
@@ -298,7 +316,7 @@ impl<R: MolecularReal> Eri<R> {
         match self {
             Self::Cholesky { rank, .. } => Some(*rank),
             Self::Translated { columns, .. } => Some(columns.len()),
-            Self::Packed { .. } | Self::Augmented { .. } => None,
+            Self::Packed { .. } | Self::Augmented { .. } | Self::Signed { .. } => None,
         }
     }
     /// Cholesky factor `column` of a factored base as the symmetric `m x m` matrix `L_pq`
@@ -326,7 +344,9 @@ impl<R: MolecularReal> Eri<R> {
                     factors.as_slice()[pair(back[p], back[q]) * stored + o]
                 })
             }
-            Self::Packed { .. } | Self::Augmented { .. } => DMatrix::zeros(0, 0),
+            Self::Packed { .. } | Self::Augmented { .. } | Self::Signed { .. } => {
+                DMatrix::zeros(0, 0)
+            }
         }
     }
     pub fn value(&self, p: usize, q: usize, r: usize, s: usize) -> R {
@@ -336,6 +356,11 @@ impl<R: MolecularReal> Eri<R> {
             Self::Augmented {
                 base, correction, ..
             } => base.value(p, q, r, s) + R::constant(correction.value(p, r, q, s)),
+            Self::Signed {
+                positive, negative, ..
+            } => negative
+                .iter()
+                .fold(positive.value(p, q, r, s), |v, l| v - l[(p, r)] * l[(q, s)]),
             Self::Packed { values, .. } => values.as_slice()[pair(a, b)],
             Self::Cholesky { rank, factors, .. } => with_rows!(factors.rows(), |rows| {
                 (0..*rank)
@@ -489,7 +514,7 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     /// The PAW-LCAO supercell this Hamiltonian was built from (`molecular::periodic::paw`);
     /// `None` for every other kind.
     pub paw_supercell: Option<Arc<PawSupercellSource<R>>>,
-    /// The atom-centered engine of an all-electron numerical-orbital basis (`NAO-AE`): its
+    /// The atom-centered engine of an all-electron numerical-orbital basis (`NAO`): its
     /// overlap, kinetic, nuclear, Hartree, exchange-correlation and two-electron terms are
     /// formed there, not on the uniform grid. `None` for every other basis.
     pub atomic: Option<Arc<crate::atom_centered::Engine<R>>>,
@@ -504,8 +529,11 @@ pub struct MolecularIntegrals<R: MolecularReal = f64> {
     /// Optional uniform external electric field `(field_ha_bohr, origin_bohr)` applied to `one`
     /// and `nuclear` via [`crate::nlo::apply_electric_field`]; `None` at zero field.
     pub electric_field: Option<([f64; 3], [f64; 3])>,
-    /// Optional implicit continuum solvent workspace (SCCS-GPE reaction field) for `NAO-AE` molecules.
+    /// Optional implicit continuum solvent workspace (SCCS-GPE reaction field) for `NAO` molecules.
     pub solvent: Option<std::sync::Arc<crate::solvation::MolecularSolvation>>,
+    /// The frozen reaction field of a solvated Hartree-Fock reference, already in `one` and
+    /// `nuclear` (`solvated_hartree_fock`); `solvent` is then `None`.
+    pub(crate) reaction: Option<std::sync::Arc<crate::solvation::ReactionField<R>>>,
     _matrices: Reservation,
 }
 mod atomic;
@@ -829,12 +857,12 @@ impl MolecularIntegrals {
         }
         if basis.atomic_grid.is_some() {
             if corrections.is_some() || periodic.is_some() {
-                return Err(invalid("NAO-AE is an isolated all-electron basis"));
+                return Err(invalid("NAO is an isolated all-electron basis"));
             }
             return Self::build_atomic(ctx, (geometry, grid, basis), (kinetic, cholesky));
         }
         if geometry.has_ghosts() {
-            return Err(invalid("ghost atoms are built for the NAO-AE basis only"));
+            return Err(invalid("ghost atoms are built for the NAO basis only"));
         }
         let m = basis.orbitals.len();
         let g = grid.index.points();
@@ -1128,6 +1156,7 @@ impl MolecularIntegrals {
             spin_orbit: Default::default(),
             electric_field: None,
             solvent: None,
+            reaction: None,
             _matrices: matrices,
         })
     }
@@ -1238,14 +1267,14 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             (None, None, None) => HamiltonianKind::AllElectronMolecule,
         }
     }
-    /// Attach an implicit continuum solvent model (`NAO-AE` molecules only).
+    /// Attach an implicit continuum solvent model (`NAO` molecules only).
     pub fn with_solvent(
         mut self,
         model: mandacaru_periodic::solvation::SolventModel,
     ) -> Result<Self> {
         if self.atomic.is_none() {
             return Err(mandacaru_math::Error::Unsupported(
-                "molecular implicit solvation is implemented for the NAO-AE basis (use basis='NAO-AE', or a periodic box with PAW-LCAO)".into(),
+                "molecular implicit solvation is implemented for the NAO basis (use basis='NAO', or a periodic box with PAW-LCAO)".into(),
             ));
         }
         let centers = self.geometry.positions();
@@ -1532,14 +1561,12 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         }
         if basis.atomic_grid.is_some() {
             if corrections.is_some() || periodic.is_some() {
-                return Err(invalid(
-                    "NAO-AE is an all-electron basis without corrections",
-                ));
+                return Err(invalid("NAO is an all-electron basis without corrections"));
             }
             return Self::build_atomic(ctx, (geometry, grid, basis), (kinetic, cholesky));
         }
         if geometry.has_ghosts() {
-            return Err(invalid("ghost atoms are built for the NAO-AE basis only"));
+            return Err(invalid("ghost atoms are built for the NAO basis only"));
         }
         let m = basis.orbitals.len();
         let g = grid.index.points();
@@ -1868,6 +1895,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             spin_orbit: Default::default(),
             electric_field: None,
             solvent: None,
+            reaction: None,
             _matrices: matrices,
         })
     }

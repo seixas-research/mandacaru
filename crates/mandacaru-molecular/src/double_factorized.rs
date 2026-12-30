@@ -52,6 +52,7 @@ use super::integrals::{packed_len, pair, unpack_pair, Eri, DEFAULT_CHOLESKY_TOLE
 use super::{invalid, real::MolecularReal};
 use mandacaru_algebra::{Encoding, MomentumBlocks, Operator, Term};
 use mandacaru_math::linalg::real_eigen;
+use mandacaru_math::storage::Precision;
 use mandacaru_math::{product, raised_tolerance, Context, Error, Reservation, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
@@ -125,6 +126,78 @@ pub(crate) fn pair_eri<R: MolecularReal>(
         }
     }
     Eri::Packed { m: n, values }.cholesky(ctx, DEFAULT_CHOLESKY_TOLERANCE_HA / 10.)
+}
+
+/// The largest negative eigenvalue of a pair matrix, relative to its largest, that is taken as the
+/// quadrature error of the integrals; anything larger is refused.
+const DISCRETIZATION_DEFECT: f64 = 1e-2;
+
+/// [`pair_eri`] for integrals that are differentiated as they stand (a crystal's variational
+/// force). The quadrature of an atom-centered grid does not give the cell average of a potential
+/// exactly, so the discrete Coulomb pair matrix is positive semidefinite only to that error. The
+/// energy is that of the tensor itself, so a pair matrix with a negative eigenvalue is factored
+/// with its sign ([`Eri::Signed`]): the Cholesky factors of its positive part, and the
+/// eigenvectors of its negative part.
+///
+/// Float64 takes this route only where [`pair_eri`] refuses the matrix. A float32 Cholesky accepts
+/// (its slack is that of its rounding) and drops the negative part, which the reconstruction of the
+/// variational energy does not accept, so float32 takes it for every eigenvalue below the pivot
+/// floor [`MolecularReal::CHOLESKY_FLOOR`], the least that the factorization resolves.
+pub(crate) fn response_eri<R: MolecularReal>(
+    ctx: &Context,
+    n: usize,
+    value: impl Fn(usize, usize, usize, usize) -> R,
+) -> Result<Eri<R>> {
+    let factored = pair_eri(ctx, n, &value);
+    if factored.is_ok() && R::precision() == Precision::Float64 {
+        return factored;
+    }
+    let pairs = packed_len(n)?;
+    let _memory = ctx.reserve(product(&[pairs, pairs, 4, std::mem::size_of::<R>()])?)?;
+    let matrix = DMatrix::from_fn(pairs, pairs, |a, b| {
+        let (p, r) = unpack_pair(a.max(b));
+        let (q, s) = unpack_pair(a.min(b));
+        value(p, r, q, s)
+    });
+    let (eigenvalues, vectors) = real_eigen(matrix)?;
+    let (Some(&lowest), Some(&highest)) = (eigenvalues.first(), eigenvalues.last()) else {
+        return factored;
+    };
+    let resolved = if factored.is_ok() {
+        R::CHOLESKY_FLOOR
+    } else {
+        R::ZERO
+    };
+    if lowest >= -resolved || -lowest > R::constant(DISCRETIZATION_DEFECT) * highest {
+        return factored;
+    }
+    let mut values = ctx.allocate::<R>(packed_len(pairs)?)?;
+    for (l, &e) in eigenvalues.iter().enumerate().filter(|(_, &e)| e > R::ZERO) {
+        for a in 0..pairs {
+            for b in 0..=a {
+                values.as_mut_slice()[pair(a, b)] += e * vectors[(a, l)] * vectors[(b, l)];
+            }
+        }
+    }
+    let positive =
+        Eri::Packed { m: n, values }.cholesky(ctx, DEFAULT_CHOLESKY_TOLERANCE_HA / 10.)?;
+    let below = eigenvalues.iter().filter(|&&e| e < R::ZERO).count();
+    let memory = ctx.reserve(product(&[below, n, n, std::mem::size_of::<R>()])?)?;
+    let negative = eigenvalues
+        .iter()
+        .enumerate()
+        .filter(|(_, &e)| e < R::ZERO)
+        .map(|(l, &e)| {
+            let scale = nalgebra::ComplexField::sqrt(-e);
+            DMatrix::from_fn(n, n, |p, r| vectors[(pair(p, r), l)] * scale)
+        })
+        .collect();
+    Ok(Eri::Signed {
+        m: n,
+        positive: Arc::new(positive),
+        negative,
+        memory,
+    })
 }
 
 /// The kept eigenvalue and the dropped one of a leaf nearest in magnitude, `(t, s, gap)` with the
@@ -969,6 +1042,15 @@ fn visit<R: MolecularReal>(
                     let block = factor.block(&wide, &wide) * weight.abs().sqrt();
                     push(block.map(R::constant), R::constant(weight.signum()), true);
                 }
+            }
+            Ok(())
+        }
+        Eri::Signed {
+            positive, negative, ..
+        } => {
+            visit(positive, c, push)?;
+            for factor in negative {
+                push(c.transpose() * factor * c, -R::ONE, false);
             }
             Ok(())
         }

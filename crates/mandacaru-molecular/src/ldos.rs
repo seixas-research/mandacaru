@@ -1,5 +1,5 @@
 //! Energy-windowed real-space Local Density of States (LDOS) and Tersoff–Hamann
-//! Scanning Tunneling Microscopy (STM) simulation for both molecular and periodic `NAO-AE` DFT.
+//! Scanning Tunneling Microscopy (STM) simulation for both molecular and periodic `NAO` DFT.
 //!
 //! Features:
 //! - Energy-windowed LDOS:
@@ -8,7 +8,7 @@
 //!   W(\epsilon_{n\mathbf{k}}; E_{\min}, E_{\max}, \sigma)$$
 //!   with hard step ($\Theta$), Gaussian edge smearing ($\operatorname{erfc}$), or Fermi–Dirac edge
 //!   smearing, optional Fermi-level referencing, and spin-resolved (`channels`) + total output.
-//! - Direct evaluation on converged periodic `NAO-AE` [`Held`] states (zero SCF re-runs) and
+//! - Direct evaluation on converged periodic `NAO` [`Held`] states (zero SCF re-runs) and
 //!   converged molecular [`MeanField`] states.
 //! - Real-space 3D volumetric export to standard Gaussian `.cube` and XCrySDen `.xsf` formats
 //!   via [`mandacaru_math::volumetric::Field::write`].
@@ -198,7 +198,7 @@ impl LdosGrid {
     }
 }
 
-/// Evaluate periodic `NAO-AE` LDOS per spin channel at arbitrary Cartesian points `points` (Bohr)
+/// Evaluate periodic `NAO` LDOS per spin channel at arbitrary Cartesian points `points` (Bohr)
 /// from a converged collinear [`State`] without re-running SCF.
 pub fn periodic_collinear_ldos_at<R: MolecularReal>(
     solid: &Solid<R>,
@@ -359,7 +359,7 @@ pub fn periodic_collinear_ldos_at<R: MolecularReal>(
     Ok((eval_points(points), [lo, hi]))
 }
 
-/// Evaluate periodic `NAO-AE` spinor LDOS (total $|\psi_\uparrow|^2 + |\psi_\downarrow|^2$)
+/// Evaluate periodic `NAO` spinor LDOS (total $|\psi_\uparrow|^2 + |\psi_\downarrow|^2$)
 /// at arbitrary Cartesian points `points` (Bohr) from a converged [`SpinorState`].
 pub fn periodic_spinor_ldos_at<R: MolecularReal>(
     solid: &Solid<R>,
@@ -479,7 +479,7 @@ pub fn periodic_spinor_ldos_at<R: MolecularReal>(
     Ok((vec![vals], [lo, hi]))
 }
 
-/// Evaluate periodic `NAO-AE` LDOS at arbitrary points directly on a converged [`Held`] state.
+/// Evaluate periodic `NAO` LDOS at arbitrary points directly on a converged [`Held`] state.
 pub fn periodic_ldos_at<R: MolecularReal>(
     held: &Held<R>,
     fermi_ha: f64,
@@ -504,7 +504,7 @@ pub fn periodic_ldos_at<R: MolecularReal>(
     }
 }
 
-/// Evaluate 3D periodic `NAO-AE` LDOS on a regular unit-cell grid of dimensions `shape = [nx, ny, nz]`.
+/// Evaluate 3D periodic `NAO` LDOS on a regular unit-cell grid of dimensions `shape = [nx, ny, nz]`.
 pub fn periodic_ldos_grid<R: MolecularReal>(
     held: &Held<R>,
     fermi_ha: f64,
@@ -816,7 +816,7 @@ pub fn extract_constant_current_height(
 }
 
 /// Simulate a Tersoff–Hamann STM image (constant-height or constant-current) directly from a
-/// converged periodic `NAO-AE` [`Held`] state.
+/// converged periodic `NAO` [`Held`] state.
 pub fn simulate_stm_periodic<R: MolecularReal>(
     held: &Held<R>,
     fermi_ha: f64,

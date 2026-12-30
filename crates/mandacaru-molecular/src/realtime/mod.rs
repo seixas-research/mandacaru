@@ -455,14 +455,10 @@ fn run<R: MolecularReal>(
     } else {
         1
     };
-    if substeps == 1 && request.time_step * width > limit {
-        return Err(invalid(format!(
-            "time_step = {} gives dt W = {:.3} with the basis width W = {width:.3} Hartree, above \
-             the stability bound {limit} of propagator='{}'; lower time_step",
-            request.time_step,
-            request.time_step * width,
-            request.scheme.name()
-        )));
+    if substeps == 1 {
+        if let Some(refusal) = request.scheme.step_warning(request.time_step, width) {
+            return Err(invalid(refusal));
+        }
     }
     let down_sign = if request.kick == Kick::Spin { -1. } else { 1. };
     let raw_positions = multipoles::position_integrals(integrals, [0.; 3])?;
@@ -529,7 +525,7 @@ fn run<R: MolecularReal>(
             {
                 return Err(Error::Unsupported(
                     "the velocity gauge of a spinor state with the ZORA spin-orbit term on the \
-                     NAO-AE basis (the vector potential enters that term): use gauge='length'"
+                     NAO basis (the vector potential enters that term): use gauge='length'"
                         .into(),
                 ));
             }
@@ -600,7 +596,7 @@ fn run<R: MolecularReal>(
     let ground = ground_energy.report();
     // The energy of an atom-centered all-electron basis is a sum over tens of thousands of weighted
     // points with large cancelling terms: its float32 rounding is measured at about 4 times the
-    // resolution of the uniform-grid energy (H2 NAO-AE, 50 steps, default kick: 7e-5 Ha against
+    // resolution of the uniform-grid energy (H2 NAO, 50 steps, default kick: 7e-5 Ha against
     // 2e-5 allowed), so its allowance is 8 times the base. Zero at float64.
     let atomic_noise = if integrals.atomic.is_some() { 8. } else { 1. };
     let trace = mandacaru_math::propagator::drive(

@@ -1,4 +1,4 @@
-//! All-electron periodic `NAO-AE` X-ray Absorption Spectroscopy (XAS / XANES).
+//! All-electron periodic `NAO` X-ray Absorption Spectroscopy (XAS / XANES).
 //!
 //! Computes core-to-conduction absorption cross-sections in the ZORA-consistent velocity gauge
 //! $\mathbf{v}_{\text{ZORA}} = \frac{1}{2}(k \mathbf{p} + \mathbf{p} k)$ with:
@@ -156,7 +156,7 @@ fn build_plain_solid<R: MolecularReal>(
     let basis = Basis::build(ctx, &geometry, &problem.spec)?;
     let level = basis
         .atomic_grid
-        .ok_or_else(|| invalid("periodic NAO-AE XAS requires a NAO-AE basis"))?;
+        .ok_or_else(|| invalid("periodic NAO XAS requires a NAO basis"))?;
     let levels = problem
         .numbers
         .iter()
@@ -380,7 +380,7 @@ fn solve_periodic_core_hole_scf<R: MolecularReal>(
     Ok(captured)
 }
 
-/// Compute all-electron periodic `NAO-AE` XAS / XANES spectrum from a converged [`Held`] state.
+/// Compute all-electron periodic `NAO` XAS / XANES spectrum from a converged [`Held`] state.
 pub fn periodic_xas<R: MolecularReal>(
     ctx: &Context,
     problem: &Problem,
@@ -407,7 +407,7 @@ pub fn periodic_xas<R: MolecularReal>(
     {
         if request.core_hole.hole > 0.0 {
             return Err(Error::Unsupported(
-                "periodic NAO-AE spinor XAS currently supports ground-state ('gs'/'gs2p') SOC spectra; use collinear DFT for core-hole MOM SCF".into(),
+                "periodic NAO spinor XAS currently supports ground-state ('gs'/'gs2p') SOC spectra; use collinear DFT for core-hole MOM SCF".into(),
             ));
         }
         let core_ao = core_shell_ao_indices(

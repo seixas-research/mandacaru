@@ -224,7 +224,7 @@ fn real<R: MolecularReal>(values: &[Complex<R>], what: &str) -> Result<Vec<R>> {
 }
 
 /// The Hamiltonians with an analytic variational force, by [`MolecularIntegrals::kind`]: a PAW-LCAO
-/// molecule and a PAW-LCAO supercell (with or without spin-orbit coupling), and an NAO-AE molecule;
+/// molecule and a PAW-LCAO supercell (with or without spin-orbit coupling), and an NAO molecule;
 /// a Gaussian recipe has none.
 fn require_analytic_forces<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> Result<()> {
     use mandacaru_molecular::periodic::paw::HamiltonianKind;
@@ -238,8 +238,8 @@ fn require_analytic_forces<R: MolecularReal>(integrals: &MolecularIntegrals<R>) 
         // `spinor_fixed_density_gradient`).
         HamiltonianKind::PawSupercell => Ok(()),
         _ => Err(mandacaru_math::Error::Unsupported(
-            "variational forces are analytic on PAW-LCAO and NAO-AE only; the Gaussian bases have \
-             none: use basis=\"PAW-LCAO\" or basis=\"NAO-AE\""
+            "variational forces are analytic on PAW-LCAO and NAO only; the Gaussian bases have \
+             none: use basis=\"PAW-LCAO\" or basis=\"NAO\""
                 .into(),
         )),
     }
@@ -283,7 +283,11 @@ fn validate_response_setup<R: MolecularReal>(
     }
     // An exactly degenerate orbital group the active space splits, where no deterministic frame
     // fixes it, makes the force depend on the eigensolver's choice (`frame::split_groups`).
-    reference.require_unsplit(integrals, model, "an analytic variational force")?;
+    // An embedded model's orbitals are not the reference's: its own canonical conditions refuse a
+    // split degenerate group.
+    if model.embedded.is_none() {
+        reference.require_unsplit(integrals, model, "an analytic variational force")?;
+    }
     reference.require_lab_frame(model, "an analytic variational force")?;
     if model.m * 2 != problem.encoding.modes || model.particles != problem.encoding.particles {
         return Err(invalid(
@@ -723,7 +727,26 @@ fn relax_analytic_densities<R: MolecularReal>(
             })
             .collect()
     };
-    let relaxed = if model.spinor {
+    // A spin-blocked (unrestricted) embedded model is flagged spinor too: the record tells.
+    let spinor_embedding = model
+        .embedded
+        .as_deref()
+        .is_some_and(|data| data.spinor.is_some());
+    let relaxed = if spinor_embedding {
+        mandacaru_molecular::embedding::relaxed_embedded_spinor_densities(
+            integrals,
+            reference,
+            model,
+            &h1,
+            &hermitian_two(),
+        )?
+    } else if model.embedded.is_some() {
+        let one = real(&h1, "one-body density matrices")?;
+        let two = real(&hermitian_two(), "two-body density matrices")?;
+        mandacaru_molecular::embedding::relaxed_embedded_densities(
+            integrals, reference, model, &one, &two,
+        )?
+    } else if model.spinor {
         match &model.bloch_orbitals {
             // A k-space spinor model: its densities over the Bloch spinors, rotated back to the
             // reference's spinors (the full space, a unitary turn), on the reference's own model.
@@ -1075,7 +1098,7 @@ fn prepare_variational_core<R: MolecularReal>(
 }
 
 /// The analytic gradient (Hartree per Bohr) of the state `state` of `problem`, built on
-/// `model` of `reference`. PAW-LCAO and NAO-AE; a Gaussian basis raises by name.
+/// `model` of `reference`. PAW-LCAO and NAO; a Gaussian basis raises by name.
 pub fn gradient<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
     reference: &MeanField<R>,
@@ -1107,7 +1130,7 @@ pub fn gradient<R: MolecularReal>(
     })
 }
 
-/// The analytic force of a variational state of a `NAO-AE` crystal at Gamma.
+/// The analytic force of a variational state of a `NAO` crystal at Gamma.
 pub struct CrystalGradient {
     /// The force (Hartree per Bohr) on each atom of the cell, minus the gradient of the energy.
     pub forces: Vec<[f64; 3]>,
@@ -1140,7 +1163,7 @@ pub fn crystal_gradient<R: MolecularReal>(
         || model.frame_adapted
     {
         return Err(mandacaru_math::Error::Unsupported(
-            "the variational force of a NAO-AE crystal needs the plain Hartree-Fock orbitals of its Gamma supercell"
+            "the variational force of a NAO crystal needs the plain Hartree-Fock orbitals of its Gamma supercell"
                 .into(),
         ));
     }
@@ -1178,6 +1201,7 @@ pub fn crystal_gradient<R: MolecularReal>(
                     (&one, &two),
                     model.spinor_factorized.as_deref(),
                     stress,
+                    embedding,
                 )?;
             return finish_crystal(forces, sigma, relaxed, reference, prep);
         }

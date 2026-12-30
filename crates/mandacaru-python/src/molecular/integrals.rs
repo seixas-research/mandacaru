@@ -120,7 +120,7 @@ impl PyIntegrals {
             })?;
             if integrals.atomic.is_none() {
                 return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                    "molecular implicit solvation is implemented for the NAO-AE basis (use basis='NAO-AE', or a periodic box with PAW-LCAO)",
+                    "molecular implicit solvation is implemented for the NAO basis (use basis='NAO', or a periodic box with PAW-LCAO)",
                 ));
             }
             let centers = integrals.geometry.positions();
@@ -300,11 +300,33 @@ impl PyIntegrals {
                     .into(),
             )));
         }
+        // In an implicit solvent the state comes with the integrals that hold its frozen
+        // reaction field. What that route does not carry is refused by name.
+        let solvated = with_molecule!(&self.inner, (R, integrals) => integrals.solvent.is_some());
+        if solvated && (schedule.is_some() || distributed) {
+            return Err(error(mandacaru_math::Error::Unsupported(
+                "Hartree-Fock in an implicit solvent is run without checkpoints or process groups"
+                    .into(),
+            )));
+        }
         // The SCF runs in the scalar of the molecule.
         with_molecule!(&self.inner, (R, integrals) => crate::cancel::detach_cancellable(
             py,
             &integrals.context,
             || -> mandacaru_math::Result<_> {
+                if solvated {
+                    let noncollinear = moment_vectors
+                        .as_deref()
+                        .map(|moments| (moments, charge, n_electrons));
+                    let (dressed, mut state) = integrals.solvated_hartree_fock(
+                        method,
+                        num_particles,
+                        noncollinear,
+                        &options,
+                    )?;
+                    state.raised.multigrid = unused;
+                    return finished(&std::sync::Arc::new(dressed), state, target);
+                }
                 let request = HartreeFock {
                     method,
                     num_particles,
@@ -322,14 +344,17 @@ impl PyIntegrals {
         ))
     }
     /// Kohn-Sham DFT; `excited_state` (from `excited_state_options`) adds the energy and
-    /// gradient of one excited state of the converged reference.
-    #[pyo3(signature = (functional, num_particles, *, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto"))]
+    /// gradient of one excited state of the converged reference. `spinor=True` solves the
+    /// spinor problem of `spinor_kohn_sham` with the same number of electrons (the reference of
+    /// a spin-orbit embedding).
+    #[pyo3(signature = (functional, num_particles, *, spinor=false, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto"))]
     #[allow(clippy::too_many_arguments)]
     fn kohn_sham(
         &self,
         py: Python<'_>,
         functional: &str,
         num_particles: [usize; 2],
+        spinor: bool,
         unrestricted: bool,
         max_iterations: usize,
         tolerance: f64,
@@ -341,6 +366,22 @@ impl PyIntegrals {
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
         multigrid_scf: &str,
     ) -> PyResult<PyMeanField> {
+        if spinor {
+            return self.spinor_kohn_sham(
+                py,
+                functional,
+                num_particles[0] + num_particles[1],
+                max_iterations,
+                tolerance,
+                diis,
+                guesses,
+                symmetrize,
+                None,
+                width,
+                excited_state,
+                multigrid_scf,
+            );
+        }
         crate::group::require_alone("a molecule's Kohn-Sham calculation").map_err(error)?;
         let mg_mode = mandacaru_molecular::MultigridScf::parse(multigrid_scf).map_err(error)?;
         let options = ScfOptions {

@@ -41,7 +41,7 @@ impl<R: MolecularReal> Held<R> {
     ) -> Result<VolumetricFieldData> {
         if quantity != "density" && quantity != "spin_density" {
             return Err(invalid(format!(
-                "a NAO-AE crystal has the volumetric fields 'density' and (spin-polarized only) 'spin_density', not {quantity:?}"
+                "a NAO crystal has the volumetric fields 'density' and (spin-polarized only) 'spin_density', not {quantity:?}"
             )));
         }
         match self {
@@ -66,7 +66,7 @@ impl<R: MolecularReal> Held<R> {
                         .collect::<Vec<_>>(),
                     _ => {
                         return Err(invalid(format!(
-                            "a NAO-AE crystal has the volumetric fields 'density' and (spin-polarized only) 'spin_density', not {quantity:?}"
+                            "a NAO crystal has the volumetric fields 'density' and (spin-polarized only) 'spin_density', not {quantity:?}"
                         )));
                     }
                 };
@@ -79,7 +79,7 @@ impl<R: MolecularReal> Held<R> {
             } => {
                 if quantity != "density" {
                     return Err(invalid(format!(
-                        "a spinor NAO-AE crystal supports the volumetric field 'density', not {quantity:?}"
+                        "a spinor NAO crystal supports the volumetric field 'density', not {quantity:?}"
                     )));
                 }
                 let (grid_shape, points, step_bohr, dv) =

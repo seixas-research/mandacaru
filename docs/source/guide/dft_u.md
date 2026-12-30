@@ -53,9 +53,9 @@ one shell. Specifying no `hubbard_u` runs plain DFT, and passing $U = 0$ reprodu
 to the precision of the SCF (`result.hubbard_energy` is then 0.0 eV).
 
 (dft-u-shell)=
-### Which shell is projected on `NAO-AE`
+### Which shell is projected on `NAO`
 
-`"l"` names an angular momentum, not a principal quantum number. On the all-electron `NAO-AE`
+`"l"` names an angular momentum, not a principal quantum number. On the all-electron `NAO`
 basis, which holds the core shells too, the correction acts on the **valence shell of that `l`**:
 the outermost shell of that angular momentum occupied in the free atom the basis is built from.
 Br `"p"` is 4p (not the filled 2p and 3p cores), Si and Cl `"p"` are 3p, Li `"s"` is 2s, Cu and Fe

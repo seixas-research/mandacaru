@@ -27,7 +27,7 @@ def h2():
 @pytest.fixture(scope="module")
 def atoms():
     molecule = h2()
-    calc = Mandacaru(method="dft", atoms=molecule, xc="pbe", basis={"name": "NAO-AE", "size": "SZ"},
+    calc = Mandacaru(method="dft", atoms=molecule, xc="pbe", basis={"name": "NAO", "size": "SZ"},
                      grid_spacing=0.5, trace=False, parallelization={"threads": 1})
     molecule.get_potential_energy()
     yield molecule
@@ -75,7 +75,7 @@ def test_options_that_select_orbitals_are_refused_not_ignored(atoms):
 
 def test_a_finer_grid_is_sampled_from_the_same_orbitals(atoms):
     coarse = atoms.calc.get_elf()
-    # The default output grid of NAO-AE is 0.2 Angstrom, whatever the constructor was given.
+    # The default output grid of NAO is 0.2 Angstrom, whatever the constructor was given.
     fine = atoms.calc.get_elf(grid_spacing=0.12)
     assert fine.size > coarse.size
     assert np.all((fine >= 0) & (fine <= 1))
@@ -94,7 +94,7 @@ def test_write_cube_writes_the_elf_and_the_kinetic_energy_density(atoms, tmp_pat
 
 def test_a_correlated_method_raises_naming_the_mean_field_methods():
     molecule = h2()
-    calc = Mandacaru(method="vqe", basis={"name": "NAO-AE", "size": "SZ"}, trace=False, atoms=molecule)
+    calc = Mandacaru(method="vqe", basis={"name": "NAO", "size": "SZ"}, trace=False, atoms=molecule)
     molecule.get_potential_energy()
     with pytest.raises(ValueError, match='method="dft"'):
         calc.get_elf()

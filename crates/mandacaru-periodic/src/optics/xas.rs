@@ -656,7 +656,7 @@ where
 }
 
 /// Apply the optional $\Delta\text{SCF}$ onset shift and broaden raw XAS stick transitions into
-/// a full [`XasResult`]. Shared between PAW, molecular `NAO-AE`, and periodic `NAO-AE` XAS so
+/// a full [`XasResult`]. Shared between PAW, molecular `NAO`, and periodic `NAO` XAS so
 /// every backend produces identical spectra, units, and `[XAS / XANES]` log output.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_xas_result(

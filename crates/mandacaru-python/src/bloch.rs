@@ -245,7 +245,7 @@ pub fn bloch_check_options(explicit_grid: bool, kinetic: &str) -> PyResult<()> {
     Ok(())
 }
 
-/// [`bloch_supercell`] of the reference of a `NAO-AE` crystal.
+/// [`bloch_supercell`] of the reference of a `NAO` crystal.
 fn reference_dict<'py, R: Native>(
     py: Python<'py>,
     reference: &BlochReference<R>,

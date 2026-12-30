@@ -58,7 +58,7 @@ def require_crystal(spec, pbc, method="dft"):
     if not any(pbc) and method != "dft":
         raise ValueError(
             "hubbard_u for molecules is implemented for method='dft' only (a quantum method "
-            "takes it for the environment of an embedding on a NAO-AE crystal)"
+            "takes it for the environment of an embedding on a NAO crystal)"
         )
 
 
@@ -67,7 +67,7 @@ def paw_basis(spec, basis):
     option.
 
     The Hubbard shell is the projection on a PAW partial wave of the dataset, so a basis with
-    no dataset (Gaussian families, per-element bases) cannot carry the option. The ``NAO-AE``
+    no dataset (Gaussian families, per-element bases) cannot carry the option. The ``NAO``
     basis takes it on a molecule (the Loewdin-orthonormalized first radial function of the channel).
     """
     if spec is None:
@@ -76,25 +76,20 @@ def paw_basis(spec, basis):
 
     name, options = resolve_basis(basis)
     family = pseudopotential_family(name)
-    if name != "NAO-AE" and (family is None or family.name != "paw-lcao"):
+    if name != "NAO" and (family is None or family.name != "paw-lcao"):
         raise ValueError(
             "hubbard_u needs a PAW-LCAO basis: the correlated shell is the "
             f"projection on a PAW partial wave of the dataset, and basis {name!r} has none; "
             "give basis='PAW-LCAO'"
         )
-    return None if name == "NAO-AE" else (family.name, dict(options))
-
-
-def _occupations(dataset, l: int) -> list[float]:
-    """The reference atom's electrons in each partial wave of channel ``l``."""
-    channel = dataset.channels[int(l)]
-    return [float(o) for o in (getattr(channel, "occupations", None) or [channel.occupation])]
+    return None if name == "NAO" else (family.name, dict(options))
 
 
 def _channels(dataset):
-    """The reference occupations of each channel of ``dataset``, one number per partial wave."""
+    """The reference atom's electrons in each partial wave of each channel of ``dataset``."""
     return {
-        int(l): np.asarray(_occupations(dataset, l), dtype=float) for l in dataset.channels
+        int(l): np.asarray([float(o) for o in (getattr(c, "occupations", None) or [c.occupation])], dtype=float)
+        for l, c in dataset.channels.items()
     }
 
 

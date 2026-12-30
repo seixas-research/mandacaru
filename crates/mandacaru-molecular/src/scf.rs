@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 type Matrix<R = f64> = DMatrix<Complex<R>>;
 /// The refusal of a mean-field request: an unknown method name or invalid controls.
 const INVALID_SCF: &str = "invalid SCF method, occupation, iteration budget or tolerance";
-/// Multi-level integration-grid SCF strategy for `NAO-AE`.
+/// Multi-level integration-grid SCF strategy for `NAO`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MultigridScf {
     /// Automatic policy (default): activates 2-level FAS `VCycle` (`L2 <-> L0`) whenever
@@ -213,11 +213,11 @@ pub struct MeanField<R: MolecularReal = f64> {
     /// The point group the density was projected onto (`ScfOptions::symmetrize`); `None` when the
     /// SCF did not project. The one record of the group, which the run log reports.
     pub projection: Option<ProjectionGroup>,
-    /// The point-group wedge of the integration grid a Kohn-Sham SCF swept (`NAO-AE`, whose
+    /// The point-group wedge of the integration grid a Kohn-Sham SCF swept (`NAO`, whose
     /// `symmetrize` projects no density); `None` when every sweep covered the whole grid.
     pub grid_wedge: Option<crate::atom_centered::groups::GroupSummary>,
     pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference<R>>>,
-    /// Implicit continuum solvation summary (present when solved with `solvent=...` on `NAO-AE`).
+    /// Implicit continuum solvation summary (present when solved with `solvent=...` on `NAO`).
     pub solvation: Option<mandacaru_periodic::solvation::SolvationState>,
     _memory: Reservation,
 }
@@ -327,6 +327,18 @@ pub(super) fn real_jk<R: MolecularReal>(
     {
         let (mut j, mut k) = real_jk(base, m, d);
         add_correction(&mut j, &mut k, d, correction);
+        return (j, k);
+    }
+    if let Eri::Signed {
+        positive, negative, ..
+    } = eri
+    {
+        let (mut j, mut k) = real_jk(positive, m, d);
+        for factor in negative {
+            let (jn, kn) = column_terms(factor, d);
+            j -= jn;
+            k -= kn;
+        }
         return (j, k);
     }
     let mut j = DMatrix::<R>::zeros(m, m);

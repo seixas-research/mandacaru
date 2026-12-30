@@ -120,16 +120,23 @@ impl Symmetric {
     }
 }
 
-/// The index of the angular direction each direction of `sphere` goes to under `s` (None if the
-/// rotation does not map the rule onto itself).
+/// The index of the angular direction each direction of `sphere` goes to under `s`, within the
+/// direction's own radial block (None if the rotation does not map every block onto itself).
 pub fn direction_map(sphere: &Sphere, s: &[[f64; 3]; 3]) -> Option<Vec<u32>> {
     let mut out = Vec::with_capacity(sphere.direction.len());
-    for u in &sphere.direction {
-        let v: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| s[i][j] * u[j]).sum());
-        let found = sphere.direction.iter().position(|w| {
-            (w[0] - v[0]).abs() < 1e-9 && (w[1] - v[1]).abs() < 1e-9 && (w[2] - v[2]).abs() < 1e-9
-        })?;
-        out.push(found as u32);
+    let mut start = 0;
+    for &(_, end) in &sphere.blocks {
+        let block = &sphere.direction[start..end];
+        for u in block {
+            let v: [f64; 3] = std::array::from_fn(|i| (0..3).map(|j| s[i][j] * u[j]).sum());
+            let found = block.iter().position(|w| {
+                (w[0] - v[0]).abs() < 1e-9
+                    && (w[1] - v[1]).abs() < 1e-9
+                    && (w[2] - v[2]).abs() < 1e-9
+            })?;
+            out.push((start + found) as u32);
+        }
+        start = end;
     }
     Some(out)
 }
@@ -412,7 +419,7 @@ pub(super) fn rule_blocks(
             let rr = radial.r[k];
             // Core shells well inside the nearest neighbor have cell function 1 everywhere.
             if d_nearest >= (1. + SKIP) * rr {
-                return (0..sphere.direction.len()).map(|d| (d, 1., 1.)).collect();
+                return sphere.shell(rr).map(|d| (d, 1., 1.)).collect();
             }
             let own_end = sorted.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
             let own_cands = &sorted[..own_end];
@@ -420,7 +427,8 @@ pub(super) fn rule_blocks(
             let mut r_own = vec![0.; own_cands.len()];
             let mut r_extra = vec![];
             let mut active = vec![];
-            for (d, direction) in sphere.direction.iter().enumerate() {
+            for d in sphere.shell(rr) {
+                let direction = &sphere.direction[d];
                 let p = [
                     center[0] + rr * direction[0],
                     center[1] + rr * direction[1],
@@ -526,8 +534,7 @@ impl<R: Real> PeriodicGrid<R> {
     /// the k list invariant and maps the angular rule onto itself. For trigonal and hexagonal
     /// crystals whose 3-fold or 6-fold operations are rejected by the rule of
     /// [`Sphere::periodic`], a `D_6h`-invariant Gauss-Legendre times azimuthal rule
-    /// ([`Sphere::periodic_hexagonal`]) is chosen instead. At level 2 the default rule is itself a
-    /// product rule (`D_4h`), so a cubic crystal keeps 16 of its 48 operations there.
+    /// ([`Sphere::periodic_hexagonal`]) is chosen instead.
     pub fn symmetric(
         cell: &Cell,
         numbers: &[u8],
@@ -548,7 +555,13 @@ impl<R: Real> PeriodicGrid<R> {
             .filter(|o| direction_map(&lebedev, &o.rotation).is_some())
             .count();
         let sphere = if leb_count < full.len() {
-            if let Some(frame) = hexagonal_frame(&full.ops) {
+            // A k mesh can drop every 3-fold operation and keep ones that only the product rule
+            // maps onto itself: the axis is then that of the crystal's own group.
+            let frame = hexagonal_frame(&full.ops).or_else(|| {
+                let crystal = SpaceGroup::detect(cell, centers, same, &[], tolerance, admit);
+                hexagonal_frame(&crystal.ops)
+            });
+            if let Some(frame) = frame {
                 let hex = Sphere::periodic_hexagonal(degree, frame);
                 let hex_count = full
                     .ops
@@ -593,6 +606,7 @@ impl<R: Real> PeriodicGrid<R> {
                 Sphere {
                     direction: sphere.direction.clone(),
                     weight: sphere.weight.clone(),
+                    blocks: sphere.blocks.clone(),
                 },
                 Some((&group, &maps)),
             )?;

@@ -33,7 +33,7 @@ def test_uhf_magnetic_moment_does_not_raise_keyerror():
     mol.calc = Mandacaru(
         method="uhf",
         charge=1,
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         grid_spacing=0.6,
         trace=False,
     )
@@ -49,7 +49,7 @@ def test_charged_molecule_in_electric_field_preserves_net_force():
         xc="lda",
         charge=1,
         electric_field=np.array([0.0, 0.0, 0.5]),
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         grid_spacing=0.6,
         trace=False,
     )
@@ -64,7 +64,7 @@ def test_sawtooth_center_zero_is_preserved_and_set_keeps_attached_atoms():
         method="dft",
         xc="lda",
         sawtooth_center=0.0,
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         grid_spacing=0.6,
         trace=False,
     )
@@ -93,15 +93,15 @@ def test_relativity_mass_factor_and_berry_positive_step_and_validate_fit():
             _positive_step(bad, "displacement")
 
     with pytest.raises(ValueError, match="exact exchange|ri-v"):
-        Mandacaru(method="dft", xc="pbe+ts", basis="NAO-AE", two_body="ri-v", trace=False)
+        Mandacaru(method="dft", xc="pbe+ts", basis="NAO", two_body="ri-v", trace=False)
 
 
-def test_nao_ae_crystal_refuses_paw_only_eels_with_not_implemented():
+def test_nao_crystal_refuses_paw_only_eels_with_not_implemented():
     si = bulk("Si", "diamond", a=5.43)
     si.calc = Mandacaru(
         method="dft",
         xc="pbe",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         kpts={"size": (1, 1, 1), "gamma": True},
         trace=False,
     )
@@ -117,7 +117,7 @@ def test_output_txt_deleted_file_resets_step_and_logs_compute_device(tmp_path):
     calc = Mandacaru(
         method="dft",
         xc="lda",
-        basis={"name": "NAO-AE", "size": "SZ", "integration_level": 1},
+        basis={"name": "NAO", "size": "SZ", "integration_level": 1},
         grid_spacing=0.6,
         txt=str(log_path),
         trace=False,

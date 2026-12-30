@@ -1,4 +1,4 @@
-//! The state file of a NAO-AE crystal: the last Fock matrices in a Parquet table. A run that loads
+//! The state file of a NAO crystal: the last Fock matrices in a Parquet table. A run that loads
 //! it converges at once to the same energy; the numbers of a round trip are bit-identical; a file
 //! of another geometry or float type is refused.
 use mandacaru_math::Context;
@@ -8,7 +8,7 @@ use mandacaru_molecular::atom_centered::periodic::{
     state_file, Options,
 };
 
-const SPEC: &str = r#"{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+const SPEC: &str = r#"{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":300,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
 
 fn dimer() -> Problem {
     Problem {

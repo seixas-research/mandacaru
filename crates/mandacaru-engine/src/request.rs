@@ -608,6 +608,13 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         "mbd_params",
         "smearing",
         "hubbard_u",
+        "dipole_correction",
+        "sawtooth_center",
+    ] {
+        out.push((o, vec!["dft"]));
+    }
+    // An implicit solvent: a Kohn-Sham or a Hartree-Fock solution.
+    for o in [
         "solvent",
         "solvent_optical_mode",
         "electrolyte_conc",
@@ -615,10 +622,8 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         "electrolyte_temperature",
         "pb_mode",
         "ion_exclusion_scale",
-        "dipole_correction",
-        "sawtooth_center",
     ] {
-        out.push((o, vec!["dft"]));
+        out.push((o, vec!["dft", "rhf", "uhf", "ghf"]));
     }
     for o in [
         "charge_analysis",
@@ -664,26 +669,25 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
 /// Raises for the options `changed` (given a non-default value) that `method` would ignore, in
 /// the order of [`scoped_options`].
 pub fn refuse_inapplicable(method: &str, changed: &[String]) -> Result<(), RequestError> {
-    // `+U` and an implicit solvent belong to a Kohn-Sham solution: a quantum method takes them
-    // for the environment of an `embedding` (the routes whose environment has none refuse them).
+    // A quantum method takes an implicit solvent in its Hartree-Fock reference and Hamiltonian,
+    // and `+U`, which belongs to a Kohn-Sham solution, for the environment of an `embedding`
+    // (the routes whose environment has neither refuse them).
     let environment = changed.iter().any(|c| c == "embedding");
+    let quantum = methods::names(|m| m.quantum).contains(&method);
+    let solvent = [
+        "solvent",
+        "solvent_optical_mode",
+        "electrolyte_conc",
+        "ionic_valence",
+        "electrolyte_temperature",
+        "pb_mode",
+        "ion_exclusion_scale",
+    ];
     let refused: Vec<String> = scoped_options()
         .into_iter()
         .filter(|(name, methods)| !methods.contains(&method) && changed.iter().any(|c| c == name))
         .filter(|(name, _)| {
-            !([
-                "hubbard_u",
-                "solvent",
-                "solvent_optical_mode",
-                "electrolyte_conc",
-                "ionic_valence",
-                "electrolyte_temperature",
-                "pb_mode",
-                "ion_exclusion_scale",
-            ]
-            .contains(name)
-                && environment
-                && methods::names(|m| m.quantum).contains(&method))
+            !(quantum && (solvent.contains(name) || (environment && *name == "hubbard_u")))
         })
         .map(|(name, methods)| format!("{name} (for {})", methods.join(", ")))
         .collect();

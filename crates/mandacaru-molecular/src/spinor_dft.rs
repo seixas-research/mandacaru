@@ -441,7 +441,7 @@ pub(crate) fn spinor_parts_realtime<R: MolecularReal>(
         let definition = mandacaru_models::functional(name)?;
         if definition.requires_tau {
             return Err(mandacaru_math::Error::Unsupported(
-                "the real-time propagation of a spinor meta-GGA on the NAO-AE basis needs the \
+                "the real-time propagation of a spinor meta-GGA on the NAO basis needs the \
                  current of the complex spinor density in its kinetic density, which is not built"
                     .into(),
             ));
@@ -471,7 +471,7 @@ fn spinor_parts_with<R: MolecularReal>(
 )> {
     if integrals.atomic.is_some() {
         return Err(mandacaru_math::Error::Unsupported(
-            "the grid fields, forces and response of the spinor Kohn-Sham of the NAO-AE basis are not implemented"
+            "the grid fields, forces and response of the spinor Kohn-Sham of the NAO basis are not implemented"
                 .into(),
         ));
     }

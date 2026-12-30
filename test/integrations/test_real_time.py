@@ -78,7 +78,7 @@ def test_a_float32_water_propagates_from_its_own_float32_state(xc):
     atoms = Atoms("OH2", positions=[[0, 0, 0.119262], [0, 0.763239, -0.477047],
                                     [0, -0.763239, -0.477047]])
     atoms.center(vacuum=3.0)
-    atoms.calc = Mandacaru(method="dft", xc=xc, basis={"name": "NAO-AE", "size": "SZ"},
+    atoms.calc = Mandacaru(method="dft", xc=xc, basis={"name": "NAO", "size": "SZ"},
                            precision="float32")
     rt = atoms.calc.get_real_time(duration=0.1, time_step=0.002, direction="z")
     assert np.isfinite(rt.dipole).all() and rt.worst_norm_error < 1e-4

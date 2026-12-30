@@ -35,8 +35,7 @@ impl<R: MolecularReal> Solid<R> {
 
     /// The Coulomb metric of the auxiliary functions.
     pub(in crate::atom_centered::periodic) fn fit_metric(&self, tables: &Tables<R>) -> DMatrix<R> {
-        let raw = real_product(&tables.chi, &tables.phi_w.transpose());
-        (&raw + raw.transpose()) * R::constant(0.5)
+        tables.metric.clone()
     }
 
     /// `z V = d` (rows of `d` over the auxiliary functions) from the inverse of the RI-V metric,
@@ -126,7 +125,7 @@ impl<R: MolecularReal> Solid<R> {
         c: &Matrix<R>,
     ) -> Result<Buffer<Complex<R>>> {
         let tables = self.fit_tables(0.)?;
-        let (m, n, naux) = (c.ncols(), self.grid.len(), tables.chi.nrows());
+        let (m, n, naux) = (c.ncols(), self.grid.len(), tables.phi.nrows());
         let _memory = ctx.reserve((6 * naux * m * m + 2 * n * m * m) * std::mem::size_of::<R>())?;
         // The real and imaginary parts of the two factors, `naux x m^2` over the pairs `p r`.
         let (left, right) = if self.fit_is_local() {
@@ -206,7 +205,7 @@ impl<R: MolecularReal> Solid<R> {
             return Ok(vec![]);
         }
         let tables = self.fit_tables(0.)?;
-        let (m, n, naux) = (self.m(), self.grid.len(), tables.chi.nrows());
+        let (m, n, naux) = (self.m(), self.grid.len(), tables.phi.nrows());
         let atoms = self.grid.rules.len();
         let _memory = self.ctx.reserve(
             (3 * naux * m * m + 2 * naux * n + (forms.len() + 2) * n * m)

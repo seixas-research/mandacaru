@@ -1,4 +1,4 @@
-//! Ghost atoms of the all-electron numerical-orbital basis (`NAO-AE`): an atom that carries its
+//! Ghost atoms of the all-electron numerical-orbital basis (`NAO`): an atom that carries its
 //! element's basis functions and its atom-centered grid but no nucleus, no electrons and no
 //! relativistic potential. A ghost lowers a neighbor's energy by the basis-set superposition
 //! error only when it is close, and its force is the Pulay force of its functions.
@@ -27,7 +27,7 @@ fn integrals(
     let grid = SpatialGrid::from_geometry(&geometry, [1.4; 3], false, false).unwrap();
     let relativity = if scalar { "scalar" } else { "none" };
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }

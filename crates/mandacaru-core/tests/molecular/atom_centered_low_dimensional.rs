@@ -1,4 +1,4 @@
-//! Chains and layers of the periodic all-electron engine (`NAO-AE` periodic along one or two
+//! Chains and layers of the periodic all-electron engine (`NAO` periodic along one or two
 //! axes): the Coulomb interaction is truncated across the vacuum, so the energy does not depend on
 //! the vacuum, a chain of far-apart molecules has the molecular energy, a polar layer does not see
 //! its own images, and a compressed or stretched bond is pushed back.
@@ -9,7 +9,7 @@ use mandacaru_molecular::atom_centered::periodic::{
 };
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
-const SPEC: &str = r#"{"name":"NAO-AE","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
+const SPEC: &str = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":2000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#;
 
 /// Atoms in a box of edges `edges`, periodic along the axes marked in `periodic`, with `mesh`
 /// k-points.
@@ -224,6 +224,11 @@ fn an_hse06_chain_does_not_depend_on_its_vacuum() {
     let energies = [8., 16.].map(|vacuum| {
         let mut p = chain(1.4, 6., vacuum);
         p.options.functional = "hse06".into();
+        // A tightly confined basis keeps the lattice sums short.
+        p.spec = p.spec.replace(
+            r#""onset":4.0,"width":2.0,"wall_radius":6.0"#,
+            r#""onset":2.5,"width":1.0,"wall_radius":3.5"#,
+        );
         // Gamma alone: the screened exchange of the pair potentials is the cost of this test.
         p.options.mesh = [1, 1, 1];
         let out = solve::<f64>(&ctx, &p).unwrap();

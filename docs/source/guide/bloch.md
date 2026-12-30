@@ -23,11 +23,11 @@ chain.calc = Mandacaru(method="adapt-vqe", crystal_orbitals="real-space",
 energy = chain.get_potential_energy()      # -13.3745 eV per cell
 ```
 
-The default `NAO-AE` basis runs the same calls on a chain, a layer or a bulk crystal: its quantum
+The default `NAO` basis runs the same calls on a chain, a layer or a bulk crystal: its quantum
 methods run on a model of the Hartree-Fock orbitals of the supercell at Gamma, and `bands()`,
 `band_weights()` and the spectral function unfold that solution as described below. The Coulomb
 interaction of a chain or a layer is truncated across its vacuum
-([the NAO-AE guide](nao_ae.md)).
+([the NAO guide](nao.md)).
 
 The supercell Hamiltonian is a crystal's, built in Rust from the primitive cell:
 
@@ -90,7 +90,7 @@ cell:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | energy | -25.205 | -28.058 | -28.755 | -29.339 | -29.805 | -29.984 | -30.094 | -30.168 |
 
-On a Gaussian basis the kernel is periodic along all three lattice vectors (a `NAO-AE` crystal
+On a Gaussian basis the kernel is periodic along all three lattice vectors (a `NAO` crystal
 truncates it across the vacuum of a chain or a layer). There a chain or a slab is a crystal of
 chains or slabs separated by the cell's vacuum, which the cell vectors along the non-periodic
 directions set (`cell=[a, 10, 10]` above). Neutral images interact through multipoles only; a
@@ -136,7 +136,7 @@ On a molecule the option is refused.
 | --- | --- |
 | `kpts` | Gamma-centered: `{"size": (n1, n2, n3), "gamma": True}`, or an all-odd bare triple; the Gamma point when left out. A shifted mesh is not a supercell and raises. A size above 1 along a non-periodic lattice vector raises. |
 | `crystal_orbitals` | `"k-space"` (the default) or `"real-space"`. Any other value raises `ValueError`. |
-| `basis` | `"NAO-AE"` (the default; a chain, a layer or a bulk, see above), a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). On a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
+| `basis` | `"NAO"` (the default; a chain, a layer or a bulk, see above), a Gaussian recipe or `"PAW-LCAO"` (the PAW-LCAO supercell, built from the crystal setup; the dataset follows the molecular rule, `lda-sr` unless `paw_dataset` names another set). On a PAW-LCAO supercell `hubbard_u` and `precision="float32"` raise. A spin-orbit dataset (`paw_dataset="lda-fr"` or `"pbe-fr"`) folds the crystal's spin-orbit term onto the supercell (below). |
 | `grid_spacing` | The target spacing; the supercell grid is built from it. An explicit `grid=` raises. |
 | `kinetic` | `"spectral"` only. |
 | `precision` | `"float64"` only. |
@@ -295,7 +295,7 @@ chain.calc.kpoints                       # (nk, 3) fractional coordinates
 returns an ASE `BandStructure`. With `correlated=False` (the default), it unfolds the
 supercell's Hartree-Fock reference onto the primitive cell (each Fock matrix element assigned to
 the nearest supercell image of its pair): at the mesh points this is the supercell spectrum
-exactly, between them an interpolation whose error falls as the supercell grows. A `NAO-AE`
+exactly, between them an interpolation whose error falls as the supercell grows. A `NAO`
 crystal interpolates the Fock matrix of the Löwdin-orthonormalized orbitals, so a supercell
 shorter than the orbitals reach still has bands at every k-point. With
 `correlated=True`, the quasiparticle shift $\Delta\varepsilon_{n\sigma}(\mathbf{k}_{\text{mesh}}) =

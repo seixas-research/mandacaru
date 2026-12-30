@@ -1,6 +1,6 @@
 """Both precisions on both routes: ``resources={"device": True}`` and ``False``.
 
-Each case (a NAO-AE molecule, a NAO-AE crystal, a PAW-LCAO molecule and an
+Each case (a NAO molecule, a NAO crystal, a PAW-LCAO molecule and an
 ADAPT-VQE state vector) runs at float64 and float32 on both routes. The two
 agree within the tolerance of the precision, and the ``device`` line of
 ``[PERFORMANCE]`` names the route: the GPU for ``device=True`` on a CUDA
@@ -26,7 +26,7 @@ from ase.units import Bohr, Hartree
 
 from mandacaru import Mandacaru
 
-NAO = {"name": "NAO-AE", "size": "SZ", "integration_level": 0}
+NAO = {"name": "NAO", "size": "SZ", "integration_level": 0}
 
 
 def _h2() -> Atoms:
@@ -50,9 +50,9 @@ def _crystal() -> Atoms:
 
 #: case -> (structure, calculator options, quantities, device kernels that must run)
 CASES = {
-    "nao_ae_molecule": (_h2, dict(method="dft", xc="lda", basis=NAO),
+    "nao_molecule": (_h2, dict(method="dft", xc="lda", basis=NAO),
                         "EF", ("matrix products",)),
-    "nao_ae_crystal": (_crystal, dict(method="dft", xc="lda", basis=NAO,
+    "nao_crystal": (_crystal, dict(method="dft", xc="lda", basis=NAO,
                                       grid_spacing=0.4, kpts=(2, 1, 1)),
                        "EFS", ("matrix products",)),
     "paw_lcao_molecule": (_h2, dict(method="dft", xc="lda",
@@ -145,7 +145,7 @@ def _fresh(code: str, **env) -> str:
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_device_false_never_opens_the_device(precision):
     if not sys.platform.startswith("linux"):
-        assert _run("nao_ae_molecule", precision, False)[2] == DISABLED
+        assert _run("nao_molecule", precision, False)[2] == DISABLED
         return
     # The CUDA libraries are loaded on the first use of the device: a process that
     # has run every case on the host has none of them mapped.
@@ -155,7 +155,7 @@ def test_device_false_never_opens_the_device(precision):
 
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_a_machine_without_a_gpu_runs_on_the_host(precision):
-    out = _fresh(f"print(t._run('nao_ae_molecule', {precision!r}, True)[2])",
+    out = _fresh(f"print(t._run('nao_molecule', {precision!r}, True)[2])",
                  MANDACARU_DISABLE_GPU="1")
     line = out.strip().splitlines()[-1]
     if sys.platform.startswith("linux"):

@@ -51,7 +51,7 @@ reaches 30-40 Bohr).  It is Fourier-filtered like every other function of
 the basis, then **Gram-Schmidt orthogonalized on its atom** against the
 atom's functions of the same :math:`l`, compact ones first, and dropped
 when less than :data:`LINEAR_DEPENDENCE_TOL` of its squared norm is left
-(the rule of the all-electron NAO-AE family of the Rust engine).
+(the rule of the all-electron NAO family of the Rust engine).
 That step depends only on the atom, never on the geometry, so it cannot make
 an energy scan discontinuous; the dependence between atoms is left to the
 Loewdin guard, which warns and refuses loudly.

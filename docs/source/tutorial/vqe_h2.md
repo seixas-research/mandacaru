@@ -6,7 +6,7 @@ requires no frozen-core approximation.
 
 ## Define and solve the molecule
 
-This complete example uses the `NAO-AE` single-zeta basis, one 1s function per
+This complete example uses the `NAO` single-zeta basis, one 1s function per
 hydrogen atom. The two spatial orbitals give four spin orbitals and four
 Jordan–Wigner qubits.
 
@@ -24,7 +24,7 @@ atoms = Atoms(
 atoms.center()
 atoms.calc = Mandacaru(
     method="vqe",
-    basis={"name": "NAO-AE", "size": "SZ"},
+    basis={"name": "NAO", "size": "SZ"},
     mapping="jordan_wigner",
     optimizer={"method": "L-BFGS", "maxiter": 500, "tol": 1e-12},
     execute_circuits=False)

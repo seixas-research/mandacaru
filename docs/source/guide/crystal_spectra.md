@@ -64,6 +64,12 @@ charge, the bulk potential plateau, the iterations of the generalized-Poisson so
 solvent). `solvent_optical_mode` (`"gs_only"` or `"nonequilibrium"`) is given to `get_dielectric_function`
 and to `get_gw` to say which optical response of the solvent the spectrum sees.
 
+The excited state of a solvated NAO crystal (`excited_state=`) is formed in the reaction field of
+its ground state: the excitation itself does not polarize the solvent. Its forces and stress carry
+the response of that field to the relaxed density, taken along the density as a central difference
+of two solves of the continuum model (float64). The net force is not exactly zero: the solvent box
+is fixed in the cell, and its ripple shrinks with a finer box.
+
 ## The converged state as a file
 
 `Mandacaru(save_state=path)` writes the converged state of the crystal's SCF; a calculator built with

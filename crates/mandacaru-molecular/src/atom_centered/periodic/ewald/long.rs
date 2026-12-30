@@ -7,7 +7,10 @@
 //! weighted adjoint), and `K = 0` is left out: the screened `G = 0` value is the zero term.
 use super::super::grid::PeriodicGrid;
 use super::{batch::BLOCK, Electrostatics, GCUT};
-use mandacaru_math::{gemm::real_product, smearing::Erfc};
+use mandacaru_math::{
+    gemm::{real_product, real_product_into},
+    smearing::Erfc,
+};
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -124,16 +127,34 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         })
     }
 
+    /// A matrix of zeros in one of the tables given back by an earlier use, when there is one.
+    /// A pair density maps tables of a hundred megabytes and more: allocated anew each time, the
+    /// kernel's page mapping costs as much as the sums.
+    fn table_of(&self, rows: usize, columns: usize) -> DMatrix<R> {
+        let kept = self.long_buffers.lock().ok().and_then(|mut b| b.pop());
+        let mut values = kept.unwrap_or_default();
+        values.clear();
+        values.resize(rows * columns, R::ZERO);
+        DMatrix::from_vec(rows, columns, values)
+    }
+
+    fn give_back(&self, matrix: DMatrix<R>) {
+        if let Ok(mut buffers) = self.long_buffers.lock() {
+            buffers.push(matrix.data.into());
+        }
+    }
+
     /// `(cos, sin)` of `K . r` (vectors x points) at the points `first..first + width`.
     fn long_phases(
+        &self,
         grid: &PeriodicGrid<R>,
         set: &Set<R>,
         first: usize,
         width: usize,
     ) -> (DMatrix<R>, DMatrix<R>) {
         let ng = set.k.len();
-        let mut c = DMatrix::<R>::zeros(ng, width);
-        let mut s = DMatrix::<R>::zeros(ng, width);
+        let mut c = self.table_of(ng, width);
+        let mut s = self.table_of(ng, width);
         c.as_mut_slice()
             .par_chunks_mut(ng)
             .zip(s.as_mut_slice().par_chunks_mut(ng))
@@ -150,6 +171,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// The sums `sum_h w_h f_h m(row, h) (cos, sin)(K . r_h)` (rows x vectors) of the rows `m`
     /// over the points, each with its factor `f_h = factor(h)`.
     fn long_sums(
+        &self,
         grid: &PeriodicGrid<R>,
         set: &Set<R>,
         m: &DMatrix<R>,
@@ -162,28 +184,31 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let mut s = DMatrix::<R>::zeros(ng, rows);
         for first in (0..n).step_by(BLOCK) {
             let width = BLOCK.min(n - first);
-            let (ec, es) = Self::long_phases(grid, set, first, width);
+            let (ec, es) = self.long_phases(grid, set, first, width);
             let w = DMatrix::<R>::from_fn(width, rows, |i, b| {
                 let h = first + i;
                 grid.weight[h] * m[(b, h)] * factor(h)
             });
             c += real_product(&ec, &w);
             s += real_product(&es, &w);
+            self.give_back(ec);
+            self.give_back(es);
         }
         (c.transpose(), s.transpose())
     }
 
     /// `(Re, Im)` of `sum_h w_h x_h e^{-iK.r_h}` (rows x vectors) of the complex rows `x`.
     fn long_coefficients(
+        &self,
         grid: &PeriodicGrid<R>,
         set: &Set<R>,
         (re, im): (&DMatrix<R>, Option<&DMatrix<R>>),
         factor: impl Fn(usize) -> R + Sync,
     ) -> (DMatrix<R>, DMatrix<R>) {
-        let (mut cr, mut ci) = Self::long_sums(grid, set, re, &factor);
+        let (mut cr, mut ci) = self.long_sums(grid, set, re, &factor);
         ci *= R::ZERO - R::ONE;
         if let Some(im) = im {
-            let (c, s) = Self::long_sums(grid, set, im, &factor);
+            let (c, s) = self.long_sums(grid, set, im, &factor);
             cr += s;
             ci += c;
         }
@@ -206,7 +231,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         if set.k.is_empty() {
             return (re, im);
         }
-        let (mut cr, mut ci) = Self::long_coefficients(grid, set, rho, |_| R::ONE);
+        let (mut cr, mut ci) = self.long_coefficients(grid, set, rho, |_| R::ONE);
         for (ig, w) in set.weight.iter().enumerate() {
             for b in 0..rows {
                 cr[(b, ig)] *= *w;
@@ -215,7 +240,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         }
         for first in (0..n).step_by(BLOCK) {
             let width = BLOCK.min(n - first);
-            let (ec, es) = Self::long_phases(grid, set, first, width);
+            let (ec, es) = self.long_phases(grid, set, first, width);
             // `Re[c e^{iK.r}]` and `Im[c e^{iK.r}]`.
             let part = real_product(&cr, &ec) - real_product(&ci, &es);
             re.columns_mut(first, width).copy_from(&part);
@@ -223,6 +248,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 let part = real_product(&cr, &es) + real_product(&ci, &ec);
                 im.columns_mut(first, width).copy_from(&part);
             }
+            self.give_back(ec);
+            self.give_back(es);
         }
         (re, im)
     }
@@ -253,7 +280,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         }
         let rows = rho.0.nrows();
         for (a, field) in out.iter_mut().enumerate() {
-            let (cr, ci) = Self::long_coefficients(grid, set, rho, |h| {
+            let (cr, ci) = self.long_coefficients(grid, set, rho, |h| {
                 if grid.owner[h] as usize == a {
                     R::ONE
                 } else {
@@ -263,12 +290,22 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             for (block, chunk) in points.chunks(BLOCK).enumerate() {
                 let width = chunk.len();
                 let wr = DMatrix::<R>::from_fn(width, rows, |i, b| weights.0[(b, chunk[i])]);
-                let mut yr = real_product(&wr, &cr);
-                let mut yi = real_product(&wr, &ci);
+                let ng = set.k.len();
+                let into = |a: &DMatrix<R>, b: &DMatrix<R>| {
+                    let mut out = self.table_of(width, ng);
+                    real_product_into(a, b, &mut out);
+                    out
+                };
+                let mut yr = into(&wr, &cr);
+                let mut yi = into(&wr, &ci);
                 if let Some(wim) = weights.1 {
                     let wi = DMatrix::<R>::from_fn(width, rows, |i, b| wim[(b, chunk[i])]);
-                    yr += real_product(&wi, &ci);
-                    yi -= real_product(&wi, &cr);
+                    let part = into(&wi, &ci);
+                    yr += &part;
+                    self.give_back(part);
+                    let part = into(&wi, &cr);
+                    yi -= &part;
+                    self.give_back(part);
                 }
                 let values: Vec<[R; 3]> = (0..width)
                     .into_par_iter()
@@ -285,6 +322,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     })
                     .collect();
                 field[block * BLOCK..block * BLOCK + width].copy_from_slice(&values);
+                self.give_back(yr);
+                self.give_back(yi);
             }
         }
         out
@@ -340,15 +379,15 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             let centre = grid.rules[grid.owner[h] as usize].center;
             R::constant(grid.points[h][j] - centre[j])
         };
-        let px = Self::long_coefficients(grid, set, x, |_| R::ONE);
-        let py = Self::long_coefficients(grid, set, y, |_| R::ONE);
+        let px = self.long_coefficients(grid, set, x, |_| R::ONE);
+        let py = self.long_coefficients(grid, set, y, |_| R::ONE);
         // The `y` sums the derivative terms take, weighted as asked.
-        let qy = Self::long_coefficients(grid, set, y, of_y);
+        let qy = self.long_coefficients(grid, set, y, of_y);
         let xo: Vec<_> = (0..3)
-            .map(|j| Self::long_coefficients(grid, set, x, |h| offset(h, j) * of_y(h)))
+            .map(|j| self.long_coefficients(grid, set, x, |h| offset(h, j) * of_y(h)))
             .collect();
         let yo: Vec<_> = (0..3)
-            .map(|j| Self::long_coefficients(grid, set, y, |h| offset(h, j) * of_y(h)))
+            .map(|j| self.long_coefficients(grid, set, y, |h| offset(h, j) * of_y(h)))
             .collect();
         let rows = x.0.nrows();
         for (ig, k) in set.k.iter().enumerate() {

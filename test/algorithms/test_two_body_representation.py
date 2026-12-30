@@ -28,7 +28,7 @@ from mandacaru.utils.logging import parse_output
 
 H4 = dict(symbols="H4", positions=[[3, 3, 2.2 + 0.9 * i] for i in range(4)],
           cell=[6.0, 6.0, 7.5], pbc=False)
-OPTIONS = dict(method="adapt-vqe", basis={"name": "NAO-AE", "size": "DZ"},
+OPTIONS = dict(method="adapt-vqe", basis={"name": "NAO", "size": "DZ"},
                active_space={"orbitals": 4}, pool="fermionic",
                max_iterations=4, trace=False)
 

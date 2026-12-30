@@ -1,5 +1,5 @@
 //! Spinor (noncollinear) Kohn-Sham and its spin-orbit term on the all-electron numerical-orbital
-//! basis (`NAO-AE`): a collinear moment is the unrestricted energy, a rotated global spin axis
+//! basis (`NAO`): a collinear moment is the unrestricted energy, a rotated global spin axis
 //! leaves the energy unchanged, the ZORA spin-orbit term splits a closed p shell with the sign
 //! and the order of magnitude of the measured fine structure, and a nonrelativistic basis has none.
 use mandacaru_math::{Context, Geometry, LengthUnit, SpatialGrid};
@@ -25,7 +25,7 @@ fn build(
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [1.6; 3], false, false).unwrap();
     let spec = format!(
-        r#"{{"name":"NAO-AE","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
+        r#"{{"name":"NAO","n_zeta":2,"n_polarization":1,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":{level},"relativity":"{relativity}"}}"#
     );
     MolecularIntegrals::new(ctx, geometry, grid, &spec, "spectral", None).unwrap()
 }

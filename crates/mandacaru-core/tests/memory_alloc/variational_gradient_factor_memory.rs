@@ -244,6 +244,7 @@ fn relaxation_of(
                 active_one: &active_one,
                 active_two: &active_two,
                 matrix_free_above: cphf::MATRIX_FREE_ABOVE,
+                reaction: None,
             },
         )
         .unwrap()
@@ -303,6 +304,7 @@ fn the_matrix_free_cphf_solve_runs_on_the_96_orbital_reference_and_equals_the_st
         c: &c,
         o,
         energies: &energies,
+        reaction: None,
     };
     let rhs = DVector::from_fn(o * (m - o), |_, _| rng.next());
     let (stored, stored_residual) = cphf::solve(&hessian, &rhs, usize::MAX).unwrap();

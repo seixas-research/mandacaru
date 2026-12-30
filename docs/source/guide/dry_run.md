@@ -16,7 +16,7 @@ from mandacaru import estimate_qubits
 water = molecule("H2O")
 water.center(vacuum=3.0)
 
-estimate = estimate_qubits(water, basis={"name": "NAO-AE", "size": "SZ"})
+estimate = estimate_qubits(water, basis={"name": "NAO", "size": "SZ"})
 print(estimate.n_qubits, estimate.n_spatial_orbitals, estimate.mapping)
 
 reduced = estimate_qubits(water, basis="cc-pVDZ",
@@ -25,7 +25,7 @@ reduced = estimate_qubits(water, basis="cc-pVDZ",
 
 The arguments are the geometry (an ASE `Atoms` or a `Geometry`), `basis`
 (any all-electron specification of [Basis sets](basis_sets.md), including a
-per-element mapping; default `"NAO-AE"`, size `DZP`), `mapping` (default `"jordan_wigner"`) and `resources` (the
+per-element mapping; default `"NAO"`, size `DZP`), `mapping` (default `"jordan_wigner"`) and `resources` (the
 dictionary the calculator takes, for the memory limit, the offload threshold and the
 scratch directory; the estimate runs on the default worker count, and a `threads` key raises
 `ValueError`). It
@@ -57,3 +57,5 @@ capacity, covered in [Measurement cost](measurement_cost.md).
 The command line has no dry-run flag. Constructing a `Mandacaru` calculator
 validates its options at once without building the solver, so a mistyped option
 fails before anything expensive runs.
+
+The script is `examples/dry_run/01_estimate_qubits.py`.

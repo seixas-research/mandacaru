@@ -1,7 +1,7 @@
-"""Molecular NAO-AE normal-mode visualization on H2O (animation trajectories and velocity arrows).
+"""Molecular NAO normal-mode visualization on H2O (animation trajectories and velocity arrows).
 
 Demonstrates:
-1. Molecular NAO-AE DFT IR/Raman calculation on water (using default multigrid V-cycle on L2).
+1. Molecular NAO DFT IR/Raman calculation on water (using default multigrid V-cycle on L2).
 2. Exporting a chosen normal mode (symmetric bend and O-H stretch) as:
    - Multi-frame oscillating trajectories (`.traj` and `.axsf`),
    - Fixed equilibrium geometries with velocity/displacement arrows (`.extxyz` and `.xsf`).
@@ -21,7 +21,7 @@ h2o = molecule("H2O")
 calc = Mandacaru(
     method="dft",
     xc="pbe",
-    basis={"name": "NAO-AE", "size": "DZP", "integration_level": 1},
+    basis={"name": "NAO", "size": "DZP", "integration_level": 1},
     txt=str(out_dir / "output.txt"),
 )
 h2o.calc = calc

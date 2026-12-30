@@ -509,9 +509,14 @@ fn gradient_of_terms<R: GridReal>(
     // The field of each atom's share of the Hartree potential (the geometry derivative of the
     // multipole expansion) and the gradient of the total density.
     let fields = if only.is_some() || part == Part::OneBody {
-        vec![]
+        None
     } else {
-        super::hartree::atom_gradients_with(&engine.grid, engine.lmax, &rho_total, screened)?
+        Some(super::hartree::AtomFields::new(
+            &engine.grid,
+            engine.lmax,
+            &rho_total,
+            screened,
+        )?)
     };
     let c_total = real_product(&total, phi_sweep);
     // The orbital-motion terms by blocks of points.
@@ -683,6 +688,22 @@ fn gradient_of_terms<R: GridReal>(
                 }
             }
         }
+        // Every atom's Hartree field at the points of the block (`[point * stride + atom]`).
+        let stride = if fields.is_some() { atoms } else { 0 };
+        let mut block_fields = vec![[R::ZERO; 3]; count * stride];
+        if let Some(fields) = &fields {
+            block_fields
+                .par_chunks_mut(stride)
+                .enumerate()
+                .for_each_init(
+                    || fields.scratch(),
+                    |scratch, (g, row)| {
+                        for (b, field) in row.iter_mut().enumerate() {
+                            *field = fields.gradient(&engine.grid, b, points[first + g], scratch);
+                        }
+                    },
+                );
+        }
         for g in 0..count {
             let w = sweep(points[first + g]);
             let (mut rho_w, mut grad_w) = (R::ZERO, [R::ZERO; 3]);
@@ -710,9 +731,10 @@ fn gradient_of_terms<R: GridReal>(
             }
             for k in 0..3 {
                 let mut field = R::ZERO;
-                for (b, atom_field) in fields.iter().enumerate() {
+                let at_point = &block_fields[g * stride..(g + 1) * stride];
+                for (b, atom_field) in at_point.iter().enumerate() {
                     if !own(b) {
-                        field += atom_field[p][k];
+                        field += atom_field[k];
                     }
                 }
                 // (The Hartree potential's part of the orbitals is in the float32 loop above.)
@@ -721,10 +743,10 @@ fn gradient_of_terms<R: GridReal>(
                 } else {
                     hartree[p] * grad_rho[k] + R::constant(0.5) * rho_total[p] * field
                 };
-                for (b, atom_field) in fields.iter().enumerate() {
+                for (b, atom_field) in at_point.iter().enumerate() {
                     if !own(b) {
                         grid_term[3 * b + k]
-                            .add(-(R::constant(0.5) * w * rho_total[p] * atom_field[p][k]));
+                            .add(-(R::constant(0.5) * w * rho_total[p] * atom_field[k]));
                     }
                 }
             }
