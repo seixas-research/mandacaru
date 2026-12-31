@@ -26,16 +26,39 @@ const AUXILIARY_KEY: u64 = u64::MAX - 1;
 /// The sign bit marks the short-range auxiliary basis of `omega` (a positive number has it clear).
 const SHORT_RANGE_BIT: u64 = 1 << 63;
 
-/// The auxiliary basis of the molecule's basis, built once per engine.
+/// The auxiliary basis of the molecule's basis, built once per engine. Uses the basis's explicit
+/// `fit` options when set, or default Coulomb-metric `RI-V` options when `allow_default` is true.
 pub(crate) fn auxiliary<R: MolecularReal>(
     engine: &Engine<R>,
     ctx: &Context,
     basis: &Basis,
 ) -> Result<Arc<AuxiliaryBasis>> {
-    let fit = basis
-        .fit
-        .as_ref()
-        .ok_or_else(|| invalid("the basis asks for no density fit"))?;
+    auxiliary_inner(engine, ctx, basis, false)
+}
+
+pub(crate) fn auxiliary_or_default<R: MolecularReal>(
+    engine: &Engine<R>,
+    ctx: &Context,
+    basis: &Basis,
+) -> Result<Arc<AuxiliaryBasis>> {
+    auxiliary_inner(engine, ctx, basis, true)
+}
+
+fn auxiliary_inner<R: MolecularReal>(
+    engine: &Engine<R>,
+    ctx: &Context,
+    basis: &Basis,
+    allow_default: bool,
+) -> Result<Arc<AuxiliaryBasis>> {
+    let default_opts = mandacaru_basis::auxiliary::AuxiliaryOptions::default();
+    let (local, options) = match basis.fit.as_ref() {
+        Some(fit) => (
+            fit.method == mandacaru_basis::auxiliary::FitMethod::Local,
+            &fit.options,
+        ),
+        None if allow_default => (false, &default_opts),
+        None => return Err(invalid("the basis asks for no density fit")),
+    };
     let held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, any)) = held.iter().find(|(key, _)| *key == AUXILIARY_KEY) {
         if let Ok(aux) = any.clone().downcast::<AuxiliaryBasis>() {
@@ -46,7 +69,6 @@ pub(crate) fn auxiliary<R: MolecularReal>(
     // The valence shell a set must exceed to count as polarized (see `valence_l`). The localized
     // fit, whose pair sees only the functions of its two atoms, wants the richer default for any
     // set that stops at `p` as well.
-    let local = fit.method == mandacaru_basis::auxiliary::FitMethod::Local;
     let valence: Vec<usize> = engine
         .numbers
         .iter()
@@ -59,7 +81,7 @@ pub(crate) fn auxiliary<R: MolecularReal>(
             }
         })
         .collect();
-    let aux = Arc::new(AuxiliaryBasis::new(ctx, basis, &valence, &fit.options)?);
+    let aux = Arc::new(AuxiliaryBasis::new(ctx, basis, &valence, options)?);
     let mut held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
     held.push((AUXILIARY_KEY, aux.clone()));
     Ok(aux)
@@ -311,6 +333,71 @@ pub(crate) fn inverse_root_above<R: MolecularReal>(
     Ok(DMatrix::from_fn(n, keep.len(), |i, j| {
         vectors[(i, keep[j])] / values[keep[j]].root()
     }))
+}
+
+/// Occupied-virtual 3-center MO tensor `B[(i * n_virt + a), Q]` (`(n_occ * n_virt) x rank`)
+/// satisfying `(i a | j b) = sum_Q B[i*v + a, Q] * B[j*v + b, Q]` directly from `RI-V` or
+/// `RI-LVL` without forming the full `m(m+1)/2` pair tensor.
+/// `c_occ_ao` (`nao x n_occ`) and `c_virt_ao` (`nao x n_virt`) are in the raw AO basis.
+pub(crate) fn ov_three_center<R: MolecularReal>(
+    ctx: &Context,
+    engine: &Engine<R>,
+    basis: &Basis,
+    c_occ_ao: &DMatrix<R>,
+    c_virt_ao: &DMatrix<R>,
+) -> Result<DMatrix<R>> {
+    if basis
+        .fit
+        .as_ref()
+        .is_some_and(|fit| fit.method == mandacaru_basis::auxiliary::FitMethod::Local)
+    {
+        return super::ri_local::local_ov_three_center(ctx, engine, basis, c_occ_ao, c_virt_ao);
+    }
+    let _stage = ctx.stage("RI-V occupied-virtual 3-center tensor");
+    let aux = auxiliary_or_default(engine, ctx, basis)?;
+    let (densities, potentials) = aux.orbitals(&engine.grid.centers)?;
+    let n = engine.grid.len();
+    let naux = potentials.len();
+    let n_occ = c_occ_ao.ncols();
+    let n_virt = c_virt_ao.ncols();
+    let nov = n_occ * n_virt;
+    if nov == 0 {
+        return Ok(DMatrix::zeros(0, 0));
+    }
+    let _memory = ctx.reserve(
+        (2 * nov * naux + 2 * naux * POINT_CHUNK + nov * POINT_CHUNK + (n_occ + n_virt) * n)
+            * std::mem::size_of::<R>(),
+    )?;
+    let root = fit_root(streamed_metric(engine, &densities, &potentials))?;
+    let occ_vals = real_product(&c_occ_ao.transpose(), &engine.phi);
+    let virt_vals = real_product(&c_virt_ao.transpose(), &engine.phi);
+    let mut three = DMatrix::<R>::zeros(nov, naux);
+    for first in (0..n).step_by(POINT_CHUNK) {
+        let last = (first + POINT_CHUNK).min(n);
+        let width = last - first;
+        let mut v = at_points::<R>(&potentials, &engine.grid.points[first..last]);
+        for (g, mut column) in v.column_iter_mut().enumerate() {
+            column *= engine.grid.weight[first + g];
+        }
+        let mut rho = DMatrix::<R>::zeros(nov, width);
+        rho.as_mut_slice()
+            .par_chunks_mut(nov)
+            .enumerate()
+            .for_each(|(g, col)| {
+                let pt = first + g;
+                let o_col = occ_vals.column(pt);
+                let v_col = virt_vals.column(pt);
+                for i in 0..n_occ {
+                    let oi = o_col[i];
+                    let row_base = i * n_virt;
+                    for a in 0..n_virt {
+                        col[row_base + a] = oi * v_col[a];
+                    }
+                }
+            });
+        three += real_product(&rho, &v.transpose());
+    }
+    Ok(real_product(&three, &root))
 }
 
 /// The density-fit factors `B = (ij|P) V^{-1/2}` of the orthonormal orbitals `c^T phi`, as

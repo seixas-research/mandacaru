@@ -464,6 +464,8 @@ fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
                 "1e-09 (energy change and residual)"
             ),
             ("scf_acceleration", "DIIS"),
+            ("scf_eigensolver", "direct"),
+            ("scf_initial_guess", "hcore"),
             ("scf_history", "iterations of the lowest-energy start"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -472,6 +474,7 @@ fn the_scf_defaults_are_the_engines_and_what_the_user_set_overrides_them() {
         max_iterations: Some(12),
         tolerance: Some(1e-6),
         diis: Some(false),
+        initial_guess: None,
     };
     let block = scf_setup(None, "uhf", &set, None).unwrap();
     assert!(
@@ -647,10 +650,17 @@ fn an_element_with_several_atoms_is_written_once() {
 
 #[test]
 fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
-    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[], None, None);
+    let (fields, tables) = active_space("energy", &[0], &[1, 2], 4, &[], None, None, None, None);
     assert_eq!(
         fields,
-        [("method", "energy"), ("frozen_orbitals", "1")].map(|(k, v)| (k.into(), v.into()))
+        [
+            ("method", "energy"),
+            ("frozen_orbitals", "1"),
+            ("active_orbitals", "2"),
+            ("virtual_deleted", "1"),
+            ("qubits", "4"),
+        ]
+        .map(|(k, v)| (k.into(), v.into()))
     );
     assert_eq!(tables.len(), 1);
     let (name, rows) = &tables[0];
@@ -666,6 +676,28 @@ fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
         ]
         .map(|r| r.map(String::from).to_vec())
     );
+    // Natural-orbital diagnostics (RI-MP2 / MP2) include active electrons, correlation energy,
+    // boundary occupations, and an occupation column in the orbital table.
+    let occs = [2.0, 1.96, 0.04, 0.001];
+    let (mp2_fields, mp2_tables) = active_space(
+        "ri-mp2",
+        &[0],
+        &[1, 2],
+        4,
+        &[],
+        None,
+        None,
+        Some([1, 1]),
+        Some((-0.12345678, &occs)),
+    );
+    assert_eq!(value(&mp2_fields, "active_electrons"), "2 (1a, 1b)");
+    assert_eq!(value(&mp2_fields, "mp2_correlation_Ha"), "-0.12345678");
+    assert_eq!(
+        value(&mp2_fields, "boundary_occupations"),
+        "1.9600 .. 0.0400"
+    );
+    assert_eq!(mp2_tables[0].1[0], vec!["index", "role", "occupation"]);
+    assert_eq!(mp2_tables[0].1[2], vec!["1", "active", "1.960000"]);
     // The point-group irreps of the active orbitals are one key, written only when given.
     let (fields, _) = active_space(
         "energy",
@@ -675,6 +707,8 @@ fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
         &[],
         Some("2 x A1 (subgroup C2v: E, C2, sigma_xz, sigma_yz)"),
         Some("not used (the active orbitals carry one irrep, so every element is allowed)"),
+        None,
+        None,
     );
     assert_eq!(
         value(&fields, "orbital_irreps"),
@@ -687,7 +721,17 @@ fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
         "not used (the active orbitals carry one irrep, so every element is allowed)"
     );
     assert!(keys(&fields).ends_with(&["orbital_irreps", "two_body_blocks"]));
-    let (fields, _) = active_space("energy", &[0], &[1], 3, &["p group".into()], None, None);
+    let (fields, _) = active_space(
+        "energy",
+        &[0],
+        &[1],
+        3,
+        &["p group".into()],
+        None,
+        None,
+        None,
+        None,
+    );
     assert_eq!(
         value(&fields, "warning"),
         "the active space splits 1 exactly degenerate orbital group (p group); orbitals inside a \
@@ -700,6 +744,8 @@ fn the_active_space_lists_every_orbital_and_warns_of_a_split_group() {
         &[0],
         3,
         &["a".into(), "b".into()],
+        None,
+        None,
         None,
         None,
     );

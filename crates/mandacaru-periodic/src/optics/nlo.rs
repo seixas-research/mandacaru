@@ -380,7 +380,11 @@ fn channel_windows<R: PeriodicReal>(
 /// Compute the SHG susceptibility $\chi^{(2)}_{abc}(-2\omega; \omega, \omega)$ of `sampler` on `mesh`,
 /// in the scalar of the crystal's precision: a float32 crystal runs the momentum matrices and the
 /// sum over states in float32, and only the tensor (the report) is `f64`.
-pub fn shg<R: PeriodicReal>(sampler: &Sampler<'_, R>, mesh: &MeshIndex, request: &NloRequest) -> Result<ShgSpectrum>
+pub fn shg<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &NloRequest,
+) -> Result<ShgSpectrum>
 where
     Complex<R>: Scalar,
 {

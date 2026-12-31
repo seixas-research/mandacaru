@@ -573,11 +573,21 @@ fn the_zora_zinc_atom_follows_the_scalar_relativistic_radial_atom() {
     let scalar = radial_atom(&ctx, 30, true, (4, 0));
     println!(
         "total: plain {:.5} radial {:.5} zora {:.5} radial scalar {:.5}; shift {:.5} radial {:.5}",
-        engine[0].0, plain.0, engine[1].0, scalar.0, engine[1].0 - engine[0].0, scalar.0 - plain.0
+        engine[0].0,
+        plain.0,
+        engine[1].0,
+        scalar.0,
+        engine[1].0 - engine[0].0,
+        scalar.0 - plain.0
     );
     println!(
         "HOMO: plain {:.6} radial {:.6} zora {:.6} radial scalar {:.6}; shift {:.6} radial {:.6}",
-        engine[0].1, plain.1, engine[1].1, scalar.1, engine[1].1 - engine[0].1, scalar.1 - plain.1
+        engine[0].1,
+        plain.1,
+        engine[1].1,
+        scalar.1,
+        engine[1].1 - engine[0].1,
+        scalar.1 - plain.1
     );
     // The valence level shifts as the radial equation's does (the confinement cancels in the shift).
     let (shift, reference) = (engine[1].1 - engine[0].1, scalar.1 - plain.1);

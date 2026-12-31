@@ -88,25 +88,29 @@ python -c "from mandacaru import Mandacaru; print(Mandacaru(method='rhf').method
 
 ## Density functional theory
 
-A Kohn-Sham calculation of water on a PAW-LCAO basis, with its energy and
-analytic forces. The comments list the other values each option takes.
+A Kohn-Sham calculation of water in the default all-electron `NAO` basis, with
+its energy and analytic forces. `NAO` uses atom-centered radial and angular
+grids with partitioned multipole electrostatics, so it needs no uniform box or
+external pseudopotential files. The comments list the other values each option
+takes.
 
 ```python
 from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("H2O")
-atoms.center(vacuum=5.0)                         # the cell is the box the real-space grid is cut from
 
 atoms.calc = Mandacaru(
-    method="dft",                                # alternatives: "rhf", "uhf" (without xc, which only dft uses)
-    xc="pbe",                                    # alternatives: "lda" (default), "r2scan", "hse06"
-    basis={"name": "PAW-LCAO", "size": "DZP"},   # sizes: "SZ", "SZP", "DZ", "DZP" (default), "TZP", ...; other bases: "NAO" (default), "STO-3G"
-    paw_dataset=None,                            # None: the set of xc (pbe-sr here); "pbe-fr" adds spin-orbit coupling
-    grid_spacing=0.15,                           # angstrom; converge it before comparing energies
+    method="dft",                                # alternatives: "rhf", "uhf", "ghf" (without xc, which only dft uses)
+    xc="pbe",                                    # alternatives: "lda" (default), "rpbe", "pbesol", "r2scan", "pbe0", "hse06", "b3lyp", "pbe+rvv10", "r2scan+rvv10", ...
+    basis={"name": "NAO", "tier": "standard"},   # tiers: "fast", "standard" (default), "accurate", "off"; sizes: "SZ".."QZ2P"; also "PAW-LCAO", "planewave", "cc-pVDZ", ...
     charge=0,                                    # total charge
     spin=False,                                  # True: unrestricted (spin-polarized) Kohn-Sham
-    scf_options={"max_iterations": 300, "tolerance": 1e-9, "diis": True},
+    scf_options={                                # NAO defaults: initial_guess="sap", preconditioner="resta" on crystals
+        "max_iterations": 300,
+        "tolerance": 1e-9,
+        "diis": True,
+    },
     precision="float64",                         # or "float32" for the stored orbital samples
     parallelization={"threads": 4},              # processors; a crystal also takes {"kpts": 4, "threads": 2}
     resources={"memory_limit_bytes": 2 * 1024**3},
@@ -128,39 +132,47 @@ atoms.calc.close()
 
 A geometry with a periodic axis (`pbc=True`) runs the crystal solver with
 `kpts`, smearing, band structures and densities of states, analytic forces and
-stress, and DFT+U through `hubbard_u`. `basis={"name": "planewave", "cutoff_energy": 500.0}`
-solves the same crystal in a basis of plane waves with the PAW datasets (a single
-convergence parameter; analytic forces and stress). Use a PAW-LCAO basis for forces and
-geometry optimization: an all-electron basis cannot resolve the nuclear cusp on
-the uniform grid.
+stress, DFT+U through `hubbard_u`, Gygi–Baldereschi exact-exchange divergence
+treatment for periodic hybrids (`exxdiv_treatment="gygi-baldereschi"`), and
+preconditioned SCF (`"resta"`, `"kerker"`, `"thomas-fermi"`, `"herbst-levitt"`)
+with direct, Davidson, RMM-DIIS, or sparse PEXSI solvers. `NAO` supports
+all-electron analytic forces and crystal stress directly on its atom-centered
+grid (with multipolar Hartree acceleration, pre-optimized H–Rn tiers `"fast"` / `"standard"` / `"accurate"`, `energy_shift` confinement,
+`zeta_mode="split_valence"`, `polarization_mode="perturbative"`, and
+`relativity="scalar"` ZORA); `PAW-LCAO` (with `grid_spacing=`) and
+`basis={"name": "planewave", "cutoff_energy": 500.0}` solve molecules and
+crystals using the `mandacaru-paw` datasets.
 
-The `mandacaru` command runs one calculation and prints the result as JSON.
-The geometry needs a cell, so use a JSON geometry or an extended XYZ file such
-as the one written above:
+The `mandacaru` command runs one calculation and prints the result as JSON:
 
 ```bash
-mandacaru h2o.xyz --method dft --xc pbe --basis PAW-LCAO --grid-spacing 0.25 --parallelization threads=4 --forces
+mandacaru h2o.xyz --method dft --xc pbe --basis NAO --parallelization threads=4 --forces
 ```
 
 ## Variational quantum algorithms
 
-The quantum methods start from a Hartree-Fock reference on the same geometry
-and basis, build the qubit Hamiltonian and run the variational solver in Rust.
-ADAPT-VQE, the default method, grows the ansatz one growth step at a time from
-an operator pool, appending the operator with the largest energy gradient.
+The quantum methods start from a mean-field reference on the same geometry and
+basis, build the qubit Hamiltonian (with optional automatic active-space
+compression via 3-index `RI-MP2` or `DLPNO-MP2` natural orbitals), and run the
+variational solver in Rust. ADAPT-VQE, the default method, grows the ansatz one
+growth step at a time from an operator pool, appending the operator with the
+largest energy gradient.
 
 ```python
 from ase.build import molecule
 from mandacaru import Mandacaru
 
 atoms = molecule("H2O")
-atoms.center(vacuum=5.0)
 
 atoms.calc = Mandacaru(
-    method="adapt-vqe",                                     # alternatives: "vqe" (fixed UCCSD ansatz, with pool="fermionic"), "subspace-adapt-vqe" (excited states)
-    basis={"name": "PAW-LCAO", "size": "DZP"},
-    grid_spacing=0.15,
-    active_space={"method": "mp2", "orbitals": 6},          # 6 MP2 natural orbitals reach the register; "energy" ranks by orbital energy
+    method="adapt-vqe",                                     # alternatives: "vqe" (UCCSD / HVA), "subspace-vqe", "subspace-adapt-vqe", "vasqa", "valsqa"
+    basis={"name": "NAO", "size": "DZP"},                   # or {"name": "PAW-LCAO", "size": "DZP"} with grid_spacing=0.15
+    two_body={"method": "ri-v"},                            # 3-index RI-V or RI-LVL density fitting
+    active_space={                                          # automatic 3-index RI-MP2 natural-orbital selection
+        "method": "ri-mp2",                                 # also "mp2", "dlpno-mp2", "energy"
+        "frozen": "auto",                                   # freeze all-electron core shells automatically
+        "max_qubits": 12,                                   # or threshold=[0.02, 1.98] for occupation-window selection
+    },
     pool="ceo",                                             # the default (on a spin-orbit dataset: "spin-orbit-generalized"); alternatives: "fermionic", "singlet" (closed shell, state vector only), "qubit", "qeb", "ceo-ovp", "spin-orbit", "spin-orbit-generalized"
     mapping="jordan_wigner",                                # alternatives: "parity", "bravyi_kitaev", "parity_reduced" (two fewer qubits)
     optimizer={"method": "SLSQP", "maxiter": 2000, "tol": 1e-12},  # also "BFGS", "L-BFGS", "CG", "COBYLA", "Nelder-Mead", "SPSA"
@@ -184,10 +196,10 @@ for step in result.iterations:                              # one row per growth
     print(f"{step.operator_label:40s} {step.energy:.6f} eV  max gradient {step.max_gradient:.1e}")
 ```
 
-`atoms.get_forces()` on the same calculator returns the analytic ADAPT-VQE
-forces (PAW-LCAO basis, state vector), so ASE optimizers can relax a geometry on
-the variational state. `subspace-vqe` and `subspace-adapt-vqe` target the
-lowest `num_states` states together.
+`atoms.get_forces()` on the same calculator returns analytic variational forces
+on molecules and supercells (state vector), so ASE optimizers can relax a
+geometry on the variational state. `subspace-vqe` and `subspace-adapt-vqe`
+target the lowest `num_states` states together.
 
 **On a quantum processor.** A fake or real processor requires `shots > 0`,
 which measures every energy, and every ADAPT pool gradient, on the device. Use
@@ -207,11 +219,14 @@ Braket devices and Cirq's exact simulator are selected the same way through
 
 | Location | Responsibility |
 | --- | --- |
-| `Cargo.toml`, `Cargo.lock` | Native workspace and locked dependencies |
-| `crates/mandacaru-core` | Basis, models, molecular and periodic solvers, PAW, quantum algorithms, Parquet |
-| `crates/mandacaru-kernels` | Low-level numerical kernels |
-| `crates/mandacaru-python` | PyO3 bindings and checked NumPy transfers |
-| `src/mandacaru` | Python interface, workflows, result views and integrations |
+| `Cargo.toml`, `Cargo.lock` | Native workspace (15 Rust crates) and locked dependencies |
+| `crates/mandacaru-kernels`, `mandacaru-math`, `mandacaru-gpu` | Low-level numerical kernels, grids, linear algebra, sparse PEXSI, CUDA/Metal GPU |
+| `crates/mandacaru-basis`, `mandacaru-paw`, `mandacaru-models` | Native `NAO` / Gaussian / `PAW-LCAO` basis builders, XC functionals, PAW datasets |
+| `crates/mandacaru-molecular`, `mandacaru-periodic` | All-electron & PAW HF/DFT, RI-V/RI-LVL, RI-MP2/DLPNO-MP2 active spaces, GW/BSE, Wannier/cRPA |
+| `crates/mandacaru-algebra`, `mandacaru-quantum` | Fermion-to-qubit mappings, operator pools, VQE, ADAPT-VQE, subspace, VASQA/VALSQA |
+| `crates/mandacaru-core`, `mandacaru-engine`, `mandacaru-parquet` | Engine facade, run-log formatting, native Parquet cache, integration tests |
+| `crates/mandacaru-communications`, `mandacaru-python` | MPI/Rayon coordination and PyO3 bindings (`mandacaru._native`) |
+| `src/mandacaru` | Python interface, ASE calculator, result views, CLI and quantum SDK adapters |
 | `build_hooks/native.py` | Native extension build hook |
 | `examples` | Runnable scripts, one folder per category |
 | `scripts` | Local architecture, example and installation checks |

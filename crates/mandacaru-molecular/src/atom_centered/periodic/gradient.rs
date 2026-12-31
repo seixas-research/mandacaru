@@ -136,25 +136,65 @@ fn others_of(factors: &[Factor], steps: &mut Vec<f64>, others: &mut Vec<f64>) {
     }
 }
 
+/// Per-thread scratch space reused across grid points in [`weight_derivatives_into`],
+/// avoiding repeated `O(images.len())` slot-table allocations per point.
+pub(super) struct WeightScratch {
+    dtotal: Sparse,
+    slope: Sparse,
+    local: Sparse,
+    r_own: Vec<f64>,
+    active: Vec<(usize, f64)>,
+    cand_r: Vec<(usize, f64)>,
+    nearest: Vec<(usize, f64)>,
+    factors: Vec<Factor>,
+    steps: Vec<f64>,
+    products: Vec<f64>,
+    keys: Vec<usize>,
+    out: Vec<(usize, [f64; 3])>,
+}
+
+impl WeightScratch {
+    pub(super) fn new(images: usize) -> Self {
+        Self {
+            dtotal: Sparse::new(images),
+            slope: Sparse::new(images),
+            local: Sparse::new(images),
+            r_own: Vec::new(),
+            active: Vec::new(),
+            cand_r: Vec::new(),
+            nearest: Vec::new(),
+            factors: Vec::new(),
+            steps: Vec::new(),
+            products: Vec::new(),
+            keys: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+}
+
 /// The derivative of the normalized weight of the owner (a cell atom, image `own`) at `point`
-/// carried by that atom, with respect to every image it depends on: `(image, d/dx)`.
-pub(super) fn weight_derivatives(
+/// carried by that atom, with respect to every image it depends on: `(image, d/dx)`, written into
+/// `scratch.out` using reusable per-thread scratch tables.
+pub(super) fn weight_derivatives_into<'a>(
     images: &[[f64; 3]],
     sorted_own: &[(f64, usize)],
     point: [f64; 3],
     own: usize,
-) -> Vec<(usize, [f64; 3])> {
+    scratch: &'a mut WeightScratch,
+) -> &'a [(usize, [f64; 3])] {
+    scratch.out.clear();
     let rr = distance(point, images[own]);
     let d_nearest = sorted_own
         .iter()
         .find(|&&(_, j)| j != own)
         .map_or(f64::INFINITY, |&(d, _)| d);
     if d_nearest >= (1. + SKIP) * rr {
-        return vec![];
+        return &scratch.out;
     }
     let own_end = sorted_own.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
     let own_cands = &sorted_own[..own_end];
-    let mut r_own = Vec::with_capacity(own_cands.len());
+    scratch.r_own.clear();
+    scratch.r_own.reserve(own_cands.len());
     let mut rmin = f64::INFINITY;
     for &(_, j) in own_cands {
         let d = if j == own {
@@ -162,28 +202,29 @@ pub(super) fn weight_derivatives(
         } else {
             distance(point, images[j])
         };
-        r_own.push(d);
+        scratch.r_own.push(d);
         rmin = rmin.min(d);
     }
-    let mut active = Vec::new();
+    scratch.active.clear();
     let mut rfar = 0.0_f64;
     for (idx, &(_, j)) in own_cands.iter().enumerate() {
-        if r_own[idx] < SKIP * rmin {
-            active.push((j, r_own[idx]));
-            rfar = rfar.max(r_own[idx]);
+        if scratch.r_own[idx] < SKIP * rmin {
+            scratch.active.push((j, scratch.r_own[idx]));
+            rfar = rfar.max(scratch.r_own[idx]);
         }
     }
     let comp_end = sorted_own.partition_point(|&(dist, _)| dist < rr + SKIP * rfar);
-    let mut cand_r: Vec<(usize, f64)> = Vec::with_capacity(comp_end);
+    scratch.cand_r.clear();
+    scratch.cand_r.reserve(comp_end);
     for (idx, &(_, j)) in own_cands.iter().enumerate() {
-        if r_own[idx] < SKIP * rfar {
-            cand_r.push((j, r_own[idx]));
+        if scratch.r_own[idx] < SKIP * rfar {
+            scratch.cand_r.push((j, scratch.r_own[idx]));
         }
     }
     for &(_, j) in &sorted_own[own_end..comp_end] {
         let d = distance(point, images[j]);
         if d < SKIP * rfar {
-            cand_r.push((j, d));
+            scratch.cand_r.push((j, d));
         }
     }
     let unit = |j: usize, rj: f64| -> [f64; 3] {
@@ -191,129 +232,158 @@ pub(super) fn weight_derivatives(
     };
     // The candidates nearest to the point: one of them zeroes the cell function of most images,
     // found here before the whole candidate list is walked (a zero is a zero in any order).
-    let mut nearest = cand_r.clone();
-    if nearest.len() > NEAREST {
-        nearest.select_nth_unstable_by(NEAREST, |a, b| a.1.total_cmp(&b.1));
-        nearest.truncate(NEAREST);
+    scratch.nearest.clear();
+    scratch.nearest.extend_from_slice(&scratch.cand_r);
+    if scratch.nearest.len() > NEAREST {
+        scratch
+            .nearest
+            .select_nth_unstable_by(NEAREST, |a, b| a.1.total_cmp(&b.1));
+        scratch.nearest.truncate(NEAREST);
     }
-    nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
-    // The factors of a cell function that differ from a constant one: a step of exactly one with
-    // no slope leaves every product and derivative unchanged, so it is not kept.
-    let mut factors: Vec<Factor> = Vec::new();
-    let (mut steps, mut products) = (Vec::new(), Vec::new());
-    // The cell function of image j and its derivative into `out` (sparse).
-    let mut cell = |j: usize, rj: f64, out: &mut Sparse| -> f64 {
-        factors.clear();
-        for &(c, rc) in &nearest {
-            if c != j && rc < SKIP * rj && step((rj - rc) / distance(images[j], images[c])) == 0. {
-                return 0.;
-            }
-        }
-        for &(c, rc) in &cand_r {
+    scratch.nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+    scratch.dtotal.clear();
+    scratch.slope.clear();
+    let mut total = 0.;
+    let mut own_value = 0.;
+    let active_len = scratch.active.len();
+    for idx in 0..active_len {
+        let (j, rj) = scratch.active[idx];
+        scratch.local.clear();
+        scratch.factors.clear();
+        let mut zeroed = false;
+        for &(c, rc) in &scratch.nearest {
             if c == j || rc >= SKIP * rj {
                 continue;
             }
             let d = distance(images[j], images[c]);
-            let u = (rj - rc) / d;
-            let value = step(u);
-            if value == 0. {
-                // One vanishing factor zeroes the cell function and its derivative.
-                return 0.;
-            }
-            let slope = step_slope(u);
-            if value != 1. || slope != 0. {
-                factors.push(Factor {
-                    image: c,
-                    distance: rc,
-                    u,
-                    separation: d,
-                    step: value,
-                    slope,
-                });
-            }
-        }
-        let value: f64 = factors.iter().map(|f| f.step).product();
-        if value == 0. {
-            return 0.;
-        }
-        others_of(&factors, &mut steps, &mut products);
-        for (factor, &others) in factors.iter().zip(products.iter()) {
-            if factor.slope == 0. {
+            if d <= 1e-300 {
                 continue;
             }
-            let ds = factor.slope * others;
-            if ds == 0. {
-                continue;
-            }
-            let (c, rc, u, d) = (factor.image, factor.distance, factor.u, factor.separation);
-            let e: [f64; 3] =
-                std::array::from_fn(|k| (images[j][k] - images[c][k]) / d.max(1e-300));
-            let (uj, uc) = (unit(j, rj), unit(c, rc));
-            let targets = [
-                Some(own),
-                (j != own).then_some(j),
-                (c != own && c != j).then_some(c),
-            ];
-            for b in targets.into_iter().flatten() {
-                let mut du = [0.; 3];
-                for k in 0..3 {
-                    let (mut dra, mut drc, mut dist) = (0., 0., 0.);
-                    if b == own {
-                        dra += uj[k];
-                        drc += uc[k];
-                    }
-                    if b == j {
-                        dra -= uj[k];
-                        dist += e[k];
-                    }
-                    if b == c {
-                        drc -= uc[k];
-                        dist -= e[k];
-                    }
-                    du[k] = (dra - drc) / d - u * dist / d;
-                }
-                let entry = out.entry(b);
-                for k in 0..3 {
-                    entry[k] += ds * du[k];
-                }
+            if step((rj - rc) / d) == 0. {
+                zeroed = true;
+                break;
             }
         }
-        value
-    };
-    let mut total = 0.;
-    let mut dtotal = Sparse::new(images.len());
-    let mut slope = Sparse::new(images.len());
-    let mut local = Sparse::new(images.len());
-    let mut own_value = 0.;
-    for &(j, rj) in &active {
-        local.clear();
-        let v = cell(j, rj, &mut local);
+        let v = if zeroed {
+            0.
+        } else {
+            let mut factor_zero = false;
+            for &(c, rc) in &scratch.cand_r {
+                if c == j || rc >= SKIP * rj {
+                    continue;
+                }
+                let d = distance(images[j], images[c]);
+                if d <= 1e-300 {
+                    continue;
+                }
+                let u = (rj - rc) / d;
+                let value = step(u);
+                if value == 0. {
+                    // One vanishing factor zeroes the cell function and its derivative.
+                    factor_zero = true;
+                    break;
+                }
+                let slope = step_slope(u);
+                if value != 1. || slope != 0. {
+                    scratch.factors.push(Factor {
+                        image: c,
+                        distance: rc,
+                        u,
+                        separation: d,
+                        step: value,
+                        slope,
+                    });
+                }
+            }
+            if factor_zero {
+                0.
+            } else {
+                let value: f64 = scratch.factors.iter().map(|f| f.step).product();
+                if value == 0. {
+                    0.
+                } else {
+                    others_of(&scratch.factors, &mut scratch.steps, &mut scratch.products);
+                    for (factor, &others) in scratch.factors.iter().zip(scratch.products.iter()) {
+                        if factor.slope == 0. {
+                            continue;
+                        }
+                        let ds = factor.slope * others;
+                        if ds == 0. {
+                            continue;
+                        }
+                        let (c, rc, u, d) =
+                            (factor.image, factor.distance, factor.u, factor.separation);
+                        let e: [f64; 3] =
+                            std::array::from_fn(|k| (images[j][k] - images[c][k]) / d.max(1e-300));
+                        let (uj, uc) = (unit(j, rj), unit(c, rc));
+                        let targets = [
+                            Some(own),
+                            (j != own).then_some(j),
+                            (c != own && c != j).then_some(c),
+                        ];
+                        for b in targets.into_iter().flatten() {
+                            let mut du = [0.; 3];
+                            for k in 0..3 {
+                                let (mut dra, mut drc, mut dist) = (0., 0., 0.);
+                                if b == own {
+                                    dra += uj[k];
+                                    drc += uc[k];
+                                }
+                                if b == j {
+                                    dra -= uj[k];
+                                    dist += e[k];
+                                }
+                                if b == c {
+                                    drc -= uc[k];
+                                    dist -= e[k];
+                                }
+                                du[k] = (dra - drc) / d - u * dist / d;
+                            }
+                            let entry = scratch.local.entry(b);
+                            for k in 0..3 {
+                                entry[k] += ds * du[k];
+                            }
+                        }
+                    }
+                    value
+                }
+            }
+        };
         total += v;
-        for &(b, d) in &local.entries {
-            let e = dtotal.entry(b);
+        for &(b, d) in &scratch.local.entries {
+            let e = scratch.dtotal.entry(b);
             for k in 0..3 {
                 e[k] += d[k];
             }
         }
         if j == own {
             own_value = v;
-            std::mem::swap(&mut slope, &mut local);
+            std::mem::swap(&mut scratch.slope, &mut scratch.local);
         }
     }
-    let mut keys: Vec<usize> = dtotal.entries.iter().map(|e| e.0).collect();
-    keys.extend(slope.entries.iter().map(|e| e.0));
-    keys.sort_unstable();
-    keys.dedup();
-    keys.into_iter()
-        .map(|b| {
-            let s = slope.get(b);
-            let t = dtotal.get(b);
-            (
-                b,
-                std::array::from_fn(|k| s[k] / total - own_value * t[k] / (total * total)),
-            )
-        })
-        .collect()
+    if total == 0. {
+        return &scratch.out;
+    }
+    scratch.keys.clear();
+    scratch
+        .keys
+        .extend(scratch.dtotal.entries.iter().map(|e| e.0));
+    scratch
+        .keys
+        .extend(scratch.slope.entries.iter().map(|e| e.0));
+    scratch.keys.sort_unstable();
+    scratch.keys.dedup();
+    let inv_total = 1. / total;
+    let inv_total2 = own_value / (total * total);
+    for &b in &scratch.keys {
+        let s = scratch.slope.get(b);
+        let t = scratch.dtotal.get(b);
+        scratch.out.push((
+            b,
+            std::array::from_fn(|k| s[k] * inv_total - inv_total2 * t[k]),
+        ));
+    }
+    &scratch.out
 }
 
 /// The force on each nucleus from the Ewald repulsion `E_nn` (Hartree/Bohr, minus its gradient).
@@ -843,7 +913,9 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
         .collect();
     let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
-        .map(|(set_index, block_index)| {
+        .map_init(
+            || WeightScratch::new(grid.images.len()),
+            |weight_scratch, (set_index, block_index)| {
             solid.ctx.check_cancelled()?;
             let set = &sets[set_index];
             let sweep = set.sym;
@@ -938,7 +1010,7 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                 })
                 .collect();
             let mut weighted: Vec<Vec<R>> = vec![vec![]; preps.len()];
-            let mut near = vec![[R::ZERO; 3]; atoms];
+            let mut near = super::ewald::NearScratch::new(solid.es.lmax, atoms);
             for g in 0..count {
                 // The position in the sweep (the index of the fields) and the grid point.
                 let pos = first + g;
@@ -1170,13 +1242,15 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                             .es
                             .near_fields(grid, source, at, sweep.is_some(), &mut near);
                         weighted[ip].push(wr);
-                        for j in 0..3 {
-                            let mut field = total[g][j];
-                            for a in 0..atoms {
-                                field += near[a][j];
-                                dedr[a][j] -= wr * near[a][j];
+                        let mut field = total[g];
+                        for &(a, fa) in near.entries() {
+                            for j in 0..3 {
+                                field[j] += fa[j];
+                                dedr[a][j] -= wr * fa[j];
                             }
-                            dedr_other[owner][j] += wr * field;
+                        }
+                        for j in 0..3 {
+                            dedr_other[owner][j] += wr * field[j];
                         }
                     } else {
                         for j in 0..3 {
@@ -1219,7 +1293,13 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                 let factor = grid
                     .weight_over_share(point, R::constant(sweep.map_or(1., |s| s.mult[pos])))
                     * f_g;
-                for (j, d) in weight_derivatives(&grid.images, &sorted_images[owner], p, owner) {
+                for &(j, d) in weight_derivatives_into(
+                    &grid.images,
+                    &sorted_images[owner],
+                    p,
+                    owner,
+                    weight_scratch,
+                ) {
                     let a = grid.image_of[j] as usize;
                     for k in 0..3 {
                         dedr[a][k] += factor * R::constant(d[k]);
@@ -1238,7 +1318,8 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                 }
             }
             Ok((dedr, vir, weighted))
-        })
+        },
+        )
         .collect();
     let mut total = vec![[R::ZERO; 3]; atoms];
     let mut vir = [[R::ZERO; 3]; 3];

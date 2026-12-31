@@ -637,12 +637,11 @@ impl<R: MolecularReal> Model<R> {
     }
     /// The same spin-restricted model with its two-body part double factorized at `truncation`
     /// Hartree, from the Cholesky factors of its own real tensor (a crystal's model, whose
-    /// integrals are not factors of molecular orbitals).
+    /// integrals are not factors of molecular orbitals). The model of an embedded spin-orbit
+    /// molecule is factorized from its spinor tensor ([`Self::spinor_pair_factorize`]).
     pub fn double_factorize(&self, ctx: &Context, truncation: f64) -> Result<Self> {
         if self.spinor {
-            return Err(invalid(
-                "a spinor model is factorized from its integrals, not from its tensor",
-            ));
+            return self.spinor_pair_factorize(ctx, truncation);
         }
         let n = self.m;
         let two = self.two_body("a double factorization of the model")?;
@@ -667,6 +666,36 @@ impl<R: MolecularReal> Model<R> {
         let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
         one.as_mut_slice().copy_from_slice(self.one.as_slice());
         let mut out = Self::double_factorized(ctx, self.particles, one, factorized, self.constant)?;
+        out.orbital_indices = self.orbital_indices.clone();
+        out.frozen_indices = self.frozen_indices.clone();
+        out.orbital_rotation = self.orbital_rotation.clone();
+        out.bloch_orbitals = self.bloch_orbitals.clone();
+        out.orbital_symmetry_sets = self.orbital_symmetry_sets.clone();
+        out.crystal_point_symmetry = self.crystal_point_symmetry.clone();
+        out.orbital_irreps = self.orbital_irreps.clone();
+        out.frame_adapted = self.frame_adapted;
+        out.exchange_madelung = self.exchange_madelung;
+        out.unframed_levels = self.unframed_levels.clone();
+        out.embedded = self.embedded.clone();
+        Ok(out)
+    }
+    /// [`Self::double_factorize`] of an embedded spin-orbit model, from the factors of its own
+    /// tensor by the spectrum of its pair matrix ([`super::spinor_pairs`]).
+    fn spinor_pair_factorize(&self, ctx: &Context, truncation: f64) -> Result<Self> {
+        if !self.embedded.as_deref().is_some_and(|d| d.spinor.is_some()) {
+            return Err(invalid(
+                "a spinor model is factorized from its integrals, not from its tensor",
+            ));
+        }
+        let n = 2 * self.m;
+        let two = self.two_body("a double factorization of the model")?;
+        let factorized =
+            super::spinor_pairs::PairSpectrum::new(ctx, n, |p, r, q, s| two.get(p, q, r, s))?
+                .factorized(ctx, truncation)?;
+        let mut one = ctx.allocate::<Complex<R>>(product(&[n, n])?)?;
+        one.as_mut_slice().copy_from_slice(self.one.as_slice());
+        let mut out =
+            Self::spinor_double_factorized(ctx, self.particles, one, factorized, self.constant)?;
         out.orbital_indices = self.orbital_indices.clone();
         out.frozen_indices = self.frozen_indices.clone();
         out.orbital_rotation = self.orbital_rotation.clone();

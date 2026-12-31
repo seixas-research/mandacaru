@@ -41,10 +41,37 @@ use super::Embedding;
 use crate::real::MolecularReal;
 use crate::transform::{self, Model};
 use crate::{invalid, MolecularIntegrals};
-use mandacaru_math::{linalg::eigen, product, storage::Sample, Result};
+use mandacaru_math::{
+    gemm::real_product,
+    linalg::{eigen, real_eigen},
+    product,
+    storage::Sample,
+    Result,
+};
 use mandacaru_paw::pair_leaves::PairCorrection;
 use nalgebra::DMatrix;
 use num_complex::Complex;
+use serde_json::{json, Value};
+
+/// Automatic `RI-MP2` or `DLPNO-MP2` natural-orbital compression applied to the embedded active
+/// subsystem `A` inside PBET (strictly inside the subspace orthogonal to environment `B`).
+#[derive(Clone, Debug)]
+pub struct EmbeddedActiveSpace {
+    /// `"ri-mp2"` or `"dlpno-mp2"`.
+    pub method: String,
+    /// Occupation window `(occ_min, occ_max)` in `(0, 2)` when threshold mode is requested.
+    pub occ_window: Option<(f64, f64)>,
+    /// Qubit-budget spatial orbital limit (`max_active_orbitals` or `max_qubits / 2`).
+    pub max_active_orbitals: Option<usize>,
+    /// Ranking metric for qubit-budget mode: `"occupation"` (`min(n, 2-n)`) or `"entropy"`.
+    pub ranking: String,
+    /// PNO occupation cutoff `T_CutPNO` (DLPNO-MP2 only).
+    pub pno_cutoff: f64,
+    /// Pair energy prescreening cutoff `T_CutPairs` in Hartree (DLPNO-MP2 only).
+    pub pair_cutoff: f64,
+    /// Semi-canonical mode `SC-DLPNO-MP2` (DLPNO-MP2 only).
+    pub semicanonical: bool,
+}
 
 /// Two orbitals of a channel whose levels are closer than this (Hartree) belong to one shell the
 /// environment splits: the occupied one and the empty one at the Aufbau boundary give two
@@ -111,6 +138,8 @@ pub struct HamiltonianReport<R: MolecularReal> {
     /// The orbitals of the space of A (per spin, the smaller of the channels) the active window is
     /// taken from: the basis minus B's occupied orbitals, or the buffer's span.
     pub space: usize,
+    /// Diagnostics of `RI-MP2` / `DLPNO-MP2` active-space compression on subsystem A, when used.
+    pub active_space_summary: Option<Value>,
 }
 
 /// The model and what is needed to read it back.
@@ -434,15 +463,29 @@ impl<R: MolecularReal> Embedding<R> {
         options: &ActiveOptions,
         swap: Option<&Swap>,
     ) -> Result<EmbeddedHamiltonian<R>> {
+        self.hamiltonian_compressed(integrals, state, options, swap, None)
+    }
+
+    /// [`Self::hamiltonian_with`] with optional `RI-MP2` / `DLPNO-MP2` natural-orbital compression
+    /// strictly inside subsystem A's space orthogonal to environment B.
+    pub fn hamiltonian_compressed(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        state: &EmbeddedState<R>,
+        options: &ActiveOptions,
+        swap: Option<&Swap>,
+        active_space: Option<&EmbeddedActiveSpace>,
+    ) -> Result<EmbeddedHamiltonian<R>> {
         let ctx = &integrals.context;
         let channels = self.partition.channels;
         let occupied = self.partition.report.n_a;
-        let frozen = options.frozen;
+        let mut frozen = options.frozen;
         let h = integrals.same_level_core(&self.functional)?;
         // The orbitals of each channel: frozen then active.
         let mut spaces = Vec::with_capacity(channels);
+        let mut levels_all = Vec::with_capacity(channels);
         for channel in 0..channels {
-            let (orbitals, _) =
+            let (orbitals, levels) =
                 self.space_of_a(integrals, &state.fock[channel], channel, options.buffer)?;
             if frozen > occupied[channel.min(1)] {
                 return Err(invalid(format!(
@@ -451,6 +494,7 @@ impl<R: MolecularReal> Embedding<R> {
                 )));
             }
             spaces.push(orbitals);
+            levels_all.push(levels);
         }
         let full = spaces.clone();
         if let Some(swap) = swap {
@@ -458,29 +502,48 @@ impl<R: MolecularReal> Embedding<R> {
         }
         // Every channel has the same number of active orbitals: the most the smallest space holds.
         let room = spaces.iter().map(|c| c.ncols()).min().unwrap_or(0);
-        let widest = occupied[0].max(occupied[1]) - frozen;
-        let active = options.active_orbitals.unwrap_or(room - frozen);
-        if active < widest || frozen + active > room {
-            return Err(invalid(format!(
-                "the active space of A needs between {widest} and {} orbitals per spin after \
-                 {frozen} frozen, not {active}",
-                room - frozen
-            )));
-        }
-        let sets: Vec<Matrix<R>> = spaces
-            .into_iter()
-            .map(|c| c.columns(0, frozen + active).into_owned())
-            .collect();
+        let mut active_space_summary = None;
+        let (active, sets, order) = if let Some(as_spec) = active_space {
+            let (new_frozen, new_active, new_sets, new_order, summary) = self
+                .compress_embedded_active_space(
+                    integrals,
+                    &spaces,
+                    &levels_all,
+                    occupied,
+                    frozen,
+                    options.active_orbitals,
+                    as_spec,
+                )?;
+            frozen = new_frozen;
+            active_space_summary = Some(summary);
+            (new_active, new_sets, new_order)
+        } else {
+            let widest = occupied[0].max(occupied[1]) - frozen;
+            let active = options.active_orbitals.unwrap_or(room - frozen);
+            if active < widest || frozen + active > room {
+                return Err(invalid(format!(
+                    "the active space of A needs between {widest} and {} orbitals per spin after \
+                     {frozen} frozen, not {active}",
+                    room - frozen
+                )));
+            }
+            let nt = frozen + active;
+            let sets: Vec<Matrix<R>> = spaces
+                .into_iter()
+                .map(|c| c.columns(0, nt).into_owned())
+                .collect();
+            let order: Vec<Vec<usize>> = (0..channels)
+                .map(|channel| {
+                    let mut order: Vec<usize> = (0..nt).collect();
+                    if let Some(swap) = swap.filter(|swap| swap.channel == channel) {
+                        order.swap(swap.occupied, swap.occupied + 1);
+                    }
+                    order
+                })
+                .collect();
+            (active, sets, order)
+        };
         let nt = frozen + active;
-        let order: Vec<Vec<usize>> = (0..channels)
-            .map(|channel| {
-                let mut order: Vec<usize> = (0..nt).collect();
-                if let Some(swap) = swap.filter(|swap| swap.channel == channel) {
-                    order.swap(swap.occupied, swap.occupied + 1);
-                }
-                order
-            })
-            .collect();
         // The one-body operator of each channel in its orbitals.
         let one_body = |channel: usize| {
             let operator = &h + &self.potential.v_emb[channel] + &self.potential.p_b[channel];
@@ -654,11 +717,314 @@ impl<R: MolecularReal> Embedding<R> {
                 reference_energy: reference,
                 carrier,
                 space: room,
+                active_space_summary,
             },
             orbitals: sets,
             space: full,
             order,
         })
+    }
+
+    /// Compress subsystem A's space orthogonal to B using 3-index `RI-MP2` or `DLPNO-MP2`
+    /// natural orbitals. Unselected doubly-occupied NOs are folded cleanly into `frozen_eff`,
+    /// preserving the exact embedded reference determinant and strict orthogonality to B.
+    #[allow(clippy::type_complexity, clippy::too_many_arguments)]
+    fn compress_embedded_active_space(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        spaces: &[Matrix<R>],
+        levels_all: &[Vec<R>],
+        occupied: [usize; 2],
+        frozen_core: usize,
+        explicit_active: Option<usize>,
+        as_spec: &EmbeddedActiveSpace,
+    ) -> Result<(usize, usize, Vec<Matrix<R>>, Vec<Vec<usize>>, Value)> {
+        if std::mem::size_of::<R>() == 4 {
+            return Err(mandacaru_math::Error::Unsupported(
+                "embedded RI-MP2 / DLPNO-MP2 active-space selection is built at float64 only"
+                    .into(),
+            ));
+        }
+        let channels = spaces.len();
+        let m = self.metric.nrows();
+        let score_occ = |n: f64| -> f64 {
+            let n = n.clamp(0.0, 2.0);
+            if as_spec.ranking == "entropy" {
+                let p = (0.5 * n).clamp(1e-15, 1.0 - 1e-15);
+                -(p * p.ln() + (1.0 - p) * (1.0 - p).ln())
+            } else {
+                n.min(2.0 - n)
+            }
+        };
+        if channels == 1 {
+            let c_space = &spaces[0];
+            let lv = &levels_all[0];
+            let n_space = c_space.ncols();
+            let n_occ_tot = occupied[0];
+            let n_o = n_occ_tot.saturating_sub(frozen_core);
+            let n_v = n_space.saturating_sub(n_occ_tot);
+            if n_o == 0 || n_v == 0 {
+                return Err(invalid(
+                    "embedded MP2 active-space compression needs correlated occupied and virtual orbitals of A",
+                ));
+            }
+            let c_occ = DMatrix::from_fn(m, n_o, |mu, i| c_space[(mu, frozen_core + i)].re);
+            let c_virt = DMatrix::from_fn(m, n_v, |mu, a| c_space[(mu, n_occ_tot + a)].re);
+            let eps_o = &lv[frozen_core..n_occ_tot];
+            let eps_v = &lv[n_occ_tot..n_space];
+            let (e_corr, doo, dvv) = if as_spec.method == "dlpno-mp2" {
+                crate::ri_mp2::embedded_dlpno_closed_shell_blocks(
+                    integrals,
+                    &c_occ,
+                    &c_virt,
+                    eps_o,
+                    eps_v,
+                    as_spec.pno_cutoff,
+                    as_spec.pair_cutoff,
+                    as_spec.semicanonical,
+                )?
+            } else {
+                crate::ri_mp2::closed_shell_blocks(integrals, &c_occ, &c_virt, eps_o, eps_v)?
+            };
+            let two = R::constant(2.);
+            let (o_vals, o_vecs) = real_eigen(DMatrix::<R>::identity(n_o, n_o) * two + &doo)?;
+            let (v_vals, v_vecs) = real_eigen(dvv)?;
+            // Rotate occupied and virtual blocks strictly inside `c_space` (descending NOONs).
+            let u_occ = DMatrix::from_fn(n_o, n_o, |r, j| o_vecs[(r, n_o - 1 - j)]);
+            let u_virt = DMatrix::from_fn(n_v, n_v, |r, j| v_vecs[(r, n_v - 1 - j)]);
+            let c_occ_no = real_product(&c_occ, &u_occ);
+            let c_virt_no = real_product(&c_virt, &u_virt);
+            let occ_noons: Vec<f64> = (0..n_o).map(|j| o_vals[n_o - 1 - j].report()).collect();
+            let virt_noons: Vec<f64> = (0..n_v).map(|j| v_vals[n_v - 1 - j].report()).collect();
+
+            // Select active occupied (`0..n_o`) and active virtual (`0..n_v`) natural orbitals.
+            let mut active_occ: Vec<usize> = (0..n_o).collect();
+            let mut active_virt: Vec<usize> = (0..n_v).collect();
+            if let Some((occ_min, occ_max)) = as_spec.occ_window {
+                active_occ.retain(|&i| occ_noons[i] <= occ_max);
+                active_virt.retain(|&a| virt_noons[a] >= occ_min);
+                if active_occ.is_empty() {
+                    active_occ.push(n_o - 1);
+                }
+                if active_virt.is_empty() {
+                    active_virt.push(0);
+                }
+            }
+            let budget = as_spec.max_active_orbitals.or(explicit_active);
+            if let Some(budget) = budget {
+                if budget < 2 {
+                    return Err(invalid(
+                        "embedded MP2 active-space budget must be at least 2 spatial orbitals",
+                    ));
+                }
+                let mut occ_ranked = active_occ.clone();
+                let mut virt_ranked = active_virt.clone();
+                occ_ranked.sort_by(|&a, &b| {
+                    score_occ(occ_noons[b])
+                        .total_cmp(&score_occ(occ_noons[a]))
+                        .then_with(|| b.cmp(&a))
+                });
+                virt_ranked.sort_by(|&a, &b| {
+                    score_occ(virt_noons[b])
+                        .total_cmp(&score_occ(virt_noons[a]))
+                        .then_with(|| a.cmp(&b))
+                });
+                let mut chosen_occ = Vec::new();
+                let mut chosen_virt = Vec::new();
+                if !occ_ranked.is_empty() && !virt_ranked.is_empty() {
+                    chosen_occ.push(occ_ranked.remove(0));
+                    chosen_virt.push(virt_ranked.remove(0));
+                }
+                // Rank remaining occupied and virtual candidates together by correlation score.
+                let mut pool: Vec<(bool, usize, f64)> = occ_ranked
+                    .into_iter()
+                    .map(|i| (true, i, score_occ(occ_noons[i])))
+                    .chain(
+                        virt_ranked
+                            .into_iter()
+                            .map(|a| (false, a, score_occ(virt_noons[a]))),
+                    )
+                    .collect();
+                pool.sort_by(|a, b| b.2.total_cmp(&a.2));
+                for (is_occ, idx, _) in pool {
+                    if chosen_occ.len() + chosen_virt.len() >= budget {
+                        break;
+                    }
+                    if is_occ {
+                        chosen_occ.push(idx);
+                    } else {
+                        chosen_virt.push(idx);
+                    }
+                }
+                chosen_occ.sort_unstable();
+                chosen_virt.sort_unstable();
+                active_occ = chosen_occ;
+                active_virt = chosen_virt;
+            }
+            let inactive_occ: Vec<usize> = (0..n_o).filter(|i| !active_occ.contains(i)).collect();
+            let frozen_eff = frozen_core + inactive_occ.len();
+            let active_eff = active_occ.len() + active_virt.len();
+            let nt = frozen_eff + active_eff;
+            let mut set = Matrix::<R>::zeros(m, nt);
+            // Columns `0..frozen_core`: original frozen core of A.
+            for slot in 0..frozen_core {
+                set.set_column(slot, &c_space.column(slot));
+            }
+            // Columns `frozen_core..frozen_eff`: inactive doubly-occupied NOs folded into E_core/h_eff.
+            for (k, &idx) in inactive_occ.iter().enumerate() {
+                for mu in 0..m {
+                    set[(mu, frozen_core + k)] = Complex::new(c_occ_no[(mu, idx)], R::ZERO);
+                }
+            }
+            // Columns `frozen_eff..n_occ_tot`: active occupied NOs of A.
+            for (k, &idx) in active_occ.iter().enumerate() {
+                for mu in 0..m {
+                    set[(mu, frozen_eff + k)] = Complex::new(c_occ_no[(mu, idx)], R::ZERO);
+                }
+            }
+            // Columns `n_occ_tot..nt`: active virtual NOs of A.
+            for (k, &idx) in active_virt.iter().enumerate() {
+                for mu in 0..m {
+                    set[(mu, n_occ_tot + k)] = Complex::new(c_virt_no[(mu, idx)], R::ZERO);
+                }
+            }
+            let mut all_noons = vec![2.0; frozen_core];
+            all_noons.extend_from_slice(&occ_noons);
+            all_noons.extend_from_slice(&virt_noons);
+            let first_act = occ_noons[*active_occ.first().unwrap()];
+            let last_act = virt_noons[*active_virt.last().unwrap()];
+            let summary = json!({
+                "method": as_spec.method,
+                "mp2_correlation_Ha": e_corr.widen(),
+                "frozen_orbitals": frozen_eff,
+                "active_orbitals": active_eff,
+                "active_electrons": [active_occ.len(), active_occ.len()],
+                "virtual_deleted": n_v - active_virt.len(),
+                "qubits": 2 * active_eff,
+                "boundary_occupations": [first_act, last_act],
+                "occupations": all_noons,
+            });
+            Ok((
+                frozen_eff,
+                active_eff,
+                vec![set],
+                vec![(0..nt).collect()],
+                summary,
+            ))
+        } else {
+            if as_spec.method == "dlpno-mp2" {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "open-shell embedded active-space compression currently supports method='ri-mp2'"
+                        .into(),
+                ));
+            }
+            let n_a = occupied[0];
+            let n_b = occupied[1];
+            let (n_sa, n_sb) = (spaces[0].ncols(), spaces[1].ncols());
+            let (n_oa, n_va) = (n_a.saturating_sub(frozen_core), n_sa.saturating_sub(n_a));
+            let (n_ob, n_vb) = (n_b.saturating_sub(frozen_core), n_sb.saturating_sub(n_b));
+            let ca_occ = DMatrix::from_fn(m, n_oa, |mu, i| spaces[0][(mu, frozen_core + i)].re);
+            let ca_virt = DMatrix::from_fn(m, n_va, |mu, a| spaces[0][(mu, n_a + a)].re);
+            let cb_occ = DMatrix::from_fn(m, n_ob, |mu, i| spaces[1][(mu, frozen_core + i)].re);
+            let cb_virt = DMatrix::from_fn(m, n_vb, |mu, a| spaces[1][(mu, n_b + a)].re);
+            let (e_corr, [dooa, doob], [dvva, dvvb]) = crate::ri_mp2::open_shell_blocks(
+                integrals,
+                &ca_occ,
+                &ca_virt,
+                &cb_occ,
+                &cb_virt,
+                &levels_all[0][frozen_core..n_a],
+                &levels_all[0][n_a..n_sa],
+                &levels_all[1][frozen_core..n_b],
+                &levels_all[1][n_b..n_sb],
+            )?;
+            let rotate_spin = |c_sp: &Matrix<R>,
+                               c_o: &DMatrix<R>,
+                               c_v: &DMatrix<R>,
+                               doo: DMatrix<R>,
+                               dvv: DMatrix<R>|
+             -> Result<(DMatrix<R>, DMatrix<R>, Vec<f64>, Vec<f64>)> {
+                let no = c_o.ncols();
+                let nv = c_v.ncols();
+                let (o_no, o_noons) = if no > 0 {
+                    let (vals, vecs) = real_eigen(DMatrix::<R>::identity(no, no) + &doo)?;
+                    let u = DMatrix::from_fn(no, no, |r, j| vecs[(r, no - 1 - j)]);
+                    let occs = (0..no).map(|j| vals[no - 1 - j].report()).collect();
+                    (real_product(c_o, &u), occs)
+                } else {
+                    (DMatrix::zeros(m, 0), Vec::new())
+                };
+                let (v_no, v_noons) = if nv > 0 {
+                    let (vals, vecs) = real_eigen(dvv)?;
+                    let u = DMatrix::from_fn(nv, nv, |r, j| vecs[(r, nv - 1 - j)]);
+                    let occs = (0..nv).map(|j| vals[nv - 1 - j].report()).collect();
+                    (real_product(c_v, &u), occs)
+                } else {
+                    (DMatrix::zeros(m, 0), Vec::new())
+                };
+                let _ = c_sp;
+                Ok((o_no, v_no, o_noons, v_noons))
+            };
+            let (ca_o_no, ca_v_no, oa_noons, va_noons) =
+                rotate_spin(&spaces[0], &ca_occ, &ca_virt, dooa, dvva)?;
+            let (cb_o_no, cb_v_no, ob_noons, vb_noons) =
+                rotate_spin(&spaces[1], &cb_occ, &cb_virt, doob, dvvb)?;
+            let room = n_sa.min(n_sb);
+            let widest = n_a.max(n_b) - frozen_core;
+            let mut active_eff = as_spec
+                .max_active_orbitals
+                .or(explicit_active)
+                .unwrap_or_else(|| {
+                    if let Some((occ_min, _)) = as_spec.occ_window {
+                        let ka = va_noons.iter().filter(|&&v| v >= 0.5 * occ_min).count();
+                        let kb = vb_noons.iter().filter(|&&v| v >= 0.5 * occ_min).count();
+                        (widest + ka.max(kb).max(1)).min(room - frozen_core)
+                    } else {
+                        room - frozen_core
+                    }
+                });
+            active_eff = active_eff.max(widest).min(room - frozen_core);
+            let nt = frozen_core + active_eff;
+            let build_set =
+                |c_sp: &Matrix<R>, n_occ_s: usize, co: &DMatrix<R>, cv: &DMatrix<R>| -> Matrix<R> {
+                    let mut set = Matrix::<R>::zeros(m, nt);
+                    for slot in 0..frozen_core {
+                        set.set_column(slot, &c_sp.column(slot));
+                    }
+                    for i in 0..co.ncols() {
+                        for mu in 0..m {
+                            set[(mu, frozen_core + i)] = Complex::new(co[(mu, i)], R::ZERO);
+                        }
+                    }
+                    let nv_keep = nt - n_occ_s;
+                    for a in 0..nv_keep {
+                        for mu in 0..m {
+                            set[(mu, n_occ_s + a)] = Complex::new(cv[(mu, a)], R::ZERO);
+                        }
+                    }
+                    set
+                };
+            let set_a = build_set(&spaces[0], n_a, &ca_o_no, &ca_v_no);
+            let set_b = build_set(&spaces[1], n_b, &cb_o_no, &cb_v_no);
+            let summary = json!({
+                "method": as_spec.method,
+                "mp2_correlation_Ha": e_corr.widen(),
+                "frozen_orbitals": frozen_core,
+                "active_orbitals": active_eff,
+                "active_electrons": [n_a - frozen_core, n_b - frozen_core],
+                "virtual_deleted": room - nt,
+                "qubits": 2 * active_eff,
+                "occupations_alpha": oa_noons.iter().chain(&va_noons).copied().collect::<Vec<f64>>(),
+                "occupations_beta": ob_noons.iter().chain(&vb_noons).copied().collect::<Vec<f64>>(),
+            });
+            Ok((
+                frozen_core,
+                active_eff,
+                vec![set_a, set_b],
+                vec![(0..nt).collect(), (0..nt).collect()],
+                summary,
+            ))
+        }
     }
 }
 

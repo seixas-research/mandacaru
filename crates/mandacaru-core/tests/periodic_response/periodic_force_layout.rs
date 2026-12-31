@@ -79,7 +79,7 @@ fn hydrogen_pair(ctx: &Context) -> mandacaru_periodic::Crystal {
         hubbard_u: None,
         charge: None,
     };
-    
+
     create_setup(ctx, input, vec![Arc::new(dataset(ctx, "lda-sr", "H"))])
         .unwrap()
         .build(ctx)

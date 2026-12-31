@@ -841,7 +841,11 @@ pub(crate) fn q0_head<R: PeriodicReal>(
     })
 }
 
-pub fn g0w0<R: PeriodicReal>(sampler: &Sampler<'_, R>, mesh: &MeshIndex, request: &GwRequest) -> Result<GwResult>
+pub fn g0w0<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    mesh: &MeshIndex,
+    request: &GwRequest,
+) -> Result<GwResult>
 where
     Complex<R>: Scalar,
 {

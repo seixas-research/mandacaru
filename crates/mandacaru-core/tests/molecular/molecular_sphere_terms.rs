@@ -135,7 +135,10 @@ fn a_hybrid_takes_the_pbe_remainder_and_names_what_stays_linear() {
         assert!(hartree > 1e-4, "{hartree}");
         assert!(xc < -1e-5, "{xc}");
         let why = hybrid.sphere_linearization("hse06").unwrap().unwrap();
-        assert!(why.contains("short-range exchange of a hybrid functional"), "{why}");
+        assert!(
+            why.contains("short-range exchange of a hybrid functional"),
+            "{why}"
+        );
         assert!(h2(&ctx, 1.4, "pbe")
             .sphere_linearization("pbe")
             .unwrap()

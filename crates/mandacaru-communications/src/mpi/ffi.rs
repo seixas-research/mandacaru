@@ -105,6 +105,7 @@ unsafe extern "C" {
         value: *mut c_void,
         flag: *mut c_int,
     ) -> c_int;
+    pub fn MPI_Comm_split(comm: Comm, color: c_int, key: c_int, newcomm: *mut Comm) -> c_int;
     pub fn MPI_Comm_split_type(
         comm: Comm,
         split_type: c_int,

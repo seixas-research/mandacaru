@@ -106,6 +106,7 @@
 //!   (the room for what its peers send) is agreed on by all ranks first ([`Ranks::together`]),
 //!   so the group refuses together and no abort is needed.
 
+pub mod grid;
 mod in_process;
 #[cfg(feature = "mpi")]
 pub mod mpi;
@@ -114,6 +115,7 @@ mod transport;
 pub mod units;
 mod wire;
 
+pub use grid::{PoleGrid, SubTransport};
 pub use in_process::{rank_memory, InProcess, InProcessRank, MAX_RANKS};
 #[cfg(feature = "mpi")]
 pub use mpi::{Mpi, MpiRank};

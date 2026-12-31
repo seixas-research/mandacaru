@@ -7,9 +7,7 @@ use mandacaru_molecular::atom_centered::periodic::{
     driver::{self, Problem},
     Options,
 };
-use mandacaru_molecular::embedding::{
-    build_projector, manby_miller, EmbeddingSpec, ProjectorKind,
-};
+use mandacaru_molecular::embedding::{build_projector, manby_miller, EmbeddingSpec, ProjectorKind};
 use mandacaru_molecular::{MolecularIntegrals, ScfOptions};
 
 fn nao_spec(size: u8, level: u8) -> String {
@@ -99,7 +97,11 @@ fn nao_molecular_huzinaga_and_manby_miller_dft_in_dft_and_wf_in_dft() {
         (ref_huz - ref_mm).abs() < 1e-6,
         "Huzinaga vs Manby-Miller WF-in-DFT reference mismatch: {ref_huz} vs {ref_mm}"
     );
-    let _ = (manby_miller::<f64>, build_projector::<f64>, ProjectorKind::Huzinaga);
+    let _ = (
+        manby_miller::<f64>,
+        build_projector::<f64>,
+        ProjectorKind::Huzinaga,
+    );
 }
 
 #[test]

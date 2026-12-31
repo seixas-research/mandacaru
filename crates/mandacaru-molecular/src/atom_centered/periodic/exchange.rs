@@ -238,7 +238,13 @@ impl<R: MolecularReal> Solid<R> {
         let row = |p: usize| {
             let (at, opposite) = place[p];
             (0..points)
-                .map(|g| if opposite { -many[(at, g)] } else { many[(at, g)] })
+                .map(|g| {
+                    if opposite {
+                        -many[(at, g)]
+                    } else {
+                        many[(at, g)]
+                    }
+                })
                 .collect::<Vec<R>>()
         };
         let mut next = 0;

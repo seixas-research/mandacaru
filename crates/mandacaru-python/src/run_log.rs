@@ -287,13 +287,20 @@ fn run_log_electrons<'py>(
 /// `scf_options` the user set (`max_iterations`, `tolerance`, `diis`; the engine's defaults
 /// otherwise).
 #[pyfunction]
+#[pyo3(signature = (snapshot, options, default_initial_guess="hcore"))]
 fn run_log_scf_setup<'py>(
     py: Python<'py>,
     snapshot: &Bound<'py, PyDict>,
     options: &Bound<'py, PyDict>,
+    default_initial_guess: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let functional: Option<String> = get(snapshot, "functional")?;
     let method: String = require(snapshot, "method")?;
+    let given_guess: Option<String> = get(options, "initial_guess")?;
+    let resolved_guess = match given_guess.as_deref() {
+        Some(g) if !g.eq_ignore_ascii_case("auto") => Some(g.to_ascii_lowercase()),
+        _ => Some(default_initial_guess.to_ascii_lowercase()),
+    };
     let overrides = run_log::ScfOverrides {
         max_iterations: get(options, "max_iterations")?,
         tolerance: get(options, "tolerance")?,
@@ -301,6 +308,7 @@ fn run_log_scf_setup<'py>(
             .get_item("diis")?
             .map(|diis| diis.is_truthy())
             .transpose()?,
+        initial_guess: resolved_guess,
     };
     let projection: Option<String> = get(snapshot, "projection_group")?;
     let wedge: Option<String> = get(snapshot, "grid_wedge")?;
@@ -415,6 +423,48 @@ fn run_log_hubbard<'py>(
     lines(py, block)
 }
 
+/// The Self-Interaction Correction lines of `[SCF SUMMARY]` from `reference.sic_info()` in
+/// `unit`; empty when no SIC was applied.
+#[pyfunction]
+#[pyo3(signature = (reference, unit))]
+fn run_log_sic<'py>(
+    py: Python<'py>,
+    reference: &Bound<'py, PyAny>,
+    unit: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let info: Option<Bound<'py, PyDict>> = if reference.hasattr("sic_info")? {
+        reference.call_method0("sic_info")?.extract()?
+    } else {
+        None
+    };
+    let Some(dict) = info else {
+        return lines(py, run_log::sic(None, unit).map_err(error)?);
+    };
+    let method: String = require(&dict, "method")?;
+    let scale: f64 = require(&dict, "scale")?;
+    let lsic: bool = require(&dict, "lsic")?;
+    let lsic_mode: String = get(&dict, "lsic_mode")?.unwrap_or_else(|| "off".to_string());
+    let lsic_mean_z: Option<f64> = get(&dict, "lsic_mean_z")?;
+    let dft_energy_ha: f64 = require(&dict, "dft_energy_ha")?;
+    let sic_energy_ha: f64 = require(&dict, "sic_energy_ha")?;
+    let pederson_residual: f64 = require(&dict, "pederson_residual")?;
+    let fod_gradient_norm: Option<f64> = get(&dict, "fod_gradient_norm")?;
+    let homo_ha: Option<f64> = get(&dict, "homo_ha")?;
+    let log = run_log::SicLog {
+        method: &method,
+        scale,
+        lsic,
+        lsic_mode: &lsic_mode,
+        lsic_mean_z,
+        dft_energy_ha,
+        sic_energy_ha,
+        pederson_residual,
+        fod_gradient_norm,
+        homo_ha,
+    };
+    lines(py, run_log::sic(Some(&log), unit).map_err(error)?)
+}
+
 /// The exact-exchange line of `[SCF SUMMARY]` in `unit`: the exact-exchange energy (Hartree) of
 /// the molecular mean-field `reference` when it has one; empty for a reference without exact
 /// exchange (a pure functional, a crystal, a quantum solver).
@@ -484,23 +534,35 @@ fn run_log_active_space<'py>(
         .iter()
         .map(|group| require::<String>(group, "description"))
         .collect::<PyResult<Vec<_>>>()?;
-    let (fields, tables) = with_source!(&model.source, (R, source) => run_log::active_space(
-        method,
-        &source.frozen_indices,
-        &source.orbital_indices,
-        orbitals,
-        &descriptions,
-        source
-            .orbital_irreps
+    let (fields, tables) = with_source!(&model.source, (R, source) => {
+        let occs: Option<Vec<f64>> = source.orbital_rotation.as_ref().map(|rot| {
+            rot.occupations.iter().map(|v| v.report()).collect()
+        });
+        let mp2_info = source
+            .orbital_rotation
             .as_ref()
-            .map(|irreps| irreps.summary(&source.orbital_indices))
-            .as_deref(),
-        source
-            .two_body_blocking
-            .as_ref()
-            .map(|blocking| blocking.summary())
-            .as_deref(),
-    ));
+            .zip(occs.as_deref())
+            .map(|(rot, o)| (rot.correlation_energy.report(), o));
+        run_log::active_space(
+            method,
+            &source.frozen_indices,
+            &source.orbital_indices,
+            orbitals,
+            &descriptions,
+            source
+                .orbital_irreps
+                .as_ref()
+                .map(|irreps| irreps.summary(&source.orbital_indices))
+                .as_deref(),
+            source
+                .two_body_blocking
+                .as_ref()
+                .map(|blocking| blocking.summary())
+                .as_deref(),
+            Some(source.particles),
+            mp2_info,
+        )
+    });
     let out = PyDict::new(py);
     for (name, rows) in tables {
         out.set_item(name, rows)?;
@@ -1177,6 +1239,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_setup, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_crystal_scf_rows, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_hubbard, m)?)?;
+    m.add_function(wrap_pyfunction!(run_log_sic, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_exact_exchange, m)?)?;
     m.add_function(wrap_pyfunction!(run_log_dispersion, m)?)?;
     m.add_function(wrap_pyfunction!(

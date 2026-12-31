@@ -1,0 +1,6405 @@
+{
+  "version": 1,
+  "elements": {
+    "1": {
+      "metrics": {
+        "dimer_bond_bohr": 1.398,
+        "heuristic_dzp_err_mev": 34.3,
+        "max_cutoff_bohr": 8.09,
+        "tier1_err_mev": 2.4,
+        "tier2_err_mev": 0.9
+      },
+      "r_ref_bohr": 0.699,
+      "shell_cutoffs_bohr": {
+        "0": 8.09
+      },
+      "symbol": "H",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 2.081,
+          "parent_l": 0,
+          "r_c": 8.09
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 4.279,
+          "parent_l": 0,
+          "r_c": 8.09
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 1,
+          "param": 1.279,
+          "parent_l": 0,
+          "r_c": 6.88
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 9.983,
+          "parent_l": 0,
+          "r_c": 8.09
+        }
+      ]
+    },
+    "2": {
+      "metrics": {
+        "dimer_bond_bohr": 3.402,
+        "heuristic_dzp_err_mev": 0.3,
+        "max_cutoff_bohr": 6.0,
+        "tier1_err_mev": -1.2,
+        "tier2_err_mev": -1.6
+      },
+      "r_ref_bohr": 1.701,
+      "shell_cutoffs_bohr": {
+        "0": 5.45
+      },
+      "symbol": "He",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 3.228,
+          "parent_l": 0,
+          "r_c": 5.45
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 3.479,
+          "parent_l": 0,
+          "r_c": 5.45
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 1,
+          "param": 2.673,
+          "parent_l": 0,
+          "r_c": 4.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 7.712,
+          "parent_l": 0,
+          "r_c": 5.45
+        }
+      ]
+    },
+    "3": {
+      "metrics": {
+        "dimer_bond_bohr": 5.027,
+        "heuristic_dzp_err_mev": 21.4,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 2.1,
+        "tier2_err_mev": -23.0
+      },
+      "r_ref_bohr": 2.513,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Li",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 1.95,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.766,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 1.701,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 1.612,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "4": {
+      "metrics": {
+        "dimer_bond_bohr": 3.855,
+        "heuristic_dzp_err_mev": 55.2,
+        "max_cutoff_bohr": 9.7,
+        "tier1_err_mev": 19.3,
+        "tier2_err_mev": -14.8
+      },
+      "r_ref_bohr": 1.928,
+      "shell_cutoffs_bohr": {
+        "0": 9.7
+      },
+      "symbol": "Be",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 2.826,
+          "parent_l": 0,
+          "r_c": 9.7
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 2.352,
+          "parent_l": 0,
+          "r_c": 9.7
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 5.514,
+          "parent_l": 0,
+          "r_c": 8.24
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.037,
+          "parent_l": 0,
+          "r_c": 9.7
+        }
+      ]
+    },
+    "5": {
+      "metrics": {
+        "dimer_bond_bohr": 3.213,
+        "heuristic_dzp_err_mev": 38.2,
+        "max_cutoff_bohr": 10.04,
+        "tier1_err_mev": 14.6,
+        "tier2_err_mev": 0.8
+      },
+      "r_ref_bohr": 1.606,
+      "shell_cutoffs_bohr": {
+        "0": 7.78,
+        "1": 10.04
+      },
+      "symbol": "B",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 3.738,
+          "parent_l": 0,
+          "r_c": 7.78
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 3.278,
+          "parent_l": 1,
+          "r_c": 10.04
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.789,
+          "parent_l": 1,
+          "r_c": 10.04
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 7.354,
+          "parent_l": 0,
+          "r_c": 6.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 5.199,
+          "parent_l": 1,
+          "r_c": 8.53
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 7.83,
+          "parent_l": 1,
+          "r_c": 10.04
+        }
+      ]
+    },
+    "6": {
+      "metrics": {
+        "dimer_bond_bohr": 2.835,
+        "heuristic_dzp_err_mev": 39.9,
+        "max_cutoff_bohr": 8.46,
+        "tier1_err_mev": 23.6,
+        "tier2_err_mev": 1.3
+      },
+      "r_ref_bohr": 1.417,
+      "shell_cutoffs_bohr": {
+        "0": 6.58,
+        "1": 8.46
+      },
+      "symbol": "C",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 4.641,
+          "parent_l": 0,
+          "r_c": 6.58
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 3.941,
+          "parent_l": 1,
+          "r_c": 8.46
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 5.493,
+          "parent_l": 1,
+          "r_c": 8.46
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 9.131,
+          "parent_l": 0,
+          "r_c": 5.59
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 6.648,
+          "parent_l": 1,
+          "r_c": 7.19
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 9.427,
+          "parent_l": 1,
+          "r_c": 8.46
+        }
+      ]
+    },
+    "7": {
+      "metrics": {
+        "dimer_bond_bohr": 2.683,
+        "heuristic_dzp_err_mev": 27.9,
+        "max_cutoff_bohr": 7.39,
+        "tier1_err_mev": 19.2,
+        "tier2_err_mev": -13.3
+      },
+      "r_ref_bohr": 1.342,
+      "shell_cutoffs_bohr": {
+        "0": 5.74,
+        "1": 7.39
+      },
+      "symbol": "N",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 5.202,
+          "parent_l": 0,
+          "r_c": 5.74
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 4.287,
+          "parent_l": 1,
+          "r_c": 7.39
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 5.896,
+          "parent_l": 1,
+          "r_c": 7.39
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 5.926,
+          "parent_l": 0,
+          "r_c": 4.88
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 8.062,
+          "parent_l": 1,
+          "r_c": 6.28
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 9.136,
+          "parent_l": 1,
+          "r_c": 7.39
+        }
+      ]
+    },
+    "8": {
+      "metrics": {
+        "dimer_bond_bohr": 2.381,
+        "heuristic_dzp_err_mev": 44.7,
+        "max_cutoff_bohr": 6.61,
+        "tier1_err_mev": 33.1,
+        "tier2_err_mev": -17.2
+      },
+      "r_ref_bohr": 1.191,
+      "shell_cutoffs_bohr": {
+        "0": 5.12,
+        "1": 6.61
+      },
+      "symbol": "O",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 6.023,
+          "parent_l": 0,
+          "r_c": 5.12
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 5.026,
+          "parent_l": 1,
+          "r_c": 6.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 6.913,
+          "parent_l": 1,
+          "r_c": 6.61
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 12.113,
+          "parent_l": 0,
+          "r_c": 4.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 9.453,
+          "parent_l": 1,
+          "r_c": 5.62
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 12.059,
+          "parent_l": 1,
+          "r_c": 6.61
+        }
+      ]
+    },
+    "9": {
+      "metrics": {
+        "dimer_bond_bohr": 2.419,
+        "heuristic_dzp_err_mev": 58.4,
+        "max_cutoff_bohr": 6.01,
+        "tier1_err_mev": 19.9,
+        "tier2_err_mev": -48.1
+      },
+      "r_ref_bohr": 1.209,
+      "shell_cutoffs_bohr": {
+        "0": 4.64,
+        "1": 6.01
+      },
+      "symbol": "F",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 6.537,
+          "parent_l": 0,
+          "r_c": 4.64
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 5.095,
+          "parent_l": 1,
+          "r_c": 6.01
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 7.282,
+          "parent_l": 1,
+          "r_c": 6.01
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 10.603,
+          "parent_l": 0,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 10.827,
+          "parent_l": 1,
+          "r_c": 5.11
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 12.269,
+          "parent_l": 1,
+          "r_c": 6.01
+        }
+      ]
+    },
+    "10": {
+      "metrics": {
+        "dimer_bond_bohr": 3.968,
+        "heuristic_dzp_err_mev": 0.5,
+        "max_cutoff_bohr": 6.0,
+        "tier1_err_mev": -8.1,
+        "tier2_err_mev": -9.6
+      },
+      "r_ref_bohr": 1.984,
+      "shell_cutoffs_bohr": {
+        "0": 4.5,
+        "1": 5.52
+      },
+      "symbol": "Ne",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 7.309,
+          "parent_l": 0,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 4.991,
+          "parent_l": 1,
+          "r_c": 5.52
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 7.041,
+          "parent_l": 1,
+          "r_c": 5.52
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 2,
+          "param": 8.709,
+          "parent_l": 0,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 12.188,
+          "parent_l": 1,
+          "r_c": 4.69
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 12.738,
+          "parent_l": 1,
+          "r_c": 5.52
+        }
+      ]
+    },
+    "11": {
+      "metrics": {
+        "dimer_bond_bohr": 5.858,
+        "heuristic_dzp_err_mev": 29.1,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 23.2,
+        "tier2_err_mev": -12.4
+      },
+      "r_ref_bohr": 2.929,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Na",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 4.334,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.025,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 3.62,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 1.83,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "12": {
+      "metrics": {
+        "dimer_bond_bohr": 5.253,
+        "heuristic_dzp_err_mev": 70.9,
+        "max_cutoff_bohr": 10.85,
+        "tier1_err_mev": 44.8,
+        "tier2_err_mev": -31.5
+      },
+      "r_ref_bohr": 2.627,
+      "shell_cutoffs_bohr": {
+        "0": 10.85
+      },
+      "symbol": "Mg",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 5.674,
+          "parent_l": 0,
+          "r_c": 10.85
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.478,
+          "parent_l": 0,
+          "r_c": 10.85
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 6.362,
+          "parent_l": 0,
+          "r_c": 9.22
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.055,
+          "parent_l": 0,
+          "r_c": 10.85
+        }
+      ]
+    },
+    "13": {
+      "metrics": {
+        "dimer_bond_bohr": 4.762,
+        "heuristic_dzp_err_mev": 97.3,
+        "max_cutoff_bohr": 11.0,
+        "tier1_err_mev": 2.5,
+        "tier2_err_mev": -54.3
+      },
+      "r_ref_bohr": 2.381,
+      "shell_cutoffs_bohr": {
+        "0": 9.01,
+        "1": 11.0
+      },
+      "symbol": "Al",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.026,
+          "parent_l": 0,
+          "r_c": 9.01
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 4.98,
+          "parent_l": 1,
+          "r_c": 11.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.843,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 8.151,
+          "parent_l": 0,
+          "r_c": 7.66
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 4.978,
+          "parent_l": 1,
+          "r_c": 9.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.053,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ]
+    },
+    "14": {
+      "metrics": {
+        "dimer_bond_bohr": 4.384,
+        "heuristic_dzp_err_mev": 74.0,
+        "max_cutoff_bohr": 10.43,
+        "tier1_err_mev": 15.5,
+        "tier2_err_mev": -27.9
+      },
+      "r_ref_bohr": 2.192,
+      "shell_cutoffs_bohr": {
+        "0": 7.84,
+        "1": 10.43
+      },
+      "symbol": "Si",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.243,
+          "parent_l": 0,
+          "r_c": 7.84
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 6.14,
+          "parent_l": 1,
+          "r_c": 10.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.145,
+          "parent_l": 1,
+          "r_c": 10.43
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 6.896,
+          "parent_l": 0,
+          "r_c": 6.66
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 6.883,
+          "parent_l": 1,
+          "r_c": 8.87
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.027,
+          "parent_l": 1,
+          "r_c": 10.43
+        }
+      ]
+    },
+    "15": {
+      "metrics": {
+        "dimer_bond_bohr": 4.195,
+        "heuristic_dzp_err_mev": 84.0,
+        "max_cutoff_bohr": 9.17,
+        "tier1_err_mev": 27.6,
+        "tier2_err_mev": -19.2
+      },
+      "r_ref_bohr": 2.098,
+      "shell_cutoffs_bohr": {
+        "0": 7.02,
+        "1": 9.17
+      },
+      "symbol": "P",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 8.014,
+          "parent_l": 0,
+          "r_c": 7.02
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 7.232,
+          "parent_l": 1,
+          "r_c": 9.17
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.865,
+          "parent_l": 1,
+          "r_c": 9.17
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 7.864,
+          "parent_l": 0,
+          "r_c": 5.97
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 8.106,
+          "parent_l": 1,
+          "r_c": 7.79
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 5.858,
+          "parent_l": 1,
+          "r_c": 9.17
+        }
+      ]
+    },
+    "16": {
+      "metrics": {
+        "dimer_bond_bohr": 3.893,
+        "heuristic_dzp_err_mev": 114.4,
+        "max_cutoff_bohr": 8.24,
+        "tier1_err_mev": 50.5,
+        "tier2_err_mev": -27.1
+      },
+      "r_ref_bohr": 1.946,
+      "shell_cutoffs_bohr": {
+        "0": 6.39,
+        "1": 8.24
+      },
+      "symbol": "S",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 8.617,
+          "parent_l": 0,
+          "r_c": 6.39
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 7.359,
+          "parent_l": 1,
+          "r_c": 8.24
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 5.557,
+          "parent_l": 1,
+          "r_c": 8.24
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 8.795,
+          "parent_l": 0,
+          "r_c": 5.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 15.317,
+          "parent_l": 1,
+          "r_c": 7.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 7.91,
+          "parent_l": 1,
+          "r_c": 8.24
+        }
+      ]
+    },
+    "17": {
+      "metrics": {
+        "dimer_bond_bohr": 3.742,
+        "heuristic_dzp_err_mev": 129.5,
+        "max_cutoff_bohr": 7.53,
+        "tier1_err_mev": 82.7,
+        "tier2_err_mev": -21.2
+      },
+      "r_ref_bohr": 1.871,
+      "shell_cutoffs_bohr": {
+        "0": 5.9,
+        "1": 7.53
+      },
+      "symbol": "Cl",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 9.176,
+          "parent_l": 0,
+          "r_c": 5.9
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 7.728,
+          "parent_l": 1,
+          "r_c": 7.53
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 6.141,
+          "parent_l": 1,
+          "r_c": 7.53
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 9.699,
+          "parent_l": 0,
+          "r_c": 5.02
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 7.509,
+          "parent_l": 1,
+          "r_c": 6.4
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 8.536,
+          "parent_l": 1,
+          "r_c": 7.53
+        }
+      ]
+    },
+    "18": {
+      "metrics": {
+        "dimer_bond_bohr": 5.102,
+        "heuristic_dzp_err_mev": 4.9,
+        "max_cutoff_bohr": 6.95,
+        "tier1_err_mev": 3.5,
+        "tier2_err_mev": -1.3
+      },
+      "r_ref_bohr": 2.551,
+      "shell_cutoffs_bohr": {
+        "0": 5.49,
+        "1": 6.95
+      },
+      "symbol": "Ar",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 9.84,
+          "parent_l": 0,
+          "r_c": 5.49
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 8.012,
+          "parent_l": 1,
+          "r_c": 6.95
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 5.926,
+          "parent_l": 1,
+          "r_c": 6.95
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 3,
+          "param": 20.286,
+          "parent_l": 0,
+          "r_c": 4.67
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 3,
+          "param": 19.061,
+          "parent_l": 1,
+          "r_c": 5.91
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 7.785,
+          "parent_l": 1,
+          "r_c": 6.95
+        }
+      ]
+    },
+    "19": {
+      "metrics": {
+        "dimer_bond_bohr": 7.408,
+        "heuristic_dzp_err_mev": 43.5,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 46.9,
+        "tier2_err_mev": -19.5
+      },
+      "r_ref_bohr": 3.704,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "K",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 7.058,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.716,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.346,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.447,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "20": {
+      "metrics": {
+        "dimer_bond_bohr": 6.463,
+        "heuristic_dzp_err_mev": 139.6,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 129.0,
+        "tier2_err_mev": -80.1
+      },
+      "r_ref_bohr": 3.231,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Ca",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 6.931,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.171,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 6.587,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.293,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "21": {
+      "metrics": {
+        "dimer_bond_bohr": 5.594,
+        "heuristic_dzp_err_mev": 12.7,
+        "max_cutoff_bohr": 11.92,
+        "tier1_err_mev": 5.0,
+        "tier2_err_mev": -6.4
+      },
+      "r_ref_bohr": 2.797,
+      "shell_cutoffs_bohr": {
+        "0": 11.92,
+        "2": 8.5
+      },
+      "symbol": "Sc",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 9.48,
+          "parent_l": 0,
+          "r_c": 11.92
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 7.314,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 7.817,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.093,
+          "parent_l": 0,
+          "r_c": 11.92
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 5.921,
+          "parent_l": 0,
+          "r_c": 10.13
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 5.251,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 8.939,
+          "parent_l": 2,
+          "r_c": 8.5
+        }
+      ]
+    },
+    "22": {
+      "metrics": {
+        "dimer_bond_bohr": 5.14,
+        "heuristic_dzp_err_mev": 19.9,
+        "max_cutoff_bohr": 11.48,
+        "tier1_err_mev": 2.2,
+        "tier2_err_mev": -26.8
+      },
+      "r_ref_bohr": 2.57,
+      "shell_cutoffs_bohr": {
+        "0": 11.48,
+        "2": 8.29
+      },
+      "symbol": "Ti",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 7.905,
+          "parent_l": 0,
+          "r_c": 11.48
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 7.089,
+          "parent_l": 2,
+          "r_c": 8.29
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.183,
+          "parent_l": 2,
+          "r_c": 8.29
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.017,
+          "parent_l": 0,
+          "r_c": 11.48
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.513,
+          "parent_l": 0,
+          "r_c": 9.76
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 16.646,
+          "parent_l": 2,
+          "r_c": 7.05
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 10.305,
+          "parent_l": 2,
+          "r_c": 8.29
+        }
+      ]
+    },
+    "23": {
+      "metrics": {
+        "dimer_bond_bohr": 5.064,
+        "heuristic_dzp_err_mev": 26.1,
+        "max_cutoff_bohr": 11.14,
+        "tier1_err_mev": 14.3,
+        "tier2_err_mev": -28.9
+      },
+      "r_ref_bohr": 2.532,
+      "shell_cutoffs_bohr": {
+        "0": 11.14,
+        "2": 7.62
+      },
+      "symbol": "V",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 8.281,
+          "parent_l": 0,
+          "r_c": 11.14
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 7.903,
+          "parent_l": 2,
+          "r_c": 7.62
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 11.298,
+          "parent_l": 2,
+          "r_c": 7.62
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.066,
+          "parent_l": 0,
+          "r_c": 11.14
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 10.931,
+          "parent_l": 0,
+          "r_c": 9.47
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 11.246,
+          "parent_l": 2,
+          "r_c": 6.48
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 19.145,
+          "parent_l": 2,
+          "r_c": 7.62
+        }
+      ]
+    },
+    "24": {
+      "metrics": {
+        "dimer_bond_bohr": 4.611,
+        "heuristic_dzp_err_mev": 32.5,
+        "max_cutoff_bohr": 10.85,
+        "tier1_err_mev": 22.7,
+        "tier2_err_mev": -31.9
+      },
+      "r_ref_bohr": 2.305,
+      "shell_cutoffs_bohr": {
+        "0": 10.85,
+        "2": 7.11
+      },
+      "symbol": "Cr",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 7.678,
+          "parent_l": 0,
+          "r_c": 10.85
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 8.648,
+          "parent_l": 2,
+          "r_c": 7.11
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 7.542,
+          "parent_l": 2,
+          "r_c": 7.11
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.11,
+          "parent_l": 0,
+          "r_c": 10.85
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 8.196,
+          "parent_l": 0,
+          "r_c": 9.22
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 20.306,
+          "parent_l": 2,
+          "r_c": 6.04
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 12.57,
+          "parent_l": 2,
+          "r_c": 7.11
+        }
+      ]
+    },
+    "25": {
+      "metrics": {
+        "dimer_bond_bohr": 4.498,
+        "heuristic_dzp_err_mev": -118.7,
+        "max_cutoff_bohr": 10.61,
+        "tier1_err_mev": -483.1,
+        "tier2_err_mev": -542.8
+      },
+      "r_ref_bohr": 2.249,
+      "shell_cutoffs_bohr": {
+        "0": 10.61,
+        "2": 6.71
+      },
+      "symbol": "Mn",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 11.343,
+          "parent_l": 0,
+          "r_c": 10.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 9.35,
+          "parent_l": 2,
+          "r_c": 6.71
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 20.461,
+          "parent_l": 2,
+          "r_c": 6.71
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.599,
+          "parent_l": 0,
+          "r_c": 10.61
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 11.807,
+          "parent_l": 0,
+          "r_c": 9.02
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 9.581,
+          "parent_l": 2,
+          "r_c": 5.7
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 21.348,
+          "parent_l": 2,
+          "r_c": 6.71
+        }
+      ]
+    },
+    "26": {
+      "metrics": {
+        "dimer_bond_bohr": 4.384,
+        "heuristic_dzp_err_mev": 41.2,
+        "max_cutoff_bohr": 10.39,
+        "tier1_err_mev": 25.7,
+        "tier2_err_mev": -26.2
+      },
+      "r_ref_bohr": 2.192,
+      "shell_cutoffs_bohr": {
+        "0": 10.39,
+        "2": 6.38
+      },
+      "symbol": "Fe",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 11.728,
+          "parent_l": 0,
+          "r_c": 10.39
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 10.023,
+          "parent_l": 2,
+          "r_c": 6.38
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 6.38
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.576,
+          "parent_l": 0,
+          "r_c": 10.39
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.325,
+          "parent_l": 0,
+          "r_c": 8.83
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 19.684,
+          "parent_l": 2,
+          "r_c": 5.42
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 14.57,
+          "parent_l": 2,
+          "r_c": 6.38
+        }
+      ]
+    },
+    "27": {
+      "metrics": {
+        "dimer_bond_bohr": 4.195,
+        "heuristic_dzp_err_mev": 55.0,
+        "max_cutoff_bohr": 10.19,
+        "tier1_err_mev": 46.3,
+        "tier2_err_mev": -31.9
+      },
+      "r_ref_bohr": 2.098,
+      "shell_cutoffs_bohr": {
+        "0": 10.19,
+        "2": 6.1
+      },
+      "symbol": "Co",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 12.096,
+          "parent_l": 0,
+          "r_c": 10.19
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 10.675,
+          "parent_l": 2,
+          "r_c": 6.1
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 6.1
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.705,
+          "parent_l": 0,
+          "r_c": 10.19
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.554,
+          "parent_l": 0,
+          "r_c": 8.66
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 25.065,
+          "parent_l": 2,
+          "r_c": 5.19
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 18.619,
+          "parent_l": 2,
+          "r_c": 6.1
+        }
+      ]
+    },
+    "28": {
+      "metrics": {
+        "dimer_bond_bohr": 4.157,
+        "heuristic_dzp_err_mev": 49.8,
+        "max_cutoff_bohr": 10.01,
+        "tier1_err_mev": 31.1,
+        "tier2_err_mev": -40.8
+      },
+      "r_ref_bohr": 2.079,
+      "shell_cutoffs_bohr": {
+        "0": 10.01,
+        "2": 5.86
+      },
+      "symbol": "Ni",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 12.451,
+          "parent_l": 0,
+          "r_c": 10.01
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 11.309,
+          "parent_l": 2,
+          "r_c": 5.86
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 5.86
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.675,
+          "parent_l": 0,
+          "r_c": 10.01
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 7.776,
+          "parent_l": 0,
+          "r_c": 8.51
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 26.554,
+          "parent_l": 2,
+          "r_c": 4.98
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 16.438,
+          "parent_l": 2,
+          "r_c": 5.86
+        }
+      ]
+    },
+    "29": {
+      "metrics": {
+        "dimer_bond_bohr": 4.233,
+        "heuristic_dzp_err_mev": 49.4,
+        "max_cutoff_bohr": 9.84,
+        "tier1_err_mev": 14.5,
+        "tier2_err_mev": -72.8
+      },
+      "r_ref_bohr": 2.116,
+      "shell_cutoffs_bohr": {
+        "0": 9.84,
+        "2": 5.65
+      },
+      "symbol": "Cu",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 12.794,
+          "parent_l": 0,
+          "r_c": 9.84
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 11.569,
+          "parent_l": 2,
+          "r_c": 5.65
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 5.65
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.659,
+          "parent_l": 0,
+          "r_c": 9.84
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 8.067,
+          "parent_l": 0,
+          "r_c": 8.36
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 28.013,
+          "parent_l": 2,
+          "r_c": 4.8
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 17.342,
+          "parent_l": 2,
+          "r_c": 5.65
+        }
+      ]
+    },
+    "30": {
+      "metrics": {
+        "dimer_bond_bohr": 4.46,
+        "heuristic_dzp_err_mev": 19.4,
+        "max_cutoff_bohr": 9.69,
+        "tier1_err_mev": -25.8,
+        "tier2_err_mev": -79.9
+      },
+      "r_ref_bohr": 2.23,
+      "shell_cutoffs_bohr": {
+        "0": 9.69,
+        "2": 5.46
+      },
+      "symbol": "Zn",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 10.351,
+          "parent_l": 0,
+          "r_c": 9.69
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 9.03,
+          "parent_l": 2,
+          "r_c": 5.46
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 5.46
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.85,
+          "parent_l": 0,
+          "r_c": 9.69
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 9.838,
+          "parent_l": 0,
+          "r_c": 8.24
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 24.629,
+          "parent_l": 2,
+          "r_c": 4.64
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 18.229,
+          "parent_l": 2,
+          "r_c": 5.46
+        }
+      ]
+    },
+    "31": {
+      "metrics": {
+        "dimer_bond_bohr": 4.687,
+        "heuristic_dzp_err_mev": 26.9,
+        "max_cutoff_bohr": 11.0,
+        "tier1_err_mev": -46.4,
+        "tier2_err_mev": -124.8
+      },
+      "r_ref_bohr": 2.343,
+      "shell_cutoffs_bohr": {
+        "0": 8.53,
+        "1": 11.0,
+        "2": 4.62
+      },
+      "symbol": "Ga",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 11.74,
+          "parent_l": 0,
+          "r_c": 8.53
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 10.083,
+          "parent_l": 1,
+          "r_c": 11.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 10.144,
+          "parent_l": 2,
+          "r_c": 4.62
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 4.62
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.066,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 11.157,
+          "parent_l": 0,
+          "r_c": 7.25
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 10.333,
+          "parent_l": 1,
+          "r_c": 9.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 27.668,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 20.479,
+          "parent_l": 2,
+          "r_c": 4.62
+        }
+      ]
+    },
+    "32": {
+      "metrics": {
+        "dimer_bond_bohr": 4.573,
+        "heuristic_dzp_err_mev": 23.4,
+        "max_cutoff_bohr": 10.66,
+        "tier1_err_mev": -40.3,
+        "tier2_err_mev": -110.6
+      },
+      "r_ref_bohr": 2.287,
+      "shell_cutoffs_bohr": {
+        "0": 7.71,
+        "1": 10.66,
+        "2": 4.5
+      },
+      "symbol": "Ge",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 12.995,
+          "parent_l": 0,
+          "r_c": 7.71
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 9.382,
+          "parent_l": 1,
+          "r_c": 10.66
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 11.156,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.247,
+          "parent_l": 1,
+          "r_c": 10.66
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 12.35,
+          "parent_l": 0,
+          "r_c": 6.55
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 8.779,
+          "parent_l": 1,
+          "r_c": 9.06
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 30.428,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 22.522,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "33": {
+      "metrics": {
+        "dimer_bond_bohr": 4.573,
+        "heuristic_dzp_err_mev": 22.7,
+        "max_cutoff_bohr": 9.53,
+        "tier1_err_mev": -41.1,
+        "tier2_err_mev": -99.1
+      },
+      "r_ref_bohr": 2.287,
+      "shell_cutoffs_bohr": {
+        "0": 7.09,
+        "1": 9.53,
+        "2": 4.5
+      },
+      "symbol": "As",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 14.176,
+          "parent_l": 0,
+          "r_c": 7.09
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 10.639,
+          "parent_l": 1,
+          "r_c": 9.53
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 9.248,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.103,
+          "parent_l": 1,
+          "r_c": 9.53
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 13.472,
+          "parent_l": 0,
+          "r_c": 6.03
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 9.955,
+          "parent_l": 1,
+          "r_c": 8.1
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 23.928,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 24.441,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "34": {
+      "metrics": {
+        "dimer_bond_bohr": 4.384,
+        "heuristic_dzp_err_mev": 26.3,
+        "max_cutoff_bohr": 8.7,
+        "tier1_err_mev": -48.7,
+        "tier2_err_mev": -108.1
+      },
+      "r_ref_bohr": 2.192,
+      "shell_cutoffs_bohr": {
+        "0": 6.6,
+        "1": 8.7,
+        "2": 4.5
+      },
+      "symbol": "Se",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 13.485,
+          "parent_l": 0,
+          "r_c": 6.6
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 11.799,
+          "parent_l": 1,
+          "r_c": 8.7
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 15.997,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.55,
+          "parent_l": 1,
+          "r_c": 8.7
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 14.545,
+          "parent_l": 0,
+          "r_c": 5.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 11.04,
+          "parent_l": 1,
+          "r_c": 7.4
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 18.523,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 26.278,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "35": {
+      "metrics": {
+        "dimer_bond_bohr": 4.309,
+        "heuristic_dzp_err_mev": 27.9,
+        "max_cutoff_bohr": 8.05,
+        "tier1_err_mev": -47.5,
+        "tier2_err_mev": -92.4
+      },
+      "r_ref_bohr": 2.154,
+      "shell_cutoffs_bohr": {
+        "0": 6.2,
+        "1": 8.05,
+        "2": 4.5
+      },
+      "symbol": "Br",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 13.398,
+          "parent_l": 0,
+          "r_c": 6.2
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 12.896,
+          "parent_l": 1,
+          "r_c": 8.05
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 19.302,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.973,
+          "parent_l": 1,
+          "r_c": 8.05
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 12.982,
+          "parent_l": 0,
+          "r_c": 5.27
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 12.067,
+          "parent_l": 1,
+          "r_c": 6.84
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 19.777,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 28.057,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "36": {
+      "metrics": {
+        "dimer_bond_bohr": 5.669,
+        "heuristic_dzp_err_mev": 1.7,
+        "max_cutoff_bohr": 7.53,
+        "tier1_err_mev": -29.5,
+        "tier2_err_mev": -34.3
+      },
+      "r_ref_bohr": 2.835,
+      "shell_cutoffs_bohr": {
+        "0": 5.86,
+        "1": 7.53,
+        "2": 4.5
+      },
+      "symbol": "Kr",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 13.936,
+          "parent_l": 0,
+          "r_c": 5.86
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 11.685,
+          "parent_l": 1,
+          "r_c": 7.53
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 18.305,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 17.875,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.601,
+          "parent_l": 1,
+          "r_c": 7.53
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 4,
+          "param": 13.82,
+          "parent_l": 0,
+          "r_c": 4.98
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 4,
+          "param": 13.053,
+          "parent_l": 1,
+          "r_c": 6.4
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 21.0,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 29.792,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "37": {
+      "metrics": {
+        "dimer_bond_bohr": 7.937,
+        "heuristic_dzp_err_mev": 116.1,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 128.8,
+        "tier2_err_mev": -13.8
+      },
+      "r_ref_bohr": 3.968,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Rb",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 4.002,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.586,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 15.161,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 2.759,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "38": {
+      "metrics": {
+        "dimer_bond_bohr": 6.992,
+        "heuristic_dzp_err_mev": 309.4,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 299.9,
+        "tier2_err_mev": -277.5
+      },
+      "r_ref_bohr": 3.496,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Sr",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 11.779,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.076,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 14.045,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.995,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "39": {
+      "metrics": {
+        "dimer_bond_bohr": 6.161,
+        "heuristic_dzp_err_mev": 173.2,
+        "max_cutoff_bohr": 12.24,
+        "tier1_err_mev": 173.7,
+        "tier2_err_mev": -249.7
+      },
+      "r_ref_bohr": 3.08,
+      "shell_cutoffs_bohr": {
+        "0": 12.24,
+        "2": 8.5
+      },
+      "symbol": "Y",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 12.877,
+          "parent_l": 0,
+          "r_c": 12.24
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 5.002,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.706,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.153,
+          "parent_l": 0,
+          "r_c": 12.24
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 15.175,
+          "parent_l": 0,
+          "r_c": 10.4
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 12.036,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 7.376,
+          "parent_l": 2,
+          "r_c": 8.5
+        }
+      ]
+    },
+    "40": {
+      "metrics": {
+        "dimer_bond_bohr": 5.82,
+        "heuristic_dzp_err_mev": 221.2,
+        "max_cutoff_bohr": 11.71,
+        "tier1_err_mev": 207.4,
+        "tier2_err_mev": -251.8
+      },
+      "r_ref_bohr": 2.91,
+      "shell_cutoffs_bohr": {
+        "0": 11.71,
+        "2": 8.5
+      },
+      "symbol": "Zr",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 13.684,
+          "parent_l": 0,
+          "r_c": 11.71
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 11.215,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.882,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.132,
+          "parent_l": 0,
+          "r_c": 11.71
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 16.055,
+          "parent_l": 0,
+          "r_c": 9.95
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 10.99,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 7.19,
+          "parent_l": 2,
+          "r_c": 8.5
+        }
+      ]
+    },
+    "41": {
+      "metrics": {
+        "dimer_bond_bohr": 5.556,
+        "heuristic_dzp_err_mev": 281.5,
+        "max_cutoff_bohr": 11.34,
+        "tier1_err_mev": 161.7,
+        "tier2_err_mev": -71.3
+      },
+      "r_ref_bohr": 2.778,
+      "shell_cutoffs_bohr": {
+        "0": 11.34,
+        "2": 8.5
+      },
+      "symbol": "Nb",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 8.2,
+          "parent_l": 0,
+          "r_c": 11.34
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 9.117,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.336,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.405,
+          "parent_l": 0,
+          "r_c": 11.34
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 17.004,
+          "parent_l": 0,
+          "r_c": 9.64
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 21.798,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 13.445,
+          "parent_l": 2,
+          "r_c": 8.5
+        }
+      ]
+    },
+    "42": {
+      "metrics": {
+        "dimer_bond_bohr": 5.216,
+        "heuristic_dzp_err_mev": 364.2,
+        "max_cutoff_bohr": 11.05,
+        "tier1_err_mev": 279.5,
+        "tier2_err_mev": -375.3
+      },
+      "r_ref_bohr": 2.608,
+      "shell_cutoffs_bohr": {
+        "0": 11.05,
+        "2": 8.1
+      },
+      "symbol": "Mo",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 14.931,
+          "parent_l": 0,
+          "r_c": 11.05
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 13.808,
+          "parent_l": 2,
+          "r_c": 8.1
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 6.954,
+          "parent_l": 2,
+          "r_c": 8.1
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.276,
+          "parent_l": 0,
+          "r_c": 11.05
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 17.456,
+          "parent_l": 0,
+          "r_c": 9.39
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 10.401,
+          "parent_l": 2,
+          "r_c": 6.89
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 8.853,
+          "parent_l": 2,
+          "r_c": 8.1
+        }
+      ]
+    },
+    "43": {
+      "metrics": {
+        "dimer_bond_bohr": 4.838,
+        "heuristic_dzp_err_mev": 480.0,
+        "max_cutoff_bohr": 10.81,
+        "tier1_err_mev": 342.2,
+        "tier2_err_mev": -443.1
+      },
+      "r_ref_bohr": 2.419,
+      "shell_cutoffs_bohr": {
+        "0": 10.81,
+        "2": 7.56
+      },
+      "symbol": "Tc",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 15.452,
+          "parent_l": 0,
+          "r_c": 10.81
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 14.945,
+          "parent_l": 2,
+          "r_c": 7.56
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 7.56
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.513,
+          "parent_l": 0,
+          "r_c": 10.81
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 18.064,
+          "parent_l": 0,
+          "r_c": 9.19
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 30.958,
+          "parent_l": 2,
+          "r_c": 6.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 9.582,
+          "parent_l": 2,
+          "r_c": 7.56
+        }
+      ]
+    },
+    "44": {
+      "metrics": {
+        "dimer_bond_bohr": 4.724,
+        "heuristic_dzp_err_mev": 601.4,
+        "max_cutoff_bohr": 10.61,
+        "tier1_err_mev": 407.7,
+        "tier2_err_mev": -486.6
+      },
+      "r_ref_bohr": 2.362,
+      "shell_cutoffs_bohr": {
+        "0": 10.61,
+        "2": 7.13
+      },
+      "symbol": "Ru",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 15.931,
+          "parent_l": 0,
+          "r_c": 10.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 16.021,
+          "parent_l": 2,
+          "r_c": 7.13
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 7.13
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.559,
+          "parent_l": 0,
+          "r_c": 10.61
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 18.623,
+          "parent_l": 0,
+          "r_c": 9.02
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 33.186,
+          "parent_l": 2,
+          "r_c": 6.06
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 10.272,
+          "parent_l": 2,
+          "r_c": 7.13
+        }
+      ]
+    },
+    "45": {
+      "metrics": {
+        "dimer_bond_bohr": 4.724,
+        "heuristic_dzp_err_mev": 727.3,
+        "max_cutoff_bohr": 10.43,
+        "tier1_err_mev": 476.8,
+        "tier2_err_mev": -532.9
+      },
+      "r_ref_bohr": 2.362,
+      "shell_cutoffs_bohr": {
+        "0": 10.43,
+        "2": 6.77
+      },
+      "symbol": "Rh",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 16.377,
+          "parent_l": 0,
+          "r_c": 10.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 17.052,
+          "parent_l": 2,
+          "r_c": 6.77
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 6.77
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.603,
+          "parent_l": 0,
+          "r_c": 10.43
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 19.148,
+          "parent_l": 0,
+          "r_c": 8.87
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 35.321,
+          "parent_l": 2,
+          "r_c": 5.75
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 13.119,
+          "parent_l": 2,
+          "r_c": 6.77
+        }
+      ]
+    },
+    "46": {
+      "metrics": {
+        "dimer_bond_bohr": 4.535,
+        "heuristic_dzp_err_mev": 846.5,
+        "max_cutoff_bohr": 10.27,
+        "tier1_err_mev": 545.3,
+        "tier2_err_mev": -574.5
+      },
+      "r_ref_bohr": 2.268,
+      "shell_cutoffs_bohr": {
+        "0": 10.27,
+        "2": 6.45
+      },
+      "symbol": "Pd",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 16.798,
+          "parent_l": 0,
+          "r_c": 10.27
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 18.048,
+          "parent_l": 2,
+          "r_c": 6.45
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 6.45
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.644,
+          "parent_l": 0,
+          "r_c": 10.27
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 19.668,
+          "parent_l": 0,
+          "r_c": 8.73
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 37.384,
+          "parent_l": 2,
+          "r_c": 5.48
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 11.571,
+          "parent_l": 2,
+          "r_c": 6.45
+        }
+      ]
+    },
+    "47": {
+      "metrics": {
+        "dimer_bond_bohr": 4.838,
+        "heuristic_dzp_err_mev": 919.5,
+        "max_cutoff_bohr": 10.13,
+        "tier1_err_mev": 676.6,
+        "tier2_err_mev": 16.3
+      },
+      "r_ref_bohr": 2.419,
+      "shell_cutoffs_bohr": {
+        "0": 10.13,
+        "2": 6.18
+      },
+      "symbol": "Ag",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 7.076,
+          "parent_l": 0,
+          "r_c": 10.13
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 19.017,
+          "parent_l": 2,
+          "r_c": 6.18
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 6.18
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.684,
+          "parent_l": 0,
+          "r_c": 10.13
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 20.801,
+          "parent_l": 0,
+          "r_c": 8.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 39.391,
+          "parent_l": 2,
+          "r_c": 5.25
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 12.192,
+          "parent_l": 2,
+          "r_c": 6.18
+        }
+      ]
+    },
+    "48": {
+      "metrics": {
+        "dimer_bond_bohr": 5.14,
+        "heuristic_dzp_err_mev": 680.0,
+        "max_cutoff_bohr": 10.0,
+        "tier1_err_mev": 574.6,
+        "tier2_err_mev": -702.8
+      },
+      "r_ref_bohr": 2.57,
+      "shell_cutoffs_bohr": {
+        "0": 10.0,
+        "2": 5.94
+      },
+      "symbol": "Cd",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 17.583,
+          "parent_l": 0,
+          "r_c": 10.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 14.466,
+          "parent_l": 2,
+          "r_c": 5.94
+        },
+        {
+          "kind": "perturbative",
+          "l": 3,
+          "n": 2,
+          "param": 0.0,
+          "parent_l": 2,
+          "r_c": 5.94
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.721,
+          "parent_l": 0,
+          "r_c": 10.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 20.646,
+          "parent_l": 0,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 18.045,
+          "parent_l": 2,
+          "r_c": 5.05
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 12.8,
+          "parent_l": 2,
+          "r_c": 5.94
+        }
+      ]
+    },
+    "49": {
+      "metrics": {
+        "dimer_bond_bohr": 5.367,
+        "heuristic_dzp_err_mev": 1074.5,
+        "max_cutoff_bohr": 11.0,
+        "tier1_err_mev": 892.4,
+        "tier2_err_mev": -786.4
+      },
+      "r_ref_bohr": 2.683,
+      "shell_cutoffs_bohr": {
+        "0": 8.95,
+        "1": 11.0,
+        "2": 5.26
+      },
+      "symbol": "In",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 19.537,
+          "parent_l": 0,
+          "r_c": 8.95
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 13.387,
+          "parent_l": 1,
+          "r_c": 11.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 8.673,
+          "parent_l": 2,
+          "r_c": 5.26
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 8.371,
+          "parent_l": 2,
+          "r_c": 5.26
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 2.804,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 22.066,
+          "parent_l": 0,
+          "r_c": 7.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 15.552,
+          "parent_l": 1,
+          "r_c": 9.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 27.319,
+          "parent_l": 2,
+          "r_c": 4.47
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 13.952,
+          "parent_l": 2,
+          "r_c": 5.26
+        }
+      ]
+    },
+    "50": {
+      "metrics": {
+        "dimer_bond_bohr": 5.291,
+        "heuristic_dzp_err_mev": 1190.7,
+        "max_cutoff_bohr": 11.0,
+        "tier1_err_mev": 971.8,
+        "tier2_err_mev": -1449.5
+      },
+      "r_ref_bohr": 2.646,
+      "shell_cutoffs_bohr": {
+        "0": 8.18,
+        "1": 11.0,
+        "2": 4.78
+      },
+      "symbol": "Sn",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 21.276,
+          "parent_l": 0,
+          "r_c": 8.18
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 15.417,
+          "parent_l": 1,
+          "r_c": 11.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 10.468,
+          "parent_l": 2,
+          "r_c": 4.78
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 9.008,
+          "parent_l": 2,
+          "r_c": 4.78
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.229,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 24.03,
+          "parent_l": 0,
+          "r_c": 6.95
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 17.268,
+          "parent_l": 1,
+          "r_c": 9.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 29.398,
+          "parent_l": 2,
+          "r_c": 4.06
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 15.014,
+          "parent_l": 2,
+          "r_c": 4.78
+        }
+      ]
+    },
+    "51": {
+      "metrics": {
+        "dimer_bond_bohr": 5.291,
+        "heuristic_dzp_err_mev": 1239.1,
+        "max_cutoff_bohr": 10.2,
+        "tier1_err_mev": 983.3,
+        "tier2_err_mev": -2311.1
+      },
+      "r_ref_bohr": 2.646,
+      "shell_cutoffs_bohr": {
+        "0": 7.6,
+        "1": 10.2,
+        "2": 4.5
+      },
+      "symbol": "Sb",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 22.902,
+          "parent_l": 0,
+          "r_c": 7.6
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 17.166,
+          "parent_l": 1,
+          "r_c": 10.2
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 13.034,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 9.61,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.595,
+          "parent_l": 1,
+          "r_c": 10.2
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 25.866,
+          "parent_l": 0,
+          "r_c": 6.46
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 19.226,
+          "parent_l": 1,
+          "r_c": 8.67
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 31.361,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 16.017,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "52": {
+      "metrics": {
+        "dimer_bond_bohr": 5.14,
+        "heuristic_dzp_err_mev": 1269.8,
+        "max_cutoff_bohr": 9.4,
+        "tier1_err_mev": 1003.4,
+        "tier2_err_mev": -3342.5
+      },
+      "r_ref_bohr": 2.57,
+      "shell_cutoffs_bohr": {
+        "0": 7.12,
+        "1": 9.4,
+        "2": 4.5
+      },
+      "symbol": "Te",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 24.45,
+          "parent_l": 0,
+          "r_c": 7.12
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 14.791,
+          "parent_l": 1,
+          "r_c": 9.4
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 10.554,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 10.187,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.928,
+          "parent_l": 1,
+          "r_c": 9.4
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 27.615,
+          "parent_l": 0,
+          "r_c": 6.05
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 15.126,
+          "parent_l": 1,
+          "r_c": 7.99
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 23.936,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 16.978,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "53": {
+      "metrics": {
+        "dimer_bond_bohr": 5.027,
+        "heuristic_dzp_err_mev": 1216.1,
+        "max_cutoff_bohr": 8.77,
+        "tier1_err_mev": 889.6,
+        "tier2_err_mev": -737.7
+      },
+      "r_ref_bohr": 2.513,
+      "shell_cutoffs_bohr": {
+        "0": 6.73,
+        "1": 8.77,
+        "2": 4.5
+      },
+      "symbol": "I",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 20.457,
+          "parent_l": 0,
+          "r_c": 6.73
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 15.965,
+          "parent_l": 1,
+          "r_c": 8.77
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 11.133,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 10.745,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.24,
+          "parent_l": 1,
+          "r_c": 8.77
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 29.3,
+          "parent_l": 0,
+          "r_c": 5.72
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 16.327,
+          "parent_l": 1,
+          "r_c": 7.45
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 25.248,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 17.909,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "54": {
+      "metrics": {
+        "dimer_bond_bohr": 6.236,
+        "heuristic_dzp_err_mev": 1114.5,
+        "max_cutoff_bohr": 8.25,
+        "tier1_err_mev": 828.1,
+        "tier2_err_mev": -5457.4
+      },
+      "r_ref_bohr": 3.118,
+      "shell_cutoffs_bohr": {
+        "0": 6.39,
+        "1": 8.25,
+        "2": 4.5
+      },
+      "symbol": "Xe",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 21.6,
+          "parent_l": 0,
+          "r_c": 6.39
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 17.082,
+          "parent_l": 1,
+          "r_c": 8.25
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 15.312,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 11.29,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.7,
+          "parent_l": 1,
+          "r_c": 8.25
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 5,
+          "param": 26.552,
+          "parent_l": 0,
+          "r_c": 5.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 5,
+          "param": 24.263,
+          "parent_l": 1,
+          "r_c": 7.01
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 4,
+          "param": 60.791,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 18.816,
+          "parent_l": 2,
+          "r_c": 4.5
+        }
+      ]
+    },
+    "55": {
+      "metrics": {
+        "dimer_bond_bohr": 8.768,
+        "heuristic_dzp_err_mev": 134.9,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 154.1,
+        "tier2_err_mev": -250.5
+      },
+      "r_ref_bohr": 4.384,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Cs",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 9.625,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.632,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 24.064,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.041,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "56": {
+      "metrics": {
+        "dimer_bond_bohr": 7.408,
+        "heuristic_dzp_err_mev": 525.6,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 521.1,
+        "tier2_err_mev": -407.9
+      },
+      "r_ref_bohr": 3.704,
+      "shell_cutoffs_bohr": {
+        "0": 12.5
+      },
+      "symbol": "Ba",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 11.432,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.976,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 23.905,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 3.612,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ]
+    },
+    "57": {
+      "metrics": {
+        "dimer_bond_bohr": 6.803,
+        "heuristic_dzp_err_mev": 395.3,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 458.9,
+        "tier2_err_mev": -68.4
+      },
+      "r_ref_bohr": 3.402,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "2": 8.5
+      },
+      "symbol": "La",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 10.704,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 6.626,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 4.681,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.955,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 25.884,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 17.718,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 5.508,
+          "parent_l": 2,
+          "r_c": 8.5
+        }
+      ]
+    },
+    "58": {
+      "metrics": {
+        "dimer_bond_bohr": 6.161,
+        "heuristic_dzp_err_mev": 315.7,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 263.8,
+        "tier2_err_mev": -260.8
+      },
+      "r_ref_bohr": 3.08,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 7.0
+      },
+      "symbol": "Ce",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 11.98,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 17.032,
+          "parent_l": 3,
+          "r_c": 7.0
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 7.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.303,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 25.052,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 22.576,
+          "parent_l": 3,
+          "r_c": 5.95
+        }
+      ]
+    },
+    "59": {
+      "metrics": {
+        "dimer_bond_bohr": 6.652,
+        "heuristic_dzp_err_mev": 317.8,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 259.8,
+        "tier2_err_mev": -340.5
+      },
+      "r_ref_bohr": 3.326,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 7.0
+      },
+      "symbol": "Pr",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 8.814,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 15.323,
+          "parent_l": 3,
+          "r_c": 7.0
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 7.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.109,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 25.433,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 37.966,
+          "parent_l": 3,
+          "r_c": 5.95
+        }
+      ]
+    },
+    "60": {
+      "metrics": {
+        "dimer_bond_bohr": 6.576,
+        "heuristic_dzp_err_mev": 321.4,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 291.3,
+        "tier2_err_mev": -335.6
+      },
+      "r_ref_bohr": 3.288,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 7.0
+      },
+      "symbol": "Nd",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 12.335,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 18.3,
+          "parent_l": 3,
+          "r_c": 7.0
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 7.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.045,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 25.793,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 40.628,
+          "parent_l": 3,
+          "r_c": 5.95
+        }
+      ]
+    },
+    "61": {
+      "metrics": {
+        "dimer_bond_bohr": 6.538,
+        "heuristic_dzp_err_mev": 327.0,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 303.7,
+        "tier2_err_mev": -372.0
+      },
+      "r_ref_bohr": 3.269,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 6.93
+      },
+      "symbol": "Pm",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 12.501,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 15.992,
+          "parent_l": 3,
+          "r_c": 6.93
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 25.828,
+          "parent_l": 3,
+          "r_c": 6.93
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.14,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 26.14,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 35.892,
+          "parent_l": 3,
+          "r_c": 5.89
+        }
+      ]
+    },
+    "62": {
+      "metrics": {
+        "dimer_bond_bohr": 6.501,
+        "heuristic_dzp_err_mev": 329.1,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 293.7,
+        "tier2_err_mev": -467.9
+      },
+      "r_ref_bohr": 3.25,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 6.64
+      },
+      "symbol": "Sm",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 12.663,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 10.641,
+          "parent_l": 3,
+          "r_c": 6.64
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 6.64
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.969,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 26.479,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 32.559,
+          "parent_l": 3,
+          "r_c": 5.64
+        }
+      ]
+    },
+    "63": {
+      "metrics": {
+        "dimer_bond_bohr": 6.349,
+        "heuristic_dzp_err_mev": 340.7,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 106.8,
+        "tier2_err_mev": -552.2
+      },
+      "r_ref_bohr": 3.175,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 6.41
+      },
+      "symbol": "Eu",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 9.292,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 11.09,
+          "parent_l": 3,
+          "r_c": 6.41
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 32.402,
+          "parent_l": 3,
+          "r_c": 6.41
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.169,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 26.813,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 32.607,
+          "parent_l": 3,
+          "r_c": 5.45
+        }
+      ]
+    },
+    "64": {
+      "metrics": {
+        "dimer_bond_bohr": 6.387,
+        "heuristic_dzp_err_mev": 337.3,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 288.5,
+        "tier2_err_mev": -606.4
+      },
+      "r_ref_bohr": 3.194,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 6.23
+      },
+      "symbol": "Gd",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 12.981,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 9.97,
+          "parent_l": 3,
+          "r_c": 6.23
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 6.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 0.976,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 27.144,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 32.757,
+          "parent_l": 3,
+          "r_c": 5.3
+        }
+      ]
+    },
+    "65": {
+      "metrics": {
+        "dimer_bond_bohr": 6.349,
+        "heuristic_dzp_err_mev": 346.7,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 157.0,
+        "tier2_err_mev": -104.9
+      },
+      "r_ref_bohr": 3.175,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 6.08
+      },
+      "symbol": "Tb",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 13.139,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 18.755,
+          "parent_l": 3,
+          "r_c": 6.08
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 6.08
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.158,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 19.908,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 42.093,
+          "parent_l": 3,
+          "r_c": 5.17
+        }
+      ]
+    },
+    "66": {
+      "metrics": {
+        "dimer_bond_bohr": 6.312,
+        "heuristic_dzp_err_mev": 342.7,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 284.3,
+        "tier2_err_mev": -752.7
+      },
+      "r_ref_bohr": 3.156,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 5.95
+      },
+      "symbol": "Dy",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 13.296,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 10.645,
+          "parent_l": 3,
+          "r_c": 5.95
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 5.95
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.002,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 27.802,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 34.897,
+          "parent_l": 3,
+          "r_c": 5.06
+        }
+      ]
+    },
+    "67": {
+      "metrics": {
+        "dimer_bond_bohr": 6.274,
+        "heuristic_dzp_err_mev": 346.3,
+        "max_cutoff_bohr": 12.5,
+        "tier1_err_mev": 123.9,
+        "tier2_err_mev": -918.3
+      },
+      "r_ref_bohr": 3.137,
+      "shell_cutoffs_bohr": {
+        "0": 12.5,
+        "3": 5.85
+      },
+      "symbol": "Ho",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 13.453,
+          "parent_l": 0,
+          "r_c": 12.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 19.933,
+          "parent_l": 3,
+          "r_c": 5.85
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 32.193,
+          "parent_l": 3,
+          "r_c": 5.85
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.227,
+          "parent_l": 0,
+          "r_c": 12.5
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 33.635,
+          "parent_l": 0,
+          "r_c": 10.63
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 53.49,
+          "parent_l": 3,
+          "r_c": 4.97
+        }
+      ]
+    },
+    "68": {
+      "metrics": {
+        "dimer_bond_bohr": 6.236,
+        "heuristic_dzp_err_mev": 344.4,
+        "max_cutoff_bohr": 12.48,
+        "tier1_err_mev": 274.2,
+        "tier2_err_mev": -946.7
+      },
+      "r_ref_bohr": 3.118,
+      "shell_cutoffs_bohr": {
+        "0": 12.48,
+        "3": 5.75
+      },
+      "symbol": "Er",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 13.611,
+          "parent_l": 0,
+          "r_c": 12.48
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 11.27,
+          "parent_l": 3,
+          "r_c": 5.75
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 5.75
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.03,
+          "parent_l": 0,
+          "r_c": 12.48
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 34.03,
+          "parent_l": 0,
+          "r_c": 10.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 36.771,
+          "parent_l": 3,
+          "r_c": 4.89
+        }
+      ]
+    },
+    "69": {
+      "metrics": {
+        "dimer_bond_bohr": 6.198,
+        "heuristic_dzp_err_mev": 344.8,
+        "max_cutoff_bohr": 12.39,
+        "tier1_err_mev": 268.8,
+        "tier2_err_mev": -1078.7
+      },
+      "r_ref_bohr": 3.099,
+      "shell_cutoffs_bohr": {
+        "0": 12.39,
+        "3": 5.67
+      },
+      "symbol": "Tm",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 13.77,
+          "parent_l": 0,
+          "r_c": 12.39
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 11.568,
+          "parent_l": 3,
+          "r_c": 5.67
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 5.67
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.051,
+          "parent_l": 0,
+          "r_c": 12.39
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 34.428,
+          "parent_l": 0,
+          "r_c": 10.53
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 37.59,
+          "parent_l": 3,
+          "r_c": 4.82
+        }
+      ]
+    },
+    "70": {
+      "metrics": {
+        "dimer_bond_bohr": 6.425,
+        "heuristic_dzp_err_mev": 334.9,
+        "max_cutoff_bohr": 12.3,
+        "tier1_err_mev": 238.5,
+        "tier2_err_mev": -1221.6
+      },
+      "r_ref_bohr": 3.213,
+      "shell_cutoffs_bohr": {
+        "0": 12.3,
+        "3": 5.61
+      },
+      "symbol": "Yb",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 13.93,
+          "parent_l": 0,
+          "r_c": 12.3
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 11.857,
+          "parent_l": 3,
+          "r_c": 5.61
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 5.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.049,
+          "parent_l": 0,
+          "r_c": 12.3
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 34.828,
+          "parent_l": 0,
+          "r_c": 10.46
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 25.244,
+          "parent_l": 3,
+          "r_c": 4.77
+        }
+      ]
+    },
+    "71": {
+      "metrics": {
+        "dimer_bond_bohr": 6.123,
+        "heuristic_dzp_err_mev": 700.8,
+        "max_cutoff_bohr": 11.52,
+        "tier1_err_mev": 615.9,
+        "tier2_err_mev": -1120.2
+      },
+      "r_ref_bohr": 3.061,
+      "shell_cutoffs_bohr": {
+        "0": 11.52,
+        "2": 8.5,
+        "3": 4.64
+      },
+      "symbol": "Lu",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 15.006,
+          "parent_l": 0,
+          "r_c": 11.52
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 9.43,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 16.942,
+          "parent_l": 3,
+          "r_c": 4.64
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 29.662,
+          "parent_l": 3,
+          "r_c": 4.64
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.274,
+          "parent_l": 0,
+          "r_c": 11.52
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 31.377,
+          "parent_l": 0,
+          "r_c": 9.79
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 25.056,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 44.255,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "72": {
+      "metrics": {
+        "dimer_bond_bohr": 5.745,
+        "heuristic_dzp_err_mev": 1066.8,
+        "max_cutoff_bohr": 11.02,
+        "tier1_err_mev": 898.3,
+        "tier2_err_mev": -1178.4
+      },
+      "r_ref_bohr": 2.872,
+      "shell_cutoffs_bohr": {
+        "0": 11.02,
+        "2": 8.5,
+        "3": 4.5
+      },
+      "symbol": "Hf",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 15.85,
+          "parent_l": 0,
+          "r_c": 11.02
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 11.677,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 18.121,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 33.397,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.445,
+          "parent_l": 0,
+          "r_c": 11.02
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 33.143,
+          "parent_l": 0,
+          "r_c": 9.37
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 29.185,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 46.306,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "73": {
+      "metrics": {
+        "dimer_bond_bohr": 5.518,
+        "heuristic_dzp_err_mev": 1435.6,
+        "max_cutoff_bohr": 10.65,
+        "tier1_err_mev": 1299.3,
+        "tier2_err_mev": -1258.8
+      },
+      "r_ref_bohr": 2.759,
+      "shell_cutoffs_bohr": {
+        "0": 10.65,
+        "2": 8.5,
+        "3": 4.5
+      },
+      "symbol": "Ta",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 15.472,
+          "parent_l": 0,
+          "r_c": 10.65
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 14.31,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 26.651,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 30.991,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.511,
+          "parent_l": 0,
+          "r_c": 10.65
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 34.651,
+          "parent_l": 0,
+          "r_c": 9.05
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 16.949,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 31.208,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "74": {
+      "metrics": {
+        "dimer_bond_bohr": 5.178,
+        "heuristic_dzp_err_mev": 1833.4,
+        "max_cutoff_bohr": 10.36,
+        "tier1_err_mev": 1685.3,
+        "tier2_err_mev": -1193.8
+      },
+      "r_ref_bohr": 2.589,
+      "shell_cutoffs_bohr": {
+        "0": 10.36,
+        "2": 8.5,
+        "3": 4.5
+      },
+      "symbol": "W",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 17.212,
+          "parent_l": 0,
+          "r_c": 10.36
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 13.304,
+          "parent_l": 2,
+          "r_c": 8.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 20.186,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.57,
+          "parent_l": 0,
+          "r_c": 10.36
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 35.991,
+          "parent_l": 0,
+          "r_c": 8.81
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 35.349,
+          "parent_l": 2,
+          "r_c": 7.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 51.128,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "75": {
+      "metrics": {
+        "dimer_bond_bohr": 4.951,
+        "heuristic_dzp_err_mev": 2245.7,
+        "max_cutoff_bohr": 10.12,
+        "tier1_err_mev": 2078.2,
+        "tier2_err_mev": -1243.3
+      },
+      "r_ref_bohr": 2.476,
+      "shell_cutoffs_bohr": {
+        "0": 10.12,
+        "2": 8.16,
+        "3": 4.5
+      },
+      "symbol": "Re",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 17.796,
+          "parent_l": 0,
+          "r_c": 10.12
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 14.279,
+          "parent_l": 2,
+          "r_c": 8.16
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 16.143,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.623,
+          "parent_l": 0,
+          "r_c": 10.12
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 37.213,
+          "parent_l": 0,
+          "r_c": 8.6
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 37.938,
+          "parent_l": 2,
+          "r_c": 6.94
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 47.734,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "76": {
+      "metrics": {
+        "dimer_bond_bohr": 4.875,
+        "heuristic_dzp_err_mev": 2658.8,
+        "max_cutoff_bohr": 9.92,
+        "tier1_err_mev": 2459.9,
+        "tier2_err_mev": -1061.7
+      },
+      "r_ref_bohr": 2.438,
+      "shell_cutoffs_bohr": {
+        "0": 9.92,
+        "2": 7.7,
+        "3": 4.5
+      },
+      "symbol": "Os",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 18.339,
+          "parent_l": 0,
+          "r_c": 9.92
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 20.953,
+          "parent_l": 2,
+          "r_c": 7.7
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 16.836,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.915,
+          "parent_l": 0,
+          "r_c": 9.92
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 38.347,
+          "parent_l": 0,
+          "r_c": 8.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 21.048,
+          "parent_l": 2,
+          "r_c": 6.55
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 49.785,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "77": {
+      "metrics": {
+        "dimer_bond_bohr": 4.611,
+        "heuristic_dzp_err_mev": 3144.4,
+        "max_cutoff_bohr": 9.74,
+        "tier1_err_mev": 2907.5,
+        "tier2_err_mev": -1094.8
+      },
+      "r_ref_bohr": 2.305,
+      "shell_cutoffs_bohr": {
+        "0": 9.74,
+        "2": 7.32,
+        "3": 4.5
+      },
+      "symbol": "Ir",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 18.849,
+          "parent_l": 0,
+          "r_c": 9.74
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 22.13,
+          "parent_l": 2,
+          "r_c": 7.32
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 17.506,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.986,
+          "parent_l": 0,
+          "r_c": 9.74
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 39.415,
+          "parent_l": 0,
+          "r_c": 8.28
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 22.23,
+          "parent_l": 2,
+          "r_c": 6.22
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 51.766,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "78": {
+      "metrics": {
+        "dimer_bond_bohr": 4.649,
+        "heuristic_dzp_err_mev": 3589.0,
+        "max_cutoff_bohr": 9.58,
+        "tier1_err_mev": 3323.9,
+        "tier2_err_mev": -1115.3
+      },
+      "r_ref_bohr": 2.324,
+      "shell_cutoffs_bohr": {
+        "0": 9.58,
+        "2": 6.99,
+        "3": 4.5
+      },
+      "symbol": "Pt",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 19.335,
+          "parent_l": 0,
+          "r_c": 9.58
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 23.254,
+          "parent_l": 2,
+          "r_c": 6.99
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 18.157,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.975,
+          "parent_l": 0,
+          "r_c": 9.58
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 40.43,
+          "parent_l": 0,
+          "r_c": 8.14
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 23.359,
+          "parent_l": 2,
+          "r_c": 5.94
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 53.691,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "79": {
+      "metrics": {
+        "dimer_bond_bohr": 4.687,
+        "heuristic_dzp_err_mev": 4055.6,
+        "max_cutoff_bohr": 9.43,
+        "tier1_err_mev": 3776.5,
+        "tier2_err_mev": -1231.6
+      },
+      "r_ref_bohr": 2.343,
+      "shell_cutoffs_bohr": {
+        "0": 9.43,
+        "2": 6.7,
+        "3": 4.5
+      },
+      "symbol": "Au",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 19.801,
+          "parent_l": 0,
+          "r_c": 9.43
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 24.335,
+          "parent_l": 2,
+          "r_c": 6.7
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 18.792,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "perturbative",
+          "l": 4,
+          "n": 3,
+          "param": 0.0,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.806,
+          "parent_l": 0,
+          "r_c": 9.43
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 41.405,
+          "parent_l": 0,
+          "r_c": 8.02
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 24.445,
+          "parent_l": 2,
+          "r_c": 5.7
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 55.569,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "80": {
+      "metrics": {
+        "dimer_bond_bohr": 5.027,
+        "heuristic_dzp_err_mev": 4386.3,
+        "max_cutoff_bohr": 9.3,
+        "tier1_err_mev": 4131.3,
+        "tier2_err_mev": -1478.7
+      },
+      "r_ref_bohr": 2.513,
+      "shell_cutoffs_bohr": {
+        "0": 9.3,
+        "2": 6.44,
+        "3": 4.5
+      },
+      "symbol": "Hg",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 18.599,
+          "parent_l": 0,
+          "r_c": 9.3
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 18.393,
+          "parent_l": 2,
+          "r_c": 6.44
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 19.414,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 31.354,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 2,
+          "param": 1.847,
+          "parent_l": 0,
+          "r_c": 9.3
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 42.347,
+          "parent_l": 0,
+          "r_c": 7.91
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 21.248,
+          "parent_l": 2,
+          "r_c": 5.47
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 57.407,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "81": {
+      "metrics": {
+        "dimer_bond_bohr": 5.442,
+        "heuristic_dzp_err_mev": 7087.6,
+        "max_cutoff_bohr": 11.0,
+        "tier1_err_mev": 6880.4,
+        "tier2_err_mev": -1703.8
+      },
+      "r_ref_bohr": 2.721,
+      "shell_cutoffs_bohr": {
+        "0": 8.47,
+        "1": 11.0,
+        "2": 5.77,
+        "3": 4.5
+      },
+      "symbol": "Tl",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 17.936,
+          "parent_l": 0,
+          "r_c": 8.47
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 7,
+          "param": 14.02,
+          "parent_l": 1,
+          "r_c": 11.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 19.832,
+          "parent_l": 2,
+          "r_c": 5.77
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 36.418,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 58.818,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 2.722,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 40.254,
+          "parent_l": 0,
+          "r_c": 7.2
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 15.219,
+          "parent_l": 1,
+          "r_c": 9.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 27.492,
+          "parent_l": 2,
+          "r_c": 4.9
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 42.645,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "82": {
+      "metrics": {
+        "dimer_bond_bohr": 5.442,
+        "heuristic_dzp_err_mev": 9476.0,
+        "max_cutoff_bohr": 11.0,
+        "tier1_err_mev": 9289.2,
+        "tier2_err_mev": -1595.1
+      },
+      "r_ref_bohr": 2.721,
+      "shell_cutoffs_bohr": {
+        "0": 7.83,
+        "1": 11.0,
+        "2": 5.29,
+        "3": 4.5
+      },
+      "symbol": "Pb",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 18.415,
+          "parent_l": 0,
+          "r_c": 7.83
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 7,
+          "param": 16.001,
+          "parent_l": 1,
+          "r_c": 11.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 22.894,
+          "parent_l": 2,
+          "r_c": 5.29
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 20.638,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 33.331,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.287,
+          "parent_l": 1,
+          "r_c": 11.0
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 40.043,
+          "parent_l": 0,
+          "r_c": 6.66
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 17.369,
+          "parent_l": 1,
+          "r_c": 9.35
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 26.846,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 61.027,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "83": {
+      "metrics": {
+        "dimer_bond_bohr": 5.707,
+        "heuristic_dzp_err_mev": 11434.4,
+        "max_cutoff_bohr": 10.52,
+        "tier1_err_mev": 11304.9,
+        "tier2_err_mev": -1563.0
+      },
+      "r_ref_bohr": 2.853,
+      "shell_cutoffs_bohr": {
+        "0": 7.33,
+        "1": 10.52,
+        "2": 4.92,
+        "3": 4.5
+      },
+      "symbol": "Bi",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 19.161,
+          "parent_l": 0,
+          "r_c": 7.33
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 7,
+          "param": 17.66,
+          "parent_l": 1,
+          "r_c": 10.52
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 24.007,
+          "parent_l": 2,
+          "r_c": 4.92
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 21.238,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 34.301,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.38,
+          "parent_l": 1,
+          "r_c": 10.52
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 41.235,
+          "parent_l": 0,
+          "r_c": 6.23
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 19.17,
+          "parent_l": 1,
+          "r_c": 8.94
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 45.173,
+          "parent_l": 2,
+          "r_c": 4.18
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 62.802,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "84": {
+      "metrics": {
+        "dimer_bond_bohr": 5.48,
+        "heuristic_dzp_err_mev": 13537.7,
+        "max_cutoff_bohr": 9.73,
+        "tier1_err_mev": 13441.5,
+        "tier2_err_mev": -1948.3
+      },
+      "r_ref_bohr": 2.74,
+      "shell_cutoffs_bohr": {
+        "0": 6.92,
+        "1": 9.73,
+        "2": 4.61,
+        "3": 4.5
+      },
+      "symbol": "Po",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 19.269,
+          "parent_l": 0,
+          "r_c": 6.92
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 7,
+          "param": 17.0,
+          "parent_l": 1,
+          "r_c": 9.73
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 25.03,
+          "parent_l": 2,
+          "r_c": 4.61
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 21.832,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 35.26,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.367,
+          "parent_l": 1,
+          "r_c": 9.73
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 40.293,
+          "parent_l": 0,
+          "r_c": 5.88
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 17.316,
+          "parent_l": 1,
+          "r_c": 8.27
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 47.626,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 64.557,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "85": {
+      "metrics": {
+        "dimer_bond_bohr": 5.556,
+        "heuristic_dzp_err_mev": 14688.0,
+        "max_cutoff_bohr": 9.11,
+        "tier1_err_mev": 14615.8,
+        "tier2_err_mev": -2998.7
+      },
+      "r_ref_bohr": 2.778,
+      "shell_cutoffs_bohr": {
+        "0": 6.57,
+        "1": 9.11,
+        "2": 4.5,
+        "3": 4.5
+      },
+      "symbol": "At",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 20.274,
+          "parent_l": 0,
+          "r_c": 6.57
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 7,
+          "param": 16.183,
+          "parent_l": 1,
+          "r_c": 9.11
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 25.944,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 22.419,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 36.209,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 4.734,
+          "parent_l": 1,
+          "r_c": 9.11
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 42.395,
+          "parent_l": 0,
+          "r_c": 5.58
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 34.578,
+          "parent_l": 1,
+          "r_c": 7.74
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 49.799,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 66.295,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    },
+    "86": {
+      "metrics": {
+        "dimer_bond_bohr": 6.614,
+        "heuristic_dzp_err_mev": 19829.6,
+        "max_cutoff_bohr": 8.6,
+        "tier1_err_mev": 19765.2,
+        "tier2_err_mev": -4294.3
+      },
+      "r_ref_bohr": 3.307,
+      "shell_cutoffs_bohr": {
+        "0": 6.26,
+        "1": 8.6,
+        "2": 4.5,
+        "3": 4.5
+      },
+      "symbol": "Rn",
+      "tier1": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 7,
+          "param": 21.251,
+          "parent_l": 0,
+          "r_c": 6.26
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 7,
+          "param": 16.99,
+          "parent_l": 1,
+          "r_c": 8.6
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 6,
+          "param": 27.3,
+          "parent_l": 2,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 5,
+          "param": 73.188,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 4,
+          "n": 5,
+          "param": 37.15,
+          "parent_l": 3,
+          "r_c": 4.5
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 3,
+          "param": 5.839,
+          "parent_l": 1,
+          "r_c": 8.6
+        }
+      ],
+      "tier2": [
+        {
+          "kind": "hydrogenic",
+          "l": 0,
+          "n": 6,
+          "param": 44.438,
+          "parent_l": 0,
+          "r_c": 5.32
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 1,
+          "n": 6,
+          "param": 35.425,
+          "parent_l": 1,
+          "r_c": 7.31
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 2,
+          "n": 5,
+          "param": 32.535,
+          "parent_l": 2,
+          "r_c": 4.0
+        },
+        {
+          "kind": "hydrogenic",
+          "l": 3,
+          "n": 4,
+          "param": 112.229,
+          "parent_l": 3,
+          "r_c": 4.0
+        }
+      ]
+    }
+  }
+}

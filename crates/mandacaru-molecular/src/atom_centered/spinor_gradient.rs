@@ -14,7 +14,7 @@
 //! motion of the quadrature points and weights, and through `grad K` itself, which follows each
 //! atom's free-atom potential (its Hessian, [`Engine::zora_hessians`]) and the kernel.
 use super::engine::Engine;
-use super::partition::{pair_distances, weight_derivatives};
+use super::partition::pair_distances;
 use super::spinor::{evaluate, one_body, xc_point_fields, XcFields};
 use crate::{invalid, real::MolecularReal, scf::MeanField, MolecularIntegrals};
 use mandacaru_basis::{zora_kernel_slope, Basis, TWO_C2};
@@ -186,36 +186,43 @@ fn spinor_terms_with<R: MolecularReal>(
     // nucleus, functions, kernel, spin-orbit potential and field cancel exactly between the two
     // derivative accumulators. float32 drops them; float64 keeps both sums.
     let cancel_own = std::mem::size_of::<R>() == 4;
-    let owner_of = |g: usize| -> usize {
-        engine
-            .grid
-            .atoms
-            .iter()
-            .position(|a| g >= a.first && g < a.first + a.radial.len() * a.angular)
-            .unwrap_or(0)
-    };
-    // Hellmann-Feynman: the charge against the derivative of -Z/|r - R| with respect to R.
-    let mut hellmann_feynman = vec![R::ZERO; 3 * atoms];
-    for (b, (center, &z)) in engine.grid.centers.iter().zip(&engine.charges).enumerate() {
-        for k in 0..3 {
-            hellmann_feynman[3 * b + k] = mandacaru_models::grid_xc::chunked_sum((0..n).map(|g| {
-                if cancel_own && owner_of(g) == b {
-                    return R::ZERO;
-                }
-                let p = engine.grid.points[g];
-                let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-                let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
-                -R::constant(z * d[k] / r3) * rho_total[g] * weights[g]
-            }));
-        }
+    let mut owners = vec![0usize; n];
+    for (ia, atom) in engine.grid.atoms.iter().enumerate() {
+        let end = (atom.first + atom.radial.len() * atom.angular).min(n);
+        owners[atom.first..end].fill(ia);
     }
-    let fields = super::hartree::atom_gradients(&engine.grid, engine.lmax, &hartree_density)?;
+    let owner_of = |g: usize| -> usize { owners[g] };
+    // Hellmann-Feynman: the charge against the derivative of -Z/|r - R| with respect to R.
+    let hellmann_feynman: Vec<R> = (0..atoms)
+        .into_par_iter()
+        .flat_map_iter(|b| {
+            let center = engine.grid.centers[b];
+            let z = engine.charges[b];
+            let mut acc = [R::ZERO; 3];
+            for k in 0..3 {
+                acc[k] = mandacaru_models::grid_xc::chunked_sum((0..n).map(|g| {
+                    if cancel_own && owners[g] == b {
+                        return R::ZERO;
+                    }
+                    let p = engine.grid.points[g];
+                    let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                    let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
+                    -R::constant(z * d[k] / r3) * rho_total[g] * weights[g]
+                }));
+            }
+            acc
+        })
+        .collect();
+    // Stream per-atom multipole fields block-by-block instead of materializing an O(N_a * N_g) array.
+    let fields =
+        super::hartree::AtomFields::new(&engine.grid, engine.lmax, &hartree_density, None)?;
     let c_total = real_product(&ao[0], &engine.phi);
     let mut moving = vec![[R::ZERO; 3]; m];
     let mut overlap = vec![[R::ZERO; 3]; m];
     let mut so_moving = vec![[R::ZERO; 3]; m];
     let mut grid_term = vec![R::ZERO; 3 * atoms];
     let distances = pair_distances(&engine.grid.centers);
+    let mut w_scratch = super::partition::WeightScratch::new(&distances);
     // G_c[a, b] = Im(P_c)_ba: the spin-orbit energy is `sum_c tr(G_c^T A_c)` of the antisymmetric
     // matrices `A_c` of the operator.
     let g_mats: Vec<DMatrix<R>> = densities.imaginary.iter().map(|i| i.transpose()).collect();
@@ -516,6 +523,18 @@ fn spinor_terms_with<R: MolecularReal>(
                 }
             }
         }
+        let mut block_fields = vec![[R::ZERO; 3]; count * atoms];
+        block_fields
+            .par_chunks_mut(atoms)
+            .enumerate()
+            .for_each_init(
+                || fields.scratch(),
+                |scratch, (g, row)| {
+                    for (b, field) in row.iter_mut().enumerate() {
+                        *field = fields.gradient(&engine.grid, b, chunk[g], scratch);
+                    }
+                },
+            );
         for g in 0..count {
             let w = wt[chunk[g]];
             let (mut rho_w, mut grad_w) = (R::ZERO, [R::ZERO; 3]);
@@ -540,11 +559,12 @@ fn spinor_terms_with<R: MolecularReal>(
                     grad_rho[k] += two * engine.dphi[k][(a, p)] * c_total[(a, p)];
                 }
             }
+            let at_point = &block_fields[g * atoms..(g + 1) * atoms];
             for k in 0..3 {
                 let mut field = R::ZERO;
-                for (b, atom_field) in fields.iter().enumerate() {
+                for (b, atom_field) in at_point.iter().enumerate() {
                     if !own(b) {
-                        field += atom_field[p][k];
+                        field += atom_field[k];
                     }
                 }
                 // (The Hartree potential's part of the orbitals is in the float32 loop above.)
@@ -553,9 +573,9 @@ fn spinor_terms_with<R: MolecularReal>(
                 } else {
                     hartree[p] * grad_rho[k] + half * rho_total[p] * field
                 };
-                for (b, atom_field) in fields.iter().enumerate() {
+                for (b, atom_field) in at_point.iter().enumerate() {
                     if !own(b) {
-                        grid_term[3 * b + k] -= half * w * rho_total[p] * atom_field[p][k];
+                        grid_term[3 * b + k] -= half * w * rho_total[p] * atom_field[k];
                     }
                 }
             }
@@ -570,16 +590,22 @@ fn spinor_terms_with<R: MolecularReal>(
                     }
                 }
             }
-            if cell > R::ZERO {
-                let w0 = w / cell;
-                let dw = weight_derivatives(
+            if cell >= R::TINY
+                && super::partition::weight_derivatives_into(
                     &engine.grid.centers,
                     &distances,
                     engine.grid.points[p],
                     owner,
                     Some(owner),
-                );
-                for (b, d) in dw.iter().enumerate() {
+                    &mut w_scratch,
+                )
+            {
+                let w0 = if wedge.is_some() {
+                    w / cell
+                } else {
+                    engine.grid.weight_over_cell(p)
+                };
+                for (b, d) in w_scratch.values().iter().enumerate() {
                     for k in 0..3 {
                         grid_term[3 * b + k] += w0 * R::constant(d[k]) * f_value[g];
                     }

@@ -13,12 +13,16 @@
 //! root the start block lacks, which is why [`super::lowest`] first brings the vectors near.
 
 use super::{hermitized, invalid, subspace, HermitianPair, Options, Solution, Stop, FLOOR_UNITS};
-use crate::{gemm::complex_matmul, Real, Result};
+use crate::{gemm::complex_matmul, Context, Real, Result};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
 /// Steps of one sweep: the trial step and the extrapolations after it.
 const DIIS_STEPS: usize = 3;
+/// Maximum absolute DIIS extrapolation coefficient accepted before falling back to the latest step.
+const MAX_DIIS_WEIGHT: f64 = 1e4;
+/// Maximum absolute trial step magnitude `|lambda|` along the preconditioned residual.
+const MAX_TRIAL_STEP: f64 = 10.0;
 
 /// The Rayleigh quotient `Re <x|H x> / Re <x|S x>` of column `j` of the block.
 fn quotient<T: Real>(
@@ -47,34 +51,60 @@ fn dot<T: Real>(a: &[Complex<T>], b: &[Complex<T>]) -> T {
         .fold(T::ZERO, |sum, (x, y)| sum + (x.conj() * *y).re)
 }
 
-/// The coefficients of the inverse-subspace extrapolation of the residuals `residuals` (the last
-/// `len` of them): `sum a = 1`, `|sum a r|` least; `None` when the system is singular.
+/// The coefficients of the inverse-subspace extrapolation of the residuals `residuals`:
+/// `sum a = 1`, `|sum a r|` least; `None` when the system is singular, unbounded, or fails to
+/// reduce the residual norm relative to the smallest stored residual.
 fn extrapolation<T: Real>(residuals: &[Vec<Complex<T>>]) -> Option<Vec<T>> {
     let k = residuals.len();
     let size = k + 1;
     let mut system = DMatrix::<Complex<T>>::zeros(size, size);
+    let mut min_diag = T::constant(f64::INFINITY);
     for i in 0..k {
         for j in 0..k {
-            system[(i, j)] = Complex::new(dot(&residuals[i], &residuals[j]), T::ZERO);
+            let d = dot(&residuals[i], &residuals[j]);
+            system[(i, j)] = Complex::new(d, T::ZERO);
+            if i == j && d < min_diag {
+                min_diag = d;
+            }
         }
         system[(i, k)] = Complex::new(T::ONE, T::ZERO);
         system[(k, i)] = Complex::new(T::ONE, T::ZERO);
     }
     let mut rhs = DMatrix::<Complex<T>>::zeros(size, 1);
     rhs[(k, 0)] = Complex::new(T::ONE, T::ZERO);
-    let solution = system.lu().solve(&rhs)?;
+    let solution = system.clone().lu().solve(&rhs)?;
     let coefficients: Vec<T> = (0..k).map(|i| solution[(i, 0)].re).collect();
-    coefficients
+    let bound = T::constant(MAX_DIIS_WEIGHT);
+    if !coefficients
         .iter()
-        .all(|a| a.is_finite_value())
-        .then_some(coefficients)
+        .all(|a| a.is_finite_value() && a.mag() <= bound)
+    {
+        return None;
+    }
+    let sum = coefficients.iter().fold(T::ZERO, |acc, &a| acc + a);
+    if (sum - T::ONE).mag() > T::constant(1e-4) {
+        return None;
+    }
+    // Verify the extrapolated residual norm does not exceed the best stored residual (within margin).
+    let mut combined_sq = T::ZERO;
+    for i in 0..k {
+        for j in 0..k {
+            combined_sq += coefficients[i] * coefficients[j] * system[(i, j)].re;
+        }
+    }
+    if !(combined_sq.is_finite_value() && combined_sq <= min_diag * T::constant(1.0 + 1e-4)) {
+        return None;
+    }
+    Some(coefficients)
 }
 
 /// The lowest `start.ncols()` roots of `H x = e S x` by RMM-DIIS from the vectors `start`, which
-/// should be near the roots. The solution has the layout of [`super::lowest`]'s: `Stop::Converged`
-/// or `Stop::Floor` when every residual is under the tolerance or the floor of the arithmetic,
-/// `Stop::Iterations` after `options.max_iterations` sweeps.
+/// should be near the roots. Reserves working memory from `ctx` up front. The solution has the
+/// layout of [`super::lowest`]'s: `Stop::Converged` or `Stop::Floor` when every residual is under
+/// the tolerance or the floor of the arithmetic, `Stop::Stagnated` if the block loses rank during
+/// micro-iterations, or `Stop::Iterations` after `options.max_iterations` sweeps.
 pub fn rmm_diis<T: Real, Op: HermitianPair<T>>(
+    ctx: &Context,
     op: &mut Op,
     start: &DMatrix<Complex<T>>,
     options: &Options<T>,
@@ -86,6 +116,14 @@ pub fn rmm_diis<T: Real, Op: HermitianPair<T>>(
             "the start block of RMM-DIIS has the wrong shape for the pair",
         ));
     }
+    if start
+        .iter()
+        .any(|z| !z.re.is_finite_value() || !z.im.is_finite_value())
+    {
+        return Err(invalid(
+            "the start block of RMM-DIIS holds a nonfinite entry",
+        ));
+    }
     if !(options.tolerance.is_finite_value() && options.tolerance > T::ZERO)
         || options.max_iterations == 0
     {
@@ -93,6 +131,14 @@ pub fn rmm_diis<T: Real, Op: HermitianPair<T>>(
             "the tolerance must be positive and the iteration limit at least one",
         ));
     }
+    // Working blocks (`x`, `hx`, `sx`, `residuals`, `x0`, `hx0`, `sx0`, `direction`, `hd`, `sd`,
+    // `trial`, `h_trial`, `s_trial`) plus `DIIS_STEPS` history pairs `(x, r)` per band.
+    let elements = n.saturating_mul(bands.saturating_mul(13 + 2 * DIIS_STEPS));
+    let _memory = ctx.reserve(crate::product(&[
+        elements,
+        std::mem::size_of::<Complex<T>>(),
+    ])?)?;
+
     let zero = Complex::new(T::ZERO, T::ZERO);
     let (mut h_applications, mut s_applications) = (bands, bands);
     let mut x = start.clone();
@@ -102,12 +148,30 @@ pub fn rmm_diis<T: Real, Op: HermitianPair<T>>(
     op.apply_s(&x, &mut sx)?;
     let eps = T::EPS;
     let mut iterations = 0;
+    let mut last_valid: Option<(Vec<T>, DMatrix<Complex<T>>, Vec<T>, T)> = None;
     loop {
         iterations += 1;
         // The Ritz vectors of the block.
         let hs = hermitized(complex_matmul(true, &x, 0..bands, &hx, 0..bands)?);
         let ss = hermitized(complex_matmul(true, &x, 0..bands, &sx, 0..bands)?);
-        let (theta, c) = subspace(hs, ss)?;
+        let (theta, c) = match subspace(hs, ss) {
+            Ok(pair) => pair,
+            Err(err) => {
+                if let Some((values, vectors, residuals, floor)) = last_valid {
+                    return Ok(Solution {
+                        values,
+                        vectors,
+                        residuals,
+                        stop: Stop::Stagnated,
+                        iterations,
+                        h_applications,
+                        s_applications,
+                        floor,
+                    });
+                }
+                return Err(err);
+            }
+        };
         x = complex_matmul(false, &x, 0..bands, &c, 0..bands)?;
         hx = complex_matmul(false, &hx, 0..bands, &c, 0..bands)?;
         sx = complex_matmul(false, &sx, 0..bands, &c, 0..bands)?;
@@ -152,6 +216,7 @@ pub fn rmm_diis<T: Real, Op: HermitianPair<T>>(
         if iterations >= options.max_iterations {
             return Ok(finish(Stop::Iterations));
         }
+        last_valid = Some((theta.clone(), x.clone(), norms.clone(), floor));
 
         // The open roots, as blocks of their own.
         let count = open.len();
@@ -188,10 +253,20 @@ pub fn rmm_diis<T: Real, Op: HermitianPair<T>>(
                 .collect();
             let numerator = dot(r0.column(slot).as_slice(), &g);
             let denominator = dot(&g, &g);
-            let step = if denominator > T::ZERO && numerator.is_finite_value() {
+            let raw_step = if denominator > T::ZERO && numerator.is_finite_value() {
                 -numerator / denominator
             } else {
                 -T::constant(0.5)
+            };
+            let max_step = T::constant(MAX_TRIAL_STEP);
+            let step = if !raw_step.is_finite_value() || raw_step.mag() == T::ZERO {
+                -T::constant(0.5)
+            } else if raw_step > max_step {
+                max_step
+            } else if raw_step < -max_step {
+                -max_step
+            } else {
+                raw_step
             };
             steps[slot] = step;
             let lambda = Complex::new(step, T::ZERO);

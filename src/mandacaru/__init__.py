@@ -6,31 +6,29 @@
 #
 # Copyright (c) 2026 Leandro Seixas Rocha <leandro.rocha@ilum.cnpem.br> 
 
+from importlib import import_module
 from .version import __version__
+
+_LAZY = {
+    "Mandacaru": (".calculation", "Mandacaru"),
+    "estimate_qubits": (".specifications", "estimate_qubits"),
+    "ActiveSpaceSelector": (".active_space", "ActiveSpaceSelector"),
+    "Geometry": (".structure", "Geometry"),
+    "CalculationResources": (".resources", "CalculationResources"),
+    "Viewer3D": (".utils.viewer", "Viewer3D"),
+    "Camera": (".utils.viewer", "Camera"),
+    "solve_eliashberg": (".integrations.properties_ext", "solve_eliashberg"),
+    "approximate_bcs": (".integrations.properties_ext", "approximate_bcs"),
+}
 
 
 def __getattr__(name):
     # Lazy so `import mandacaru` stays light; `from mandacaru import Mandacaru` is
     # the recommended entry point.
-    if name == "Mandacaru":
-        from .calculation import Mandacaru
-        return Mandacaru
-    if name == "estimate_qubits":
-        from .specifications import estimate_qubits
-        return estimate_qubits
-    if name == "Geometry":
-        from .structure import Geometry
-        return Geometry
-    if name == "CalculationResources":
-        from .resources import CalculationResources
-        return CalculationResources
-    if name in ("Viewer3D", "Camera"):
-        from .utils import viewer
-        return getattr(viewer, name)
-    if name in ("solve_eliashberg", "approximate_bcs"):
-        from .integrations import properties_ext
-        return getattr(properties_ext, name)
+    if name in _LAZY:
+        mod, attr = _LAZY[name]
+        return getattr(import_module(mod, __name__), attr)
     raise AttributeError(f"module 'mandacaru' has no attribute {name!r}")
 
 
-__all__ = ["__version__", "Mandacaru", "estimate_qubits", "Geometry", "CalculationResources", "Viewer3D", "Camera", "solve_eliashberg", "approximate_bcs"]
+__all__ = ["__version__", *_LAZY]

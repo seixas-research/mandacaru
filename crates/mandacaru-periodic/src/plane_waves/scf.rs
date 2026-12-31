@@ -22,7 +22,7 @@ use crate::{
             electrostatic_energy_in, exchange_correlation_in, local_potential_in, sym_spin_fields,
         },
         mixer::{minimizes, MIXER_RESTART},
-        smeared_occupations_in, Options,
+        smeared_occupations_in, Options, ScfAlgorithm,
     },
 };
 use mandacaru_communications::Ranks;
@@ -370,7 +370,7 @@ pub(super) fn solve_bands<R: PeriodicReal, Op: mandacaru_math::block_eigen::Herm
     rmm: bool,
 ) -> Result<Solution<R>> {
     if rmm {
-        mandacaru_math::block_eigen::rmm_diis(operator, start, options)
+        mandacaru_math::block_eigen::rmm_diis(ctx, operator, start, options)
     } else {
         lowest(ctx, operator, start, options)
     }
@@ -616,7 +616,8 @@ impl<R: PeriodicReal> Mixer<R> {
         let n = medium.grid.index.points();
         let dv = R::constant(medium.grid.index.dv());
         let residual: Vec<Complex<R>> = output.iter().zip(&input).map(|(a, b)| *a - *b).collect();
-        let (mut x, mut r) = if plain || options.history < 2 {
+        let use_diis = !plain && options.algorithm == ScfAlgorithm::Diis && options.history >= 2;
+        let (mut x, mut r) = if !use_diis {
             (input, residual)
         } else {
             if self.inputs.len() >= options.history {

@@ -32,7 +32,7 @@ mod sources;
 mod wave;
 mod wave_gradient;
 pub(super) use metric::Radials;
-pub(super) use sources::ForceSources;
+pub(super) use sources::{ForceSources, NearScratch};
 pub use wave::Wave;
 
 /// The highest multipole of the Gaussian model.
@@ -51,6 +51,31 @@ fn gamma_half(l: usize) -> f64 {
         g *= k as f64 + 1.5;
     }
     g
+}
+
+/// Solves `sinh(q0 * R_s) / (q0 * R_s) = eps0` (`eps0 > 1`, `q0 > 0`) for the Resta screening
+/// radius `R_s` (Bohr) via safeguarded Newton iteration to machine precision.
+pub(crate) fn resta_screening_radius(q0: f64, eps0: f64) -> f64 {
+    let mut x = if eps0 < 1.5 {
+        (6.0 * (eps0 - 1.0)).max(1e-12).sqrt()
+    } else {
+        let l = (2.0 * eps0).ln();
+        (l + l.max(1.0).ln()).max(1.0)
+    };
+    for _ in 0..32 {
+        let s = x.sinh();
+        let c = x.cosh();
+        let f = s / x - eps0;
+        if f.abs() <= 1e-14 * eps0 {
+            break;
+        }
+        let df = (x * c - s) / (x * x);
+        if df <= 0.0 || !df.is_finite() {
+            break;
+        }
+        x = (x - f / df).max(1e-12);
+    }
+    x / q0
 }
 
 pub struct Electrostatics<R: GridReal + Erfc> {
@@ -90,13 +115,19 @@ pub struct Electrostatics<R: GridReal + Erfc> {
     /// The large tables of the long-range part not in use (vectors x a block of points).
     long_buffers: std::sync::Mutex<Vec<Vec<R>>>,
     /// The divergence treatment of a screened exchange kernel: its `G = 0` value is the average of
-    /// the kernel over the Voronoi sphere of the cell's one k-point (Gygi-Baldereschi), not the
-    /// point limit `pi / omega^2`.
+    /// the kernel over the Voronoi sphere of the cell's k-point mini-zone (Gygi-Baldereschi), not
+    /// the point limit `pi / omega^2`.
     pub(super) gygi_baldereschi: bool,
+    /// Number of k-points in the full Born-von Karman mesh (`1` for Gamma / folded supercell),
+    /// scaling the Voronoi sphere volume to `k_mesh_size * cell.volume`.
+    pub(super) k_mesh_size: usize,
     /// Whether a run that applies the map many times at one geometry asked for the tables of
     /// the images (`images`), and the tables built at their first use (`None`: over budget).
     cached: std::sync::atomic::AtomicBool,
     images: std::sync::OnceLock<Option<images::Images<R>>>,
+    /// Cached transposed radial Poisson operators `ops[atom][l][(j, k)]` (response at radial node
+    /// `j` to a unit source at node `k`), built lazily on first adjoint call.
+    radial_adjoint: std::sync::OnceLock<Vec<Vec<nalgebra::DMatrix<R>>>>,
 }
 
 /// The first of every run of identical densities and, per density, its place among them: a
@@ -150,6 +181,76 @@ fn table(s: f64, n: i32) -> Vec<(f64, f64)> {
             (a.cos(), a.sin())
         })
         .collect()
+}
+
+/// The gradient at the offset `delta` from an atom of the potential of its radial remainder,
+/// using cached 5-point Hermite end slopes (`nodes`) and per-`l` tail screening (`r_tail[l]`):
+/// avoids redundant Lagrange stencil rebuilds and skips negligible high-`l` channels.
+fn remainder_gradient_cached<R: GridReal>(
+    potential: &[R],
+    nodes: &crate::atom_centered::hartree::Nodes<R>,
+    radii: &[f64],
+    r_tail: &[f64],
+    delta: [f64; 3],
+    (y, dy): (&mut [R], &mut [Vec<R>; 3]),
+) -> [R; 3] {
+    let nr = radii.len();
+    let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+    let mut l_eff = None;
+    for (l, &rt) in r_tail.iter().enumerate() {
+        if d <= rt {
+            l_eff = Some(l);
+        }
+    }
+    let Some(l_eff) = l_eff else {
+        return [R::ZERO; 3];
+    };
+    let d_safe = d.max(1e-30);
+    let u = delta.map(|c| R::constant(c / d_safe));
+    crate::atom_centered::angular::harmonics_with_gradient(l_eff, u, y, dy);
+    let (site, hermite_s) = nodes.place_with_slopes(radii, d);
+    let dd = R::constant(d_safe);
+    let mut field = [R::ZERO; 3];
+    for l in 0..=l_eff {
+        if d > r_tail[l] {
+            continue;
+        }
+        let start = l * l;
+        let end = (l + 1) * (l + 1);
+        for lm in start..end {
+            let row = &potential[lm * nr..(lm + 1) * nr];
+            let (value, slope) = match site {
+                Place::Inside(ratio) => {
+                    let f = row[0] * ratio.powi(l as i32);
+                    (
+                        f,
+                        if l == 0 {
+                            R::ZERO
+                        } else {
+                            f * R::constant(l as f64) / dd
+                        },
+                    )
+                }
+                Place::Outside(ratio) => {
+                    let f = row[nr - 1] * ratio.powi(l as i32 + 1);
+                    (f, -(f * R::constant((l + 1) as f64)) / dd)
+                }
+                Place::Between(first, c) => {
+                    let (mut value, mut slope) = (R::ZERO, R::ZERO);
+                    for j in 0..6 {
+                        value += c[j] * row[first + j];
+                        slope += hermite_s[j] * row[first + j];
+                    }
+                    (value, slope)
+                }
+            };
+            let val_over_d = value / dd;
+            for k in 0..3 {
+                field[k] += slope * y[lm] * u[k] + val_over_d * dy[k][lm];
+            }
+        }
+    }
+    field
 }
 
 /// The gradient at the offset `delta` from an atom of the potential of its radial remainder:
@@ -388,8 +489,49 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             phase,
             omega,
             gygi_baldereschi: false,
+            k_mesh_size: 1,
             cached: std::sync::atomic::AtomicBool::new(false),
             images: std::sync::OnceLock::new(),
+            radial_adjoint: std::sync::OnceLock::new(),
+        })
+    }
+
+    /// Cached transposed radial Poisson operators `ops[atom][l][(j, k)]`: response at node `j`
+    /// to a unit source at node `k`, built once per geometry on first adjoint evaluation.
+    pub(super) fn radial_adjoint_ops(
+        &self,
+        grid: &PeriodicGrid<R>,
+    ) -> &[Vec<nalgebra::DMatrix<R>>] {
+        self.radial_adjoint.get_or_init(|| {
+            let lmax = self.lmax;
+            grid.rules
+                .iter()
+                .map(|rule| {
+                    let nr = rule.radial.len();
+                    let nodes = &rule.radial.r;
+                    (0..=lmax)
+                        .map(|l| {
+                            let columns: Vec<Vec<R>> = (0..nr)
+                                .into_par_iter()
+                                .map(|k| {
+                                    let mut unit = vec![R::ZERO; nr];
+                                    let mut solved = vec![R::ZERO; nr];
+                                    unit[k] = R::ONE;
+                                    radial_poisson_in(
+                                        (rule.radial.step / R::constant(24.), &rule.radial.drdt),
+                                        nodes,
+                                        l,
+                                        &unit,
+                                        &mut solved,
+                                    );
+                                    solved
+                                })
+                                .collect();
+                            nalgebra::DMatrix::from_fn(nr, nr, |j, k| columns[k][j])
+                        })
+                        .collect()
+                })
+                .collect()
         })
     }
 
@@ -426,61 +568,530 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 components[a][lm * nr + k] += w * ylm[d * nlm + lm];
             }
         }
-        let mut potential: Vec<Vec<R>> = vec![];
-        let mut nodes: Vec<Vec<R>> = vec![];
-        let mut moments: Vec<Vec<R>> = vec![];
-        let mut mean = R::ZERO;
-        for a in 0..atoms {
-            let rule = &grid.rules[a];
-            let nr = rule.radial.len();
-            let r: Vec<R> = rule.radial.r.clone();
-            let mut v = vec![R::ZERO; nlm * nr];
-            let mut q = vec![R::ZERO; nlm];
-            let mut solved = vec![R::ZERO; nr];
-            for lm in 0..nlm {
-                let l = (lm as f64).sqrt().floor() as usize;
-                let mut diff: Vec<R> = components[a][lm * nr..(lm + 1) * nr].to_vec();
-                if l <= lmodel {
-                    let moment: R = (0..nr)
-                        .map(|k| {
-                            (rule.radial.weight[k] * rule.radial.r[k].powi(l as i32)) * diff[k]
-                        })
-                        .sum();
-                    let norm: R = (0..nr)
-                        .map(|k| {
-                            rule.radial.weight[k]
-                                * rule.radial.r[k].powi(2 * l as i32)
-                                * (R::constant(-ALPHA) * rule.radial.r[k].powi(2)).exp()
-                        })
-                        .sum();
-                    q[lm] = moment;
-                    for k in 0..nr {
-                        let model = moment
-                            * (rule.radial.r[k].powi(l as i32)
-                                * (R::constant(-ALPHA) * rule.radial.r[k].powi(2)).exp()
-                                / norm);
-                        diff[k] -= model;
+        let isolated = self.cell.is_isolated();
+        let per_atom: Vec<(Vec<R>, Vec<R>, Vec<R>, R)> = (0..atoms)
+            .into_par_iter()
+            .map(|a| {
+                let rule = &grid.rules[a];
+                let nr = rule.radial.len();
+                let r: Vec<R> = rule.radial.r.clone();
+                let mut v = vec![R::ZERO; nlm * nr];
+                let mut q = vec![R::ZERO; nlm];
+                let mut solved = vec![R::ZERO; nr];
+                let mut atom_mean = R::ZERO;
+                for lm in 0..nlm {
+                    let l = lm.isqrt();
+                    let mut diff: Vec<R> = components[a][lm * nr..(lm + 1) * nr].to_vec();
+                    if l <= lmodel {
+                        let moment: R = (0..nr)
+                            .map(|k| {
+                                (rule.radial.weight[k] * rule.radial.r[k].powi(l as i32)) * diff[k]
+                            })
+                            .sum();
+                        let norm: R = (0..nr)
+                            .map(|k| {
+                                rule.radial.weight[k]
+                                    * rule.radial.r[k].powi(2 * l as i32)
+                                    * (R::constant(-ALPHA) * rule.radial.r[k].powi(2)).exp()
+                            })
+                            .sum();
+                        q[lm] = moment;
+                        for k in 0..nr {
+                            let model = moment
+                                * (rule.radial.r[k].powi(l as i32)
+                                    * (R::constant(-ALPHA) * rule.radial.r[k].powi(2)).exp()
+                                    / norm);
+                            diff[k] -= model;
+                        }
+                    }
+                    radial_poisson_in(
+                        (rule.radial.step / R::constant(24.), &rule.radial.drdt),
+                        &r,
+                        l,
+                        &diff,
+                        &mut solved,
+                    );
+                    v[lm * nr..(lm + 1) * nr].copy_from_slice(&solved);
+                    if lm == 0 && !isolated {
+                        let integral: R = (0..nr).map(|k| rule.radial.weight[k] * solved[k]).sum();
+                        atom_mean += R::constant((4. * PI).sqrt()) * integral;
                     }
                 }
-                radial_poisson_in(
-                    (rule.radial.step / R::constant(24.), &rule.radial.drdt),
-                    &r,
-                    l,
-                    &diff,
-                    &mut solved,
-                );
-                v[lm * nr..(lm + 1) * nr].copy_from_slice(&solved);
-                if lm == 0 && !self.cell.is_isolated() {
-                    let integral: R = (0..nr).map(|k| rule.radial.weight[k] * solved[k]).sum();
-                    mean += R::constant((4. * PI).sqrt()) * integral;
-                }
-            }
+                (v, r, q, atom_mean)
+            })
+            .collect();
+        let mut potential: Vec<Vec<R>> = Vec::with_capacity(atoms);
+        let mut nodes: Vec<Vec<R>> = Vec::with_capacity(atoms);
+        let mut moments: Vec<Vec<R>> = Vec::with_capacity(atoms);
+        let mut mean = R::ZERO;
+        for (v, r, q, m_a) in per_atom {
             potential.push(v);
             nodes.push(r);
             moments.push(q);
+            mean += m_a;
         }
         let mean = mean * R::constant(1. / self.cell.volume);
         (potential, nodes, moments, mean)
+    }
+
+    /// Computes only the smooth Gaussian multipole moments `[atom][lm]` (`l <= lmodel`) of a
+    /// grid field `rho` (without solving radial Poisson equations), used for reciprocal-space
+    /// Kerker preconditioning.
+    pub(crate) fn model_moments(&self, grid: &PeriodicGrid<R>, rho: &[R]) -> Vec<Vec<R>> {
+        let lmodel = self.lmodel;
+        let nmodel = count(lmodel);
+        let sphere = &grid.sphere;
+        let na = sphere.direction.len();
+        let mut ylm = vec![R::ZERO; na * nmodel];
+        for a in 0..na {
+            harmonics(
+                lmodel,
+                sphere.direction[a],
+                &mut ylm[a * nmodel..(a + 1) * nmodel],
+            );
+        }
+        let atoms = grid.rules.len();
+        let mut components: Vec<Vec<R>> = grid
+            .rules
+            .iter()
+            .map(|r| vec![R::ZERO; nmodel * r.radial.len()])
+            .collect();
+        for g in 0..grid.len() {
+            let a = grid.owner[g] as usize;
+            let nr = grid.rules[a].radial.len();
+            let k = grid.node[g] as usize;
+            let d = grid.direction[g] as usize;
+            let w = sphere.weight[d] * grid.share[g] * rho[g];
+            for lm in 0..nmodel {
+                components[a][lm * nr + k] += w * ylm[d * nmodel + lm];
+            }
+        }
+        let mut moments = Vec::with_capacity(atoms);
+        for a in 0..atoms {
+            let rule = &grid.rules[a];
+            let nr = rule.radial.len();
+            let mut q = vec![R::ZERO; nmodel];
+            for lm in 0..nmodel {
+                let l = (lm as f64).sqrt().floor() as usize;
+                let diff = &components[a][lm * nr..(lm + 1) * nr];
+                q[lm] = (0..nr)
+                    .map(|k| (rule.radial.weight[k] * rule.radial.r[k].powi(l as i32)) * diff[k])
+                    .sum();
+            }
+            moments.push(q);
+        }
+        moments
+    }
+
+    /// Evaluates the reciprocal-space Kerker damping potential on the periodic grid for a
+    /// charge-density residual `delta_rho = rho_out - rho_in`:
+    ///
+    /// `delta_V_damp(G) = [q0^2 / (|G|^2 + q0^2)] * delta_V_H^model(G)` for `G != 0`
+    ///
+    /// Subtracting `delta_V_damp(r)` from the Fock residual damps every long-wavelength Hartree
+    /// mode `(4 pi / G^2) delta_rho(G)` into the exact Kerker-screened form
+    /// `(4 pi / (G^2 + q0^2)) delta_rho(G)`, suppressing metallic and elongated-cell charge
+    /// sloshing while preserving the exact `G = 0` average and leaving magnetization untouched.
+    pub(crate) fn kerker_damping_potential(
+        &self,
+        grid: &PeriodicGrid<R>,
+        delta_rho: &[R],
+        q0: f64,
+    ) -> Vec<R> {
+        let n = grid.len();
+        if !(q0.is_finite() && q0 > 0.0) || self.gvectors.is_empty() {
+            return vec![R::ZERO; n];
+        }
+        let moments = self.model_moments(grid, delta_rho);
+        let mut dv_g = self.model_density(&moments);
+        let q0_sq = q0 * q0;
+        for (coeff, (_, g)) in dv_g.iter_mut().zip(&self.gvectors) {
+            let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+            let factor = R::constant(q0_sq / (g2 + q0_sq));
+            coeff.0 *= factor;
+            coeff.1 *= factor;
+        }
+        let pts: Vec<usize> = (0..n).collect();
+        self.at_points(&dv_g, &pts)
+    }
+
+    /// Evaluates the reciprocal-space Resta dielectric damping potential (Resta 1977;
+    /// Herbst & Levitt 2021) for semiconductors, insulators, and gapped systems:
+    ///
+    /// `eps_Resta(q) = (q^2 + q0^2 * sinc(q * R_s)) / (q^2 + q0^2 / eps0)`
+    ///
+    /// where `R_s` solves `sinh(q0 * R_s) / (q0 * R_s) = eps0`. Subtracting
+    /// `(1 - clamp(1 / eps_Resta(q), 1/eps0, 1)) * delta_V_H^model(G)` scales long-wavelength
+    /// modes by `1 / eps0` instead of killing them to zero like metallic Kerker.
+    pub(crate) fn resta_damping_potential(
+        &self,
+        grid: &PeriodicGrid<R>,
+        delta_rho: &[R],
+        q0: f64,
+        eps0: f64,
+    ) -> Vec<R> {
+        let n = grid.len();
+        if !(q0.is_finite() && q0 > 0.0 && eps0.is_finite() && eps0 > 1.0)
+            || self.gvectors.is_empty()
+        {
+            return vec![R::ZERO; n];
+        }
+        let rs = resta_screening_radius(q0, eps0);
+        let moments = self.model_moments(grid, delta_rho);
+        let mut dv_g = self.model_density(&moments);
+        let q0_sq = q0 * q0;
+        let inv_eps0 = 1.0 / eps0;
+        for (coeff, (_, g)) in dv_g.iter_mut().zip(&self.gvectors) {
+            let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+            let q = g2.sqrt();
+            let x = q * rs;
+            let sinc = if x < 1e-8 {
+                1.0 - x * x / 6.0
+            } else {
+                x.sin() / x
+            };
+            let eps_q = (g2 + q0_sq * sinc) / (g2 + q0_sq * inv_eps0);
+            let k_q = if eps_q > 0.0 {
+                (1.0 / eps_q).clamp(inv_eps0, 1.0)
+            } else {
+                inv_eps0
+            };
+            let damp = R::constant(1.0 - k_q);
+            coeff.0 *= damp;
+            coeff.1 *= damp;
+        }
+        let pts: Vec<usize> = (0..n).collect();
+        self.at_points(&dv_g, &pts)
+    }
+
+    /// Evaluates the inhomogeneous Thomas-Fermi (inhomogeneous Kerker) damping potential on the
+    /// periodic grid by solving the Galerkin-SPD screened Helmholtz equation:
+    ///
+    /// `(-nabla^2 + k_TF^2(r)) delta_V_damp(r) = k_TF^2(r) delta_V_H^model(r)`
+    ///
+    /// where `k_TF^2(r) = min(4 (3 / pi)^(1/3) max(rho(r), 0)^(1/3), q_max^2)` vanishes in vacuum
+    /// and is valence-capped on all-electron cores. Solved via Preconditioned Conjugate Gradient
+    /// over the exact adjoint NUFFT pair `(at_points, to_vectors)` with diagonal preconditioner
+    /// `(G^2 + q_bar^2)^(-1)`.
+    pub(crate) fn thomas_fermi_damping_potential(
+        &self,
+        grid: &PeriodicGrid<R>,
+        rho: &[R],
+        delta_rho: &[R],
+        q_max: f64,
+    ) -> Vec<R> {
+        let n = grid.len();
+        let ng = self.gvectors.len();
+        if !(q_max.is_finite() && q_max > 0.0) || ng == 0 {
+            return vec![R::ZERO; n];
+        }
+        let q_max_sq = q_max * q_max;
+        let tf_pref = 4.0 * (3.0 / PI).cbrt();
+        let inv_half_vol = 2.0 / self.cell.volume;
+        let mut wk_tf: Vec<R> = Vec::with_capacity(n);
+        let mut qbar_sum = 0.0_f64;
+        let mut q2_sum = 0.0_f64;
+        for g in 0..n {
+            let r_val = rho[g].report().max(0.0);
+            let k2 = if r_val > 0.0 {
+                (tf_pref * r_val.cbrt()).min(q_max_sq)
+            } else {
+                0.0
+            };
+            let w = grid.weight[g].report();
+            let wk = w * k2;
+            qbar_sum += wk;
+            q2_sum += wk * k2;
+            wk_tf.push(R::constant(wk * inv_half_vol));
+        }
+        let qbar_sq = (qbar_sum / self.cell.volume).clamp(1e-4, q_max_sq);
+        let q_active_sq = if qbar_sum > 1e-12 {
+            (q2_sum / qbar_sum).clamp(qbar_sq, q_max_sq)
+        } else {
+            qbar_sq
+        };
+        let q_diag_sq = (qbar_sq * q_active_sq).sqrt();
+        let moments = self.model_moments(grid, delta_rho);
+        let dv_model = self.model_density(&moments);
+        let pts: Vec<usize> = (0..n).collect();
+        let vh_grid = self.at_points(&dv_model, &pts);
+        let rhs = self.to_vectors(n, |i| i, |i| wk_tf[i] * vh_grid[i]);
+        let g2_list: Vec<f64> = self
+            .gvectors
+            .iter()
+            .map(|(_, g)| g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
+            .collect();
+        let dot_g = |a: &[(R, R)], b: &[(R, R)]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| x.0.report() * y.0.report() + x.1.report() * y.1.report())
+                .sum()
+        };
+        let rhs_norm = dot_g(&rhs, &rhs).sqrt();
+        if rhs_norm <= 1e-30 {
+            return vec![R::ZERO; n];
+        }
+        let apply_a = |c: &[(R, R)]| -> Vec<(R, R)> {
+            let u = self.at_points(c, &pts);
+            let mut out = self.to_vectors(n, |i| i, |i| wk_tf[i] * u[i]);
+            for ((o, &ci), &g2) in out.iter_mut().zip(c).zip(&g2_list) {
+                let g2r = R::constant(g2);
+                o.0 += g2r * ci.0;
+                o.1 += g2r * ci.1;
+            }
+            out
+        };
+        // Initial guess: cell-averaged homogeneous Kerker solution.
+        let mut x: Vec<(R, R)> = dv_model
+            .iter()
+            .zip(&g2_list)
+            .map(|(&v, &g2)| {
+                let f = R::constant(qbar_sq / (g2 + qbar_sq));
+                (v.0 * f, v.1 * f)
+            })
+            .collect();
+        let ax0 = apply_a(&x);
+        let mut r: Vec<(R, R)> = rhs
+            .iter()
+            .zip(&ax0)
+            .map(|(b, a)| (b.0 - a.0, b.1 - a.1))
+            .collect();
+        let mut z: Vec<(R, R)> = r
+            .iter()
+            .zip(&g2_list)
+            .map(|(ri, &g2)| {
+                let inv = R::constant(1.0 / (g2 + q_diag_sq));
+                (ri.0 * inv, ri.1 * inv)
+            })
+            .collect();
+        let mut p = z.clone();
+        let mut rz = dot_g(&r, &z);
+        // Preconditioner solve only needs ~1% relative accuracy (typically 3-6 PCG steps).
+        let tol_sq = (1e-2 * rhs_norm).powi(2);
+        for _ in 0..6 {
+            if dot_g(&r, &r) <= tol_sq || rz <= 1e-30 {
+                break;
+            }
+            let ap = apply_a(&p);
+            let pap = dot_g(&p, &ap);
+            if pap <= 1e-30 {
+                break;
+            }
+            let alpha = R::constant(rz / pap);
+            for ((xi, ri), (pi, api)) in x.iter_mut().zip(&mut r).zip(p.iter().zip(&ap)) {
+                xi.0 += alpha * pi.0;
+                xi.1 += alpha * pi.1;
+                ri.0 -= alpha * api.0;
+                ri.1 -= alpha * api.1;
+            }
+            for ((zi, ri), &g2) in z.iter_mut().zip(&r).zip(&g2_list) {
+                let inv = R::constant(1.0 / (g2 + q_diag_sq));
+                zi.0 = ri.0 * inv;
+                zi.1 = ri.1 * inv;
+            }
+            let rz_new = dot_g(&r, &z);
+            let beta = R::constant(rz_new / rz);
+            for (pi, zi) in p.iter_mut().zip(&z) {
+                pi.0 = zi.0 + beta * pi.0;
+                pi.1 = zi.1 + beta * pi.1;
+            }
+            rz = rz_new;
+        }
+        self.at_points(&x, &pts)
+    }
+
+    /// Evaluates the Herbst-Levitt (2021) inhomogeneous dielectric + LDOS damping potential
+    /// (*J. Phys.: Condens. Matter* **33**, 085503):
+    ///
+    /// `[-nabla . (eps_loc(r) nabla) + 4 pi LDOS(r) P_perp] delta_V_damp =
+    ///   [-nabla . ((eps_loc(r) - 1) nabla) + 4 pi LDOS(r) P_perp] delta_V_H^model`
+    ///
+    /// where `LDOS(r) = sum_{s,k,n} w_k g_s (-f'(x)/sigma) |psi(r)|^2` is the exact Fermi-level
+    /// local density of states (automatically vanishing on core electrons, insulators, and vacuum),
+    /// `P_perp u = u - <u, LDOS> / <1, LDOS>` enforces exact charge conservation (Theorem 1 of
+    /// Herbst & Levitt 2021), and `eps_loc(r) = 1 + (eps_r - 1) * rho / (rho + 0.02)` provides
+    /// local dielectric screening in gapped regions when `eps_r > 1.0` (Eq. 27 Hybrid model;
+    /// `eps_r <= 1.0` gives the Eq. 20 pure LDOS model). Solved via Galerkin-SPD PCG over the
+    /// exact adjoint NUFFT pair `(at_points, to_vectors)`.
+    pub(crate) fn herbst_levitt_damping_potential(
+        &self,
+        grid: &PeriodicGrid<R>,
+        rho: &[R],
+        ldos: &[R],
+        delta_rho: &[R],
+        eps_r: f64,
+    ) -> Vec<R> {
+        let n = grid.len();
+        let ng = self.gvectors.len();
+        if ng == 0 {
+            return vec![R::ZERO; n];
+        }
+        let use_diel = eps_r.is_finite() && eps_r > 1.0;
+        let inv_half_vol = 2.0 / self.cell.volume;
+        let four_pi = 4.0 * PI;
+        let mut wl: Vec<f64> = Vec::with_capacity(n);
+        let mut total_l = 0.0_f64;
+        let mut total_l2 = 0.0_f64;
+        let mut w_alpha: Vec<f64> = if use_diel {
+            Vec::with_capacity(n)
+        } else {
+            vec![]
+        };
+        let mut alpha_avg = 0.0_f64;
+        for g in 0..n {
+            let w = grid.weight[g].report();
+            let l_val = four_pi * ldos[g].report().max(0.0);
+            let wl_g = w * l_val;
+            total_l += wl_g;
+            total_l2 += wl_g * l_val;
+            wl.push(wl_g);
+            if use_diel {
+                let r_val = rho[g].report().max(0.0);
+                let a = (eps_r - 1.0) * (r_val / (r_val + 0.02));
+                alpha_avg += w * a;
+                w_alpha.push(w * a * inv_half_vol);
+            }
+        }
+        let has_ldos = total_l > 1e-12;
+        if !has_ldos && !use_diel {
+            return vec![R::ZERO; n];
+        }
+        let qbar_sq = (total_l / self.cell.volume).max(0.0);
+        let q_active_sq = if has_ldos {
+            (total_l2 / total_l).max(qbar_sq)
+        } else {
+            0.0
+        };
+        let q_diag_sq = (qbar_sq * q_active_sq).sqrt();
+        let eps_bar = 1.0 + (alpha_avg / self.cell.volume).max(0.0);
+        let moments = self.model_moments(grid, delta_rho);
+        let dv_model = self.model_density(&moments);
+        let pts: Vec<usize> = (0..n).collect();
+        let g2_list: Vec<f64> = self
+            .gvectors
+            .iter()
+            .map(|(_, g)| g[0] * g[0] + g[1] * g[1] + g[2] * g[2])
+            .collect();
+        let dot_g = |a: &[(R, R)], b: &[(R, R)]| -> f64 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| x.0.report() * y.0.report() + x.1.report() * y.1.report())
+                .sum()
+        };
+        // Applies `B c = [-nabla . (alpha nabla) + 4 pi LDOS P_perp] c` in the half-space basis.
+        let apply_b = |c: &[(R, R)]| -> Vec<(R, R)> {
+            let mut out = vec![(R::ZERO, R::ZERO); ng];
+            if has_ldos {
+                let u = self.at_points(c, &pts);
+                let u_bar: f64 = u
+                    .iter()
+                    .zip(&wl)
+                    .map(|(ug, &wlg)| ug.report() * wlg)
+                    .sum::<f64>()
+                    / total_l;
+                let proj = self.to_vectors(
+                    n,
+                    |i| i,
+                    |i| R::constant((u[i].report() - u_bar) * wl[i] * inv_half_vol),
+                );
+                for (o, p) in out.iter_mut().zip(&proj) {
+                    o.0 += p.0;
+                    o.1 += p.1;
+                }
+            }
+            if use_diel {
+                let grad_u = self.gradient_at_points(c, &pts);
+                for axis in 0..3 {
+                    let proj = self.to_vectors(
+                        n,
+                        |i| i,
+                        |i| R::constant(w_alpha[i] * grad_u[i][axis].report()),
+                    );
+                    for ((o, p), (_, gv)) in out.iter_mut().zip(&proj).zip(&self.gvectors) {
+                        let gj = R::constant(gv[axis]);
+                        o.0 += gj * p.1;
+                        o.1 -= gj * p.0;
+                    }
+                }
+            }
+            out
+        };
+        let rhs = apply_b(&dv_model);
+        let rhs_norm = dot_g(&rhs, &rhs).sqrt();
+        if rhs_norm <= 1e-30 {
+            return vec![R::ZERO; n];
+        }
+        let apply_a = |c: &[(R, R)]| -> Vec<(R, R)> {
+            let mut out = apply_b(c);
+            for ((o, &ci), &g2) in out.iter_mut().zip(c).zip(&g2_list) {
+                let g2r = R::constant(g2);
+                o.0 += g2r * ci.0;
+                o.1 += g2r * ci.1;
+            }
+            out
+        };
+        // Initial guess: cell-averaged homogeneous dielectric+LDOS screening.
+        let mut x: Vec<(R, R)> = dv_model
+            .iter()
+            .zip(&g2_list)
+            .map(|(&v, &g2)| {
+                let denom = eps_bar * g2 + qbar_sq;
+                let f = if denom > 1e-30 {
+                    R::constant(((eps_bar - 1.0) * g2 + qbar_sq) / denom)
+                } else {
+                    R::ZERO
+                };
+                (v.0 * f, v.1 * f)
+            })
+            .collect();
+        let ax0 = apply_a(&x);
+        let mut r: Vec<(R, R)> = rhs
+            .iter()
+            .zip(&ax0)
+            .map(|(b, a)| (b.0 - a.0, b.1 - a.1))
+            .collect();
+        let mut z: Vec<(R, R)> = r
+            .iter()
+            .zip(&g2_list)
+            .map(|(ri, &g2)| {
+                let inv = R::constant(1.0 / (eps_bar * g2 + q_diag_sq).max(1e-12));
+                (ri.0 * inv, ri.1 * inv)
+            })
+            .collect();
+        let mut p = z.clone();
+        let mut rz = dot_g(&r, &z);
+        // Preconditioner solve only needs ~1% relative accuracy (typically 3-6 PCG steps).
+        let tol_sq = (1e-2 * rhs_norm).powi(2);
+        for _ in 0..6 {
+            if dot_g(&r, &r) <= tol_sq || rz <= 1e-30 {
+                break;
+            }
+            let ap = apply_a(&p);
+            let pap = dot_g(&p, &ap);
+            if pap <= 1e-30 {
+                break;
+            }
+            let alpha = R::constant(rz / pap);
+            for ((xi, ri), (pi, api)) in x.iter_mut().zip(&mut r).zip(p.iter().zip(&ap)) {
+                xi.0 += alpha * pi.0;
+                xi.1 += alpha * pi.1;
+                ri.0 -= alpha * api.0;
+                ri.1 -= alpha * api.1;
+            }
+            for ((zi, ri), &g2) in z.iter_mut().zip(&r).zip(&g2_list) {
+                let inv = R::constant(1.0 / (eps_bar * g2 + q_diag_sq).max(1e-12));
+                zi.0 = ri.0 * inv;
+                zi.1 = ri.1 * inv;
+            }
+            let rz_new = dot_g(&r, &z);
+            let beta = R::constant(rz_new / rz);
+            for (pi, zi) in p.iter_mut().zip(&z) {
+                pi.0 = zi.0 + beta * pi.0;
+                pi.1 = zi.1 + beta * pi.1;
+            }
+            rz = rz_new;
+        }
+        self.at_points(&x, &pts)
     }
 
     /// The `G = 0` potential of a screened kernel, `pi Q / (omega^2 V)` with `Q` the charge of
@@ -514,24 +1125,24 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     }
 
     fn voronoi_radius(&self) -> f64 {
-        (6. * PI * PI / self.cell.volume).cbrt()
+        (6. * PI * PI / (self.k_mesh_size.max(1) as f64 * self.cell.volume)).cbrt()
     }
 
     /// `d c / d eps_ii` of the coefficient `c = kernel(q_c(V)) / V` under a strain that scales
-    /// every axis (`dV = V eps_ii`): the point limit gives `-c`.
+    /// every axis (`dV = V eps_ii`): the point limit gives `-c`, and the Voronoi-sphere average
+    /// satisfies the exact identity `d(v_bar(q_c)/V)/d eps_ii = -v^omega(q_c)/V`.
     pub(super) fn zero_strain(&self, omega: f64) -> R {
         if !self.gygi_baldereschi {
             return R::ZERO - self.zero_coefficient(omega);
         }
-        let c = self.zero_kernel(omega) / self.cell.volume;
         let q = self.voronoi_radius();
-        // d kernel / dq by the central difference of the analytic kernel (smooth; relative step 1e-4).
-        let h = 1e-4 * q;
-        let slope = (gygi_baldereschi_screened_kernel(q + h, omega)
-            - gygi_baldereschi_screened_kernel(q - h, omega))
-            / (2. * h);
-        // dq/dV = -q / (3 V), and d(kernel / V)/d eps = dV d(kernel / V)/dV = kernel_V - c.
-        R::constant(-slope * q / (3. * self.cell.volume) - c)
+        let q2 = q * q;
+        let v_q = if q2 <= 1e-12 {
+            PI / (omega * omega)
+        } else {
+            (4. * PI / q2) * (1. - (-q2 / (4. * omega * omega)).exp())
+        };
+        R::constant(-v_q / self.cell.volume)
     }
 
     pub(super) fn model_charge(&self, moments: &[Vec<R>]) -> R {
@@ -1186,34 +1797,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     ) -> Result<Vec<R>> {
         let lmax = self.lmax;
         let nlm = count(lmax);
-        let lmodel = self.lmodel;
-        let atoms = grid.rules.len();
         let (potential, nodes, moments, mean) = self.atom_potentials(grid, rho);
         // The reciprocal sum of the model.
-        let ng = self.gvectors.len();
-        let nmodel = count(lmodel);
-        let mut rho_g = vec![(R::ZERO, R::ZERO); ng];
-        for ig in 0..ng {
-            let mut sum = (R::ZERO, R::ZERO);
-            for a in 0..atoms {
-                let (pc, ps) = self.phase[ig * atoms + a];
-                let (mut re, mut im) = (R::ZERO, R::ZERO);
-                for lm in 0..nmodel {
-                    let l = (lm as f64).sqrt().floor() as usize;
-                    let coefficient = self.model[ig * nmodel + lm] * moments[a][lm];
-                    // (-i)^l
-                    match l % 4 {
-                        0 => re += coefficient,
-                        1 => im -= coefficient,
-                        2 => re -= coefficient,
-                        _ => im += coefficient,
-                    }
-                }
-                sum.0 += re * pc - im * ps;
-                sum.1 += re * ps + im * pc;
-            }
-            rho_g[ig] = sum;
-        }
+        let rho_g = self.model_density(&moments);
         let constant = self.zero_term(&moments);
         // The whole grid only: the tables of the images are those of every point.
         if let Some(images) = points.map_or_else(|| self.images(grid), |_| None) {
@@ -2045,29 +2631,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let nmodel = count(self.lmodel);
         let atoms = grid.rules.len();
         let n = grid.len();
-        let ng = self.gvectors.len();
-        let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
         // The moments' adjoint from the reciprocal sum.
-        let mut qbar = vec![vec![R::ZERO; nmodel]; atoms];
-        for ig in 0..ng {
-            for a in 0..atoms {
-                let (pc, ps) = self.phase[ig * atoms + a];
-                for lm in 0..nmodel {
-                    let l = (lm as f64).sqrt().floor() as usize;
-                    let (re, im): (f64, f64) = match l % 4 {
-                        0 => (1., 0.),
-                        1 => (0., -1.),
-                        2 => (-1., 0.),
-                        _ => (0., 1.),
-                    };
-                    let (re, im) = (R::constant(re), R::constant(im));
-                    let d0 = re * pc - im * ps;
-                    let d1 = re * ps + im * pc;
-                    qbar[a][lm] +=
-                        self.model[ig * nmodel + lm] * (recip[ig].0 * d0 + recip[ig].1 * d1);
-                }
-            }
-        }
+        let mut qbar = self.model_adjoint(recip);
         if let Some(w) = self.omega {
             let c = self.zero_coefficient(w) * ysum * R::constant((4. * PI).sqrt());
             for q in qbar.iter_mut() {
@@ -2081,11 +2646,11 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         for a in 0..na {
             harmonics(lmax, sphere.direction[a], &mut ylm[a * nlm..(a + 1) * nlm]);
         }
+        let ops = self.radial_adjoint_ops(grid);
         let mut cbar: Vec<Vec<R>> = vec![];
         for a in 0..atoms {
             let rule = &grid.rules[a];
             let nr = rule.radial.len();
-            let r = &nodes[a];
             for k in 0..nr {
                 if !self.cell.is_isolated() {
                     t[a][k] -= ysum
@@ -2094,24 +2659,15 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 }
             }
             let mut transposed = vec![R::ZERO; nlm * nr];
-            let mut unit = vec![R::ZERO; nr];
-            let mut solved = vec![R::ZERO; nr];
             for l in 0..=lmax {
+                let op = &ops[a][l];
                 for k in 0..nr {
-                    unit[k] = R::ONE;
-                    radial_poisson_in(
-                        (rule.radial.step / R::constant(24.), &rule.radial.drdt),
-                        r,
-                        l,
-                        &unit,
-                        &mut solved,
-                    );
-                    unit[k] = R::ZERO;
+                    let col = op.column(k);
                     for m in 0..2 * l + 1 {
                         let lm = l * l + m;
                         let mut sum = R::ZERO;
                         for j in 0..nr {
-                            sum += solved[j] * t[a][lm * nr + j];
+                            sum += col[j] * t[a][lm * nr + j];
                         }
                         transposed[lm * nr + k] = sum;
                     }

@@ -112,7 +112,7 @@ fn result_dict<'py, R: Level>(
 /// the number of levels per k-point (`None`: the occupied ones and a margin). The precision of the
 /// solve is the request's.
 #[pyfunction]
-#[pyo3(signature = (context, request_json, dataset_paths, cutoff_hartree, *, bands = None, fit_grid = false, max_iterations = 60, tolerance = 1e-7, density_tolerance = 1e-5, smearing = "fermi-dirac", width_ha = 0.003674932217565499, mixing = 0.25, history = 7, forces = false, stress = false, eigensolver = "davidson", path_kpoints = None, density = false, orbital = None, save_state = None, load_state = None, isolated = false, exxdiv_treatment = "none"))]
+#[pyo3(signature = (context, request_json, dataset_paths, cutoff_hartree, *, bands = None, fit_grid = false, max_iterations = 60, tolerance = 1e-7, density_tolerance = 1e-5, smearing = "fermi-dirac", width_ha = 0.003674932217565499, mixing = 0.25, history = 7, algorithm = "diis", spin_mixing = None, switch_tolerance = 1e-2, forces = false, stress = false, eigensolver = "davidson", path_kpoints = None, density = false, orbital = None, save_state = None, load_state = None, isolated = false, exxdiv_treatment = "none"))]
 #[allow(clippy::too_many_arguments)]
 fn plane_wave_ground_state<'py>(
     context: PyRef<'_, PyContext>,
@@ -129,6 +129,9 @@ fn plane_wave_ground_state<'py>(
     width_ha: f64,
     mixing: f64,
     history: usize,
+    algorithm: &str,
+    spin_mixing: Option<f64>,
+    switch_tolerance: f64,
     forces: bool,
     stress: bool,
     eigensolver: &str,
@@ -218,10 +221,10 @@ fn plane_wave_ground_state<'py>(
         mixing,
         history,
         exxdiv_treatment,
-        "diis",
-        None,
+        algorithm,
+        spin_mixing,
         eigensolver,
-        1e-2,
+        switch_tolerance,
     )?;
     let request = Request {
         cutoff: cutoff_hartree,

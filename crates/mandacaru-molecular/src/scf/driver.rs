@@ -274,7 +274,22 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     ) -> Result<Vec<Vec<Matrix<R>>>> {
         let m = self.m();
         let half = Complex::new(R::constant(0.5), R::ZERO);
-        let (_, core) = eigen(h.clone())?;
+        let h_start = if method != SpinRep::Spinor {
+            self.atomic
+                .as_ref()
+                .filter(|e| e.sap_guess_enabled())
+                .and_then(|e| e.sap_fock())
+                .map(|f_ao| {
+                    let f_orth = &self.lowdin.transpose() * f_ao * &self.lowdin;
+                    hermitian(Matrix::<R>::from_fn(m, m, |i, j| {
+                        Complex::new(f_orth[(i, j)], R::ZERO)
+                    }))
+                })
+                .unwrap_or_else(|| h.clone())
+        } else {
+            h.clone()
+        };
+        let (_, core) = eigen(h_start)?;
         let mut starts = vec![if method == SpinRep::Unrestricted {
             vec![core.clone(), core.clone()]
         } else {
@@ -597,6 +612,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             grid_wedge: None,
             periodic_reference: None,
             solvation: self.solvent.as_ref().and_then(|s| s.last_state()),
+            sic: None,
             _memory: workspace,
         };
         state.fix_frame(self)?;

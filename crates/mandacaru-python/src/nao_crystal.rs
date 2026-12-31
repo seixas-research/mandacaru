@@ -106,25 +106,28 @@ pub(crate) fn problem_of(
                     )))
                 }
             },
-            gygi_baldereschi: match exxdiv_treatment {
-                "none" => false,
-                "gygi-baldereschi"
-                    if mandacaru_models::functional(functional)
-                        .map_err(|e| PyValueError::new_err(e.to_string()))?
-                        .screened_exchange
-                        .is_some_and(|(range, _)| range > 0.) =>
-                {
-                    true
-                }
-                "gygi-baldereschi" => {
-                    return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                        "exxdiv_treatment='gygi-baldereschi' of a NAO crystal is built for the screened hybrid (hse06): the full-range exchange of pbe0, b3lyp and Hartree-Fock keeps the isolated-hole Madelung term",
-                    ))
-                }
-                other => {
-                    return Err(PyValueError::new_err(format!(
-                        "unknown exxdiv_treatment {other}; use 'none' or 'gygi-baldereschi'"
-                    )))
+            gygi_baldereschi: {
+                let func_def = mandacaru_models::functional(functional)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                let is_screened = func_def
+                    .screened_exchange
+                    .is_some_and(|(range, _)| range > 0.);
+                let is_hybrid =
+                    functional.eq_ignore_ascii_case("hf") || func_def.screened_exchange.is_some();
+                match exxdiv_treatment {
+                    "auto" => is_screened,
+                    "none" => false,
+                    "gygi-baldereschi" if is_hybrid => is_screened,
+                    "gygi-baldereschi" => {
+                        return Err(PyValueError::new_err(format!(
+                            "exxdiv_treatment='gygi-baldereschi' applies to a hybrid or Hartree-Fock functional, not {functional:?}"
+                        )))
+                    }
+                    other => {
+                        return Err(PyValueError::new_err(format!(
+                            "unknown exxdiv_treatment {other}; use 'auto', 'none' or 'gygi-baldereschi'"
+                        )))
+                    }
                 }
             },
             tolerance,
@@ -319,14 +322,33 @@ impl PyCrystalState {
 
     /// Evaluate `"density"` or `"spin_density"` on a regular unit-cell grid directly on this
     /// converged crystal state (column-stored `SpatialGrid` voxel vectors, respecting ghost atoms).
-    #[pyo3(signature = (quantity = "density", shape = None, *, charge = 0.0))]
+    #[pyo3(signature = (quantity = "density", shape = None, *, charge = 0.0, grid_spacing = None))]
     fn volumetric_field<'py>(
         &self,
         py: Python<'py>,
         quantity: &str,
         shape: Option<[usize; 3]>,
         charge: f64,
+        grid_spacing: Option<f64>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let shape = match grid_spacing {
+            None => shape,
+            Some(_) if shape.is_some() => {
+                return Err(PyValueError::new_err(
+                    "specify grid or grid_spacing, not both",
+                ))
+            }
+            Some(spacing) => {
+                let spacing = spacing * mandacaru_math::units::ANGSTROM_TO_BOHR;
+                Some(
+                    match &self.kept {
+                        Kept::F64(held) => held.volumetric_shape(spacing),
+                        Kept::F32(held) => held.volumetric_shape(spacing),
+                    }
+                    .map_err(error)?,
+                )
+            }
+        };
         let field = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => held.volumetric_field(quantity, shape, charge),
             Kept::F32(held) => held.volumetric_field(quantity, shape, charge),
@@ -1200,7 +1222,7 @@ impl PyCrystalState {
 /// vector per row) are in Bohr; `spec_json` is the `NAO` recipe. `forces` and `stress` ask for
 /// the derivatives (Hartree/Bohr and Hartree/Bohr^3, tensile positive).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, guess_state = None, solvent_json = None, multigrid_scf = "auto", atomic_units = true, pbc = [true; 3], excited_state = None))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "auto", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, ghosts = Vec::new(), forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, symmetry = false, free_moment = false, path_kpoints = None, field_shape = None, spin_orbit = false, moment_vectors = None, hubbard_u = None, ghf = false, save_state = None, load_state = None, guess_state = None, solvent_json = None, multigrid_scf = "auto", atomic_units = true, pbc = [true; 3], excited_state = None, mixing = None, spin_mixing = None, history = None, algorithm = None, kerker_q0 = None, eigensolver = None, level_shift = None, initial_guess = None, preconditioner = None, resta_eps0 = None))]
 #[allow(clippy::too_many_arguments)]
 fn nao_crystal<'py>(
     context: PyRef<'_, PyContext>,
@@ -1242,6 +1264,16 @@ fn nao_crystal<'py>(
     atomic_units: bool,
     pbc: [bool; 3],
     excited_state: Option<PyRef<'_, crate::excitations::PyExcitedStateTarget>>,
+    mixing: Option<f64>,
+    spin_mixing: Option<f64>,
+    history: Option<usize>,
+    algorithm: Option<String>,
+    kerker_q0: Option<f64>,
+    eigensolver: Option<String>,
+    level_shift: Option<f64>,
+    initial_guess: Option<String>,
+    preconditioner: Option<String>,
+    resta_eps0: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
     let mg_mode = mandacaru_molecular::MultigridScf::parse(multigrid_scf).map_err(error)?;
@@ -1279,8 +1311,21 @@ fn nao_crystal<'py>(
         ghf,
     )?;
     problem.options.isolated = pbc.map(|p| !p);
+    if exxdiv_treatment == "auto" && problem.options.isolated.iter().any(|&i| i) {
+        problem.options.gygi_baldereschi = false;
+    }
     problem.options.solvent = solvent_model.clone();
     problem.options.multigrid_scf = mg_mode;
+    problem.options.mixing = mixing;
+    problem.options.spin_mixing = spin_mixing;
+    problem.options.history = history;
+    problem.options.algorithm = algorithm;
+    problem.options.kerker_q0 = kerker_q0;
+    problem.options.eigensolver = eigensolver;
+    problem.options.level_shift = level_shift;
+    problem.options.initial_guess = initial_guess;
+    problem.options.preconditioner = preconditioner;
+    problem.options.resta_eps0 = resta_eps0;
     problem.options.save_state = save_state;
     problem.options.load_state = load_state;
     if problem.options.load_state.is_none() {
@@ -1523,7 +1568,13 @@ fn nao_crystal<'py>(
     if let (Some(model), Some(solv)) = (&solvent_model, &output.solvation) {
         out.set_item(
             "solvation",
-            crate::periodic::solvation_dict(py, model, solv, atomic_units)?,
+            crate::periodic::solvation_dict(
+                py,
+                model,
+                solv,
+                &mandacaru_molecular::atom_centered::periodic::solvation::crystal_box_txt(&cell),
+                atomic_units,
+            )?,
         )?;
     }
     if let Some(kept) = kept {
@@ -2044,7 +2095,7 @@ fn nao_crystal_embedded_model<'py>(
 /// true), a hybrid or a spinor state the central difference. A smeared state carries the
 /// Fermi-surface term (a metal).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, spec_json, hubbard_u, alpha_hartree, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "none", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, unrestricted = false, free_moment = false, spin_orbit = false, moment_vectors = None, precision = "float64", gamma = true, symmetry = false, energy_scale = 1.0, unit = "Ha", self_consistent = false, pbc = [true; 3]))]
+#[pyo3(signature = (context, numbers, positions, cell, spec_json, hubbard_u, alpha_hartree, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", exxdiv_treatment = "auto", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, unrestricted = false, free_moment = false, spin_orbit = false, moment_vectors = None, precision = "float64", gamma = true, symmetry = false, energy_scale = 1.0, unit = "Ha", self_consistent = false, pbc = [true; 3]))]
 #[allow(clippy::too_many_arguments)]
 fn nao_crystal_hubbard_response<'py>(
     context: PyRef<'_, PyContext>,
@@ -2112,6 +2163,9 @@ fn nao_crystal_hubbard_response<'py>(
         false,
     )?;
     problem.options.isolated = pbc.map(|p| !p);
+    if exxdiv_treatment == "auto" && problem.options.isolated.iter().any(|&i| i) {
+        problem.options.gygi_baldereschi = false;
+    }
     if precision == "float32" {
         // the unperturbed state must converge: 1e-8 is below what float32 reaches, so the floor is set per type
         problem.options.tolerance = problem.options.tolerance.max(1e-5);
@@ -2200,7 +2254,13 @@ fn nao_crystal_refusals(
         if let Some(value) = options.get_item(key)? {
             let same = match key {
                 "eigensolver" => {
-                    value.is_instance_of::<pyo3::types::PyString>() && value.eq("davidson")?
+                    value.is_instance_of::<pyo3::types::PyString>()
+                        && (value.eq("auto")?
+                            || value.eq("davidson")?
+                            || value.eq("direct")?
+                            || value.eq("rmm-diis")?
+                            || value.eq("mixed")?
+                            || value.eq("pexsi")?)
                 }
                 "kinetic" => {
                     value.is_instance_of::<pyo3::types::PyString>() && value.eq("spectral")?
@@ -2226,6 +2286,16 @@ fn nao_crystal_refusals(
                     "width_ha",
                     "free_moment",
                     "multigrid_scf",
+                    "mixing",
+                    "spin_mixing",
+                    "history",
+                    "algorithm",
+                    "kerker_q0",
+                    "level_shift",
+                    "initial_guess",
+                    "eigensolver",
+                    "preconditioner",
+                    "resta_eps0",
                 ]
                 .contains(&key.as_str())
                 {

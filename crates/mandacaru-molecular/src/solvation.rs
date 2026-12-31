@@ -27,6 +27,28 @@ use std::sync::{Mutex, OnceLock};
 const ALPHA_CORE: f64 = 8.0;
 const CORE_REACH2: f64 = 3.0;
 
+/// The spacing the solvent box is built for (Bohr) and the most points it takes along an axis.
+pub(crate) const BOX_SPACING: f64 = 0.40;
+pub(crate) const BOX_POINTS: usize = 64;
+
+/// The lines of the `[IMPLICIT SOLVATION]` block stating the solvent's box of `shape` points over
+/// edges of `lengths` Bohr, with a warning when the point cap left it coarser than asked.
+pub fn box_txt(shape: [usize; 3], lengths: [f64; 3]) -> String {
+    let h: [f64; 3] = std::array::from_fn(|d| lengths[d] / shape[d] as f64);
+    let mut text = format!(
+        "box_grid: {} x {} x {} points, spacing_bohr: {:.4} x {:.4} x {:.4} \
+         (target {BOX_SPACING:.2}, at most {BOX_POINTS} points per axis)\n",
+        shape[0], shape[1], shape[2], h[0], h[1], h[2]
+    );
+    if h.iter().any(|&h| h > BOX_SPACING * (1.0 + 1e-9)) {
+        text.push_str(&format!(
+            "WARNING: the cap of {BOX_POINTS} points per axis makes the solvent box coarser than \
+             {BOX_SPACING:.2} Bohr\n"
+        ));
+    }
+    text
+}
+
 /// The relative residual of the reaction field behind a force, and of every adjoint solve.
 const ADJOINT_TOLERANCE: f64 = 1e-10;
 
@@ -545,7 +567,6 @@ impl MolecularSolvation {
             hi = [0.0; 3];
         }
         const PADDING: f64 = 6.0;
-        const TARGET_H: f64 = 0.40;
         let mut origin = [0.0; 3];
         let mut shape = [0usize; 3];
         let mut step = [0.0; 3];
@@ -553,7 +574,7 @@ impl MolecularSolvation {
         for d in 0..3 {
             origin[d] = lo[d] - PADDING;
             let span = (hi[d] - lo[d]) + 2.0 * PADDING;
-            let n = ((span / TARGET_H).ceil() as usize).clamp(20, 64);
+            let n = ((span / BOX_SPACING).ceil() as usize).clamp(20, BOX_POINTS);
             // Round up to a smooth FFT size (even)
             let n = if n % 2 == 1 { n + 1 } else { n };
             shape[d] = n;
@@ -606,6 +627,14 @@ impl MolecularSolvation {
             warm_phi_pol: Mutex::new(Vec::new()),
             last_eval: Mutex::new(None),
         })
+    }
+
+    /// [`box_txt`] of this box.
+    pub fn box_txt(&self) -> String {
+        box_txt(
+            self.box_grid.index.shape(),
+            std::array::from_fn(|d| self.box_cell[(d, d)]),
+        )
     }
 
     /// Forget the last reaction field: the next solve starts from none, so that equal densities

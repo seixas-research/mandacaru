@@ -29,7 +29,8 @@ fn molecular_nao_ldos_and_cube_export() {
     .unwrap();
     let grid = SpatialGrid::from_geometry(&geometry, [0.5; 3], false, false).unwrap();
     let spec = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":4.0,"width":2.0,"wall_radius":6.0,"scale":1.0,"points":600,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0,"relativity":"none"}"#;
-    let integrals = MolecularIntegrals::new(&ctx, geometry, grid.clone(), spec, "spectral", None).unwrap();
+    let integrals =
+        MolecularIntegrals::new(&ctx, geometry, grid.clone(), spec, "spectral", None).unwrap();
     let mf = integrals
         .kohn_sham("lda", [5, 5], false, &ScfOptions::default())
         .unwrap();
@@ -91,7 +92,11 @@ fn periodic_nao_ldos_cube_xsf_and_stm_modes() {
         smearing: WindowSmearing::Gaussian { sigma_ha: 0.01 },
     };
     let ldos = periodic_ldos_grid(&held, out.fermi, &win, [10, 10, 12]).unwrap();
-    assert_eq!(ldos.channels.len(), 2, "unrestricted run returns [up, down] spin channels");
+    assert_eq!(
+        ldos.channels.len(),
+        2,
+        "unrestricted run returns [up, down] spin channels"
+    );
     assert!(ldos.total.iter().all(|&v| v >= 0.0 && v.is_finite()));
     assert!(ldos.integrated_states > 0.5);
 
@@ -103,7 +108,11 @@ fn periodic_nao_ldos_cube_xsf_and_stm_modes() {
     ldos.write_volumetric(&ctx, &xsf_path, "xsf", Some(0), "Slab LDOS spin-up")
         .unwrap();
     let xsf_text = std::fs::read_to_string(&xsf_path).unwrap();
-    assert!(xsf_text.contains("CRYSTAL") && xsf_text.contains("PRIMVEC") && xsf_text.contains("DATAGRID_3D"));
+    assert!(
+        xsf_text.contains("CRYSTAL")
+            && xsf_text.contains("PRIMVEC")
+            && xsf_text.contains("DATAGRID_3D")
+    );
     let _ = std::fs::remove_file(&cube_path);
     let _ = std::fs::remove_file(&xsf_path);
 
@@ -171,7 +180,17 @@ fn periodic_nao_ldos_cube_xsf_and_stm_modes() {
     assert_eq!(stm_cc.image.len(), 36);
     // Heights must lie inside [z_lo, z_hi] in Angstrom and show corrugation across the slab.
     let z_min_map = stm_cc.image.iter().copied().fold(f64::INFINITY, f64::min);
-    let z_max_map = stm_cc.image.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    assert!(z_min_map >= 1.2 && z_max_map <= 4.0, "STM height range: [{z_min_map}, {z_max_map}] Ang");
-    assert!(z_max_map - z_min_map > 0.05, "expected atomic corrugation in STM constant-current height map");
+    let z_max_map = stm_cc
+        .image
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        z_min_map >= 1.2 && z_max_map <= 4.0,
+        "STM height range: [{z_min_map}, {z_max_map}] Ang"
+    );
+    assert!(
+        z_max_map - z_min_map > 0.05,
+        "expected atomic corrugation in STM constant-current height map"
+    );
 }

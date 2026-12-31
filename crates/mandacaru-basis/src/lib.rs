@@ -9,18 +9,22 @@ pub mod auxiliary;
 pub mod confinement;
 pub mod diffuse;
 pub mod filter;
+mod hessian;
 pub mod ladders;
 pub mod nao;
+pub mod nao_recipes;
 pub mod pao;
-mod hessian;
 pub mod radial;
 pub mod sampling;
 pub mod table;
 mod zora;
-pub use zora::{kernel as zora_kernel, kernel_slope as zora_kernel_slope, source as zora_source, source_hessian as zora_source_hessian, AtomPotential, TWO_C2};
 use mandacaru_math::spline::Cubic;
 use mandacaru_math::Real;
 use mandacaru_math::SpatialGrid;
+pub use zora::{
+    kernel as zora_kernel, kernel_slope as zora_kernel_slope, source as zora_source,
+    source_hessian as zora_source_hessian, AtomPotential, TWO_C2,
+};
 fn invalid(message: impl Into<String>) -> mandacaru_math::Error {
     mandacaru_math::Error::Invalid(message.into())
 }
@@ -101,6 +105,9 @@ pub struct Basis {
     /// The free-atom potential of each atom of a scalar-relativistic `NAO` basis (its atomic
     /// ZORA kinetic operator); empty when no atom is relativistic.
     pub zora: Vec<Option<Arc<AtomPotential>>>,
+    /// The free-atom Kohn-Sham effective potential of each non-ghost `NAO` atom (for Superposition
+    /// of Atomic Potentials initial SCF guesses, populated regardless of relativity).
+    pub atomic_potential: Vec<Option<Arc<AtomPotential>>>,
     /// The density fit of the two-electron integrals (`"fit"` in the `NAO` specification):
     /// `None` keeps the pair-density route.
     pub fit: Option<auxiliary::Fit>,
@@ -369,6 +376,7 @@ impl Basis {
             atomic_grid: None,
             oriented_grid: false,
             zora: vec![],
+            atomic_potential: vec![],
             fit: None,
             _memory: vec![guard],
         })
@@ -402,6 +410,20 @@ impl Basis {
         let mut fit = None;
         let mut nao_orbitals = 0;
         let mut zora: Vec<Option<Arc<AtomPotential>>> = vec![None; geometry.numbers().len()];
+        let mut atomic_potential: Vec<Option<Arc<AtomPotential>>> =
+            vec![None; geometry.numbers().len()];
+        type SpeciesEntry = (
+            Vec<(usize, Arc<radial::Table>)>,
+            Option<Arc<AtomPotential>>,
+            Arc<AtomPotential>,
+        );
+        let mut species_cache: std::collections::HashMap<(u8, String), SpeciesEntry> =
+            std::collections::HashMap::new();
+        let has_heavy_atom = geometry
+            .numbers()
+            .iter()
+            .enumerate()
+            .any(|(i, &z)| !geometry.is_ghost(i) && z >= nao::AUTO_RELATIVITY_MIN_Z);
         for (atom, (&z, &center)) in geometry
             .numbers()
             .iter()
@@ -424,6 +446,16 @@ impl Basis {
                 .ok_or_else(|| invalid("per-element basis needs a name"))?;
             let spec = atom_spec;
             if name == "NAO" {
+                let resolved_spec;
+                let spec = if spec.get("relativity").and_then(Value::as_str) == Some("auto") {
+                    let mut owned = spec.clone();
+                    owned["relativity"] =
+                        Value::from(if has_heavy_atom { "scalar" } else { "none" });
+                    resolved_spec = owned;
+                    &resolved_spec
+                } else {
+                    spec
+                };
                 let level = nao::integration_level(spec)?;
                 oriented_grid |= spec.get("oriented_grid") == Some(&Value::Bool(true));
                 if fit.is_none() {
@@ -432,15 +464,28 @@ impl Basis {
                 if *atomic_grid.get_or_insert(level) != level {
                     return Err(invalid("every NAO atom needs the same integration_level"));
                 }
-                let (tables, potential) = self::nao::build_species(ctx, z, spec)?;
+                let cache_key = (z, spec.to_string());
+                let (tables, potential, sap) = if let Some(cached) = species_cache.get(&cache_key) {
+                    cached.clone()
+                } else {
+                    let (t, p, s) = self::nao::build_species(ctx, z, spec)?;
+                    let entry = (t, p.map(Arc::new), Arc::new(s));
+                    species_cache.insert(cache_key, entry.clone());
+                    entry
+                };
                 // `"zora": false` (a Rust-side diagnostic, not a Python option) keeps the scalar shells
                 // and the plain kinetic operator, to separate the basis from the Hamiltonian.
                 zora[atom] =
                     if geometry.is_ghost(atom) || spec.get("zora") == Some(&Value::Bool(false)) {
                         None
                     } else {
-                        potential.map(Arc::new)
+                        potential
                     };
+                atomic_potential[atom] = if geometry.is_ghost(atom) {
+                    None
+                } else {
+                    Some(sap)
+                };
                 for (l, table) in tables {
                     for m in -(l as i32)..=l as i32 {
                         nao_orbitals += 1;
@@ -488,11 +533,15 @@ impl Basis {
         if zora.iter().all(Option::is_none) {
             zora.clear();
         }
+        if atomic_potential.iter().all(Option::is_none) {
+            atomic_potential.clear();
+        }
         Ok(Self {
             orbitals,
             atomic_grid,
             oriented_grid,
             zora,
+            atomic_potential,
             fit,
             _memory: guards,
         })
@@ -928,4 +977,56 @@ fn tabulated(table: &Cubic, l: usize, r: f64) -> (f64, f64) {
         return (0., 0.);
     }
     table.value_slope_regular(r, l)
+}
+
+#[cfg(test)]
+mod auto_relativity_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn auto_relativity_enables_zora_uniformly_across_heavy_geometries() {
+        let ctx = Context::new(Some(2), 1 << 30).unwrap();
+        let spec = json!({
+            "name": "NAO",
+            "n_zeta": 1,
+            "n_polarization": 0,
+            "diffuse": 0,
+            "onset": 5.669_178_25,
+            "width": 1.889_726_08,
+            "wall_radius": 7.558_904_33,
+            "scale": 1.0,
+            "linear_dependence_tol": 1e-4,
+            "tail_norm": 1e-4,
+            "points": 1200,
+            "r_max": 25.0,
+            "integration_level": 0,
+            "relativity": "auto",
+            "reference_functional": "lda",
+            "energy_shift": 0.05,
+        })
+        .to_string();
+        let cell = [[15.0, 0.0, 0.0], [0.0, 15.0, 0.0], [0.0, 0.0, 15.0]];
+        let light = Geometry::new(
+            vec![36, 1],
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, 3.0]],
+            cell,
+            [false; 3],
+            mandacaru_math::LengthUnit::Bohr,
+        )
+        .unwrap();
+        let heavy = Geometry::new(
+            vec![37, 1],
+            vec![[0.0, 0.0, 0.0], [0.0, 0.0, 3.0]],
+            cell,
+            [false; 3],
+            mandacaru_math::LengthUnit::Bohr,
+        )
+        .unwrap();
+        let b_light = Basis::build(&ctx, &light, &spec).unwrap();
+        let b_heavy = Basis::build(&ctx, &heavy, &spec).unwrap();
+        assert!(b_light.zora.is_empty());
+        assert_eq!(b_heavy.zora.len(), 2);
+        assert!(b_heavy.zora.iter().all(Option::is_some));
+    }
 }

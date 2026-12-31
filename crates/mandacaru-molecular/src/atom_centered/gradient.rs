@@ -6,7 +6,7 @@
 //! partition and the motion of the points with their atom cancel in the continuum and are the
 //! quadrature error of a gradient.
 use super::engine::{column_scaled, Engine};
-use super::partition::{pair_distances, weight_derivatives};
+use super::partition::pair_distances;
 use crate::invalid;
 use mandacaru_basis::{zora_kernel_slope, Basis};
 use mandacaru_math::{gemm::real_product, projection::Series, Result};
@@ -22,7 +22,7 @@ const CHUNK: usize = 2048;
 /// energy densities `tau` (empty unless the functional is a meta-GGA) at the points of `weight`.
 pub(super) type XcFields<R> = (R, Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>, Vec<R>);
 
-pub(super) fn xc_fields<R: GridReal>(
+pub(crate) fn xc_fields<R: GridReal>(
     functional: &str,
     weight: &[R],
     rho: &[Vec<R>],
@@ -37,47 +37,162 @@ pub(super) fn xc_fields<R: GridReal>(
     let n = weight.len();
     let spins = rho.len();
     let spin = |s: usize| if spins == 1 { 0 } else { s };
-    let mut energy = Series::<R>::new();
     let mut scalar = vec![vec![R::ZERO; n]; 2];
     let mut vector: Vec<[Vec<R>; 3]> = (0..2)
         .map(|_| std::array::from_fn(|_| vec![R::ZERO; n]))
         .collect();
     let mut slope = vec![vec![R::ZERO; n]; 2];
     let mut density = vec![R::ZERO; n];
-    for g in 0..n {
-        let up = rho[0][g];
-        let dn = rho[spin(1)][g];
-        if up + dn <= R::WEIGHT_CUTOFF {
-            continue;
-        }
-        let dot = |s: usize, t: usize| -> R {
-            (0..3)
-                .map(|a| grho[spin(s)][a][g] * grho[spin(t)][a][g])
-                .sum()
-        };
-        let (uu, ud, dd) = if gradient {
-            (dot(0, 0), dot(0, 1), dot(1, 1))
-        } else {
-            (R::ZERO, R::ZERO, R::ZERO)
-        };
-        let (tu, td) = if tau.is_empty() {
-            (R::ZERO, R::ZERO)
-        } else {
-            (tau[0][g], tau[spin(1)][g])
-        };
-        let (e, p) = R::point(kind, [up, dn, uu, ud, dd, tu, td], false)?;
-        energy.add(e * weight[g]);
-        density[g] = e;
-        scalar[0][g] = p[0];
-        scalar[1][g] = p[1];
-        slope[0][g] = p[5];
-        slope[1][g] = p[6];
-        if gradient {
-            let two = R::constant(2.);
-            for a in 0..3 {
-                vector[0][a][g] = two * p[2] * grho[spin(0)][a][g] + p[3] * grho[spin(1)][a][g];
-                vector[1][a][g] = two * p[4] * grho[spin(1)][a][g] + p[3] * grho[spin(0)][a][g];
+    let eval_chunk = |start: usize,
+                      s0: &mut [R],
+                      s1: &mut [R],
+                      sl0: &mut [R],
+                      sl1: &mut [R],
+                      v0x: &mut [R],
+                      v0y: &mut [R],
+                      v0z: &mut [R],
+                      v1x: &mut [R],
+                      v1y: &mut [R],
+                      v1z: &mut [R],
+                      dens: &mut [R]|
+     -> Result<()> {
+        let two = R::constant(2.);
+        for i in 0..dens.len() {
+            let g = start + i;
+            let raw_up = rho[0][g];
+            let raw_dn = rho[spin(1)][g];
+            // Pulay density mixing on open-shell f/d atoms (e.g. Gd) can produce tiny negative
+            // excursions in a minority channel; clamp negative values to zero while preserving
+            // NaN (so non-finite bugs still error) and leaving nonnegative points bit-identical.
+            let up = if raw_up < R::ZERO { R::ZERO } else { raw_up };
+            let dn = if raw_dn < R::ZERO { R::ZERO } else { raw_dn };
+            if up + dn <= R::WEIGHT_CUTOFF {
+                continue;
             }
+            let g0 = if gradient && !(raw_up < R::ZERO) {
+                [
+                    grho[spin(0)][0][g],
+                    grho[spin(0)][1][g],
+                    grho[spin(0)][2][g],
+                ]
+            } else {
+                [R::ZERO; 3]
+            };
+            let g1 = if gradient && !(raw_dn < R::ZERO) {
+                [
+                    grho[spin(1)][0][g],
+                    grho[spin(1)][1][g],
+                    grho[spin(1)][2][g],
+                ]
+            } else {
+                [R::ZERO; 3]
+            };
+            let (uu, ud, dd) = if gradient {
+                (
+                    g0[0] * g0[0] + g0[1] * g0[1] + g0[2] * g0[2],
+                    g0[0] * g1[0] + g0[1] * g1[1] + g0[2] * g1[2],
+                    g1[0] * g1[0] + g1[1] * g1[1] + g1[2] * g1[2],
+                )
+            } else {
+                (R::ZERO, R::ZERO, R::ZERO)
+            };
+            let (tu, td) = if tau.is_empty() {
+                (R::ZERO, R::ZERO)
+            } else {
+                let raw_tu = tau[0][g];
+                let raw_td = tau[spin(1)][g];
+                (
+                    if raw_up < R::ZERO || raw_tu < R::ZERO {
+                        R::ZERO
+                    } else {
+                        raw_tu
+                    },
+                    if raw_dn < R::ZERO || raw_td < R::ZERO {
+                        R::ZERO
+                    } else {
+                        raw_td
+                    },
+                )
+            };
+            let (e, p) = R::point(kind, [up, dn, uu, ud, dd, tu, td], false)?;
+            dens[i] = e;
+            s0[i] = p[0];
+            s1[i] = p[1];
+            sl0[i] = p[5];
+            sl1[i] = p[6];
+            if gradient {
+                v0x[i] = two * p[2] * g0[0] + p[3] * g1[0];
+                v0y[i] = two * p[2] * g0[1] + p[3] * g1[1];
+                v0z[i] = two * p[2] * g0[2] + p[3] * g1[2];
+                v1x[i] = two * p[4] * g1[0] + p[3] * g0[0];
+                v1y[i] = two * p[4] * g1[1] + p[3] * g0[1];
+                v1z[i] = two * p[4] * g1[2] + p[3] * g0[2];
+            }
+        }
+        Ok(())
+    };
+    {
+        let (s0, s1) = scalar.split_at_mut(1);
+        let (sl0, sl1) = slope.split_at_mut(1);
+        let (v0, v1) = vector.split_at_mut(1);
+        let [v0x, v0y, v0z] = &mut v0[0];
+        let [v1x, v1y, v1z] = &mut v1[0];
+        if n >= 2 * CHUNK {
+            s0[0]
+                .par_chunks_mut(CHUNK)
+                .zip(s1[0].par_chunks_mut(CHUNK))
+                .zip(sl0[0].par_chunks_mut(CHUNK))
+                .zip(sl1[0].par_chunks_mut(CHUNK))
+                .zip(v0x.par_chunks_mut(CHUNK))
+                .zip(v0y.par_chunks_mut(CHUNK))
+                .zip(v0z.par_chunks_mut(CHUNK))
+                .zip(v1x.par_chunks_mut(CHUNK))
+                .zip(v1y.par_chunks_mut(CHUNK))
+                .zip(v1z.par_chunks_mut(CHUNK))
+                .zip(density.par_chunks_mut(CHUNK))
+                .enumerate()
+                .try_for_each(
+                    |(
+                        chunk,
+                        ((((((((((s0, s1), sl0), sl1), v0x), v0y), v0z), v1x), v1y), v1z), dens),
+                    )| {
+                        eval_chunk(
+                            chunk * CHUNK,
+                            s0,
+                            s1,
+                            sl0,
+                            sl1,
+                            v0x,
+                            v0y,
+                            v0z,
+                            v1x,
+                            v1y,
+                            v1z,
+                            dens,
+                        )
+                    },
+                )?;
+        } else {
+            eval_chunk(
+                0,
+                &mut s0[0],
+                &mut s1[0],
+                &mut sl0[0],
+                &mut sl1[0],
+                v0x,
+                v0y,
+                v0z,
+                v1x,
+                v1y,
+                v1z,
+                &mut density,
+            )?;
+        }
+    }
+    let mut energy = Series::<R>::new();
+    for g in 0..n {
+        if density[g] != R::ZERO {
+            energy.add(density[g] * weight[g]);
         }
     }
     Ok((energy.value(), scalar, vector, slope, density))
@@ -476,36 +591,37 @@ fn gradient_of_terms<R: GridReal>(
     // each is huge near a heavy nucleus and their rounding would be the force. float64 keeps both
     // sums.
     let cancel_own = std::mem::size_of::<R>() == 4;
-    let owner_of = |g: usize| -> usize {
-        engine
-            .grid
-            .atoms
-            .iter()
-            .position(|a| g >= a.first && g < a.first + a.radial.len() * a.angular)
-            .unwrap_or(0)
-    };
-    // Hellmann-Feynman: the density against the derivative of -Z/|r - R| with respect to R.
-    let mut hellmann_feynman = vec![R::ZERO; 3 * atoms];
-    for (b, (center, &z)) in engine
-        .grid
-        .centers
-        .iter()
-        .zip(&engine.charges)
-        .enumerate()
-        .filter(|_| part != Part::Hartree)
-    {
-        for k in 0..3 {
-            hellmann_feynman[3 * b + k] = chunked_sum((0..n).map(|g| {
-                if cancel_own && owner_of(g) == b {
-                    return R::ZERO;
-                }
-                let p = engine.grid.points[g];
-                let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
-                let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
-                -R::constant(z * d[k] / r3) * rho_total[g] * weights[g]
-            }));
-        }
+    let mut owners = vec![0usize; n];
+    for (ia, atom) in engine.grid.atoms.iter().enumerate() {
+        let end = (atom.first + atom.radial.len() * atom.angular).min(n);
+        owners[atom.first..end].fill(ia);
     }
+    let owner_of = |g: usize| -> usize { owners[g] };
+    // Hellmann-Feynman: the density against the derivative of -Z/|r - R| with respect to R.
+    let hellmann_feynman: Vec<R> = if part == Part::Hartree {
+        vec![R::ZERO; 3 * atoms]
+    } else {
+        (0..atoms)
+            .into_par_iter()
+            .flat_map_iter(|b| {
+                let center = engine.grid.centers[b];
+                let z = engine.charges[b];
+                let mut acc = [R::ZERO; 3];
+                for k in 0..3 {
+                    acc[k] = chunked_sum((0..n).map(|g| {
+                        if cancel_own && owners[g] == b {
+                            return R::ZERO;
+                        }
+                        let p = engine.grid.points[g];
+                        let d = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+                        let r3 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).powf(1.5);
+                        -R::constant(z * d[k] / r3) * rho_total[g] * weights[g]
+                    }));
+                }
+                acc
+            })
+            .collect()
+    };
     // The field of each atom's share of the Hartree potential (the geometry derivative of the
     // multipole expansion) and the gradient of the total density.
     let fields = if only.is_some() || part == Part::OneBody {
@@ -527,6 +643,7 @@ fn gradient_of_terms<R: GridReal>(
     let mut overlap = vec![[Series::<R>::new(); 3]; m];
     let mut grid_term = vec![Series::<R>::new(); 3 * atoms];
     let distances = pair_distances(&engine.grid.centers);
+    let mut w_scratch = super::partition::WeightScratch::new(&distances);
     let half = R::constant(0.5);
     let mut first = 0;
     while first < np {
@@ -763,16 +880,22 @@ fn gradient_of_terms<R: GridReal>(
                     }
                 }
             }
-            if cell > R::ZERO {
-                let w0 = w / cell;
-                let dw = weight_derivatives(
+            if cell >= R::TINY
+                && super::partition::weight_derivatives_into(
                     &engine.grid.centers,
                     &distances,
                     engine.grid.points[p],
                     owner,
                     Some(owner),
-                );
-                for (b, d) in dw.iter().enumerate() {
+                    &mut w_scratch,
+                )
+            {
+                let w0 = if wedge.is_some() {
+                    w / cell
+                } else {
+                    engine.grid.weight_over_cell(p)
+                };
+                for (b, d) in w_scratch.values().iter().enumerate() {
                     for k in 0..3 {
                         grid_term[3 * b + k].add(w0 * R::constant(d[k]) * f_value[g]);
                     }

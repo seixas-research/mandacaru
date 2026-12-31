@@ -658,15 +658,6 @@ pub fn relaxed_embedded_spinor_densities<R: MolecularReal>(
     if integrals.atomic_hubbard.is_some() {
         return Err(unsupported("the force with DFT+U"));
     }
-    if model
-        .spinor_factorized
-        .as_deref()
-        .is_some_and(|f| f.truncation > 0.)
-    {
-        return Err(unsupported(
-            "the force of a truncated double-factorized model",
-        ));
-    }
     let functional = data.functional.as_str();
     let definition = mandacaru_models::functional(functional)?;
     let (omega, fraction) = definition.screened_exchange.unwrap_or((0., 0.));
@@ -822,6 +813,29 @@ pub fn relaxed_embedded_spinor_densities<R: MolecularReal>(
         }
     }
     let g = |q: usize, b: usize, c: usize, e: usize| rows.as_slice()[((q * t + b) * t + c) * t + e];
+    // A double-factorized model's energy is the dense one at the density with the response of its
+    // truncation, plus `offset`; the frozen block of the density is the input's.
+    let mut offset = R::ZERO;
+    let mut two = two;
+    if let Some(factorized) = model.spinor_factorized.as_deref() {
+        let (f, size) = (frozen.len(), active.len());
+        let factors = crate::spinor_pairs::PairSpectrum::new(ctx, size, |p, r, q, s| {
+            g(columns[f + p], f + q, f + r, f + s)
+        })?;
+        let mut inner = Vec::with_capacity(size.pow(4));
+        for k in 0..size.pow(4) {
+            let (a, b) = (k / (size * size * size), (k / (size * size)) % size);
+            let (c, e) = ((k / size) % size, k % size);
+            inner.push(two[(((f + a) * t + f + b) * t + f + c) * t + f + e]);
+        }
+        let (density, shift) = factors.density(ctx, factorized, &inner)?;
+        for (k, value) in density.into_iter().enumerate() {
+            let (a, b) = (k / (size * size * size), (k / (size * size)) % size);
+            let (c, e) = ((k / size) % size, k % size);
+            two[(((f + a) * t + f + b) * t + f + c) * t + f + e] = value;
+        }
+        offset = shift;
+    }
     let core_ao = atomic(&integrals.spinor_embedding_core()?);
     let h = basis_c.adjoint() * (&core_ao + &f_t - &f_a) * &basis_c;
 
@@ -844,6 +858,7 @@ pub fn relaxed_embedded_spinor_densities<R: MolecularReal>(
         }
     }
 
+    energy += offset;
     // `W_qp = 2 (generalized Fock)`, so that `dE = Re <W, kappa>` over the canonical basis.
     let mut w = Matrix::<R>::zeros(m2, m2);
     let h_one = Matrix::<R>::from_fn(m2, t, |q, b| h[(q, columns[b])]) * one.transpose();

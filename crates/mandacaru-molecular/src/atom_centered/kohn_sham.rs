@@ -275,14 +275,16 @@ pub(crate) fn nonlocal_engine<R: MolecularReal>(
         .iter()
         .map(|&z| Level::preset(0, z))
         .collect::<mandacaru_math::Result<Vec<_>>>()?;
-    let coarse = std::sync::Arc::new(crate::atom_centered::Engine::<R>::new(
-        &integrals.context,
-        &integrals.basis,
-        &engine.numbers,
-        &engine.grid.centers,
-        &levels,
-    )?
-    .with_charges(engine.charges.clone()));
+    let coarse = std::sync::Arc::new(
+        crate::atom_centered::Engine::<R>::new(
+            &integrals.context,
+            &integrals.basis,
+            &engine.numbers,
+            &engine.grid.centers,
+            &levels,
+        )?
+        .with_charges(engine.charges.clone()),
+    );
     held.push((KEY, coarse.clone()));
     Ok(coarse)
 }

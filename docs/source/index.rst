@@ -26,10 +26,8 @@ A first calculation
    from ase import Atoms
    from mandacaru import Mandacaru
 
-   atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[5, 5, 5])
-   atoms.center()
-   atoms.calc = Mandacaru(method="dft", xc="pbe",
-                          grid_spacing=0.35, trace=False)
+   atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]])
+   atoms.calc = Mandacaru(method="dft", xc="pbe", trace=False)
    print(atoms.get_potential_energy())  # eV
    print(atoms.get_forces())            # eV / angstrom
 

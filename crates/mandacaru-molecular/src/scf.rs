@@ -219,6 +219,8 @@ pub struct MeanField<R: MolecularReal = f64> {
     pub(crate) periodic_reference: Option<Arc<super::periodic::paw::PeriodicReference<R>>>,
     /// Implicit continuum solvation summary (present when solved with `solvent=...` on `NAO`).
     pub solvation: Option<mandacaru_periodic::solvation::SolvationState>,
+    /// Self-Interaction Correction summary (present when solved with `sic=...` on `NAO`).
+    pub sic: Option<crate::sic::SicReport>,
     _memory: Reservation,
 }
 pub(super) fn density<R: MolecularReal>(c: &Matrix<R>, n: usize) -> Matrix<R> {
@@ -1377,6 +1379,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             grid_wedge: xc.and_then(|_| self.atomic.as_ref()?.swept_group()),
             periodic_reference: None,
             solvation: self.solvent.as_ref().and_then(|s| s.last_state()),
+            sic: None,
             _memory: workspace,
         };
         state.fix_frame(self)?;

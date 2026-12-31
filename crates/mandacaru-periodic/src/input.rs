@@ -888,7 +888,11 @@ impl<R: crate::real::PeriodicReal> Crystal<R> {
         value["spinor"] = serde_json::json!(self.spinor);
         value["time_reversal"] = serde_json::json!(self.time_reversal);
         if let Some(core) = &self.core_tau {
-            value["core_tau"] = serde_json::json!(core.as_slice().iter().map(|x| x.report()).collect::<Vec<_>>());
+            value["core_tau"] = serde_json::json!(core
+                .as_slice()
+                .iter()
+                .map(|x| x.report())
+                .collect::<Vec<_>>());
         }
         for (key, buffer) in [
             ("blocks", &self.blocks),
@@ -920,7 +924,11 @@ impl<R: crate::real::PeriodicReal> Crystal<R> {
             ("xc_wave", &self.xc_wave),
             ("kerker", &self.kerker),
         ] {
-            value[key] = serde_json::json!(buffer.as_slice().iter().map(|x| x.report()).collect::<Vec<_>>());
+            value[key] = serde_json::json!(buffer
+                .as_slice()
+                .iter()
+                .map(|x| x.report())
+                .collect::<Vec<_>>());
         }
         // The file keeps one table of images per operation (the crystal holds only the affine
         // maps): the rows are written out here, one operation at a time.
@@ -1162,7 +1170,11 @@ impl Crystal {
             // The tolerance is per type: 1e-9 for float64, a few float32 epsilons of the
             // block scale for float32 blocks (a float32 file rounds each entry once).
             let tolerance = if precision == Precision::Float32 {
-                let scale = a.iter().chain(b.iter()).map(|v| v.norm()).fold(1., f64::max);
+                let scale = a
+                    .iter()
+                    .chain(b.iter())
+                    .map(|v| v.norm())
+                    .fold(1., f64::max);
                 32. * f64::from(f32::EPSILON) * scale
             } else {
                 1e-9

@@ -3,18 +3,48 @@
 
 `basis="NAO"`, the default basis of `Mandacaru`, selects an **all-electron numerical atomic orbital** basis:
 every function is a numerically tabulated radial part times a spherical harmonic,
-generated for each element by solving one-dimensional radial problems. Like every
-other family it carries no tabulated basis-set data.
+generated for each element by solving one-dimensional radial problems. For elements
+H–Rn ($Z = 1\text{–}86$), Mandacaru embeds a compact pre-optimized per-element recipe
+table (`tier="fast"`, `"standard"`, `"accurate"`) storing solid-state-calibrated valence
+cutoff radii and variationally optimized radial basis parameters trained on homonuclear
+dimers and heteronuclear oxides/hydrides; passing `tier="off"` (or non-default `size`,
+`energy_shift`, `onset`/`width`, `zeta_mode`, or `polarization_mode`) runs the live
+on-the-fly generator with no tabulated parameters.
 
 ```python
 from mandacaru import Mandacaru
 
-Mandacaru(method="rhf", basis={"name": "NAO", "size": "DZP", "onset": 3.0})
+Mandacaru(method="dft", xc="pbe", basis={"name": "NAO", "tier": "standard"})
 ```
 
-The dictionary accepts `size`, `diffuse`, `onset`, `width`, `scale`, `extra`,
-`linear_dependence_tol`, `tail_norm`, `valence_tail`, `reference_functional`, `points`, `r_max`,
-`integration_level` and `relativity`, and nothing else. `onset` and `width` are in ångström; `points` and
+The dictionary accepts `size`, `tier`, `diffuse`, `onset`, `width`, `energy_shift`, `zeta_mode`,
+`polarization_mode`, `split_norm`, `scale`, `extra`, `linear_dependence_tol`, `tail_norm`,
+`valence_tail`, `reference_functional`, `points`, `r_max`, `integration_level`, `relativity`,
+and `spin_orbit`, and nothing else.
+`tier` selects a pre-optimized recipe tier for $Z = 1\text{–}86$:
+- `"auto"` (default): selects `"standard"` for `size="DZP"` and `"accurate"` for `size="TZ2P"`
+  whenever `energy_shift=0.01`, `zeta_mode="hydrogenic"`, and `polarization_mode="hydrogenic"`
+  are kept at their defaults; falls back to the live generator for custom `size`, `energy_shift`,
+  `onset`/`width`, `zeta_mode`, or `polarization_mode`.
+- `"fast"`: Tier-1 (`DZP`-class) pre-optimized functions with $0.85\times$ tightened solid-state
+  cutoff radii for fast screening of large molecules and crystals.
+- `"standard"`: Tier-1 (`DZP`-class) pre-optimized functions with calibrated valence cutoffs
+  (skipping per-shell Brent searches at runtime).
+- `"accurate"`: Tier-1 + Tier-2 (`TZ2P`-class) pre-optimized functions for near-complete-basis
+  accuracy.
+- `"off"`: disables the embedded recipe table and runs the on-the-fly heuristic generator.
+
+`onset` and `width` are in ångström; in live mode `energy_shift=0.01` eV
+builds per-shell smooth $C^\infty$ confining radii by raising each valence shell's
+reference-atom eigenvalue by `energy_shift` (while protecting deep core shells at
+$\min(\Delta E, 10^{-4}\text{ eV})$). Passing `energy_shift=None` (or explicit `onset`/`width`) reverts to the legacy fixed-box confinement.
+`zeta_mode` selects `"hydrogenic"` (default, placing a 1-node `(n+1, l)` 2nd zeta in `DZ`/`DZP`
+and a contracted nodeless `(n, l)` 3rd zeta in `TZ`/`TZ2P`) or
+`"split_valence"` (with `split_norm`, default `0.25`), and `polarization_mode` selects
+`"hydrogenic"` (default, placing each polarization shell at its parent valence shell's mean radius
+and confinement cutoff wall—e.g. $4f$ inherits the compact $3d$ wall and $5g$ inherits the $4f$
+wall) or `"perturbative"` (core-projected Sternheimer dipole response working across the entire
+periodic table, including $4s\to 4p$ and $6s\to 6p$ above occupied $p$ core shells). `points` and
 `r_max` set the radial grid of the reference atom (a heavy element gets more
 points automatically, so that the 1s core, of width $1/Z$, spans several steps: $Z h \le 0.05$,
 which leaves oxygen and lighter atoms at 4000 points; at $Z h \le 0.1$ the energy of zinc in the
@@ -40,15 +70,18 @@ bond example uses; through `Mandacaru` with ASE
 and 0.016 and 0.011 Å (`TZ2P`) when the reference atom of a PBE calculation became the scalar-relativistic
 PBE atom instead of the local-density one (2.332, 2.134, 2.276 and 2.118 Å before); NaCl, which is not
 relativistic, did not move.
-`relativity="scalar"` is a scalar-relativistic calculation. The shells of the reference atom come
-from its scalar-relativistic radial equation, and the kinetic operator of the molecule or crystal
-is the atomic ZORA operator $T = \tfrac12\,\mathbf p\cdot k(\mathbf r)\,\mathbf p$ with
-$k = 1/(1 - V_\mathrm{at}/2c^2)$, where $V_\mathrm{at}$ is the superposition of the free atoms'
-effective potentials (their lattice images in a crystal), so there is no gauge problem of the full
-potential. The matrix is formed on the atom-centered grid; forces and stress differentiate the
-kernel through the atom positions analytically, in `float64` and `float32`. The kinetic energy
-density of a meta-GGA stays the plain one. The default `"none"` is the Schrödinger atom and is
-unchanged. Unscaled ZORA overbinds the core (zinc: the relativistic lowering of the total energy is 25 Ha
+`relativity="auto"` (the default) automatically enables scalar-relativistic atomic ZORA
+uniformly across all atoms whenever the geometry contains any element with $Z \ge 37$ (fifth row
+and heavier: Rb–Lr), while keeping lighter geometries ($Z \le 36$) non-relativistic. Passing
+`relativity="scalar"` or `relativity="none"` overrides the automatic rule explicitly. Under
+scalar relativity, the shells of the reference atom come from its scalar-relativistic radial
+equation, and the kinetic operator of the molecule or crystal is the atomic ZORA operator
+$T = \tfrac12\,\mathbf p\cdot k(\mathbf r)\,\mathbf p$ with $k = 1/(1 - V_\mathrm{at}/2c^2)$,
+where $V_\mathrm{at}$ is the superposition of the free atoms' effective potentials (their lattice
+images in a crystal), so there is no gauge problem of the full potential. The matrix is formed on
+the atom-centered grid; forces and stress differentiate the kernel through the atom positions
+analytically, in `float64` and `float32`. The kinetic energy density of a meta-GGA stays the plain
+one. Unscaled ZORA overbinds the core (zinc: the relativistic lowering of the total energy is 25 Ha
 against 17 Ha from the radial equation); the excess is a constant of the atom, so use differences
 (bond lengths, binding energies) between runs of one setting, not absolute total energies.
 
@@ -76,8 +109,10 @@ functions that partition space among the atoms. The nuclear attraction is
 integrated against the exact $-Z/r$. The Hartree potential is a **partitioned
 multipole** expansion: the density is split by the cell functions, each part is
 expanded in real spherical harmonics about its atom, the radial Poisson equation
-of every $(l, m)$ is solved on that atom's radial nodes, and the potential at any
-point sums the interpolated radial functions, at every point and for every atom.
+of every $(l, m)$ is solved in parallel on that atom's radial nodes, and the
+potential at any point sums the interpolated radial functions (switching to the
+exact exterior $r^{-(l+1)}$ multipole expansion with per-$l$ radial tail
+screening at large distance for fast analytic forces and stress).
 `integration_level` (0 coarse, 1
 default, 2 fine) sets the radial and angular sizes and the highest multipole.
 `Mandacaru(grid_spacing=...)` is ignored for this basis: no uniform grid is built

@@ -1236,49 +1236,132 @@ where
             30
         };
         let rmm = uses_rmm(options, iteration, residual.report())?;
-        let mut own_levels: Vec<Vec<R>> = Vec::with_capacity(owned.len());
+        let owned_ks: Vec<usize> = owned.clone().collect();
+        let lanes = ctx.lanes(mandacaru_math::Level::Kpts, owned_ks.len());
+        let mut own_levels: Vec<Vec<R>> = Vec::with_capacity(owned_ks.len());
         let mut worst = R::ZERO;
-        let solved: Result<()> = (|| {
-            for k in owned.clone() {
-                let start = &mut vectors[k];
-                let mut operator = SpinorOperator::new(
-                    ctx,
-                    basis.sphere(k),
-                    basis.kinetic(k),
-                    projections.matrix(k),
-                    &couple,
-                    &operators.augmentation,
-                    spin_orbit.as_ref().map(|term| (term, k)),
-                    correction.as_ref(),
-                    &potential,
-                    fc,
-                    &mut fft,
-                )?;
-                if let Some(built) = &fock {
-                    operator = operator.with_exchange(&built.compressed[k]);
+        let solved: Result<()> = if lanes <= 1 {
+            (|| {
+                for &k in &owned_ks {
+                    let start = &mut vectors[k];
+                    let mut operator = SpinorOperator::new(
+                        ctx,
+                        basis.sphere(k),
+                        basis.kinetic(k),
+                        projections.matrix(k),
+                        &couple,
+                        &operators.augmentation,
+                        spin_orbit.as_ref().map(|term| (term, k)),
+                        correction.as_ref(),
+                        &potential,
+                        fc,
+                        &mut fft,
+                    )?;
+                    if let Some(built) = &fock {
+                        operator = operator.with_exchange(&built.compressed[k]);
+                    }
+                    if let Some(v_tau) = kinetic {
+                        let momenta = basis.momenta(k).ok_or_else(|| {
+                            invalid("the basis holds no k + G for the meta-GGA operator")
+                        })?;
+                        operator = operator.with_kinetic_potential(v_tau, momenta);
+                    }
+                    let solution = solve_bands(ctx, &mut operator, start, &eigen_options, rmm)?;
+                    if solution.stop == Stop::Stagnated {
+                        return Err(invalid(format!(
+                            "the eigensolver stagnated at k-point {k} in iteration {iteration}"
+                        )));
+                    }
+                    for &r in &solution.residuals {
+                        if r > worst {
+                            worst = r;
+                        }
+                    }
+                    own_levels.push(solution.values.clone());
+                    *start = solution.vectors;
                 }
-                if let Some(v_tau) = kinetic {
-                    let momenta = basis.momenta(k).ok_or_else(|| {
-                        invalid("the basis holds no k + G for the meta-GGA operator")
-                    })?;
-                    operator = operator.with_kinetic_potential(v_tau, momenta);
+                Ok(())
+            })()
+        } else {
+            (|| {
+                struct Lane<'a, R: PeriodicReal> {
+                    fft: Fft3<R>,
+                    points: Vec<(usize, &'a mut DMatrix<Complex<R>>)>,
+                    done: Vec<(usize, Vec<R>, R)>,
                 }
-                let solution = solve_bands(ctx, &mut operator, start, &eigen_options, rmm)?;
-                if solution.stop == Stop::Stagnated {
-                    return Err(invalid(format!(
-                        "the eigensolver stagnated at k-point {k} in iteration {iteration}"
-                    )));
+                let shape = medium.grid.index.shape();
+                let mut work: Vec<Lane<'_, R>> = Vec::with_capacity(lanes);
+                for _ in 0..lanes {
+                    work.push(Lane {
+                        fft: Fft3::<R>::new(ctx, shape)?,
+                        points: Vec::new(),
+                        done: Vec::new(),
+                    });
                 }
-                for &r in &solution.residuals {
-                    if r > worst {
-                        worst = r;
+                for (k, start) in vectors.iter_mut().enumerate() {
+                    if owned.contains(&k) {
+                        work[(k - owned.start) % lanes].points.push((k, start));
                     }
                 }
-                own_levels.push(solution.values.clone());
-                *start = solution.vectors;
-            }
-            Ok(())
-        })();
+                ctx.run_lanes(mandacaru_math::Level::Kpts, &mut work, |_, lane| {
+                    let Lane { fft, points, done } = lane;
+                    for (k, start) in points.iter_mut() {
+                        let k = *k;
+                        let mut operator = SpinorOperator::new(
+                            ctx,
+                            basis.sphere(k),
+                            basis.kinetic(k),
+                            projections.matrix(k),
+                            &couple,
+                            &operators.augmentation,
+                            spin_orbit.as_ref().map(|term| (term, k)),
+                            correction.as_ref(),
+                            &potential,
+                            fc,
+                            fft,
+                        )?;
+                        if let Some(built) = &fock {
+                            operator = operator.with_exchange(&built.compressed[k]);
+                        }
+                        if let Some(v_tau) = kinetic {
+                            let momenta = basis.momenta(k).ok_or_else(|| {
+                                invalid("the basis holds no k + G for the meta-GGA operator")
+                            })?;
+                            operator = operator.with_kinetic_potential(v_tau, momenta);
+                        }
+                        let solution = solve_bands(ctx, &mut operator, start, &eigen_options, rmm)?;
+                        if solution.stop == Stop::Stagnated {
+                            return Err(invalid(format!(
+                                "the eigensolver stagnated at k-point {k} in iteration {iteration}"
+                            )));
+                        }
+                        let k_worst = solution.residuals.iter().copied().fold(R::ZERO, |a, b| {
+                            if b > a {
+                                b
+                            } else {
+                                a
+                            }
+                        });
+                        done.push((k, solution.values, k_worst));
+                        **start = solution.vectors;
+                    }
+                    Ok(())
+                })?;
+                let mut found: Vec<Option<Vec<R>>> = vec![None; owned.len()];
+                for lane in work {
+                    for (k, vals, k_worst) in lane.done {
+                        if k_worst > worst {
+                            worst = k_worst;
+                        }
+                        found[k - owned.start] = Some(vals);
+                    }
+                }
+                for row in found {
+                    own_levels.push(row.ok_or_else(|| invalid("a k-point was not solved"))?);
+                }
+                Ok(())
+            })()
+        };
         // A rank that failed must not leave the others waiting in the gather.
         ranks.together(solved)?;
         let flat: Vec<R> = own_levels.iter().flatten().copied().collect();

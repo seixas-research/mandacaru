@@ -1602,7 +1602,19 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             let mut starts: Vec<(Vec<Matrix<R>>, Vec<Vec<R>>)> = match warm_start {
                 Some(pair) => vec![pair],
                 None => {
-                    let (core_levels, core) = mandacaru_math::linalg::eigen(h.clone())?;
+                    let h_start = self
+                        .atomic
+                        .as_ref()
+                        .filter(|e| e.sap_guess_enabled())
+                        .and_then(|e| e.sap_fock())
+                        .map(|f_ao| {
+                            let f_orth = &self.lowdin.transpose() * f_ao * &self.lowdin;
+                            self.fock_hermitian(Matrix::<R>::from_fn(m, m, |i, j| {
+                                Complex::new(f_orth[(i, j)], R::ZERO)
+                            }))
+                        })
+                        .unwrap_or_else(|| h.clone());
+                    let (core_levels, core) = mandacaru_math::linalg::eigen(h_start)?;
                     vec![(vec![core; channels], vec![core_levels; channels])]
                 }
             };

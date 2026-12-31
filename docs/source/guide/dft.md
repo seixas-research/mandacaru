@@ -107,10 +107,23 @@ rejected.
 | --- | --- |
 | `lda` | Slater exchange and continuous Perdew–Zunger correlation |
 | `pbe` | PBE exchange and correlation, with the Perdew–Wang uniform-gas reference |
+| `rpbe` | Revised PBE (Hammer–Hansen–Nørskov) exchange with PBE correlation |
+| `pbesol` | PBEsol solid-state exchange and correlation |
 | `r2scan` | Spin-resolved r²SCAN exchange and correlation with kinetic-density response |
+| `pbe0` | Global hybrid (25% exact exchange, 75% PBE exchange, PBE correlation) |
 | `hse06` | Exchange-hole semilocal contribution and 25% screened exact exchange, with screening 0.11 Bohr⁻¹ |
-| `pbe+rvv10` | PBE plus native rVV10 correlation, with b = 6.3 |
-| `r2scan+rvv10` | r²SCAN plus native rVV10 correlation, with b = 11.95 |
+| `b3lyp` | Three-parameter hybrid (20% exact exchange, Becke88, VWN/LYP correlation) |
+| `b2plyp`, `pbe0-dh`, `hse06-dh` | Double-hybrid functionals combining hybrid SCF with PT2 correlation |
+| `pbe+rvv10` | PBE plus native rVV10 nonlocal correlation, with b = 6.3 |
+| `r2scan+rvv10` | r²SCAN plus native rVV10 nonlocal correlation, with b = 11.95 |
+
+Dispersion corrections are also available via `vdw="ts"`, `"mbd"`, and `"mbd-nl"`. On `float64`
+`NAO` runs, SCF defaults to the superposition-of-atomic-potentials initial guess
+(`initial_guess="sap"`), Resta preconditioning (`preconditioner="resta"`, alongside `"kerker"`,
+`"thomas-fermi"`, `"herbst-levitt"`, and `"herbst-levitt-hybrid"`) on semilocal crystals,
+Gygi–Baldereschi exact-exchange divergence treatment (`exxdiv_treatment="gygi-baldereschi"`) on
+3D periodic hybrids, and automatic promotion from direct diagonalization to sparse `"pexsi"` on
+large $\Gamma$-point smeared supercells ($m \ge 1000$).
 
 The point kernels compute an energy per volume and its seven partials with
 respect to the two spin densities, three density-gradient contractions and two
@@ -488,6 +501,46 @@ the `kpts` level, and the hybrid exchange of the SCF runs on the `kpts` and `ban
 The forces and stress, the setup's k-point loop and the post-processing still run on all
 the processors as one task, whatever `kpts` and `bands` say.
 
+## Self-Interaction Correction (PZ-SIC, FLO-SIC, and LSIC)
+
+For molecular Kohn–Sham calculations (`method="dft"`) with the all-electron `NAO` basis and
+semilocal functionals (LDA, GGA, and meta-GGA), `sic=` removes one-electron self-interaction
+error orbital by orbital for both restricted (RKS) and spin-polarized (UKS) states:
+
+$$E_{\text{DFT-SIC}} = E_{\text{DFT}}[\rho^\alpha, \rho^\beta] - \alpha_{\text{SIC}} \sum_{i,\sigma} \left( E_H[\rho_{i\sigma}] + E_{\text{xc}}[\rho_{i\sigma}, 0] \right)$$
+
+Three selectable formulations are provided:
+
+- **Perdew–Zunger SIC (`sic=True` or `sic="pz"`):** Initializes localized orbitals via
+  Pipek–Mezey (`"pipek-mezey"`) or Foster–Boys (`"boys"`), then minimizes $E_{\text{DFT-SIC}}$
+  over occupied-subspace unitary rotations using Cayley-transform Riemannian L-BFGS until the
+  Pederson condition $\langle \phi_{i\sigma} | V_{i\sigma}^{\text{SIC}} - V_{j\sigma}^{\text{SIC}} | \phi_{j\sigma} \rangle = 0$
+  vanishes, coupled to an outer Unified-Hamiltonian SCF loop with Pulay DIIS. Canonical SIC
+  eigenvalues are obtained by diagonalizing the symmetrized Lagrange multiplier matrix
+  $\lambda_{ij}^\sigma = \langle \phi_{i\sigma} | \hat{h}_{\text{KS}}^\sigma + V_{j\sigma}^{\text{SIC}} | \phi_{j\sigma} \rangle$,
+  dramatically improving HOMO ionization potentials.
+- **Fermi–Löwdin Orbital SIC (`sic="flo"`):** Parameterizes unitarily invariant, size-extensive
+  localized orbitals via Fermi Orbital Descriptors (FODs) $\{\mathbf{a}_{i\sigma}\}$ followed by
+  symmetric Löwdin orthogonalization ($S^{-1/2}$). FODs are seeded automatically from Boys
+  centroids (or provided via `fods` in Å / `fods_bohr` in Bohr) and optimized with closed-form
+  analytical FOD gradients using L-BFGS with FIRE fallback (`fod_optimizer="lbfgs"` or `"fire"`).
+- **Local SIC (`sic="lsic"` or `sic={"lsic": True, ...}`):** Weights orbital self-interaction
+  energies and exact fixed-$z$ adjoint Hartree + XC potentials pointwise by the iso-orbital
+  indicator $z_\sigma(\mathbf{r})^p = (\tau_\sigma^W(\mathbf{r}) / \tau_\sigma(\mathbf{r}))^p$
+  (in `"post-scf"` default mode or quasi-self-consistent `"scf"` mode), preserving exact
+  one-electron cancellation ($z_\sigma \equiv 1$ for H and $\text{H}_2^+$) while mitigating
+  PZ-SIC over-correction in multi-electron bonding regions.
+
+```python
+from ase.build import molecule
+from mandacaru import Mandacaru
+
+water = molecule("H2O")
+water.calc = Mandacaru(method="dft", xc="pbe", basis="NAO", sic="flo")
+energy = water.get_potential_energy()
+info = water.calc.native_reference.sic_info()
+```
+
 ## Dispersion correction
 
 `vdw="ts"` adds the Tkatchenko-Scheffler pairwise dispersion correction, with
@@ -537,3 +590,9 @@ the rVV10 nonlocal correlation functional described above (`pbe+rvv10` or
   [doi:10.1088/0953-8984/28/4/045201](https://doi.org/10.1088/0953-8984/28/4/045201).
 - Gould, Lebègue, Ángyán and Bučko, *Journal of Chemical Theory and Computation* **12**, 5920 (2016),
   [doi:10.1021/acs.jctc.6b00925](https://doi.org/10.1021/acs.jctc.6b00925).
+- Pederson, Ruzsinszky and Perdew, *Journal of Chemical Physics* **140**, 121103 (2014),
+  [doi:10.1063/1.4869581](https://doi.org/10.1063/1.4869581).
+- Pederson, *Journal of Chemical Physics* **142**, 064112 (2015),
+  [doi:10.1063/1.4907592](https://doi.org/10.1063/1.4907592).
+- Zope, Yamamoto, Diaz, Baruah, Peralta, Jackson, Santra and Perdew, *Journal of Chemical Physics* **151**, 214108 (2019),
+  [doi:10.1063/1.5129533](https://doi.org/10.1063/1.5129533).

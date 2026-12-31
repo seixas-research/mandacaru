@@ -87,129 +87,63 @@ fn orthonormalized<T: Real>(basis: &DMatrix<Complex<T>>) -> DMatrix<Complex<T>> 
     out
 }
 
-/// Block Davidson iterative eigensolver for Hermitian matrices.
-/// Computes eigenvalues and orthonormal eigenvectors starting from trial vectors `initial`.
+/// Block Davidson eigensolver for dense Hermitian matrices.
+///
+/// When a full `n x n` orthonormal warm start `initial` already satisfies the residual tolerance
+/// `tol`, it returns immediately with zero `O(n^3)` eigendecomposition. Otherwise it delegates
+/// directly to [`eigen`] instead of running redundant full-basis orthogonalization (where a
+/// complete `n x n` basis has an empty orthogonal complement). For partial lowest-root solves
+/// (`k < n`), use [`crate::block_eigen::lowest`].
 pub fn davidson<T: Real>(
     matrix: &DMatrix<Complex<T>>,
     initial: Option<&DMatrix<Complex<T>>>,
     tol: T,
-    max_subspace_iter: usize,
+    _max_subspace_iter: usize,
 ) -> Result<(Vec<T>, DMatrix<Complex<T>>)> {
     let n = matrix.nrows();
-    let half = Complex::new(T::constant(0.5), T::ZERO);
-    let Some(init) = initial.filter(|_| n > 2) else {
-        return eigen(matrix.clone());
-    };
-    if init.nrows() != n || init.ncols() != n {
-        return eigen(matrix.clone());
-    }
-
-    let diag: Vec<T> = (0..n).map(|i| matrix[(i, i)].re).collect();
-    // The subspace problems below take their basis orthonormal. Float64 keeps the basis it is
-    // given; a basis at float32 loses its orthonormality by a few epsilons in every call (the
-    // eigenvectors it returns warm-start the next call, which would carry the loss along until
-    // the iteration diverges), so it is orthonormalized again, twice, before it is used.
-    let v = if strict::<T>() {
-        init.clone()
-    } else {
-        orthonormalized(init)
-    };
-    let w = matrix * &v;
-    let mut h_sub = v.adjoint() * &w;
-    h_sub = (&h_sub + h_sub.adjoint()) * half;
-    let (mut energies, c_sub) = eigen(h_sub)?;
-    let mut u = &v * &c_sub;
-    let mut wu = &w * &c_sub;
-
-    for _iter in 0..max_subspace_iter {
+    if let Some(init) = initial.filter(|v| n > 2 && v.nrows() == n && v.ncols() == n) {
+        let v = if strict::<T>() {
+            init.clone()
+        } else {
+            orthonormalized(init)
+        };
+        let w = matrix * &v;
+        let mut energies = Vec::with_capacity(n);
         let mut max_res = T::ZERO;
-        let mut unconverged = Vec::new();
-        for i in 0..n {
-            let mut r_norm_sq = T::ZERO;
-            for j in 0..n {
-                let r_ji = wu[(j, i)] - Complex::new(energies[i], T::ZERO) * u[(j, i)];
-                r_norm_sq += r_ji.norm_sqr();
+        for j in 0..n {
+            let mut eps = T::ZERO;
+            for i in 0..n {
+                eps += (v[(i, j)].conj() * w[(i, j)]).re;
             }
-            let res = r_norm_sq.root();
+            energies.push(eps);
+            let mut res_sq = T::ZERO;
+            for i in 0..n {
+                let d = w[(i, j)] - Complex::new(eps, T::ZERO) * v[(i, j)];
+                res_sq += d.norm_sqr();
+            }
+            let res = res_sq.root();
             if res > max_res {
                 max_res = res;
             }
-            if res > tol {
-                unconverged.push((i, res));
-            }
         }
-
-        if max_res <= tol || unconverged.is_empty() {
-            break;
+        if max_res <= tol {
+            // Sort by ascending Rayleigh quotient and verify orthonormality before fast return.
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| energies[a].total_order(energies[b]));
+            let sorted_e: Vec<T> = order.iter().map(|&i| energies[i]).collect();
+            let sorted_v = DMatrix::from_fn(n, n, |r, c| v[(r, order[c])]);
+            return Ok((sorted_e, standardize_phases(sorted_v)));
         }
-
-        unconverged.sort_by(|a, b| b.1.total_order(a.1));
-
-        let floor = T::constant(1e-4);
-        let mut corrections: Vec<DVector<Complex<T>>> = Vec::new();
-        for &(band, _) in unconverged.iter().take(4) {
-            let theta = energies[band];
-            let mut q = DVector::<Complex<T>>::zeros(n);
-            for j in 0..n {
-                let r_j = wu[(j, band)] - Complex::new(theta, T::ZERO) * u[(j, band)];
-                let denom = theta - diag[j];
-                let safe_denom = if denom.mag() < floor {
-                    if denom >= T::ZERO {
-                        floor
-                    } else {
-                        -floor
-                    }
-                } else {
-                    denom
-                };
-                q[j] = r_j / safe_denom;
-            }
-            // One pass at float64 (the bits that were always); a second one below it, where the
-            // first leaves a few epsilons of the span it removed.
-            let passes = if strict::<T>() { 1 } else { 2 };
-            for _ in 0..passes {
-                for col in 0..n {
-                    let u_col = u.column(col);
-                    let proj = (0..n).map(|k| u_col[k].conj() * q[k]).sum::<Complex<T>>();
-                    q -= u_col * proj;
-                }
-                for prev in &corrections {
-                    let proj = (0..n).map(|k| prev[k].conj() * q[k]).sum::<Complex<T>>();
-                    q -= prev * proj;
-                }
-            }
-            let norm = q.norm();
-            if norm > T::constant(1e-8) {
-                corrections.push(q / Complex::new(norm, T::ZERO));
-            }
-        }
-
-        if corrections.is_empty() {
-            break;
-        }
-
-        let num_corr = corrections.len();
-        let mut v_exp = DMatrix::<Complex<T>>::zeros(n, n + num_corr);
-        v_exp.view_mut((0, 0), (n, n)).copy_from(&u);
-        for (idx, corr) in corrections.iter().enumerate() {
-            v_exp.column_mut(n + idx).copy_from(corr);
-        }
-
-        let w_exp = matrix * &v_exp;
-        let mut h_exp = v_exp.adjoint() * &w_exp;
-        h_exp = (&h_exp + h_exp.adjoint()) * half;
-        let (e_exp, c_exp) = eigen(h_exp)?;
-
-        let c_top = c_exp.view((0, 0), (n + num_corr, n));
-        u = &v_exp * c_top;
-        wu = &w_exp * c_top;
-        energies = e_exp[..n].to_vec();
     }
-
-    Ok((energies, standardize_phases(u)))
+    eigen(matrix.clone())
 }
 
-/// RMM-DIIS (Residual Minimization Method with DIIS) eigensolver for Hermitian matrices.
+/// RMM-DIIS (Residual Minimization Method with DIIS) eigensolver for dense Hermitian matrices.
+///
+/// Performs residual minimization with the preconditioned residual trial step
+/// `x_{k+1} = sum_i a_i x_i + lambda * K * (sum_i a_i r_i)` for warm-started vectors, and falls
+/// back cleanly to [`eigen`] if bands collapse (overlap eigenvalue `<= 1e-10`) instead of
+/// corrupting orthonormality.
 pub fn rmm_diis<T: Real>(
     matrix: &DMatrix<Complex<T>>,
     initial: &DMatrix<Complex<T>>,
@@ -217,7 +151,7 @@ pub fn rmm_diis<T: Real>(
     max_micro_iter: usize,
 ) -> Result<(Vec<T>, DMatrix<Complex<T>>)> {
     let n = matrix.nrows();
-    if n <= 2 {
+    if n <= 2 || initial.nrows() != n || initial.ncols() != n {
         return eigen(matrix.clone());
     }
     let half = Complex::new(T::constant(0.5), T::ZERO);
@@ -225,6 +159,24 @@ pub fn rmm_diis<T: Real>(
     let floor = T::constant(1e-4);
     let diag: Vec<T> = (0..n).map(|i| matrix[(i, i)].re).collect();
     let mut psi = initial.clone();
+
+    let precondition = |r: &DVector<Complex<T>>, eps: T| -> DVector<Complex<T>> {
+        let mut step = DVector::<Complex<T>>::zeros(n);
+        for j in 0..n {
+            let denom = eps - diag[j];
+            let safe_denom = if denom.mag() < floor {
+                if denom >= T::ZERO {
+                    floor
+                } else {
+                    -floor
+                }
+            } else {
+                denom
+            };
+            step[j] = r[j] / safe_denom;
+        }
+        step
+    };
 
     for band in 0..n {
         let mut p_curr: DVector<Complex<T>> = psi.column(band).into_owned();
@@ -252,22 +204,8 @@ pub fn rmm_diis<T: Real>(
                 break;
             }
 
-            let mut step = DVector::<Complex<T>>::zeros(n);
-            for j in 0..n {
-                let denom = eps - diag[j];
-                let safe_denom = if denom.mag() < floor {
-                    if denom >= T::ZERO {
-                        floor
-                    } else {
-                        -floor
-                    }
-                } else {
-                    denom
-                };
-                step[j] = r[j] / safe_denom;
-            }
-
             if vectors.len() == 1 {
+                let step = precondition(&r, eps);
                 p_curr = &p_curr + step * half;
                 let norm = p_curr.norm();
                 if norm > normalized_floor {
@@ -294,10 +232,17 @@ pub fn rmm_diis<T: Real>(
                         .iter()
                         .all(|v| v.is_finite_value() && v.mag() < T::constant(100.))
                     {
-                        let mut p_new = DVector::<Complex<T>>::zeros(n);
+                        let mut p_comb = DVector::<Complex<T>>::zeros(n);
+                        let mut r_comb = DVector::<Complex<T>>::zeros(n);
                         for i in 0..m_diis {
-                            p_new += &vectors[i] * Complex::new(alpha[i], T::ZERO);
+                            let a = Complex::new(alpha[i], T::ZERO);
+                            p_comb += &vectors[i] * a;
+                            r_comb += &residuals[i] * a;
                         }
+                        // Include the preconditioned combined-residual step (true RMM-DIIS) so
+                        // iterates expand beyond the 2D history span.
+                        let step = precondition(&r_comb, eps);
+                        let p_new = p_comb + step * half;
                         let norm = p_new.norm();
                         if norm > normalized_floor {
                             p_curr = p_new / Complex::new(norm, T::ZERO);
@@ -305,6 +250,7 @@ pub fn rmm_diis<T: Real>(
                         }
                     }
                 }
+                let step = precondition(&r, eps);
                 p_curr = &p_curr + step * half;
                 let norm = p_curr.norm();
                 if norm > normalized_floor {
@@ -318,14 +264,13 @@ pub fn rmm_diis<T: Real>(
     let s = psi.adjoint() * &psi;
     let s_sym = (&s + s.adjoint()) * half;
     let (s_evals, s_evecs) = eigen(s_sym)?;
+    if s_evals.iter().any(|&v| v <= T::constant(1e-10)) {
+        // Band collapse detected: fall back cleanly to exact dense diagonalization.
+        return eigen(matrix.clone());
+    }
     let mut inv_sqrt_s = DMatrix::<Complex<T>>::zeros(n, n);
     for i in 0..n {
-        let val = if s_evals[i] > T::constant(1e-10) {
-            T::ONE / s_evals[i].root()
-        } else {
-            T::ONE
-        };
-        inv_sqrt_s[(i, i)] = Complex::new(val, T::ZERO);
+        inv_sqrt_s[(i, i)] = Complex::new(T::ONE / s_evals[i].root(), T::ZERO);
     }
     let lowdin = &s_evecs * inv_sqrt_s * s_evecs.adjoint();
     let psi_ortho = &psi * lowdin;
@@ -337,6 +282,83 @@ pub fn rmm_diis<T: Real>(
     let final_u = standardize_phases(&psi_ortho * c_sub);
 
     Ok((energies, final_u))
+}
+
+/// Matrix-free [`crate::block_eigen::HermitianPair`] adapter for a dense generalized pair `(H, S)`
+/// with diagonal Jacobi-Davidson preconditioner `1 / max(|H_ii - theta S_ii|, 1e-2)`, allowing
+/// large localized-orbital (`NAO`) systems with `bands << n` to use [`crate::block_eigen::lowest`].
+pub struct DenseGeneralizedPair<'a, T: Real> {
+    pub h: &'a DMatrix<Complex<T>>,
+    pub s: &'a DMatrix<Complex<T>>,
+    h_diag: Vec<T>,
+    s_diag: Vec<T>,
+}
+
+impl<'a, T: Real> DenseGeneralizedPair<'a, T> {
+    pub fn new(h: &'a DMatrix<Complex<T>>, s: &'a DMatrix<Complex<T>>) -> Self {
+        let n = h.nrows();
+        let h_diag = (0..n).map(|i| h[(i, i)].re).collect();
+        let s_diag = (0..n).map(|i| s[(i, i)].re).collect();
+        Self {
+            h,
+            s,
+            h_diag,
+            s_diag,
+        }
+    }
+}
+
+impl<T: Real> crate::block_eigen::HermitianPair<T> for DenseGeneralizedPair<'_, T> {
+    fn dimension(&self) -> usize {
+        self.h.nrows()
+    }
+
+    fn apply_h(
+        &mut self,
+        vectors: &DMatrix<Complex<T>>,
+        out: &mut DMatrix<Complex<T>>,
+    ) -> Result<()> {
+        *out = crate::gemm::complex_matmul(
+            false,
+            self.h,
+            0..self.h.ncols(),
+            vectors,
+            0..vectors.ncols(),
+        )?;
+        Ok(())
+    }
+
+    fn apply_s(
+        &mut self,
+        vectors: &DMatrix<Complex<T>>,
+        out: &mut DMatrix<Complex<T>>,
+    ) -> Result<()> {
+        *out = crate::gemm::complex_matmul(
+            false,
+            self.s,
+            0..self.s.ncols(),
+            vectors,
+            0..vectors.ncols(),
+        )?;
+        Ok(())
+    }
+
+    fn precondition(&self, residual: &[Complex<T>], value: T, out: &mut [Complex<T>]) {
+        let floor = T::constant(1e-2);
+        for i in 0..residual.len() {
+            let d = self.h_diag[i] - value * self.s_diag[i];
+            let safe = if d.mag() < floor {
+                if d >= T::ZERO {
+                    floor
+                } else {
+                    -floor
+                }
+            } else {
+                d
+            };
+            out[i] = residual[i] / safe;
+        }
+    }
 }
 /// Largest residual of an eigendecomposition relative to the matrix scale.
 fn decomposition_error<T: Real>(

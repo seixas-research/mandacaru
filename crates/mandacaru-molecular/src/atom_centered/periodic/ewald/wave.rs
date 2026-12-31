@@ -541,7 +541,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     q
                 })
                 .collect();
-            let values = self.adjoint_finish(grid, (&ops, &ylm), t, &qbar, None, nb2);
+            let values = self.adjoint_finish(grid, (ops, &ylm), t, &qbar, None, nb2);
             for (g, v) in values.iter().enumerate() {
                 for b in 0..nb {
                     out.0[(p0 + b, g)] = v[b];

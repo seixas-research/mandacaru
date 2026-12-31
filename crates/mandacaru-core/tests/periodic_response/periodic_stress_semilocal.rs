@@ -122,9 +122,9 @@ fn what_is_not_differentiated_yet_raises_with_its_cause() {
     };
     {
         let (what, edit) = (
-        "hybrid",
-        Box::new(|l: &mut _| set(l, "hse06")) as Box<dyn Fn(&mut _)>,
-    );
+            "hybrid",
+            Box::new(|l: &mut _| set(l, "hse06")) as Box<dyn Fn(&mut _)>,
+        );
         match refused(&*edit) {
             Err(Error::Unsupported(message)) => {
                 assert!(

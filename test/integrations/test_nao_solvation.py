@@ -87,7 +87,9 @@ def test_nao_periodic_implicit_solvation_and_electrolyte(tmp_path):
     assert e_solv < e_vac
     forces = solv.get_forces()
     assert forces.shape == (3, 3) and np.all(np.isfinite(forces))
-    assert "[IMPLICIT SOLVATION]" in log_path.read_text()
+    written = log_path.read_text()
+    assert "[IMPLICIT SOLVATION]" in written
+    assert "box_grid: " in written and "coarser than" not in written
     solv.calc.close()
 
 
@@ -195,3 +197,13 @@ def test_molecular_non_nao_refuses_solvent_cleanly():
     with pytest.raises(NotImplementedError, match="NAO"):
         h2.get_potential_energy()
     h2.calc.close()
+
+
+def test_solvent_box_at_its_point_cap_warns():
+    """Two hydrogen molecules 9 A apart need more than 64 points at 0.40 Bohr along z."""
+    atoms = Atoms("H4", positions=[[0.0, 0.0, 0.0], [0.0, 0.0, 0.9], [0.0, 0.0, 9.0], [0.0, 0.0, 9.9]])
+    atoms.calc = Mandacaru(method="dft", xc="pbe", basis=BASIS, solvent="water", trace=False)
+    atoms.get_potential_energy()
+    assert "x 64 points" in atoms.calc.result.solvation.txt
+    assert "coarser than 0.40 Bohr" in atoms.calc.result.solvation.txt
+    atoms.calc.close()

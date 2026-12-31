@@ -695,9 +695,7 @@ where
                         .collect();
                     self.mesh_trace(crystal, &self.v_emb, &delta)
                 };
-                energy = fock.energy
-                    + self.energy_total
-                    - self.energy_a
+                energy = fock.energy + self.energy_total - self.energy_a
                     + correction
                     + self.projector_trace(crystal, &density);
                 let residual = errors

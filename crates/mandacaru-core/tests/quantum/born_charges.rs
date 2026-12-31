@@ -15,7 +15,15 @@ use mandacaru_quantum::search::vasqa::SearchOptions;
 use mandacaru_quantum::SolveOptions;
 use serde_json::json;
 
-fn lih_setup(ctx: &Context) -> (MolecularIntegrals, mandacaru_molecular::MeanField, mandacaru_molecular::transform::Model, mandacaru_quantum::QuantumProblem, ProblemOptions) {
+fn lih_setup(
+    ctx: &Context,
+) -> (
+    MolecularIntegrals,
+    mandacaru_molecular::MeanField,
+    mandacaru_molecular::transform::Model,
+    mandacaru_quantum::QuantumProblem,
+    ProblemOptions,
+) {
     // Polar LiH along the z-axis (R = 3.015 Bohr ~ 1.595 Ang).
     let geometry = Geometry::new(
         vec![3, 1],

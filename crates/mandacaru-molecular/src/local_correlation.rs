@@ -3,9 +3,12 @@
 //! raised per type: the entered value at float64).
 use super::{correlation::Mp2Result, invalid, scf::Diis, transform, MeanField, MolecularIntegrals};
 use crate::real::MolecularReal;
-use mandacaru_math::{linalg::real_eigen, product, raised_tolerance, Reservation, Result};
+use mandacaru_math::{
+    gemm::real_product, linalg::real_eigen, product, raised_tolerance, Reservation, Result,
+};
 use nalgebra::DMatrix;
 use num_complex::Complex;
+use rayon::prelude::*;
 
 /// The multiples of the rounding unit of the scalar that the tolerances of this module are never
 /// under (float64: the values as entered, whose unit is zero).
@@ -24,6 +27,12 @@ pub struct Options {
     pub pno_cutoff: f64,
     pub doi_cutoff: f64,
     pub domain_population: f64,
+    /// Distant-pair prescreening energy threshold `T_CutPairs` in Hartree (`0.0` disables pair dropping).
+    pub pair_cutoff: f64,
+    /// Occupied orbital localization method: `"boys"` (default) or `"pipek-mezey"`.
+    pub localization: String,
+    /// Use semi-canonical PNO amplitudes directly (`SC-DLPNO-MP2`), skipping iterative `F_ij` sweeps.
+    pub semicanonical: bool,
     /// The coupled-amplitude iteration stops when the largest residual element is below this.
     pub amplitude_tolerance: f64,
 }
@@ -34,6 +43,9 @@ impl Default for Options {
             pno_cutoff: 1e-8,
             doi_cutoff: 1e-2,
             domain_population: 0.02,
+            pair_cutoff: 0.0,
+            localization: "boys".to_string(),
+            semicanonical: false,
             amplitude_tolerance: 1e-8,
         }
     }
@@ -61,6 +73,15 @@ impl Selection {
         }
         if o.pno_cutoff != 0. {
             out.push(format!("pno_cutoff is {:e}", o.pno_cutoff));
+        }
+        if o.pair_cutoff != 0. {
+            out.push(format!("pair_cutoff is {:e}", o.pair_cutoff));
+        }
+        if o.semicanonical {
+            out.push("semicanonical is true".to_string());
+        }
+        if o.localization != "boys" {
+            out.push(format!("localization is {:?}", o.localization));
         }
         if o.amplitude_tolerance > FORCE_AMPLITUDE_TOLERANCE {
             out.push(format!(
@@ -145,7 +166,9 @@ pub(crate) fn extrapolate_amplitudes<R: MolecularReal>(
         *t = mixed.map(|x| x.re);
     }
 }
-fn canonical_domain<R: MolecularReal>(p: &DMatrix<R>) -> Result<DMatrix<R>> {
+fn canonical_domain_with_transform<R: MolecularReal>(
+    p: &DMatrix<R>,
+) -> Result<(DMatrix<R>, DMatrix<R>)> {
     let (values, vectors) = real_eigen(p.transpose() * p)?;
     let cutoff = raised_tolerance::<R>(1e-7, 64) * values.iter().copied().fold(R::ONE, R::larger);
     let keep: Vec<_> = values
@@ -159,9 +182,10 @@ fn canonical_domain<R: MolecularReal>(p: &DMatrix<R>) -> Result<DMatrix<R>> {
             "a local MP2 domain has no independent virtual orbitals",
         ));
     }
-    Ok(p * DMatrix::from_fn(p.ncols(), keep.len(), |i, j| {
+    let x = DMatrix::from_fn(p.ncols(), keep.len(), |i, j| {
         vectors[(i, keep[j])] / values[keep[j]].root()
-    }))
+    });
+    Ok((p * &x, x))
 }
 pub(crate) fn amplitude<R: MolecularReal>(pair: &Pair<R>, i: usize, j: usize) -> DMatrix<R> {
     if i <= j {
@@ -231,6 +255,7 @@ fn validate_options(options: &Options) -> Result<()> {
         options.pno_cutoff,
         options.doi_cutoff,
         options.domain_population,
+        options.pair_cutoff,
     ]
     .iter()
     .any(|v| !v.is_finite() || *v < 0.)
@@ -244,7 +269,64 @@ fn validate_options(options: &Options) -> Result<()> {
             "the local-correlation amplitude_tolerance must be positive and finite",
         ));
     }
+    if options.localization != "boys" && options.localization != "pipek-mezey" {
+        return Err(invalid(format!(
+            "local-correlation localization must be 'boys' or 'pipek-mezey', got {:?}",
+            options.localization
+        )));
+    }
     Ok(())
+}
+
+/// Use 3-index `RI-LVL` / `RI-V` pair integrals on float64 `NAO` whenever an auxiliary fit is
+/// configured or Phase-2 local screening/localization options are active (never building a dense
+/// 4-index ERI tensor).
+fn use_ri_local<R: MolecularReal>(integrals: &MolecularIntegrals<R>, options: &Options) -> bool {
+    if std::mem::size_of::<R>() != 8 || integrals.atomic.is_none() {
+        return false;
+    }
+    integrals.basis.fit.is_some()
+        || options.pair_cutoff > 0.0
+        || options.semicanonical
+        || options.localization == "pipek-mezey"
+}
+
+/// Slice rows `i * n_alive + domain[d]` from precomputed `(n_lmo * n_alive) x rank` 3-center RI
+/// factor `b_lmo_pao` into a compact `n_dom x rank` block for one LMO `i` on pair domain `domain`.
+fn slice_lmo_domain<R: MolecularReal>(
+    b_lmo_pao: &DMatrix<R>,
+    i: usize,
+    n_alive: usize,
+    domain: &[usize],
+) -> DMatrix<R> {
+    let rank = b_lmo_pao.ncols();
+    let row0 = i * n_alive;
+    DMatrix::from_fn(domain.len(), rank, |d, q| b_lmo_pao[(row0 + domain[d], q)])
+}
+
+/// Fast Stage-1 distant-pair prescreening using LMO-LMO differential overlap integral `doi_ij`
+/// and centroid separation `R_ij`: safely skips negligible non-overlapping long-range pairs
+/// before forming pair PAO domains or exchange integrals.
+fn distant_pair_skip<R: MolecularReal>(
+    centers: &[DMatrix<R>],
+    lmo_doi: &DMatrix<R>,
+    i: usize,
+    j: usize,
+    pair_cutoff: f64,
+) -> bool {
+    if pair_cutoff <= 0.0 || i == j || lmo_doi.nrows() <= i.max(j) || centers.len() < 3 {
+        return false;
+    }
+    let doi_ij = lmo_doi[(i, j)].report();
+    if doi_ij >= 1e-5 {
+        return false;
+    }
+    let dx = (centers[0][(i, i)] - centers[0][(j, j)]).report();
+    let dy = (centers[1][(i, i)] - centers[1][(j, j)]).report();
+    let dz = (centers[2][(i, i)] - centers[2][(j, j)]).report();
+    let r2 = dx * dx + dy * dy + dz * dz;
+    // Conservative London-type dipole-dipole upper bound ~ 1 / R^6 (Ha) for distant localized pairs.
+    r2 > 25.0 && (1.0 / (r2 * r2 * r2)) < 0.01 * pair_cutoff
 }
 
 fn position_matrices<R: MolecularReal>(
@@ -276,10 +358,12 @@ fn position_matrices<R: MolecularReal>(
 
 type Boys<R> = (DMatrix<R>, Vec<DMatrix<R>>, DMatrix<R>, DMatrix<R>);
 
-fn boys_orbitals<R: MolecularReal>(
+fn localize_orbitals<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
     position: &[DMatrix<R>; 3],
     c: &DMatrix<R>,
     correlated: &[usize],
+    localization: &str,
 ) -> Result<Boys<R>> {
     let m = c.nrows();
     let n = correlated.len();
@@ -297,6 +381,41 @@ fn boys_orbitals<R: MolecularReal>(
         .collect();
     let rotation = if n == 1 {
         DMatrix::identity(1, 1)
+    } else if localization == "pipek-mezey" {
+        let atoms = integrals.geometry.numbers().len();
+        let mut q_atoms: Vec<DMatrix<R>> = Vec::with_capacity(atoms);
+        for atom in 0..atoms {
+            let mut q = DMatrix::<R>::zeros(n, n);
+            for mu in 0..m {
+                if integrals.basis.orbitals[mu].atom != atom {
+                    continue;
+                }
+                for i in 0..n {
+                    let ci = c[(mu, correlated[i])];
+                    for j in i..n {
+                        let prod = ci * c[(mu, correlated[j])];
+                        q[(i, j)] += prod;
+                        if i != j {
+                            q[(j, i)] += prod;
+                        }
+                    }
+                }
+            }
+            q_atoms.push(q);
+        }
+        let pm = mandacaru_math::localization::pipek_mezey(
+            &mut q_atoms,
+            2,
+            200,
+            raised_tolerance::<R>(1e-10, 64),
+        )?;
+        if !pm.converged {
+            return Err(invalid("Pipek-Mezey localization did not converge"));
+        }
+        for mat in &mut centers {
+            *mat = pm.rotation.transpose() * mat.clone() * &pm.rotation;
+        }
+        pm.rotation
     } else {
         let boys = mandacaru_math::localization::boys(
             &mut centers,
@@ -323,6 +442,7 @@ struct SpinDomains<R: MolecularReal> {
     alive: Vec<usize>,
     owners: Vec<usize>,
     domains: Vec<Vec<usize>>,
+    lmo_doi: DMatrix<R>,
 }
 
 fn build_spin_domains<R: MolecularReal>(
@@ -351,6 +471,51 @@ fn build_spin_domains<R: MolecularReal>(
         .map(|&mu| integrals.basis.orbitals[mu].atom)
         .collect();
     let atoms = integrals.geometry.numbers().len();
+    if options.full_domains && options.pair_cutoff == 0.0 {
+        let domains = (0..n).map(|_| (0..atoms).collect()).collect();
+        return SpinDomains {
+            paos,
+            alive,
+            owners,
+            domains,
+            lmo_doi: DMatrix::zeros(0, 0),
+        };
+    }
+    let g = integrals.quadrature_points();
+    let dv = integrals.quadrature_measure();
+    let need_pao_doi = !options.full_domains;
+    let need_lmo_doi = options.pair_cutoff > 0.0;
+    let mut doi = DMatrix::<R>::zeros(n, m);
+    let mut lmo_doi = if need_lmo_doi {
+        DMatrix::<R>::zeros(n, n)
+    } else {
+        DMatrix::<R>::zeros(0, 0)
+    };
+    if n > 0 {
+        for start in (0..g).step_by(4096) {
+            let size = (g - start).min(4096);
+            let samples = integrals.orthonormal_values(start, size);
+            let local = (&samples * lmo_ao).map(|x| x * x);
+            if need_pao_doi {
+                let square = DMatrix::from_fn(size, m, |i, j| {
+                    samples[(i, j)] * samples[(i, j)] * integrals.quadrature_weight(start + i)
+                });
+                doi += local.transpose() * square * dv;
+            }
+            if need_lmo_doi {
+                let weighted = DMatrix::from_fn(size, n, |p, j| {
+                    local[(p, j)] * integrals.quadrature_weight(start + p)
+                });
+                lmo_doi += local.transpose() * weighted * dv;
+            }
+        }
+        if need_pao_doi {
+            doi = doi.map(|x| R::larger(x, R::ZERO).root());
+        }
+        if need_lmo_doi {
+            lmo_doi = lmo_doi.map(|x| R::larger(x, R::ZERO).root());
+        }
+    }
     if options.full_domains {
         let domains = (0..n).map(|_| (0..atoms).collect()).collect();
         return SpinDomains {
@@ -358,22 +523,8 @@ fn build_spin_domains<R: MolecularReal>(
             alive,
             owners,
             domains,
+            lmo_doi,
         };
-    }
-    let g = integrals.quadrature_points();
-    let dv = integrals.quadrature_measure();
-    let mut doi = DMatrix::<R>::zeros(n, m);
-    if n > 0 {
-        for start in (0..g).step_by(4096) {
-            let size = (g - start).min(4096);
-            let samples = integrals.orthonormal_values(start, size);
-            let local = (&samples * lmo_ao).map(|x| x * x);
-            let square = DMatrix::from_fn(size, m, |i, j| {
-                samples[(i, j)] * samples[(i, j)] * integrals.quadrature_weight(start + i)
-            });
-            doi += local.transpose() * square * dv;
-        }
-        doi = doi.map(|x| R::larger(x, R::ZERO).root());
     }
     let populations = c * lmo;
     let (domain_population, doi_cutoff) = (
@@ -410,6 +561,7 @@ fn build_spin_domains<R: MolecularReal>(
         alive,
         owners,
         domains,
+        lmo_doi,
     }
 }
 
@@ -511,7 +663,8 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
     let coupling = R::constant(1e-6);
     let guard = raised_tolerance::<R>(1e-6, TOLERANCE_UNITS);
     let position = position_matrices(integrals, c)?;
-    let (rotation, boys_centers, lmo, lmo_ao) = boys_orbitals(&position, c, &correlated)?;
+    let (rotation, boys_centers, lmo, lmo_ao) =
+        localize_orbitals(integrals, &position, c, &correlated, &options.localization)?;
     // The levels of the MP-type denominators: the occupied ones take `v_M` (a supercell).
     let levels = super::correlation::denominator_levels(
         energies,
@@ -525,25 +678,55 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
         alive,
         owners,
         domains,
+        lmo_doi,
     } = build_spin_domains(integrals, c, &lmo, &lmo_ao, o, options);
-    let eri = R::whole_eri(integrals)?;
-    let mut pairs = Vec::new();
-    let mut lookup = vec![usize::MAX; n * n];
-    for i in 0..n {
-        for j in i..n {
+    let ri_local = use_ri_local(integrals, options);
+    let b_lmo_pao = if ri_local && n > 0 && !alive.is_empty() {
+        let pao_ortho = real_product(c, &paos);
+        Some(super::ri_mp2::ov_three_center(
+            integrals, &lmo_ao, &pao_ortho,
+        )?)
+    } else {
+        None
+    };
+    let eri = if b_lmo_pao.is_none() {
+        Some(R::whole_eri(integrals)?)
+    } else {
+        None
+    };
+    let pair_indices: Vec<(usize, usize)> =
+        (0..n).flat_map(|i| (i..n).map(move |j| (i, j))).collect();
+    let pair_cutoff_r = R::constant(options.pair_cutoff);
+    let built: Result<Vec<Option<Pair<R>>>> = pair_indices
+        .into_par_iter()
+        .map(|(i, j)| {
+            if distant_pair_skip(&boys_centers, &lmo_doi, i, j, options.pair_cutoff) {
+                return Ok(None);
+            }
             let domain: Vec<_> = (0..alive.len())
                 .filter(|&mu| domains[i].contains(&owners[mu]) || domains[j].contains(&owners[mu]))
                 .collect();
             let p = DMatrix::from_fn(m, domain.len(), |a, b| paos[(a, domain[b])]);
-            let q = canonical_domain(&p)?;
+            let (q, x_can) = canonical_domain_with_transform(&p)?;
             let (eps, vectors) = real_eigen(q.transpose() * &fock * &q)?;
-            let q = q * vectors;
-            let ci = lmo_ao.columns(i, 1).map(|x| Complex::new(x, R::ZERO));
-            let cj = lmo_ao.columns(j, 1).map(|x| Complex::new(x, R::ZERO));
-            let cv = (c * &q).map(|x| Complex::new(x, R::ZERO));
-            let block = transform::four(ctx, &eri, [&ci, &cj, &cv, &cv])?;
+            let q = q * &vectors;
+            let k = if let Some(b_mat) = b_lmo_pao.as_ref() {
+                let x_full = real_product(&x_can, &vectors);
+                let b_i_dom = slice_lmo_domain(b_mat, i, alive.len(), &domain);
+                let b_j_dom = slice_lmo_domain(b_mat, j, alive.len(), &domain);
+                let x_t = x_full.transpose();
+                let b_i_q = real_product(&x_t, &b_i_dom);
+                let b_j_q = real_product(&x_t, &b_j_dom);
+                real_product(&b_i_q, &b_j_q.transpose())
+            } else {
+                let ci = lmo_ao.columns(i, 1).map(|x| Complex::new(x, R::ZERO));
+                let cj = lmo_ao.columns(j, 1).map(|x| Complex::new(x, R::ZERO));
+                let cv = (c * &q).map(|x| Complex::new(x, R::ZERO));
+                let block = transform::four(ctx, eri.as_ref().unwrap(), [&ci, &cj, &cv, &cv])?;
+                let size = q.ncols();
+                DMatrix::from_fn(size, size, |a, b| block.as_slice()[a * size + b].re)
+            };
             let size = q.ncols();
-            let k = DMatrix::from_fn(size, size, |a, b| block.as_slice()[a * size + b].re);
             let denominator = |a: usize, b: usize| {
                 eps[a] + eps[b] - occupied_fock[(i, i)] - occupied_fock[(j, j)]
             };
@@ -552,6 +735,12 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
             }
             let t0_q = DMatrix::from_fn(size, size, |a, b| -k[(a, b)] / denominator(a, b));
             let tt = &t0_q * two - t0_q.transpose();
+            if options.pair_cutoff > 0.0 && i != j {
+                let e_pair = (two * k.component_mul(&tt).sum()).mag();
+                if e_pair < pair_cutoff_r {
+                    return Ok(None);
+                }
+            }
             let density = (tt.transpose() * &t0_q + &tt * t0_q.transpose())
                 * (two / if i == j { two } else { R::ONE });
             let (pno, ep, transform, pno_gap, spin_pno) =
@@ -562,9 +751,7 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
                 -k_pno[(a, b)] / (ep[a] + ep[b] - occupied_fock[(i, i)] - occupied_fock[(j, j)])
             });
             let pno_resp = spin_pno.map(|spin| PairPnoResponse { spin, k_q: k, t0_q });
-            lookup[i * n + j] = pairs.len();
-            lookup[j * n + i] = pairs.len();
-            pairs.push(Pair {
+            Ok(Some(Pair {
                 i,
                 j,
                 c: pno,
@@ -573,64 +760,76 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
                 t,
                 pno_gap,
                 pno_resp,
-            });
-        }
+            }))
+        })
+        .collect();
+    let mut pairs = Vec::new();
+    let mut lookup = vec![usize::MAX; n * n];
+    for pair in built?.into_iter().flatten() {
+        let idx = pairs.len();
+        lookup[pair.i * n + pair.j] = idx;
+        lookup[pair.j * n + pair.i] = idx;
+        pairs.push(pair);
     }
     let tolerance = raised_tolerance::<R>(options.amplitude_tolerance, AMPLITUDE_UNITS);
     let mut iterations = 0;
-    let mut converged = pairs.is_empty();
+    let mut converged = pairs.is_empty() || options.semicanonical;
     let guess: Vec<_> = pairs.iter().map(|pair| pair.t.clone()).collect();
     let mut diis = Diis::new();
-    for iteration in 0..2 * PLAIN_SWEEPS {
-        if iteration == PLAIN_SWEEPS {
-            for (pair, t) in pairs.iter_mut().zip(&guess) {
-                pair.t.copy_from(t);
-            }
-        }
-        let mut next = Vec::new();
-        let mut largest = R::ZERO;
-        for pair in &pairs {
-            let size = pair.eps.len();
-            let mut residual = &pair.k
-                + DMatrix::from_fn(size, size, |a, b| {
-                    (pair.eps[a] + pair.eps[b]) * pair.t[(a, b)]
-                });
-            for k in 0..n {
-                if occupied_fock[(pair.i, k)].mag() > coupling {
-                    let other = &pairs[lookup[k * n + pair.j]];
-                    let s = pair.c.transpose() * &other.c;
-                    residual -= (&s * amplitude(other, k, pair.j) * s.transpose())
-                        * occupied_fock[(pair.i, k)];
-                }
-                if occupied_fock[(k, pair.j)].mag() > coupling {
-                    let other = &pairs[lookup[pair.i * n + k]];
-                    let s = pair.c.transpose() * &other.c;
-                    residual -= (&s * amplitude(other, pair.i, k) * s.transpose())
-                        * occupied_fock[(k, pair.j)];
+    if !options.semicanonical {
+        for iteration in 0..2 * PLAIN_SWEEPS {
+            if iteration == PLAIN_SWEEPS {
+                for (pair, t) in pairs.iter_mut().zip(&guess) {
+                    pair.t.copy_from(t);
                 }
             }
-            largest = R::larger(largest, largest_entry(&residual));
-            next.push(
-                &pair.t
-                    - DMatrix::from_fn(size, size, |a, b| {
-                        residual[(a, b)]
-                            / (pair.eps[a] + pair.eps[b]
-                                - occupied_fock[(pair.i, pair.i)]
-                                - occupied_fock[(pair.j, pair.j)])
-                    }),
-            );
-        }
-        if iteration >= PLAIN_SWEEPS {
-            let old: Vec<_> = pairs.iter().map(|pair| &pair.t).collect();
-            extrapolate_amplitudes(&mut diis, &old, next.iter_mut().collect());
-        }
-        for (pair, t) in pairs.iter_mut().zip(next) {
-            pair.t = t;
-        }
-        iterations = iteration + 1;
-        if largest < tolerance {
-            converged = true;
-            break;
+            let mut next = Vec::new();
+            let mut largest = R::ZERO;
+            for pair in &pairs {
+                let size = pair.eps.len();
+                let mut residual = &pair.k
+                    + DMatrix::from_fn(size, size, |a, b| {
+                        (pair.eps[a] + pair.eps[b]) * pair.t[(a, b)]
+                    });
+                for k in 0..n {
+                    let ik_idx = lookup[k * n + pair.j];
+                    if ik_idx != usize::MAX && occupied_fock[(pair.i, k)].mag() > coupling {
+                        let other = &pairs[ik_idx];
+                        let s = pair.c.transpose() * &other.c;
+                        residual -= (&s * amplitude(other, k, pair.j) * s.transpose())
+                            * occupied_fock[(pair.i, k)];
+                    }
+                    let kj_idx = lookup[pair.i * n + k];
+                    if kj_idx != usize::MAX && occupied_fock[(k, pair.j)].mag() > coupling {
+                        let other = &pairs[kj_idx];
+                        let s = pair.c.transpose() * &other.c;
+                        residual -= (&s * amplitude(other, pair.i, k) * s.transpose())
+                            * occupied_fock[(k, pair.j)];
+                    }
+                }
+                largest = R::larger(largest, largest_entry(&residual));
+                next.push(
+                    &pair.t
+                        - DMatrix::from_fn(size, size, |a, b| {
+                            residual[(a, b)]
+                                / (pair.eps[a] + pair.eps[b]
+                                    - occupied_fock[(pair.i, pair.i)]
+                                    - occupied_fock[(pair.j, pair.j)])
+                        }),
+                );
+            }
+            if iteration >= PLAIN_SWEEPS {
+                let old: Vec<_> = pairs.iter().map(|pair| &pair.t).collect();
+                extrapolate_amplitudes(&mut diis, &old, next.iter_mut().collect());
+            }
+            for (pair, t) in pairs.iter_mut().zip(next) {
+                pair.t = t;
+            }
+            iterations = iteration + 1;
+            if largest < tolerance {
+                converged = true;
+                break;
+            }
         }
     }
     if !converged {
@@ -663,8 +862,13 @@ pub(crate) fn closed_shell_state<R: MolecularReal>(
     let local_density = DMatrix::from_fn(n, n, |i, j| {
         let mut value = R::ZERO;
         for k in 0..n {
-            let ik = &pairs[lookup[i * n + k]];
-            let jk = &pairs[lookup[j * n + k]];
+            let ik_idx = lookup[i * n + k];
+            let jk_idx = lookup[j * n + k];
+            if ik_idx == usize::MAX || jk_idx == usize::MAX {
+                continue;
+            }
+            let ik = &pairs[ik_idx];
+            let jk = &pairs[jk_idx];
             let a = amplitude(ik, i, k);
             let b = amplitude(jk, j, k);
             let s = ik.c.transpose() * &jk.c;
@@ -935,7 +1139,8 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
                 t1,
             });
         }
-        let (rot, centers, lmo, lmo_ao) = boys_orbitals(&position, v_mat, corr)?;
+        let (rot, centers, lmo, lmo_ao) =
+            localize_orbitals(integrals, &position, v_mat, corr, &options.localization)?;
         occupied_focks.push(lmo.transpose() * &fock_shifted * &lmo);
         spin_domains.push(build_spin_domains(
             integrals, v_mat, &lmo, &lmo_ao, o_s, options,
@@ -947,6 +1152,25 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
         lmo_aos.push(lmo_ao);
     }
 
+    let ri_local = use_ri_local(integrals, options);
+    let b_lmo_pao_spins: [Option<DMatrix<R>>; 2] = if ri_local {
+        let mut out: [Option<DMatrix<R>>; 2] = [None, None];
+        for s in 0..2 {
+            if !correlated[s].is_empty() && !spin_domains[s].alive.is_empty() {
+                let pao_ortho = real_product(v_mat, &spin_domains[s].paos);
+                out[s] = Some(super::ri_mp2::ov_three_center(
+                    integrals,
+                    &lmo_aos[s],
+                    &pao_ortho,
+                )?);
+            }
+        }
+        out
+    } else {
+        [None, None]
+    };
+    let pair_cutoff_r = R::constant(options.pair_cutoff);
+
     let mut same_pairs: [Vec<Pair<R>>; 2] = [Vec::new(), Vec::new()];
     let mut same_lookup: [Vec<usize>; 2] = [vec![usize::MAX; n0 * n0], vec![usize::MAX; n1 * n1]];
     for s in 0..2 {
@@ -956,6 +1180,9 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
         let occ_f = &occupied_focks[s];
         for i in 0..n_s {
             for j in (i + 1)..n_s {
+                if distant_pair_skip(&boys_centers[s], &sd.lmo_doi, i, j, options.pair_cutoff) {
+                    continue;
+                }
                 let domain: Vec<_> = (0..sd.alive.len())
                     .filter(|&mu| {
                         sd.domains[i].contains(&sd.owners[mu])
@@ -963,15 +1190,26 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
                     })
                     .collect();
                 let p = DMatrix::from_fn(m, domain.len(), |a, b| sd.paos[(a, domain[b])]);
-                let q = canonical_domain(&p)?;
+                let (q, x_can) = canonical_domain_with_transform(&p)?;
                 let (eps, vectors) = real_eigen(q.transpose() * fock * &q)?;
-                let q = q * vectors;
-                let ci = lmo_aos[s].columns(i, 1).map(|x| Complex::new(x, R::ZERO));
-                let cj = lmo_aos[s].columns(j, 1).map(|x| Complex::new(x, R::ZERO));
-                let cv = (v_mat * &q).map(|x| Complex::new(x, R::ZERO));
-                let block = transform::four(ctx, &eri, [&ci, &cj, &cv, &cv])?;
+                let q = q * &vectors;
+                let k = if let Some(b_mat) = b_lmo_pao_spins[s].as_ref() {
+                    let x_full = real_product(&x_can, &vectors);
+                    let b_i_dom = slice_lmo_domain(b_mat, i, sd.alive.len(), &domain);
+                    let b_j_dom = slice_lmo_domain(b_mat, j, sd.alive.len(), &domain);
+                    let x_t = x_full.transpose();
+                    let b_i_q = real_product(&x_t, &b_i_dom);
+                    let b_j_q = real_product(&x_t, &b_j_dom);
+                    real_product(&b_i_q, &b_j_q.transpose())
+                } else {
+                    let ci = lmo_aos[s].columns(i, 1).map(|x| Complex::new(x, R::ZERO));
+                    let cj = lmo_aos[s].columns(j, 1).map(|x| Complex::new(x, R::ZERO));
+                    let cv = (v_mat * &q).map(|x| Complex::new(x, R::ZERO));
+                    let block = transform::four(ctx, &eri, [&ci, &cj, &cv, &cv])?;
+                    let size = q.ncols();
+                    DMatrix::from_fn(size, size, |a, b| block.as_slice()[a * size + b].re)
+                };
                 let size = q.ncols();
-                let k = DMatrix::from_fn(size, size, |a, b| block.as_slice()[a * size + b].re);
                 let k_anti = &k - k.transpose();
                 let denominator =
                     |a: usize, b: usize| eps[a] + eps[b] - occ_f[(i, i)] - occ_f[(j, j)];
@@ -979,6 +1217,11 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
                     return Err(invalid("local MP2 denominator is below 1e-6 Ha"));
                 }
                 let t0_q = DMatrix::from_fn(size, size, |a, b| -k_anti[(a, b)] / denominator(a, b));
+                if options.pair_cutoff > 0.0
+                    && (half * k_anti.component_mul(&t0_q).sum()).mag() < pair_cutoff_r
+                {
+                    continue;
+                }
                 let density = &t0_q * t0_q.transpose();
                 let (pno, ep, transform, pno_gap, spin_pno) =
                     select_pnos(&q, eps, fock, &density, options.pno_cutoff)?;
@@ -1027,19 +1270,32 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
                 .collect();
             let pa = DMatrix::from_fn(m, dom_a.len(), |a, b| da.paos[(a, dom_a[b])]);
             let pb = DMatrix::from_fn(m, dom_b.len(), |a, b| db.paos[(a, dom_b[b])]);
-            let qa = canonical_domain(&pa)?;
-            let qb = canonical_domain(&pb)?;
+            let (qa, xa_can) = canonical_domain_with_transform(&pa)?;
+            let (qb, xb_can) = canonical_domain_with_transform(&pb)?;
             let (eps_a, va) = real_eigen(qa.transpose() * &focks[0] * &qa)?;
             let (eps_b, vb) = real_eigen(qb.transpose() * &focks[1] * &qb)?;
-            let qa = qa * va;
-            let qb = qb * vb;
-            let ci = lmo_aos[0].columns(i, 1).map(|x| Complex::new(x, R::ZERO));
-            let cj = lmo_aos[1].columns(j, 1).map(|x| Complex::new(x, R::ZERO));
-            let cva = (v_mat * &qa).map(|x| Complex::new(x, R::ZERO));
-            let cvb = (v_mat * &qb).map(|x| Complex::new(x, R::ZERO));
-            let block = transform::four(ctx, &eri, [&ci, &cj, &cva, &cvb])?;
+            let qa = qa * &va;
+            let qb = qb * &vb;
+            let k = if let (Some(ba_mat), Some(bb_mat)) =
+                (b_lmo_pao_spins[0].as_ref(), b_lmo_pao_spins[1].as_ref())
+            {
+                let xa = real_product(&xa_can, &va);
+                let xb = real_product(&xb_can, &vb);
+                let b_i_dom = slice_lmo_domain(ba_mat, i, da.alive.len(), &dom_a);
+                let b_j_dom = slice_lmo_domain(bb_mat, j, db.alive.len(), &dom_b);
+                let b_i_q = real_product(&xa.transpose(), &b_i_dom);
+                let b_j_q = real_product(&xb.transpose(), &b_j_dom);
+                real_product(&b_i_q, &b_j_q.transpose())
+            } else {
+                let ci = lmo_aos[0].columns(i, 1).map(|x| Complex::new(x, R::ZERO));
+                let cj = lmo_aos[1].columns(j, 1).map(|x| Complex::new(x, R::ZERO));
+                let cva = (v_mat * &qa).map(|x| Complex::new(x, R::ZERO));
+                let cvb = (v_mat * &qb).map(|x| Complex::new(x, R::ZERO));
+                let block = transform::four(ctx, &eri, [&ci, &cj, &cva, &cvb])?;
+                let (sa, sb) = (qa.ncols(), qb.ncols());
+                DMatrix::from_fn(sa, sb, |a, b| block.as_slice()[a * sb + b].re)
+            };
             let (sa, sb) = (qa.ncols(), qb.ncols());
-            let k = DMatrix::from_fn(sa, sb, |a, b| block.as_slice()[a * sb + b].re);
             let denom = |a: usize, b: usize| {
                 eps_a[a] + eps_b[b] - occupied_focks[0][(i, i)] - occupied_focks[1][(j, j)]
             };
@@ -1047,6 +1303,9 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
                 return Err(invalid("local MP2 denominator is below 1e-6 Ha"));
             }
             let t0_q = DMatrix::from_fn(sa, sb, |a, b| -k[(a, b)] / denom(a, b));
+            if options.pair_cutoff > 0.0 && k.component_mul(&t0_q).sum().mag() < pair_cutoff_r {
+                continue;
+            }
             let density_a = &t0_q * t0_q.transpose();
             let density_b = t0_q.transpose() * &t0_q;
             let (pno_a, ep_a, ta, gap_a, spin_a) = select_pnos(
@@ -1101,113 +1360,127 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
 
     let tolerance = raised_tolerance::<R>(options.amplitude_tolerance, AMPLITUDE_UNITS);
     let mut iterations = 0;
-    let mut converged = same_pairs[0].is_empty() && same_pairs[1].is_empty() && ab_pairs.is_empty();
+    let mut converged =
+        (same_pairs[0].is_empty() && same_pairs[1].is_empty() && ab_pairs.is_empty())
+            || options.semicanonical;
     let guess: Vec<_> = (same_pairs.iter().flatten().map(|pair| pair.t.clone()))
         .chain(ab_pairs.iter().map(|pair| pair.t.clone()))
         .collect();
     let mut diis = Diis::new();
-    for iteration in 0..2 * PLAIN_SWEEPS {
-        if iteration == PLAIN_SWEEPS {
-            let amplitudes = (same_pairs.iter_mut().flatten().map(|pair| &mut pair.t))
-                .chain(ab_pairs.iter_mut().map(|pair| &mut pair.t));
-            for (t, start) in amplitudes.zip(&guess) {
-                t.copy_from(start);
+    if !options.semicanonical {
+        for iteration in 0..2 * PLAIN_SWEEPS {
+            if iteration == PLAIN_SWEEPS {
+                let amplitudes = (same_pairs.iter_mut().flatten().map(|pair| &mut pair.t))
+                    .chain(ab_pairs.iter_mut().map(|pair| &mut pair.t));
+                for (t, start) in amplitudes.zip(&guess) {
+                    t.copy_from(start);
+                }
             }
-        }
-        let mut largest = R::ZERO;
-        let mut next_same: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
-        for s in 0..2 {
-            let n_s = correlated[s].len();
-            let occ_f = &occupied_focks[s];
-            for pair in &same_pairs[s] {
-                let size = pair.eps.len();
-                let mut residual = &pair.k
-                    + DMatrix::from_fn(size, size, |a, b| {
-                        (pair.eps[a] + pair.eps[b]) * pair.t[(a, b)]
-                    });
-                for k in 0..n_s {
-                    if k != pair.j && occ_f[(pair.i, k)].mag() > coupling {
-                        let other = &same_pairs[s][same_lookup[s][k * n_s + pair.j]];
-                        let s_ov = pair.c.transpose() * &other.c;
-                        residual -=
-                            (&s_ov * same_spin_amplitude(other, k, pair.j) * s_ov.transpose())
-                                * occ_f[(pair.i, k)];
+            let mut largest = R::ZERO;
+            let mut next_same: [Vec<DMatrix<R>>; 2] = [Vec::new(), Vec::new()];
+            for s in 0..2 {
+                let n_s = correlated[s].len();
+                let occ_f = &occupied_focks[s];
+                for pair in &same_pairs[s] {
+                    let size = pair.eps.len();
+                    let mut residual = &pair.k
+                        + DMatrix::from_fn(size, size, |a, b| {
+                            (pair.eps[a] + pair.eps[b]) * pair.t[(a, b)]
+                        });
+                    for k in 0..n_s {
+                        let ik_idx = same_lookup[s][k * n_s + pair.j];
+                        if k != pair.j
+                            && ik_idx != usize::MAX
+                            && occ_f[(pair.i, k)].mag() > coupling
+                        {
+                            let other = &same_pairs[s][ik_idx];
+                            let s_ov = pair.c.transpose() * &other.c;
+                            residual -=
+                                (&s_ov * same_spin_amplitude(other, k, pair.j) * s_ov.transpose())
+                                    * occ_f[(pair.i, k)];
+                        }
+                        let kj_idx = same_lookup[s][pair.i * n_s + k];
+                        if k != pair.i
+                            && kj_idx != usize::MAX
+                            && occ_f[(k, pair.j)].mag() > coupling
+                        {
+                            let other = &same_pairs[s][kj_idx];
+                            let s_ov = pair.c.transpose() * &other.c;
+                            residual -=
+                                (&s_ov * same_spin_amplitude(other, pair.i, k) * s_ov.transpose())
+                                    * occ_f[(k, pair.j)];
+                        }
                     }
-                    if k != pair.i && occ_f[(k, pair.j)].mag() > coupling {
-                        let other = &same_pairs[s][same_lookup[s][pair.i * n_s + k]];
-                        let s_ov = pair.c.transpose() * &other.c;
+                    largest = R::larger(largest, largest_entry(&residual));
+                    next_same[s].push(
+                        &pair.t
+                            - DMatrix::from_fn(size, size, |a, b| {
+                                residual[(a, b)]
+                                    / (pair.eps[a] + pair.eps[b]
+                                        - occ_f[(pair.i, pair.i)]
+                                        - occ_f[(pair.j, pair.j)])
+                            }),
+                    );
+                }
+            }
+            let mut next_ab = Vec::with_capacity(ab_pairs.len());
+            for pair in &ab_pairs {
+                let (sa, sb) = (pair.eps_a.len(), pair.eps_b.len());
+                let mut residual = &pair.k
+                    + DMatrix::from_fn(sa, sb, |a, b| {
+                        (pair.eps_a[a] + pair.eps_b[b]) * pair.t[(a, b)]
+                    });
+                for k in 0..n0 {
+                    let kj_idx = ab_lookup[k * n1 + pair.j];
+                    if kj_idx != usize::MAX && occupied_focks[0][(pair.i, k)].mag() > coupling {
+                        let other = &ab_pairs[kj_idx];
+                        let s_a = pair.ca.transpose() * &other.ca;
+                        let s_b = pair.cb.transpose() * &other.cb;
                         residual -=
-                            (&s_ov * same_spin_amplitude(other, pair.i, k) * s_ov.transpose())
-                                * occ_f[(k, pair.j)];
+                            (&s_a * &other.t * s_b.transpose()) * occupied_focks[0][(pair.i, k)];
+                    }
+                }
+                for k in 0..n1 {
+                    let ik_idx = ab_lookup[pair.i * n1 + k];
+                    if ik_idx != usize::MAX && occupied_focks[1][(k, pair.j)].mag() > coupling {
+                        let other = &ab_pairs[ik_idx];
+                        let s_a = pair.ca.transpose() * &other.ca;
+                        let s_b = pair.cb.transpose() * &other.cb;
+                        residual -=
+                            (&s_a * &other.t * s_b.transpose()) * occupied_focks[1][(k, pair.j)];
                     }
                 }
                 largest = R::larger(largest, largest_entry(&residual));
-                next_same[s].push(
+                next_ab.push(
                     &pair.t
-                        - DMatrix::from_fn(size, size, |a, b| {
+                        - DMatrix::from_fn(sa, sb, |a, b| {
                             residual[(a, b)]
-                                / (pair.eps[a] + pair.eps[b]
-                                    - occ_f[(pair.i, pair.i)]
-                                    - occ_f[(pair.j, pair.j)])
+                                / (pair.eps_a[a] + pair.eps_b[b]
+                                    - occupied_focks[0][(pair.i, pair.i)]
+                                    - occupied_focks[1][(pair.j, pair.j)])
                         }),
                 );
             }
-        }
-        let mut next_ab = Vec::with_capacity(ab_pairs.len());
-        for pair in &ab_pairs {
-            let (sa, sb) = (pair.eps_a.len(), pair.eps_b.len());
-            let mut residual = &pair.k
-                + DMatrix::from_fn(sa, sb, |a, b| {
-                    (pair.eps_a[a] + pair.eps_b[b]) * pair.t[(a, b)]
-                });
-            for k in 0..n0 {
-                if occupied_focks[0][(pair.i, k)].mag() > coupling {
-                    let other = &ab_pairs[ab_lookup[k * n1 + pair.j]];
-                    let s_a = pair.ca.transpose() * &other.ca;
-                    let s_b = pair.cb.transpose() * &other.cb;
-                    residual -=
-                        (&s_a * &other.t * s_b.transpose()) * occupied_focks[0][(pair.i, k)];
+            if iteration >= PLAIN_SWEEPS {
+                let old: Vec<_> = (same_pairs.iter().flatten().map(|pair| &pair.t))
+                    .chain(ab_pairs.iter().map(|pair| &pair.t))
+                    .collect();
+                let next = next_same.iter_mut().flatten().chain(&mut next_ab);
+                extrapolate_amplitudes(&mut diis, &old, next.collect());
+            }
+            for s in 0..2 {
+                for (pair, t) in same_pairs[s].iter_mut().zip(next_same[s].drain(..)) {
+                    pair.t = (&t - t.transpose()) * half;
                 }
             }
-            for k in 0..n1 {
-                if occupied_focks[1][(k, pair.j)].mag() > coupling {
-                    let other = &ab_pairs[ab_lookup[pair.i * n1 + k]];
-                    let s_a = pair.ca.transpose() * &other.ca;
-                    let s_b = pair.cb.transpose() * &other.cb;
-                    residual -=
-                        (&s_a * &other.t * s_b.transpose()) * occupied_focks[1][(k, pair.j)];
-                }
+            for (pair, t) in ab_pairs.iter_mut().zip(next_ab) {
+                pair.t = t;
             }
-            largest = R::larger(largest, largest_entry(&residual));
-            next_ab.push(
-                &pair.t
-                    - DMatrix::from_fn(sa, sb, |a, b| {
-                        residual[(a, b)]
-                            / (pair.eps_a[a] + pair.eps_b[b]
-                                - occupied_focks[0][(pair.i, pair.i)]
-                                - occupied_focks[1][(pair.j, pair.j)])
-                    }),
-            );
-        }
-        if iteration >= PLAIN_SWEEPS {
-            let old: Vec<_> = (same_pairs.iter().flatten().map(|pair| &pair.t))
-                .chain(ab_pairs.iter().map(|pair| &pair.t))
-                .collect();
-            let next = next_same.iter_mut().flatten().chain(&mut next_ab);
-            extrapolate_amplitudes(&mut diis, &old, next.collect());
-        }
-        for s in 0..2 {
-            for (pair, t) in same_pairs[s].iter_mut().zip(next_same[s].drain(..)) {
-                pair.t = (&t - t.transpose()) * half;
+            iterations = iteration + 1;
+            if largest < tolerance {
+                converged = true;
+                break;
             }
-        }
-        for (pair, t) in ab_pairs.iter_mut().zip(next_ab) {
-            pair.t = t;
-        }
-        iterations = iteration + 1;
-        if largest < tolerance {
-            converged = true;
-            break;
         }
     }
     if !converged {
@@ -1251,8 +1524,13 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
             let mut value = R::ZERO;
             for k in 0..n_s {
                 if k != i && k != j {
-                    let ik = &same_pairs[s][same_lookup[s][i * n_s + k]];
-                    let jk = &same_pairs[s][same_lookup[s][j * n_s + k]];
+                    let ik_idx = same_lookup[s][i * n_s + k];
+                    let jk_idx = same_lookup[s][j * n_s + k];
+                    if ik_idx == usize::MAX || jk_idx == usize::MAX {
+                        continue;
+                    }
+                    let ik = &same_pairs[s][ik_idx];
+                    let jk = &same_pairs[s][jk_idx];
                     let a = same_spin_amplitude(ik, i, k);
                     let b = same_spin_amplitude(jk, j, k);
                     let s_ov = ik.c.transpose() * &jk.c;
@@ -1261,16 +1539,26 @@ pub(crate) fn open_shell_state<R: MolecularReal>(
             }
             if s == 0 {
                 for k in 0..n1 {
-                    let ik = &ab_pairs[ab_lookup[i * n1 + k]];
-                    let jk = &ab_pairs[ab_lookup[j * n1 + k]];
+                    let ik_idx = ab_lookup[i * n1 + k];
+                    let jk_idx = ab_lookup[j * n1 + k];
+                    if ik_idx == usize::MAX || jk_idx == usize::MAX {
+                        continue;
+                    }
+                    let ik = &ab_pairs[ik_idx];
+                    let jk = &ab_pairs[jk_idx];
                     let sa = ik.ca.transpose() * &jk.ca;
                     let sb = ik.cb.transpose() * &jk.cb;
                     value -= ik.t.component_mul(&(&sa * &jk.t * sb.transpose())).sum();
                 }
             } else {
                 for k in 0..n0 {
-                    let ki = &ab_pairs[ab_lookup[k * n1 + i]];
-                    let kj = &ab_pairs[ab_lookup[k * n1 + j]];
+                    let ki_idx = ab_lookup[k * n1 + i];
+                    let kj_idx = ab_lookup[k * n1 + j];
+                    if ki_idx == usize::MAX || kj_idx == usize::MAX {
+                        continue;
+                    }
+                    let ki = &ab_pairs[ki_idx];
+                    let kj = &ab_pairs[kj_idx];
                     let sa = ki.ca.transpose() * &kj.ca;
                     let sb = ki.cb.transpose() * &kj.cb;
                     value -= ki.t.component_mul(&(&sa * &kj.t * sb.transpose())).sum();

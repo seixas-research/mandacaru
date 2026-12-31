@@ -701,6 +701,7 @@ pub(crate) fn solvation_dict<'py>(
     py: Python<'py>,
     model: &mandacaru_periodic::solvation::SolventModel,
     state: &mandacaru_periodic::solvation::SolvationState,
+    box_txt: &str,
     atomic_units: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     use mandacaru_math::units::{to_user, Quantity};
@@ -726,7 +727,7 @@ pub(crate) fn solvation_dict<'py>(
     dict.set_item("gpe_iterations", state.gpe_iterations)?;
     dict.set_item("residual", state.residual)?;
     dict.set_item("energy_unit", if atomic_units { "Ha" } else { "eV" })?;
-    dict.set_item("txt", state.to_txt(model))?;
+    dict.set_item("txt", state.to_txt(model) + box_txt)?;
     Ok(dict)
 }
 

@@ -889,6 +889,427 @@ impl<R: MolecularReal> Solid<R> {
         }
         Some((sym, lifts))
     }
+
+    /// Projects a real scalar grid potential `v_grid` (length `self.grid.len()`) onto the AO Bloch
+    /// basis `<phi_k | v_grid | phi_k>` for every irreducible k-point `0..self.kpoints.len()`.
+    pub(super) fn potential_matrices(&self, v_grid: &[R]) -> Vec<Matrix<R>> {
+        let m = self.m();
+        let n = self.grid.len();
+        let nk = self.kpoints.len();
+        let weighted: Vec<R> = (0..n).map(|g| v_grid[g] * self.weight[g]).collect();
+        if self.bloch.fast_cache() {
+            return (0..nk)
+                .map(|k| {
+                    let bl = self.bloch_k(k);
+                    hermitian(&Cx::cross_in(&self.ctx, &bl.value, &bl.value, &weighted))
+                })
+                .collect();
+        }
+        let n_chunks = n.div_ceil(CHUNK);
+        let pts: Vec<usize> = (0..n).collect();
+        let partials: Vec<Vec<Matrix<R>>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let first = ci * CHUNK;
+                let end = (first + CHUNK).min(n);
+                let slice = &pts[first..end];
+                let real = self.bloch.eval_real(&self.grid, slice, false);
+                let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                (0..nk)
+                    .map(|k| {
+                        self.bloch.project_k(&real, k, &mut buf);
+                        Cx::cross(&buf.value, &buf.value, &weighted[first..end])
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut out: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+        for part in partials {
+            for (dst, src) in out.iter_mut().zip(part) {
+                *dst += src;
+            }
+        }
+        for mat in &mut out {
+            *mat = hermitian(mat);
+        }
+        out
+    }
+
+    /// Evaluates the Fermi-level local density of states on the periodic grid:
+    /// `LDOS(r) = sum_{s,k,n} w_k g_s * max(-f'((e_{s,k,n} - mu_s) / sigma) / sigma, 0) * |psi(r)|^2`.
+    /// Sweeps only frontier bands with non-negligible Fermi derivative (`> 1e-10`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ldos_grid(
+        &self,
+        coefficients: &[Matrix<R>],
+        eigenvalues: &[Vec<R>],
+        mus: &[R],
+        scheme: mandacaru_math::smearing::Smearing,
+        smearing: f64,
+        degeneracy: f64,
+        channels: usize,
+    ) -> Vec<R> {
+        let n = self.grid.len();
+        if smearing <= 0.0 || coefficients.is_empty() {
+            return vec![R::ZERO; n];
+        }
+        let m = self.m();
+        let nk = self.kpoints.len();
+        let blocks = channels * nk;
+        let inv_sigma = 1.0 / smearing;
+        let mut active: Vec<(usize, DMatrix<R>, DMatrix<R>, Vec<R>)> = vec![];
+        for b in 0..blocks.min(coefficients.len()) {
+            let k = b % nk;
+            let ch = b / nk;
+            let mu_c = mus[ch].report();
+            let wk = self.kpoints[k].weight;
+            let mut cols: Vec<usize> = vec![];
+            let mut wts: Vec<R> = vec![];
+            for (i, ev) in eigenvalues[b].iter().enumerate() {
+                let x = (ev.report() - mu_c) * inv_sigma;
+                if x.abs() > 30.0 {
+                    continue;
+                }
+                let df = (-scheme.slope(x) * inv_sigma).max(0.0);
+                let weight = wk * degeneracy * df;
+                if weight > 1e-10 {
+                    cols.push(i);
+                    wts.push(R::constant(weight));
+                }
+            }
+            if !cols.is_empty() {
+                let cr_t = DMatrix::from_fn(cols.len(), m, |j, a| coefficients[b][(a, cols[j])].re);
+                let ci_t = DMatrix::from_fn(cols.len(), m, |j, a| coefficients[b][(a, cols[j])].im);
+                active.push((k, cr_t, ci_t, wts));
+            }
+        }
+        if active.is_empty() {
+            return vec![R::ZERO; n];
+        }
+        let mut out = vec![R::ZERO; n];
+        let n_chunks = n.div_ceil(CHUNK);
+        let pts: Vec<usize> = (0..n).collect();
+        let chunk_vals: Vec<Vec<R>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let first = ci * CHUNK;
+                let end = (first + CHUNK).min(n);
+                let slice = &pts[first..end];
+                let real = self.bloch.eval_real(&self.grid, slice, false);
+                let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                let mut acc = vec![R::ZERO; slice.len()];
+                for (k, cr_t, ci_t, wts) in &active {
+                    self.bloch.project_k(&real, *k, &mut buf);
+                    let (psi_re, psi_im) = match &buf.value.im {
+                        Some(v_im) => (
+                            mandacaru_math::gemm::real_product(cr_t, &buf.value.re)
+                                - mandacaru_math::gemm::real_product(ci_t, v_im),
+                            mandacaru_math::gemm::real_product(cr_t, v_im)
+                                + mandacaru_math::gemm::real_product(ci_t, &buf.value.re),
+                        ),
+                        None => (
+                            mandacaru_math::gemm::real_product(cr_t, &buf.value.re),
+                            mandacaru_math::gemm::real_product(ci_t, &buf.value.re),
+                        ),
+                    };
+                    for (j, &wt) in wts.iter().enumerate() {
+                        for g in 0..slice.len() {
+                            let re = psi_re[(j, g)];
+                            let im = psi_im[(j, g)];
+                            acc[g] += wt * (re * re + im * im);
+                        }
+                    }
+                }
+                acc
+            })
+            .collect();
+        for (ci, chunk) in chunk_vals.into_iter().enumerate() {
+            let first = ci * CHUNK;
+            out[first..first + chunk.len()].copy_from_slice(&chunk);
+        }
+        out
+    }
+
+    /// Density-matrix-driven Gamma-point Fock build for PEXSI: evaluates `rho`, `grad rho`, `tau`,
+    /// Hartree, XC, kinetic/nuclear energies, and the next AO Fock matrices directly from real
+    /// symmetric AO density matrices `ao_densities` (`[channel]`), requiring zero eigenvectors `C`
+    /// and zero dense Loewdin orthogonalization.
+    pub(super) fn fock_pass_from_density(
+        &self,
+        options: &Options,
+        ao_densities: &[DMatrix<R>],
+        channels: usize,
+    ) -> Result<Pass<R>> {
+        self.ctx.check_cancelled()?;
+        let definition = mandacaru_models::functional(&options.functional)?;
+        let nonlocal_b = definition.nonlocal_b;
+        let kind = definition.semilocal;
+        let gradient = kind.gradient();
+        let meta = kind.meta();
+        let need_grad = gradient || meta;
+        let m = self.m();
+        let n = self.grid.len();
+        let half = R::constant(0.5);
+        let two = R::constant(2.0);
+        let pts: Vec<usize> = (0..n).collect();
+
+        // Stream grid chunks to accumulate `rho_c`, `grho_c`, `tau_c` from AO density `P`.
+        let n_chunks = n.div_ceil(CHUNK);
+        let chunk_results: Vec<(Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>)> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let first = ci * CHUNK;
+                let end = (first + CHUNK).min(n);
+                let slice = &pts[first..end];
+                let count = slice.len();
+                let bch = self.bloch.chunk(&self.grid, 0, slice, need_grad);
+                let phi = &bch.value.re;
+                let mut rc: Vec<Vec<R>> = (0..channels).map(|_| vec![R::ZERO; count]).collect();
+                let mut gc: Vec<[Vec<R>; 3]> = (0..channels)
+                    .map(|_| {
+                        std::array::from_fn(|_| vec![R::ZERO; if gradient { count } else { 0 }])
+                    })
+                    .collect();
+                let mut tc: Vec<Vec<R>> = (0..channels)
+                    .map(|_| vec![R::ZERO; if meta { count } else { 0 }])
+                    .collect();
+                for ch in 0..channels {
+                    let p = &ao_densities[ch];
+                    let p_phi = mandacaru_math::gemm::real_product(p, phi);
+                    for g in 0..count {
+                        let mut val = R::ZERO;
+                        for mu in 0..m {
+                            val += phi[(mu, g)] * p_phi[(mu, g)];
+                        }
+                        rc[ch][g] = val;
+                    }
+                    if gradient {
+                        for ax in 0..3 {
+                            let dphi = &bch.gradient[ax].re;
+                            for g in 0..count {
+                                let mut val = R::ZERO;
+                                for mu in 0..m {
+                                    val += dphi[(mu, g)] * p_phi[(mu, g)];
+                                }
+                                gc[ch][ax][g] = two * val;
+                            }
+                        }
+                    }
+                    if meta {
+                        for ax in 0..3 {
+                            let dphi = &bch.gradient[ax].re;
+                            let p_dphi = mandacaru_math::gemm::real_product(p, dphi);
+                            for g in 0..count {
+                                let mut val = R::ZERO;
+                                for mu in 0..m {
+                                    val += dphi[(mu, g)] * p_dphi[(mu, g)];
+                                }
+                                tc[ch][g] += half * val;
+                            }
+                        }
+                    }
+                }
+                (rc, gc, tc)
+            })
+            .collect();
+
+        let mut rho_c: Vec<Vec<R>> = (0..channels).map(|_| Vec::with_capacity(n)).collect();
+        let mut grho_c: Vec<[Vec<R>; 3]> = (0..channels)
+            .map(|_| std::array::from_fn(|_| Vec::with_capacity(if gradient { n } else { 0 })))
+            .collect();
+        let mut tau_c: Vec<Vec<R>> = (0..channels)
+            .map(|_| Vec::with_capacity(if meta { n } else { 0 }))
+            .collect();
+        for (rc, gc, tc) in chunk_results {
+            for ch in 0..channels {
+                rho_c[ch].extend_from_slice(&rc[ch]);
+                if gradient {
+                    for ax in 0..3 {
+                        grho_c[ch][ax].extend_from_slice(&gc[ch][ax]);
+                    }
+                }
+                if meta {
+                    tau_c[ch].extend_from_slice(&tc[ch]);
+                }
+            }
+        }
+
+        let rho: Vec<R> = if channels == 1 {
+            rho_c[0].clone()
+        } else {
+            (0..n).map(|g| rho_c[0][g] + rho_c[1][g]).collect()
+        };
+        let grid_electrons = long_sum((0..n).map(|g| self.weight[g] * rho[g])).report();
+
+        let v_h = self.es.hartree(&self.grid, &rho)?;
+        let e_h = half * long_sum((0..n).map(|g| self.weight[g] * rho[g] * v_h[g]));
+        let (rho_s, grho_s): (Vec<Vec<R>>, Vec<[Vec<R>; 3]>) = if channels == 1 {
+            (
+                vec![rho_c[0].iter().map(|r| *r * half).collect()],
+                if gradient {
+                    vec![std::array::from_fn(|a| {
+                        grho_c[0][a].iter().map(|v| *v * half).collect()
+                    })]
+                } else {
+                    vec![]
+                },
+            )
+        } else {
+            (
+                rho_c.clone(),
+                if gradient { grho_c.clone() } else { vec![] },
+            )
+        };
+        let tau_s: Vec<Vec<R>> = if !meta {
+            vec![]
+        } else if channels == 1 {
+            vec![tau_c[0].iter().map(|t| *t * half).collect()]
+        } else {
+            tau_c.clone()
+        };
+        let (mut e_xc, mut scalar, mut vector, tau_slope, mut eps) =
+            xc_fields(&options.functional, &self.weight, &rho_s, &grho_s, &tau_s)?;
+
+        let mut total_gradient: Vec<Vec<R>> = vec![];
+        if let Some(b) = nonlocal_b {
+            let total: Vec<Vec<R>> = (0..3)
+                .map(|a| {
+                    (0..n)
+                        .map(|g| grho_c.iter().map(|c| c[a][g]).sum::<R>())
+                        .collect()
+                })
+                .collect();
+            let sigma: Vec<R> = (0..n)
+                .map(|g| (0..3).map(|a| total[a][g] * total[a][g]).sum())
+                .collect();
+            let nl = nonlocal::evaluate(
+                &self.grid.points,
+                &self.weight,
+                (&rho, &sigma),
+                (b, R::WEIGHT_CUTOFF),
+                (&self.grid.cell, options.nonlocal_reach),
+            );
+            e_xc += nl.energy;
+            for c in 0..channels {
+                for g in 0..n {
+                    scalar[c][g] += nl.density[g];
+                    for (a, t) in total.iter().enumerate() {
+                        vector[c][a][g] += two * nl.sigma[g] * t[g];
+                    }
+                }
+            }
+            for g in 0..n {
+                eps[g] += nl.weight_derivative[g];
+            }
+            total_gradient = total;
+        }
+
+        // Exact one-body energies from AO density traces: Tr[P T(0)], Tr[P V_nuc(0)].
+        let (mut e_kin, mut e_en) = (R::ZERO, R::ZERO);
+        for ch in 0..channels {
+            let p = &ao_densities[ch];
+            for j in 0..m {
+                for i in 0..m {
+                    let pij = p[(i, j)];
+                    e_kin += pij * self.kinetic[0][(i, j)].re;
+                    e_en += pij * self.nuclear[0][(i, j)].re;
+                }
+            }
+        }
+
+        let v_eff: Vec<Vec<R>> = (0..channels)
+            .map(|c| {
+                (0..n)
+                    .map(|g| (v_h[g] + scalar[c][g]) * self.weight[g])
+                    .collect()
+            })
+            .collect();
+        let field: Vec<Option<[Vec<R>; 3]>> = (0..channels)
+            .map(|c| {
+                gradient.then(|| {
+                    std::array::from_fn(|a| {
+                        (0..n).map(|g| vector[c][a][g] * self.weight[g]).collect()
+                    })
+                })
+            })
+            .collect();
+        let tau_w: Vec<Vec<R>> = if meta {
+            (0..channels)
+                .map(|c| {
+                    (0..n)
+                        .map(|g| half * tau_slope[c][g] * self.weight[g])
+                        .collect()
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+
+        let mut next: Vec<Matrix<R>> = (0..channels).map(|_| Matrix::<R>::zeros(m, m)).collect();
+        let partials: Vec<Vec<Matrix<R>>> = (0..n_chunks)
+            .into_par_iter()
+            .map(|ci| {
+                let first = ci * CHUNK;
+                let end = (first + CHUNK).min(n);
+                let slice = &pts[first..end];
+                let count = slice.len();
+                let bch = self.bloch.chunk(&self.grid, 0, slice, need_grad);
+                let ones = vec![R::ONE; count];
+                (0..channels)
+                    .map(|ch| {
+                        let mut f = Cx::cross(&bch.value, &bch.value, &v_eff[ch][first..end]);
+                        if let Some(u) = &field[ch] {
+                            let grad = Cx::combine_slices(
+                                &bch.gradient,
+                                [&u[0][first..end], &u[1][first..end], &u[2][first..end]],
+                            );
+                            let cross = Cx::cross(&bch.value, &grad, &ones);
+                            f += &cross + cross.adjoint();
+                        }
+                        if meta {
+                            for ax in 0..3 {
+                                f += Cx::cross(
+                                    &bch.gradient[ax],
+                                    &bch.gradient[ax],
+                                    &tau_w[ch][first..end],
+                                );
+                            }
+                        }
+                        f
+                    })
+                    .collect()
+            })
+            .collect();
+        for part in partials {
+            for (dst, src) in next.iter_mut().zip(part) {
+                *dst += src;
+            }
+        }
+        for f in &mut next {
+            *f = hermitian(&(&self.kinetic[0] + &self.nuclear[0] + &*f));
+        }
+
+        Ok(Pass {
+            next,
+            rho,
+            v_h,
+            scalar,
+            vector,
+            tau_slope,
+            eps,
+            total_gradient,
+            e_h,
+            e_xc,
+            e_exact: R::ZERO,
+            e_kin,
+            e_en,
+            e_hubbard: R::ZERO,
+            hubbard_n: vec![],
+            grid_electrons,
+            e_solvation: R::ZERO,
+            solvation_eval: None,
+        })
+    }
 }
 
 /// `f(r) -> (1/|G|) sum_g f(g r)` for a scalar field at the points.

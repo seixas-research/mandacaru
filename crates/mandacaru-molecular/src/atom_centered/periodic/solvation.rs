@@ -10,7 +10,7 @@
 use super::solid::Solid;
 use crate::invalid;
 use crate::real::MolecularReal;
-use crate::solvation::PeriodicSpline3D;
+use crate::solvation::{PeriodicSpline3D, BOX_POINTS, BOX_SPACING};
 use mandacaru_basis::RadialMemo;
 use mandacaru_math::{fft::Fft3, Context, Result, SpatialGrid};
 use mandacaru_periodic::solvation::{
@@ -86,6 +86,27 @@ pub struct CrystalSolvationEval {
     pub continuum_virial: [[f64; 3]; 3],
 }
 
+/// The points and the edge lengths (Bohr) of the solvent box of the cell `a`, one lattice vector
+/// per row.
+fn crystal_box(a: &[[f64; 3]; 3]) -> ([usize; 3], [f64; 3]) {
+    let lengths: [f64; 3] = a.map(|v| (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+    let shape = lengths.map(|len| {
+        let n = ((len / BOX_SPACING).ceil() as usize).clamp(16, BOX_POINTS);
+        if n % 2 == 1 {
+            n + 1
+        } else {
+            n
+        }
+    });
+    (shape, lengths)
+}
+
+/// The `[IMPLICIT SOLVATION]` lines of the solvent box of the cell `a`.
+pub fn crystal_box_txt(a: &[[f64; 3]; 3]) -> String {
+    let (shape, lengths) = crystal_box(a);
+    crate::solvation::box_txt(shape, lengths)
+}
+
 /// Persistent solvation workspace attached to a `Solid<R>` when `Options::solvent` is `Some`.
 pub struct CrystalSolvation {
     pub model: SolventModel,
@@ -105,16 +126,12 @@ impl CrystalSolvation {
     /// `16..=64` even points per lattice vector).
     pub fn new(cell: &super::lattice::Cell, model: SolventModel) -> Result<Self> {
         model.validate()?;
-        const TARGET_H: f64 = 0.40;
-        let mut shape = [0usize; 3];
+        let (shape, _) = crystal_box(&cell.a);
         let mut step_mat = [0.0f64; 9];
         let mut cell_cols = Matrix3::zeros();
         for d in 0..3 {
             let v = cell.a[d];
-            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-            let n = ((len / TARGET_H).ceil() as usize).clamp(16, 64);
-            let n = if n % 2 == 1 { n + 1 } else { n };
-            shape[d] = n;
+            let n = shape[d];
             for i in 0..3 {
                 cell_cols[(i, d)] = v[i];
                 // SpatialGrid step is row-major: step[i * 3 + d] = v_d[i] / N_d

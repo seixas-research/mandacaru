@@ -203,17 +203,39 @@ where
         };
         let n = c.grid.index.points();
         R::kerker(c, fft, &mut self.spec, &mut r)?;
-        let mixing = R::constant(options.mixing);
-        let spin_beta = options.spin_mixing.unwrap_or(options.mixing);
-        if c.spins == 2 && (spin_beta - options.mixing).abs() > 1e-12 {
-            let spin_beta = R::constant(spin_beta);
+        // Adaptive damping for `ScfAlgorithm::Damped`: scale the linear step down when the
+        // residual norm exceeds the previous iteration's (stored in `self.gram`).
+        let damp_scale = if options.algorithm == ScfAlgorithm::Damped {
+            let norm_sq = running_sum(r.iter().map(|v| v.norm_sqr()));
+            let prev = self.gram.last().and_then(|row| row.last().copied());
+            self.gram.clear();
+            self.gram.push(vec![norm_sq]);
+            match prev {
+                Some(p) if p > R::ZERO && norm_sq > p => 0.5,
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+        let mixing_val = options.mixing * damp_scale;
+        let mixing = R::constant(mixing_val);
+        let spin_beta_val = options.spin_mixing.unwrap_or(options.mixing) * damp_scale;
+        let spin_end = if c.spinor {
+            4 * n
+        } else if c.spins == 2 {
+            2 * n
+        } else {
+            n
+        };
+        if spin_end > n && (spin_beta_val - mixing_val).abs() > 1e-12 {
+            let spin_beta = R::constant(spin_beta_val);
             for (x_val, r_val) in x[..n].iter_mut().zip(&r[..n]) {
                 *x_val += r_val.scale(mixing);
             }
-            for (x_val, r_val) in x[n..2 * n].iter_mut().zip(&r[n..2 * n]) {
+            for (x_val, r_val) in x[n..spin_end].iter_mut().zip(&r[n..spin_end]) {
                 *x_val += r_val.scale(spin_beta);
             }
-            for (x_val, r_val) in x[2 * n..].iter_mut().zip(&r[2 * n..]) {
+            for (x_val, r_val) in x[spin_end..].iter_mut().zip(&r[spin_end..]) {
                 *x_val += r_val.scale(mixing);
             }
         } else {

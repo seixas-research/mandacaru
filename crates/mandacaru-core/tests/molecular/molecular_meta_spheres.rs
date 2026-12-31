@@ -14,12 +14,7 @@ use serde_json::{json, Value};
 
 /// H2 of `set` (the record of hydrogen) at bond length `bond` (Bohr), with the calculation's
 /// functional named in the input when `functional` is `Some`.
-fn h2(
-    ctx: &Context,
-    set: &str,
-    bond: f64,
-    functional: Option<&str>,
-) -> MolecularIntegrals {
+fn h2(ctx: &Context, set: &str, bond: f64, functional: Option<&str>) -> MolecularIntegrals {
     let record = dataset::read(ctx, set, "H");
     let mut arrays = Arrays::new();
     let species = dataset::record_species(ctx, &mut arrays, &record, "s0.");

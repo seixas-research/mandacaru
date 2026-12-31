@@ -268,9 +268,7 @@ fn nao_periodic_realtime_nlo_waveform() {
     let problem = zbn_problem([1, 1, 1]);
     let (_, held) = solve_kept::<f64>(&c, &problem).expect("z-BN Gamma SCF");
     let mandacaru_molecular::atom_centered::periodic::driver::Held::Collinear {
-        solid,
-        state,
-        ..
+        solid, state, ..
     } = held
     else {
         panic!("expected collinear held state");
@@ -299,7 +297,10 @@ fn nao_periodic_realtime_nlo_waveform() {
     let harm = rt
         .harmonic_susceptibilities(0.05, 0.3)
         .expect("harmonic demodulation");
-    assert!(harm.chi1.iter().all(|v| v.re.is_finite() && v.im.is_finite()));
+    assert!(harm
+        .chi1
+        .iter()
+        .all(|v| v.re.is_finite() && v.im.is_finite()));
     assert!(harm
         .chi2_pm_per_v
         .iter()

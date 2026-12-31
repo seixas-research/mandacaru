@@ -608,6 +608,7 @@ pub fn scoped_options() -> Vec<(&'static str, Vec<&'static str>)> {
         "mbd_params",
         "smearing",
         "hubbard_u",
+        "sic",
         "dipole_correction",
         "sawtooth_center",
     ] {
@@ -1086,7 +1087,7 @@ pub fn crystal_orbitals(value: &Value) -> Result<&'static str, RequestError> {
 }
 
 /// The crystal eigensolvers.
-pub const EIGENSOLVERS: [&str; 4] = ["direct", "davidson", "rmm-diis", "mixed"];
+pub const EIGENSOLVERS: [&str; 6] = ["auto", "direct", "davidson", "rmm-diis", "mixed", "pexsi"];
 
 /// `eigensolver=` canonicalized (`text`: its `str`, case and underscores free; `given`: the
 /// value, for the message).
@@ -1098,8 +1099,8 @@ pub fn eigensolver(text: &str, given: &Value) -> Result<&'static str, RequestErr
         .find(|e| *e == canonical)
         .ok_or_else(|| {
             RequestError::Value(format!(
-                "unknown eigensolver {}; supported options are 'direct', 'davidson', 'rmm-diis', \
-                 'mixed'",
+                "unknown eigensolver {}; supported options are 'auto', 'direct', 'davidson', \
+                 'rmm-diis', 'mixed', 'pexsi'",
                 given.repr()
             ))
         })

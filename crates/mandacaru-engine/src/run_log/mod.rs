@@ -535,6 +535,7 @@ pub struct ScfOverrides {
     pub max_iterations: Option<usize>,
     pub tolerance: Option<f64>,
     pub diis: Option<bool>,
+    pub initial_guess: Option<String>,
 }
 
 /// What the SCF of a molecule did with the point group, each from the state's one record of it.
@@ -589,6 +590,12 @@ pub fn scf_setup(
         "scf_acceleration",
         if diis { "DIIS" } else { "none" },
     );
+    push(&mut fields, "scf_eigensolver", "direct");
+    let resolved_guess = match overrides.initial_guess.as_deref() {
+        Some(g) if !g.eq_ignore_ascii_case("auto") => g.to_ascii_lowercase(),
+        _ => "hcore".to_string(),
+    };
+    push(&mut fields, "scf_initial_guess", resolved_guess);
     if let Some(symmetrization) = symmetrization {
         push(
             &mut fields,
@@ -729,6 +736,70 @@ pub fn exact_exchange(energy_ha: Option<f64>, unit: &str) -> Result<Fields> {
             &mut fields,
             format!("exact_exchange_energy_{unit}"),
             float(in_result_unit(energy, unit)?),
+        );
+    }
+    Ok(fields)
+}
+
+/// Self-Interaction Correction summary lines of `[SCF SUMMARY]`; empty without SIC.
+#[derive(Clone, Debug)]
+pub struct SicLog<'a> {
+    pub method: &'a str,
+    pub scale: f64,
+    pub lsic: bool,
+    pub lsic_mode: &'a str,
+    pub lsic_mean_z: Option<f64>,
+    pub dft_energy_ha: f64,
+    pub sic_energy_ha: f64,
+    pub pederson_residual: f64,
+    pub fod_gradient_norm: Option<f64>,
+    pub homo_ha: Option<f64>,
+}
+
+pub fn sic(info: Option<&SicLog<'_>>, unit: &str) -> Result<Fields> {
+    let Some(s) = info else {
+        return Ok(Fields::new());
+    };
+    let mut fields = Fields::new();
+    let label = if s.lsic {
+        format!("{}-lsic ({})", s.method, s.lsic_mode)
+    } else {
+        s.method.to_string()
+    };
+    push(&mut fields, "sic_method", label);
+    if (s.scale - 1.0).abs() > 1e-12 {
+        push(&mut fields, "sic_scale", fixed(s.scale, 4));
+    }
+    push(
+        &mut fields,
+        format!("sic_dft_energy_{unit}"),
+        float(in_result_unit(s.dft_energy_ha, unit)?),
+    );
+    push(
+        &mut fields,
+        format!("sic_energy_{unit}"),
+        float(in_result_unit(s.sic_energy_ha, unit)?),
+    );
+    push(
+        &mut fields,
+        "sic_pederson_residual_Ha",
+        format!("{:.3e}", s.pederson_residual),
+    );
+    if let Some(fg) = s.fod_gradient_norm {
+        push(
+            &mut fields,
+            "sic_fod_gradient_norm_Ha_Bohr",
+            format!("{fg:.3e}"),
+        );
+    }
+    if let Some(mz) = s.lsic_mean_z {
+        push(&mut fields, "sic_lsic_mean_z", fixed(mz, 4));
+    }
+    if let Some(homo) = s.homo_ha {
+        push(
+            &mut fields,
+            format!("sic_homo_{unit}"),
+            fixed(in_result_unit(homo, unit)?, 6),
         );
     }
     Ok(fields)
@@ -898,10 +969,37 @@ pub fn active_space(
     split: &[String],
     irreps: Option<&str>,
     blocks: Option<&str>,
+    particles: Option<[usize; 2]>,
+    mp2_info: Option<(f64, &[f64])>,
 ) -> (Fields, Vec<Table>) {
     let mut fields = Fields::new();
+    let virtual_deleted = orbitals.saturating_sub(frozen.len() + active.len());
     push(&mut fields, "method", method);
     push(&mut fields, "frozen_orbitals", frozen.len().to_string());
+    push(&mut fields, "active_orbitals", active.len().to_string());
+    if let Some([na, nb]) = particles {
+        push(
+            &mut fields,
+            "active_electrons",
+            format!("{} ({na}a, {nb}b)", na + nb),
+        );
+    }
+    push(&mut fields, "virtual_deleted", virtual_deleted.to_string());
+    push(&mut fields, "qubits", (2 * active.len()).to_string());
+    if let Some((e_corr, occs)) = mp2_info {
+        push(&mut fields, "mp2_correlation_Ha", format!("{e_corr:.8}"));
+        let boundary: Vec<f64> = active
+            .iter()
+            .filter_map(|&i| occs.get(i).copied())
+            .collect();
+        if let (Some(&first), Some(&last)) = (boundary.first(), boundary.last()) {
+            push(
+                &mut fields,
+                "boundary_occupations",
+                format!("{first:.4} .. {last:.4}"),
+            );
+        }
+    }
     if !split.is_empty() {
         push(
             &mut fields,
@@ -922,7 +1020,16 @@ pub fn active_space(
     if let Some(text) = blocks {
         push(&mut fields, "two_body_blocks", text);
     }
-    let mut rows = vec![vec!["index".to_string(), "role".to_string()]];
+    let occs = mp2_info.map(|(_, o)| o);
+    let mut rows = vec![if occs.is_some() {
+        vec![
+            "index".to_string(),
+            "role".to_string(),
+            "occupation".to_string(),
+        ]
+    } else {
+        vec!["index".to_string(), "role".to_string()]
+    }];
     for i in 0..orbitals {
         let role = if frozen.contains(&i) {
             "frozen"
@@ -931,7 +1038,14 @@ pub fn active_space(
         } else {
             "deleted"
         };
-        rows.push(vec![i.to_string(), role.to_string()]);
+        if let Some(o) = occs {
+            let val = o
+                .get(i)
+                .map_or_else(|| "-".to_string(), |&v| format!("{v:.6}"));
+            rows.push(vec![i.to_string(), role.to_string(), val]);
+        } else {
+            rows.push(vec![i.to_string(), role.to_string()]);
+        }
     }
     (fields, vec![("orbitals".to_string(), rows)])
 }

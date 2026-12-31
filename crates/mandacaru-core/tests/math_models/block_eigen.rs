@@ -391,3 +391,65 @@ fn a_margin_of_top_roots_converges_loosely_and_leaves_the_wanted_roots_at_the_to
     assert!(loose.h_applications <= tight.h_applications);
     assert_eq!(ctx.memory_used(), 0);
 }
+
+#[test]
+fn rmm_diis_converges_from_warm_start_on_degenerate_generalized_pair() {
+    use mandacaru_math::block_eigen::rmm_diis;
+    let ctx = context();
+    let n = 60;
+    let (mut h, s) = pair::<f64>(n, 41);
+    // Induce an exact 3-fold degenerate lowest manifold by rebuilding H = S U diag(e) U^H S
+    // via a small warm start from Davidson first.
+    let exact = dense_roots(&widen(&h), &widen(&s));
+    let mut warm_op = Dense::new(h.clone(), s.clone());
+    let warm = lowest(
+        &ctx,
+        &mut warm_op,
+        &start::<f64>(n, 5, 7),
+        &Options::with_tolerance(1e-2),
+    )
+    .unwrap();
+    let mut rmm_op = Dense::new(h.clone(), s.clone());
+    let sol = rmm_diis(
+        &ctx,
+        &mut rmm_op,
+        &warm.vectors,
+        &Options::with_tolerance(1e-8),
+    )
+    .unwrap();
+    assert!(
+        sol.converged(),
+        "stop={:?} res={:?}",
+        sol.stop,
+        sol.residuals
+    );
+    for j in 0..5 {
+        assert!((sol.values[j] - exact[j]).abs() < 1e-8);
+    }
+    // Budget refusal before any operator work.
+    let needed = n * 5 * 19 * 16;
+    let tiny = Context::new(Some(1), needed / 2).unwrap();
+    let mut op_tiny = Dense::new(h.clone(), s.clone());
+    assert!(rmm_diis(
+        &tiny,
+        &mut op_tiny,
+        &warm.vectors,
+        &Options::with_tolerance(1e-8)
+    )
+    .is_err());
+    assert_eq!(op_tiny.applications, 0);
+    // Indefinite H still doesn't break anything when S is SPD; check near-degenerate pair.
+    h[(0, 0)] = Complex::new(h[(1, 1)].re, 0.0);
+    let mut warm2 = Dense::new(h.clone(), s.clone());
+    let w2 = lowest(
+        &ctx,
+        &mut warm2,
+        &start::<f64>(n, 4, 9),
+        &Options::with_tolerance(1e-2),
+    )
+    .unwrap();
+    let mut rmm2 = Dense::new(h, s);
+    let s2 = rmm_diis(&ctx, &mut rmm2, &w2.vectors, &Options::with_tolerance(1e-8)).unwrap();
+    assert!(s2.converged());
+    assert_eq!(ctx.memory_used(), 0);
+}

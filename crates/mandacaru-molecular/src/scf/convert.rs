@@ -63,6 +63,7 @@ impl<R: MolecularReal> MeanField<R> {
             // integrals of a supercell are not carried to another scalar, so no state is.
             periodic_reference: None,
             solvation: self.solvation.clone(),
+            sic: self.sic.clone(),
             _memory: context.reserve(product(&[2 * m, 2 * m, 16, 24])?)?,
         })
     }

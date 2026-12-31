@@ -270,7 +270,8 @@ impl Device {
     /// Zero a device buffer on `self.stream`.
     pub(crate) fn zero_buf(&self, buf: &DeviceBuf) -> Result<()> {
         // SAFETY: zeroes `buf.bytes()` allocated device bytes.
-        let status = unsafe { (self.api.cu_memset_d8_async)(buf.ptr(), 0, buf.bytes(), self.stream) };
+        let status =
+            unsafe { (self.api.cu_memset_d8_async)(buf.ptr(), 0, buf.bytes(), self.stream) };
         self.api.check(status, "cuMemsetD8Async")
     }
 
@@ -305,25 +306,28 @@ impl Device {
         // Request virtual PTX targeting the GPU's compute capability (falling back to generic PTX
         // if an older NVRTC does not know the newest architecture). `--fmad=false` matches Metal's
         // `fp contract(off)` for predictable float32 rounding.
-        let arch_str = format!("--gpu-architecture=compute_{}{}", self.cc_major, self.cc_minor);
+        let arch_str = format!(
+            "--gpu-architecture=compute_{}{}",
+            self.cc_major, self.cc_minor
+        );
         let compile_with = |opts: &[&str]| -> std::result::Result<(), String> {
             let c_opts: Vec<CString> = opts.iter().map(|s| CString::new(*s).unwrap()).collect();
             let ptrs: Vec<*const c_char> = c_opts.iter().map(|s| s.as_ptr()).collect();
             // SAFETY: `prog` is valid and `ptrs` holds `ptrs.len()` valid C strings.
-            let res = unsafe {
-                (self.api.nvrtc.compile_program)(prog, ptrs.len() as i32, ptrs.as_ptr())
-            };
+            let res =
+                unsafe { (self.api.nvrtc.compile_program)(prog, ptrs.len() as i32, ptrs.as_ptr()) };
             if res == NVRTC_SUCCESS {
                 return Ok(());
             }
             let mut log_len = 0usize;
             let log = unsafe {
-                if (self.api.nvrtc.get_log_size)(prog, &mut log_len) == NVRTC_SUCCESS
-                    && log_len > 1
+                if (self.api.nvrtc.get_log_size)(prog, &mut log_len) == NVRTC_SUCCESS && log_len > 1
                 {
                     let mut buf = vec![0u8; log_len];
                     let _ = (self.api.nvrtc.get_log)(prog, buf.as_mut_ptr().cast::<c_char>());
-                    String::from_utf8_lossy(&buf).trim_end_matches('\0').to_string()
+                    String::from_utf8_lossy(&buf)
+                        .trim_end_matches('\0')
+                        .to_string()
                 } else {
                     format!("nvrtcCompileProgram failed ({res})")
                 }
@@ -362,18 +366,15 @@ impl Device {
         let mut module: CUmodule = std::ptr::null_mut();
         // SAFETY: `ptx` is a NUL-terminated PTX buffer produced by NVRTC.
         let load = unsafe { (self.api.cu_module_load_data)(&mut module, ptx.as_ptr().cast()) };
-        self.api
-            .check(load, "cuModuleLoadData")
-            .map_err(|e| e.0)?;
+        self.api.check(load, "cuModuleLoadData").map_err(|e| e.0)?;
 
         let get_fn = |fname: &str| -> std::result::Result<CUfunction, String> {
             let cname = CString::new(fname).unwrap();
             let mut func: CUfunction = std::ptr::null_mut();
             // SAFETY: `module` is loaded and `cname` is NUL-terminated.
-            let st = unsafe { (self.api.cu_module_get_function)(&mut func, module, cname.as_ptr()) };
-            self.api
-                .check(st, fname)
-                .map_err(|e| e.0)?;
+            let st =
+                unsafe { (self.api.cu_module_get_function)(&mut func, module, cname.as_ptr()) };
+            self.api.check(st, fname).map_err(|e| e.0)?;
             Ok(func)
         };
 

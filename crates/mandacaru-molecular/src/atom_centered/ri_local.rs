@@ -126,18 +126,21 @@ fn local_solve<R: MolecularReal>(
     x
 }
 
+/// Key for caching the zero-range `Local<R>` RI-LVL fit on `Engine::factors`.
+const LOCAL_FIT_KEY: u64 = u64::MAX - 2;
+
 /// One pair of atoms `A <= B` whose orbitals overlap.
-struct Block<R: MolecularReal> {
+pub(crate) struct Block<R: MolecularReal> {
     /// The pairs `(mu, nu)` of orbital indices.
-    pairs: Vec<(usize, usize)>,
+    pub(crate) pairs: Vec<(usize, usize)>,
     /// The auxiliary functions on `A` and `B`.
-    aux: Vec<usize>,
+    pub(crate) aux: Vec<usize>,
     /// The grid points inside the walls of both atoms, ascending.
     points: Vec<usize>,
     /// `V_AB^-1`.
     inverse: DMatrix<R>,
     /// The fit coefficients `C = (mu nu|P) V_AB^-1`, `pairs x aux`.
-    coefficient: DMatrix<R>,
+    pub(crate) coefficient: DMatrix<R>,
 }
 
 /// The local fit of a molecule: the auxiliary functions, the metric, and the blocks. The
@@ -148,11 +151,30 @@ pub(crate) struct Local<R: MolecularReal> {
     pub densities: Vec<Orbital>,
     pub potentials: Vec<Orbital>,
     pub metric: DMatrix<R>,
-    blocks: Vec<Block<R>>,
+    pub(crate) blocks: Vec<Block<R>>,
     nao: usize,
 }
 
 impl<R: MolecularReal> Local<R> {
+    /// Build or reuse the cached `omega = 0` RI-LVL local fit on `engine`.
+    pub(crate) fn cached(
+        ctx: &Context,
+        engine: &Engine<R>,
+        basis: &Basis,
+    ) -> Result<std::sync::Arc<Self>> {
+        let held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, any)) = held.iter().find(|(key, _)| *key == LOCAL_FIT_KEY) {
+            if let Ok(found) = any.clone().downcast::<Self>() {
+                return Ok(found);
+            }
+        }
+        drop(held);
+        let built = std::sync::Arc::new(Self::build(ctx, engine, basis, 0.)?);
+        let mut held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+        held.push((LOCAL_FIT_KEY, built.clone()));
+        Ok(built)
+    }
+
     pub(crate) fn build(
         ctx: &Context,
         engine: &Engine<R>,
@@ -515,6 +537,70 @@ pub(super) fn local_leaf_gradient<R: MolecularReal>(
         (&mut pulay, &mut grid),
     );
     Ok((pulay, grid))
+}
+
+/// Occupied-virtual 3-center MO tensor `B[(i * n_virt + a), Q]` (`(n_occ * n_virt) x rank`)
+/// constructed directly from sparse two-atom RI-LVL fit coefficients `C_{mu nu}^P` and the
+/// metric root `G` (`G G^T = V`), without forming dense `m(m+1)/2` pair factors.
+pub(crate) fn local_ov_three_center<R: MolecularReal>(
+    ctx: &Context,
+    engine: &Engine<R>,
+    basis: &Basis,
+    c_occ_ao: &DMatrix<R>,
+    c_virt_ao: &DMatrix<R>,
+) -> Result<DMatrix<R>> {
+    let _stage = ctx.stage("RI-LVL occupied-virtual 3-center tensor");
+    let local = Local::<R>::cached(ctx, engine, basis)?;
+    let n_occ = c_occ_ao.ncols();
+    let n_virt = c_virt_ao.ncols();
+    let nov = n_occ * n_virt;
+    let naux = local.metric.nrows();
+    if nov == 0 {
+        return Ok(DMatrix::zeros(0, 0));
+    }
+    let (root, _) = metric_root(&local.metric)?;
+    // Accumulate `C_ov[(i, a), P] = sum_{blocks (mu, nu)} [c_occ(mu,i) c_virt(nu,a) + (mu!=nu) sym] C_{mu nu}^P`.
+    let per_block: Vec<(Vec<usize>, DMatrix<R>)> = local
+        .blocks
+        .par_iter()
+        .map(|block| {
+            let np = block.pairs.len();
+            let mut ov_pair = DMatrix::<R>::zeros(nov, np);
+            for (p_idx, &(mu, nu)) in block.pairs.iter().enumerate() {
+                let mut col = ov_pair.column_mut(p_idx);
+                if mu == nu {
+                    for i in 0..n_occ {
+                        let oi = c_occ_ao[(mu, i)];
+                        let base = i * n_virt;
+                        for a in 0..n_virt {
+                            col[base + a] = oi * c_virt_ao[(mu, a)];
+                        }
+                    }
+                } else {
+                    for i in 0..n_occ {
+                        let o_mu = c_occ_ao[(mu, i)];
+                        let o_nu = c_occ_ao[(nu, i)];
+                        let base = i * n_virt;
+                        for a in 0..n_virt {
+                            col[base + a] = o_mu * c_virt_ao[(nu, a)] + o_nu * c_virt_ao[(mu, a)];
+                        }
+                    }
+                }
+            }
+            (
+                block.aux.clone(),
+                real_product(&ov_pair, &block.coefficient),
+            )
+        })
+        .collect();
+    let mut c_ov = DMatrix::<R>::zeros(nov, naux);
+    for (aux_idx, contrib) in per_block {
+        for (local_col, &p) in aux_idx.iter().enumerate() {
+            let mut dst = c_ov.column_mut(p);
+            dst += contrib.column(local_col);
+        }
+    }
+    Ok(real_product(&c_ov, &root))
 }
 
 /// The root `G` of the metric (`G G^T = V`) that the factors of the localized fit take, and

@@ -85,33 +85,52 @@ fn real_symmetric_eigen<R: MolecularReal>(matrix: &Matrix<R>) -> Result<(Vec<R>,
     Ok((values, real_part(&vectors)))
 }
 
-/// Pulay DIIS extrapolation of a single Hermitian Fock matrix history.
+/// Pulay DIIS extrapolation of a single Hermitian Fock matrix history, hardened via
+/// `mandacaru_math::pulay::pulay_weights` with a diagonally scaled minimum-norm fallback
+/// whenever plain LU is singular or produces unbounded coefficients.
 pub(crate) fn diis_gamma<R: MolecularReal>(history: &[(Matrix<R>, Matrix<R>)]) -> Matrix<R> {
     let n = history.len();
-    let mut b = DMatrix::<R>::zeros(n + 1, n + 1);
+    let m = history[0].0.nrows();
+    if n <= 1 {
+        return history[0].0.clone();
+    }
+    let mut gram = DMatrix::<R>::zeros(n, n);
     for i in 0..n {
         for j in 0..n {
-            b[(i, j)] = trace_product(&history[i].1.adjoint(), &history[j].1);
+            gram[(i, j)] = trace_product(&history[i].1.adjoint(), &history[j].1);
         }
-        b[(i, n)] = -R::ONE;
-        b[(n, i)] = -R::ONE;
     }
-    let mut rhs = nalgebra::DVector::<R>::zeros(n + 1);
-    rhs[n] = -R::ONE;
-    let weights = match b.clone().lu().solve(&rhs) {
-        Some(w) if w.iter().all(|v| v.report().is_finite()) => w,
-        _ => {
-            let mut w = nalgebra::DVector::<R>::zeros(n + 1);
-            w[n - 1] = R::ONE;
-            w
+    let minimizes = |w: &[R]| -> bool {
+        let mut combined = R::ZERO;
+        for i in 0..n {
+            for j in 0..n {
+                combined += w[i] * gram[(i, j)] * w[j];
+            }
         }
+        let smallest = (0..n)
+            .map(|i| gram[(i, i)])
+            .fold(R::constant(f64::INFINITY), |a, b| if b < a { b } else { a });
+        combined <= smallest * R::constant(1.0 + 1e-6)
     };
-    let m = history[0].0.nrows();
-    let mut out = Matrix::<R>::zeros(m, m);
-    for (i, (fock, _)) in history.iter().enumerate() {
-        out += fock * Complex::new(weights[i], R::ZERO);
+    let bound = R::constant(1e3);
+    let weights = mandacaru_math::pulay::pulay_weights(&gram, false, R::constant(1e-10), |w| {
+        w.iter().all(|v| v.mag() <= bound) && minimizes(w)
+    })
+    .or_else(|| {
+        mandacaru_math::pulay::pulay_weights(&gram, true, R::constant(1e-10), |w| {
+            w.iter().all(|v| v.mag() <= bound) && minimizes(w)
+        })
+    });
+    match weights {
+        Some(w) => {
+            let mut out = Matrix::<R>::zeros(m, m);
+            for (i, (fock, _)) in history.iter().enumerate() {
+                out += fock * Complex::new(w[i], R::ZERO);
+            }
+            out
+        }
+        None => history[n - 1].0.clone(),
     }
-    out
 }
 
 /// Largest singular-value gap cut (matches `embedding::partition::largest_gap`).

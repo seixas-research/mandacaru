@@ -6,7 +6,7 @@ use super::{Solid, SpinorState, State};
 use crate::atom_centered::periodic::driver::Held;
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::{Basis, RadialMemo};
-use mandacaru_math::Result;
+use mandacaru_math::{Geometry, LengthUnit, Result, SpatialGrid};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 use rayon::prelude::*;
@@ -30,6 +30,21 @@ pub struct VolumetricFieldData {
 }
 
 impl<R: MolecularReal> Held<R> {
+    /// The points along each vector of the cell that [`Self::volumetric_field`] samples for a step
+    /// of about `spacing_bohr`: the counts of a periodic grid of that cell.
+    pub fn volumetric_shape(&self, spacing_bohr: f64) -> Result<[usize; 3]> {
+        let cell = match self {
+            Held::Folded { held, .. } => return held.volumetric_shape(spacing_bohr),
+            Held::Refold { mesh, .. } => return mesh.volumetric_shape(spacing_bohr),
+            Held::Collinear { solid, .. } | Held::Spinor { solid, .. } => {
+                solid.grid.cell.given_vectors()
+            }
+        };
+        let geometry = Geometry::new(vec![1], vec![[0.; 3]], cell, [false; 3], LengthUnit::Bohr)?;
+        let grid = SpatialGrid::from_geometry(&geometry, [spacing_bohr; 3], true, false)?;
+        Ok(grid.index.shape())
+    }
+
     /// Evaluate `"density"` or `"spin_density"` on a regular unit-cell grid of `shape` (defaulting
     /// to ~0.2 Bohr spacing per lattice vector, minimum 4 points per axis) directly on the
     /// converged crystal state without re-running SCF.

@@ -447,6 +447,9 @@ pub(super) fn rule_blocks(
                         continue;
                     }
                     let dij = distance(images[a], images[c]);
+                    if dij <= 1e-300 {
+                        continue;
+                    }
                     own *= step((rr - r_own[idx]) / dij);
                     if own == 0. {
                         break;
@@ -488,6 +491,9 @@ pub(super) fn rule_blocks(
                             continue;
                         }
                         let dij = distance(images[j], images[c]);
+                        if dij <= 1e-300 {
+                            continue;
+                        }
                         val *= step((rj - r_own[idx]) / dij);
                         if val == 0. {
                             break;
@@ -499,6 +505,9 @@ pub(super) fn rule_blocks(
                                 continue;
                             }
                             let dij = distance(images[j], images[c]);
+                            if dij <= 1e-300 {
+                                continue;
+                            }
                             val *= step((rj - r_extra[idx]) / dij);
                             if val == 0. {
                                 break;
@@ -507,7 +516,9 @@ pub(super) fn rule_blocks(
                     }
                     total += val;
                 }
-                out.push((d, own / total, own));
+                if total > 0. {
+                    out.push((d, own / total, own));
+                }
             }
             out
         })

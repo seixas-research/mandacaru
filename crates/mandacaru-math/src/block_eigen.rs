@@ -132,28 +132,47 @@ fn columns<T: Real>(m: &DMatrix<Complex<T>>, from: usize, count: usize) -> DMatr
 }
 
 /// The generalized problem of a subspace: `hs c = theta ss c`, `c^H ss c = 1`, by the Cholesky
-/// factor of `ss`.
+/// factor of `ss` (fast path) with a Löwdin eigen-orthogonalization fallback for near-singular
+/// positive-semidefinite overlaps.
 fn subspace<T: Real>(
     hs: DMatrix<Complex<T>>,
     ss: DMatrix<Complex<T>>,
 ) -> Result<(Vec<T>, DMatrix<Complex<T>>)> {
-    let cholesky = nalgebra::linalg::Cholesky::new(ss).ok_or_else(|| {
-        invalid("the overlap of the search subspace is not positive definite: the pair is not")
-    })?;
-    let lower = cholesky.l();
-    let not_solvable = || invalid("the Cholesky factor of the search subspace is singular");
-    let left = lower.solve_lower_triangular(&hs).ok_or_else(not_solvable)?;
-    let mut reduced = lower
-        .solve_lower_triangular(&left.adjoint())
-        .ok_or_else(not_solvable)?;
     let half = Complex::new(T::constant(0.5), T::ZERO);
+    if let Some(cholesky) = nalgebra::linalg::Cholesky::new(ss.clone()) {
+        let lower = cholesky.l();
+        if let Some(left) = lower.solve_lower_triangular(&hs) {
+            if let Some(mut reduced) = lower.solve_lower_triangular(&left.adjoint()) {
+                reduced = (&reduced + reduced.adjoint()) * half;
+                let (values, vectors) = linalg::eigen(reduced)?;
+                if let Some(coefficients) = lower.adjoint().solve_upper_triangular(&vectors) {
+                    return Ok((values, coefficients));
+                }
+            }
+        }
+    }
+    // Fallback: Löwdin S^{-1/2} for near-singular (but non-indefinite) subspace overlap.
+    let (s_evals, s_vecs) = linalg::eigen(ss)?;
+    let max_s = s_evals
+        .iter()
+        .copied()
+        .fold(T::ZERO, |a, b| if b > a { b } else { a });
+    let floor = max_s * T::constant(1e-12);
+    if max_s <= T::ZERO || s_evals.iter().any(|&v| v <= floor) {
+        return Err(invalid(
+            "the overlap of the search subspace is not positive definite: the pair is not",
+        ));
+    }
+    let m = s_evals.len();
+    let mut inv_sqrt = DMatrix::<Complex<T>>::zeros(m, m);
+    for i in 0..m {
+        inv_sqrt[(i, i)] = Complex::new(T::ONE / s_evals[i].root(), T::ZERO);
+    }
+    let x = &s_vecs * inv_sqrt * s_vecs.adjoint();
+    let mut reduced = x.adjoint() * &hs * &x;
     reduced = (&reduced + reduced.adjoint()) * half;
     let (values, vectors) = linalg::eigen(reduced)?;
-    let coefficients = lower
-        .adjoint()
-        .solve_upper_triangular(&vectors)
-        .ok_or_else(not_solvable)?;
-    Ok((values, coefficients))
+    Ok((values, x * vectors))
 }
 
 fn hermitized<T: Real>(m: DMatrix<Complex<T>>) -> DMatrix<Complex<T>> {
@@ -401,12 +420,33 @@ pub fn lowest<T: Real, Op: HermitianPair<T>>(
     basis.hv.columns_mut(0, bands).copy_from(&h_first);
 
     let eps = T::EPS;
+    // Incremental Gram caches (`capacity x capacity`): only the newly added columns `built..m`
+    // are projected each iteration, avoiding redundant O(m^2 n) full rebuilds.
+    let mut hs_cache = DMatrix::from_element(capacity, capacity, zero);
+    let mut ss_cache = DMatrix::from_element(capacity, capacity, zero);
+    let mut built = 0usize;
     let mut iterations = 0;
     loop {
         iterations += 1;
         let m = basis.size;
-        let hs = hermitized(complex_matmul(true, &basis.v, 0..m, &basis.hv, 0..m)?);
-        let ss = hermitized(complex_matmul(true, &basis.v, 0..m, &basis.sv, 0..m)?);
+        if m > built {
+            let h_strip = complex_matmul(true, &basis.v, 0..m, &basis.hv, built..m)?;
+            let s_strip = complex_matmul(true, &basis.v, 0..m, &basis.sv, built..m)?;
+            for col in 0..(m - built) {
+                let j = built + col;
+                for i in 0..m {
+                    hs_cache[(i, j)] = h_strip[(i, col)];
+                    ss_cache[(i, j)] = s_strip[(i, col)];
+                }
+                for i in 0..built {
+                    hs_cache[(j, i)] = h_strip[(i, col)].conj();
+                    ss_cache[(j, i)] = s_strip[(i, col)].conj();
+                }
+            }
+            built = m;
+        }
+        let hs = hermitized(hs_cache.view((0, 0), (m, m)).into_owned());
+        let ss = hermitized(ss_cache.view((0, 0), (m, m)).into_owned());
         let (theta, coefficients) = subspace(hs, ss)?;
         let c = coefficients.columns(0, bands).into_owned();
         let x = complex_matmul(false, &basis.v, 0..m, &c, 0..bands)?;
@@ -455,15 +495,33 @@ pub fn lowest<T: Real, Op: HermitianPair<T>>(
         if iterations >= options.max_iterations {
             return Ok(finish(Stop::Iterations, h_applications, s_applications));
         }
-        // Restart from the Ritz vectors when the corrections would overflow the basis.
+        // Thick restart when the corrections would overflow the basis: keep the wanted Ritz
+        // vectors plus extra Ritz directions whenever capacity allows, avoiding convergence loss
+        // on dense metallic manifolds.
         if m + open.len() > capacity {
-            basis.v.columns_mut(0, bands).copy_from(&x);
-            basis.hv.columns_mut(0, bands).copy_from(&hx);
-            let mut fresh = x.clone();
-            op.apply_s(&x, &mut fresh)?;
-            s_applications += bands;
-            basis.sv.columns_mut(0, bands).copy_from(&fresh);
-            basis.size = bands;
+            let max_keep = capacity.saturating_sub(open.len()).max(bands);
+            let keep = (2 * bands).min(m).min(max_keep);
+            if keep > bands {
+                let c_keep = coefficients.columns(0, keep).into_owned();
+                let x_keep = complex_matmul(false, &basis.v, 0..m, &c_keep, 0..keep)?;
+                let hx_keep = complex_matmul(false, &basis.hv, 0..m, &c_keep, 0..keep)?;
+                basis.v.columns_mut(0, keep).copy_from(&x_keep);
+                basis.hv.columns_mut(0, keep).copy_from(&hx_keep);
+                let mut fresh = x_keep.clone();
+                op.apply_s(&x_keep, &mut fresh)?;
+                s_applications += keep;
+                basis.sv.columns_mut(0, keep).copy_from(&fresh);
+                basis.size = keep;
+            } else {
+                basis.v.columns_mut(0, bands).copy_from(&x);
+                basis.hv.columns_mut(0, bands).copy_from(&hx);
+                let mut fresh = x.clone();
+                op.apply_s(&x, &mut fresh)?;
+                s_applications += bands;
+                basis.sv.columns_mut(0, bands).copy_from(&fresh);
+                basis.size = bands;
+            }
+            built = 0;
         }
         // Olsen's corrections `K r - g K S x` of the open roots, orthogonalized in turn: the
         // plain `K r` of a diagonal `H` and its exact inverse is the Ritz vector itself, which

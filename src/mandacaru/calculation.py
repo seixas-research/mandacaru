@@ -77,8 +77,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         early_reject=False, screen_hamiltonian_terms=None, strip_zero_operators=False, carry_hessian=False,
         kinetic="spectral", two_body=None, paw_dataset=None, project_translation="auto",
         kpts=None, crystal_orbitals="k-space", smearing=None, periodic_scf_options=None,
-        eigensolver="davidson", symmetry=True, hubbard_u=None, load_crystal=None, save_crystal=None, save_state=None, load_state=None,
-        exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None, solvent=None, solvent_optical_mode=None, electrolyte_conc=None, ionic_valence=None, electrolyte_temperature=None, pb_mode=None, ion_exclusion_scale=None, charge_analysis=None, electric_field=None, dipole_correction=False, sawtooth_center=None):
+        eigensolver="auto", symmetry=True, hubbard_u=None, load_crystal=None, save_crystal=None, save_state=None, load_state=None,
+        exxdiv_treatment=None, gygi_baldereschi=None, excited_state=None, mbd_beta=None, mbd_gradients=True, mbd_expansion=None, mbd_eigenvalue_remapping=True, mbd_kpts=None, mbd_r_sr_cut=None, mbd_n_freq=15, mbd_volume_ratios=None, mbd_params=None, solvent=None, solvent_optical_mode=None, electrolyte_conc=None, ionic_valence=None, electrolyte_temperature=None, pb_mode=None, ion_exclusion_scale=None, charge_analysis=None, electric_field=None, dipole_correction=False, sawtooth_center=None, sic=None):
         super().__init__()
         opts = {k: v for k, v in locals().items() if k not in ("self", "__class__")}
         # What `set` merges new options into: omit `atoms` so WeakAttachedAtoms keeps no strong cycle.
@@ -245,7 +245,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             _native.Session.refuse_divergence_without_hybrid(self._periodic_options["exxdiv_treatment"], self._xc, periodic=True)
         self._periodic_symmetry = opts["symmetry"]
         self._solvent_options = {k: opts[k] for k in ("solvent", "solvent_optical_mode", "electrolyte_conc", "ionic_valence", "electrolyte_temperature", "pb_mode", "ion_exclusion_scale") if opts[k] is not None}
-        self._charge_analysis = opts["charge_analysis"]
+        self._charge_analysis, self._sic = opts["charge_analysis"], opts["sic"]
         ef_opts = {}
         for k in ("electric_field", "dipole_correction", "sawtooth_center"):
             v = opts[k]
@@ -448,7 +448,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             elif route == "spinor_ks":
                 self.native_reference = self.integrals.spinor_kohn_sham(self.xc, int(sum(particles)), **wedge, **self._molecular_smearing)
             elif route == "kohn_sham":
-                self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), **wedge, **self._molecular_smearing)
+                self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), sic=self._sic, **wedge, **self._molecular_smearing)
             else:
                 extra = {"moment_vectors": geometry.moment_vectors.tolist(), "charge": self._charge, "n_electrons": self._n_electrons} if arg == "ghf" and geometry.moment_vectors is not None else {}
                 self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra, **self._scf_checkpoint)

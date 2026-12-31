@@ -729,7 +729,7 @@ pub(super) fn grid_geometry<R: MolecularReal>(engine: &Engine<R>) -> GridGeometr
     }
     let w0: Vec<R> = (0..n)
         .map(|p| {
-            if engine.grid.cell[p] > R::ZERO {
+            if engine.grid.cell[p] >= R::TINY {
                 weights[p] / engine.grid.cell[p]
             } else {
                 R::ZERO
@@ -738,7 +738,7 @@ pub(super) fn grid_geometry<R: MolecularReal>(engine: &Engine<R>) -> GridGeometr
         .collect();
     let slopes: Vec<Vec<[f64; 3]>> = (0..n)
         .map(|p| {
-            if engine.grid.cell[p] > R::ZERO {
+            if engine.grid.cell[p] >= R::TINY {
                 weight_derivatives(
                     &engine.grid.centers,
                     &distances,

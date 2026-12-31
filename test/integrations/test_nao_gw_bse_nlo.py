@@ -122,6 +122,11 @@ def test_nao_periodic_gw_bands_dos_and_bse(tmp_path):
         cell_bohr = calc._geometry.native().cell_bohr
         expected_step = cell_bohr.T / 8.0
         assert np.allclose(vf.grid.step, expected_step, atol=1e-10)
+        # A spacing gives the counts along the cell vectors: 2.85 A edges, 0.35 A step.
+        spaced = calc.volumetric_field("density", grid_spacing=0.35)
+        assert spaced.data.shape == (8, 8, 8) and np.array_equal(spaced.data, vf.data)
+        with pytest.raises(ValueError, match="not both"):
+            calc.volumetric_field("density", grid=(8, 8, 8), grid_spacing=0.35)
     finally:
         calc.close()
 

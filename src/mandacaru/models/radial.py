@@ -102,7 +102,7 @@ def resolve_zeta(name):
 
 
 NAO_DEFAULTS = dict(
-    size=DEFAULT_NAO_SIZE, diffuse=0, onset=3.0, width=1.0, scale=1.0, extra=None,
+    size=DEFAULT_NAO_SIZE, tier="auto", diffuse=0, onset=3.0, width=1.0, scale=1.0, extra=None,
     linear_dependence_tol=1e-4, tail_norm=1e-4, valence_tail=0.01, reference_functional=None, points=4000,
-    r_max=25.0, integration_level=1, relativity="none", spin_orbit=False,
+    r_max=25.0, integration_level=1, relativity="auto", spin_orbit=False, energy_shift=0.01, confinement_potential=None, zeta_mode="hydrogenic", polarization_mode="hydrogenic", split_norm=0.25,
 )

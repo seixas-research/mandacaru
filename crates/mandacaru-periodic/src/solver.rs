@@ -54,11 +54,11 @@ impl Eigensolver {
     pub fn parse(name: &str) -> Result<Self> {
         match name.to_ascii_lowercase().replace('_', "-").as_str() {
             "direct" | "dense" | "qr" => Ok(Self::Direct),
-            "davidson" => Ok(Self::Davidson),
+            "auto" | "davidson" => Ok(Self::Davidson),
             "rmm-diis" | "rmm" | "rmmdiis" => Ok(Self::RmmDiis),
             "mixed" => Ok(Self::Mixed),
             _ => Err(invalid(format!(
-                "unknown eigensolver {name:?}; supported eigensolvers are 'direct', 'davidson', 'rmm-diis', 'mixed'"
+                "unknown eigensolver {name:?}; supported eigensolvers are 'auto', 'direct', 'davidson', 'rmm-diis', 'mixed'"
             ))),
         }
     }
@@ -231,7 +231,12 @@ impl<R: PeriodicReal> PeriodicResult<R> {
     /// so a per-spin sum with the star weights is wrong; the state is its own exchange image, so
     /// each channel holds half the total (the rule that sets its cell moment to zero).
     pub fn electron_counts(&self, c: &Crystal<R>) -> Result<[f64; 2]> {
-        let occupations: Vec<f64> = self.occupations.iter().flatten().map(|x| x.report()).collect();
+        let occupations: Vec<f64> = self
+            .occupations
+            .iter()
+            .flatten()
+            .map(|x| x.report())
+            .collect();
         let weights: Vec<f64> = c.points.iter().map(|p| p.weight.report()).collect();
         let [up, down] = mandacaru_math::derived::electron_counts(
             &occupations,
@@ -1007,7 +1012,6 @@ pub(super) fn density_over_on<R: PeriodicReal, M: MatrixSource<R> + Sync>(
     }
     Ok((rho, q))
 }
-
 
 /// [`energy_on`] in the scalar `R` of the crystal: the band energy, the electrostatics, the
 /// exchange-correlation and the constant are all of it.
@@ -2624,11 +2628,12 @@ where
                 .zip(&occupations)
                 .map(|(c, f)| {
                     let c = c.matrix(ctx)?;
-                    let d =
-                        &*c * DMatrix::<Complex<R>>::from_diagonal(&nalgebra::DVector::from_iterator(
+                    let d = &*c
+                        * DMatrix::<Complex<R>>::from_diagonal(&nalgebra::DVector::from_iterator(
                             m,
                             f.iter().map(|f| Complex::new(*f, R::ZERO)),
-                        )) * c.adjoint();
+                        ))
+                        * c.adjoint();
                     StoredMatrix::new(ctx, d, archive_matrices)
                 })
                 .collect::<Result<Vec<_>>>()?;

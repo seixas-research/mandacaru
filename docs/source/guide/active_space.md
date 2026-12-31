@@ -18,17 +18,20 @@ to the effective potential, so deleting it costs exactly the correlation it
 would have carried. Every occupied orbital must be frozen or active; a request
 that deletes one is refused, because it would take its electrons with it.
 
-## One option, six keys, and three for `dlpno-mp2`
+## One option, its keys, and `dlpno-mp2` controls
 
-`active_space` is a dictionary. The keys are exactly these, and the three of
-`"dlpno-mp2"` below; any other key is refused.
+`active_space` is a dictionary. The keys are listed below (plus the three
+`"dlpno-mp2"` controls); any other key is refused.
 
 | key | meaning |
 |---|---|
-| `"method"` | how the virtual orbitals are ranked: `"energy"` (the default), `"mp2"` or `"dlpno-mp2"` |
+| `"method"` | how orbitals are ranked: `"energy"` (the default), `"mp2"`, `"ri-mp2"` (3-index `RI-V`/`RI-LVL` natural orbitals, `float64` only) or `"dlpno-mp2"` |
 | `"orbitals"` | how many orbitals reach the register, by count, by `{"occupied": n, "virtual": m}`, or by an explicit list of indices |
-| `"threshold"` | keep the virtual natural orbitals whose occupation is at least this value; `True` means `1e-3` |
-| `"frozen"` | the frozen core: `"auto"`, a list of orbital indices, or a count |
+| `"threshold"` | occupation threshold in `(0, 2)`, an explicit `[occ_min, occ_max]` occupation window, or `True` (`1e-3` on `"mp2"`, `[0.02, 1.98]` on `"ri-mp2"`) |
+| `"occ_min"`, `"occ_max"` | explicit lower and upper natural-orbital occupation bounds in `(0, 2)` (default `0.02` and `1.98` when either is set) |
+| `"max_active_orbitals"`, `"max_qubits"` | qubit-budget mode: select up to `max_active_orbitals` (`max_qubits // 2`) natural orbitals ranked by `"ranking"`, keeping open-shell SOMOs and particle parity |
+| `"ranking"` | qubit-budget ranking metric: `"occupation"` ($\min(n_p, 2 - n_p)$, default) or `"entropy"` (single-orbital occupation entropy) |
+| `"frozen"` | the frozen core: `"auto"` (element-based, skipping ghost atoms), a list of orbital indices, or a count |
 | `"symmetry"` | keep degenerate orbital sets whole (closed shell only); `adapt-vqe` also drops the pool operators the point group forbids ([below](#active-space-pool-pruning)). On a spin-orbit reference it selects nothing and labels the spinors by the double group ([below](#spinor-active-space-symmetry)) |
 | `"correlating_pairs"` | `True` keeps the correlating partner of every active doubly occupied orbital active (not with `"symmetry"`) |
 
@@ -85,17 +88,24 @@ whole.
 - **`"symmetry": False`** selects the orbitals without the point group and reaches
   every irrep.
 
-Three more keys belong to `"method": "dlpno-mp2"` alone; with another method each
+Additional keys belong to `"method": "dlpno-mp2"` alone; with another method each
 raises `ValueError` ("applies to the dlpno-mp2 method only"):
 
 | key | meaning | default |
 |---|---|---|
-| `"pno_cutoff"` | the pair-natural-orbital cutoff of the local MP2, finite and at least 0 | `1e-8` |
-| `"full_domains"` | `True` takes full pair domains instead of the partial ones | `False` |
-| `"amplitude_tolerance"` | the coupled amplitude iteration stops when its largest residual element is below this, finite and above 0 | `1e-8` |
+| `"pno_cutoff"` (`"t_cut_pno"`) | pair-natural-orbital occupation cutoff $T_{\text{CutPNO}}$, finite and $\ge 0$ | `1e-8` |
+| `"pair_cutoff"` (`"t_cut_pairs"`) | distant-pair energy prescreening cutoff $T_{\text{CutPairs}}$ (Ha), finite and $\ge 0$ | `0.0` |
+| `"doi_cutoff"` (`"t_cut_do"`) | differential-overlap PAO domain cutoff $T_{\text{CutDO}}$, finite and $\ge 0$ | `1e-2` |
+| `"localization"` | occupied orbital localizer: `"boys"` or `"pipek-mezey"` | `"boys"` |
+| `"semicanonical"` | skip coupled $F_{ij}$ sweeps (`SC-DLPNO-MP2`) for fast active-space screening | `False` |
+| `"full_domains"` | `True` takes full pair domains instead of partial PAO domains | `False` |
+| `"amplitude_tolerance"` | coupled amplitude iteration residual tolerance, finite and $> 0$ | `1e-8` |
 
-The defaults give the energies this option always gave. The same three keys decide
-whether a force exists ([below](#active-space-dlpno-force)).
+On `float64` `NAO` references with `RI-V`/`RI-LVL` (or with `pair_cutoff > 0`,
+`semicanonical=True`, or `localization="pipek-mezey"`), `dlpno-mp2` evaluates local
+pair exchange integrals directly from 3-index `RI-LVL` / `RI-V` factors in parallel
+without constructing a dense four-index tensor. The defaults give the energies this
+option always gave, and decide whether a force exists ([below](#active-space-dlpno-force)).
 
 Omitting `active_space` keeps every orbital.
 
@@ -173,6 +183,17 @@ The ranking methods differ in what they cost and what they ask:
     (1991)).
   - **What is ranked:** only the orbitals empty in both spins; the singly
     occupied ones are never deleted.
+
+`"ri-mp2"`
+: Three-index `RI-V` / `RI-LVL` MP2 natural orbitals (`float64` only, without
+  forming the full four-index tensor), supporting both closed-shell
+  (`RI-MP2-NO` on `rhf`/`rks`) and open-shell spin-averaged natural orbitals
+  (`RI-MP2-UNO` on `uhf`/`uks`). Supports occupation-window selection
+  (`threshold=[occ_min, occ_max]` or `occ_min`/`occ_max`) and qubit-budget
+  selection (`max_active_orbitals` / `max_qubits` with `ranking="occupation"`
+  or `"entropy"`), feeds directly into `vqe`, `adapt-vqe`, `vasqa`, and
+  `valsqa`, and composes inside PBET via `embedding={"active_space": ...}` or
+  `ActiveSpaceSelector(...).for_embedding(...)`.
 
 `"dlpno-mp2"`
 : The same natural orbitals from local MP2 (Boys localization, projected

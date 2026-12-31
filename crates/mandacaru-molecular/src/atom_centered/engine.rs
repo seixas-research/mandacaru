@@ -29,6 +29,10 @@ pub struct Engine<R: GridReal> {
     pub charges: Vec<f64>,
     /// The atoms' free-atom potentials of the atomic ZORA kinetic operator (empty: nonrelativistic).
     pub zora: Vec<Option<std::sync::Arc<AtomPotential>>>,
+    /// Unconditional free-atom effective potentials per non-ghost atom (for SAP initial guesses).
+    pub atomic_potential: Vec<Option<std::sync::Arc<AtomPotential>>>,
+    /// Whether molecular SCF should seed its initial orbitals from SAP (`T + V_SAP`) instead of `H_core`.
+    pub(crate) sap_guess: std::sync::atomic::AtomicBool,
     /// The ZORA kernel `1 / (1 - V / 2c^2)` at the points (empty: nonrelativistic).
     pub kernel: Vec<R>,
     /// The error-function kernels asked for so far, by the bits of their range-separation parameter.
@@ -153,6 +157,8 @@ impl<R: GridReal> Engine<R> {
             numbers: numbers.to_vec(),
             charges: numbers.iter().map(|&z| f64::from(z)).collect(),
             zora,
+            atomic_potential: basis.atomic_potential.clone(),
+            sap_guess: std::sync::atomic::AtomicBool::new(false),
             kernel,
             kernels: Default::default(),
             factors: Default::default(),
@@ -178,6 +184,45 @@ impl<R: GridReal> Engine<R> {
     pub(crate) fn set_group_enabled(&self, on: bool) {
         self.group_on
             .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Enable or disable the Superposition of Atomic Potentials (`T + V_SAP`) initial SCF guess.
+    pub fn set_sap_guess(&self, on: bool) {
+        self.sap_guess
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn sap_guess_enabled(&self) -> bool {
+        self.sap_guess.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// AO-basis Superposition of Atomic Potentials Fock matrix `T + V_SAP` (`None` if no
+    /// free-atom potentials are stored on this engine).
+    pub fn sap_fock(&self) -> Option<DMatrix<R>> {
+        if self.atomic_potential.is_empty() {
+            return None;
+        }
+        let v_sap: Vec<R> = self
+            .grid
+            .points
+            .par_iter()
+            .map(|p| {
+                R::constant(zora_potential(
+                    &self.atomic_potential,
+                    &self.grid.centers,
+                    *p,
+                ))
+            })
+            .collect();
+        Some(self.kinetic() + self.matrix_of(&v_sap))
+    }
+    /// What the calculation's memory budget still holds.
+    pub(super) fn free_bytes(&self) -> usize {
+        self.context.free_budget_bytes()
+    }
+    /// A reservation against the calculation's memory budget.
+    pub(super) fn reserve(&self, bytes: usize) -> Result<Reservation> {
+        self.context.reserve(bytes)
     }
     pub fn m(&self) -> usize {
         self.phi.nrows()

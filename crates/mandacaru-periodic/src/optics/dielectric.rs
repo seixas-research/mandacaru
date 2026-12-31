@@ -404,10 +404,10 @@ where
     {
         let read = sampler;
         if bse {
-        super::bse::dielectric(read, mesh, request)
-    } else {
-        tensor_of(read, mesh, request, true, &mut Kept::none())
-    }
+            super::bse::dielectric(read, mesh, request)
+        } else {
+            tensor_of(read, mesh, request, true, &mut Kept::none())
+        }
     }
 }
 
@@ -434,13 +434,13 @@ where
     {
         let read = sampler;
         {
-        let (request, mut kept) = windowed(read, mesh, request)?;
-        if bse {
-            super::bse::dielectric(read, mesh, &request)
-        } else {
-            tensor_of(read, mesh, &request, true, &mut kept)
+            let (request, mut kept) = windowed(read, mesh, request)?;
+            if bse {
+                super::bse::dielectric(read, mesh, &request)
+            } else {
+                tensor_of(read, mesh, &request, true, &mut kept)
+            }
         }
-    }
     }
 }
 
@@ -526,10 +526,10 @@ where
     {
         let read = sampler;
         if bse {
-        super::bse::dielectric(read, mesh, request)
-    } else {
-        tensor_of(read, mesh, request, false, &mut Kept::none())
-    }
+            super::bse::dielectric(read, mesh, request)
+        } else {
+            tensor_of(read, mesh, request, false, &mut Kept::none())
+        }
     }
 }
 

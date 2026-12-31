@@ -239,7 +239,10 @@ fn a_double_hybrid_crystal_of_an_isolated_atom_approaches_the_molecular_second_o
     }
     assert!(errors[2] < errors[0], "the cell error shrinks: {errors:?}");
     assert!(errors[2] < 0.08, "{errors:?}");
-    println!("double-hybrid test: {:.1} s", started.elapsed().as_secs_f64());
+    println!(
+        "double-hybrid test: {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
 }
 
 #[test]
@@ -261,7 +264,10 @@ fn the_float32_smeared_crystal_follows_the_float64_one() {
         assert!((wide.energy - narrow.energy).abs() < 1e-4);
         assert!((wide_d.forces[0][0] - narrow_d.forces[0][0]).abs() < 1e-3);
     }
-    println!("float32 smeared test: {:.1} s", started.elapsed().as_secs_f64());
+    println!(
+        "float32 smeared test: {:.1} s",
+        started.elapsed().as_secs_f64()
+    );
 }
 
 #[test]

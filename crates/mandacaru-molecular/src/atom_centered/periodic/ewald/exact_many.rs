@@ -361,25 +361,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let qbar: Vec<Vec<Vec<R>>> = (0..nb)
             .into_par_iter()
             .map(|b| {
-                let mut q = vec![vec![R::ZERO; nmodel]; atoms];
-                for ig in 0..ng {
-                    for a in 0..atoms {
-                        let (pc, ps) = self.phase[ig * atoms + a];
-                        for lm in 0..nmodel {
-                            let (re, im): (f64, f64) = match l_of[lm] % 4 {
-                                0 => (1., 0.),
-                                1 => (0., -1.),
-                                2 => (-1., 0.),
-                                _ => (0., 1.),
-                            };
-                            let (re, im) = (R::constant(re), R::constant(im));
-                            let d0 = re * pc - im * ps;
-                            let d1 = re * ps + im * pc;
-                            q[a][lm] += self.model[ig * nmodel + lm]
-                                * (total.re[b * ng + ig] * d0 + total.im[b * ng + ig] * d1);
-                        }
-                    }
-                }
+                let recip: Vec<(R, R)> = (0..ng)
+                    .map(|ig| (total.re[b * ng + ig], total.im[b * ng + ig]))
+                    .collect();
+                let mut q = self.model_adjoint(&recip);
                 if let Some(w) = self.omega {
                     let c = self.zero_coefficient(w) * ysum[b] * R::constant((4. * PI).sqrt());
                     for row in q.iter_mut() {

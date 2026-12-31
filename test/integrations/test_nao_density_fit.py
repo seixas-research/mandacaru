@@ -237,7 +237,8 @@ def test_every_variational_method_reads_the_fit_and_its_factorization(method, fi
 def lithium_hydride(two_body):
     atoms = Atoms("LiH", positions=[[0, 0, 0], [0, 0, 2.4]], cell=[10.0] * 3)
     atoms.center()
-    atoms.calc = Mandacaru(method="adapt-vqe", basis=BASIS, grid_spacing=0.5, two_body=two_body, trace=False,
+    atoms.calc = Mandacaru(method="adapt-vqe", basis={**BASIS, "energy_shift": None},
+                           grid_spacing=0.5, two_body=two_body, trace=False,
                            active_space={"frozen": 1, "orbitals": 4})
     return atoms.get_potential_energy(), atoms.calc.result
 

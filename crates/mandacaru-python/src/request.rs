@@ -165,7 +165,12 @@ fn validate_fit(options: &Bound<'_, PyDict>, method: &str) -> PyResult<()> {
             .get_item("xc")?
             .and_then(|x| x.extract::<String>().ok())
             .unwrap_or_else(|| "lda".to_string());
-        let base_xc = xc.split('+').next().unwrap_or(&xc).trim().to_ascii_lowercase();
+        let base_xc = xc
+            .split('+')
+            .next()
+            .unwrap_or(&xc)
+            .trim()
+            .to_ascii_lowercase();
         if mandacaru_models::functional(&base_xc).is_ok_and(|f| f.screened_exchange.is_none()) {
             return Err(PyValueError::new_err(format!(
                 "two_body methods \"ri-v\" and \"ri-lvl\" fit the exact exchange, and the \

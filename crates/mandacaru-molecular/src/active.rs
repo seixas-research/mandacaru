@@ -17,12 +17,13 @@ use std::sync::Arc;
 const TOLERANCE_UNITS: u32 = 64;
 
 /// The active-space selection methods, in one place (the bibliography sweep reads them).
-pub const METHODS: &[&str] = &["energy", "mp2", "dlpno-mp2"];
+pub const METHODS: &[&str] = &["energy", "mp2", "ri-mp2", "dlpno-mp2"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ActiveSpaceMethod {
     Energy,
     Mp2,
+    RiMp2,
     DlpnoMp2,
 }
 
@@ -31,7 +32,8 @@ impl ActiveSpaceMethod {
         match name {
             "energy" => Some(Self::Energy),
             "mp2" => Some(Self::Mp2),
-            "dlpno-mp2" => Some(Self::DlpnoMp2),
+            "ri-mp2" | "ri_mp2" => Some(Self::RiMp2),
+            "dlpno-mp2" | "dlpno_mp2" => Some(Self::DlpnoMp2),
             _ => None,
         }
     }
@@ -40,13 +42,14 @@ impl ActiveSpaceMethod {
         match self {
             Self::Energy => "energy",
             Self::Mp2 => "mp2",
+            Self::RiMp2 => "ri-mp2",
             Self::DlpnoMp2 => "dlpno-mp2",
         }
     }
 }
 
 /// The number of core orbitals (doubly occupied spatial orbitals, or Kramers pairs of a spinor
-/// reference) that `frozen: "auto"` freezes: the filled shells below the valence of each atom.
+/// reference) that `frozen: "auto"` freezes: the filled shells below the valence of each real atom.
 pub(super) fn core_orbitals<R: MolecularReal>(integrals: &MolecularIntegrals<R>) -> usize {
     if integrals.corrections.is_some() || integrals.paw_supercell.is_some() {
         return 0;
@@ -55,7 +58,9 @@ pub(super) fn core_orbitals<R: MolecularReal>(integrals: &MolecularIntegrals<R>)
         .geometry
         .numbers()
         .iter()
-        .map(|z| match z {
+        .enumerate()
+        .filter(|&(idx, _)| !integrals.geometry.is_ghost(idx))
+        .map(|(_, z)| match z {
             0..=2 => 0,
             3..=10 => 1,
             11..=18 => 5,
@@ -91,12 +96,22 @@ pub(super) fn indices(value: &Value, m: usize) -> Result<Vec<usize>> {
     Ok(out)
 }
 
-/// The local-correlation settings of the `pno_cutoff`, `full_domains` and `amplitude_tolerance`
-/// keys of a `dlpno-mp2` specification (the defaults of [`local_correlation::Options`] for a key
-/// left out); any of them with another method raises.
+/// The local-correlation settings of a `dlpno-mp2` specification (the defaults of
+/// [`local_correlation::Options`] for a key left out); any of them with another method raises.
 fn local_options(spec: &Value, method: ActiveSpaceMethod) -> Result<local_correlation::Options> {
     let mut options = local_correlation::Options::default();
-    for key in ["pno_cutoff", "full_domains", "amplitude_tolerance"] {
+    for key in [
+        "pno_cutoff",
+        "t_cut_pno",
+        "pair_cutoff",
+        "t_cut_pairs",
+        "doi_cutoff",
+        "t_cut_do",
+        "localization",
+        "semicanonical",
+        "full_domains",
+        "amplitude_tolerance",
+    ] {
         let value = &spec[key];
         if value.is_null() {
             continue;
@@ -113,9 +128,34 @@ fn local_options(spec: &Value, method: ActiveSpaceMethod) -> Result<local_correl
                 .ok_or_else(|| invalid(format!("active-space {key} must be {what}")))
         };
         match key {
-            "pno_cutoff" => options.pno_cutoff = number("a finite number >= 0", |v| v >= 0.)?,
+            "pno_cutoff" | "t_cut_pno" => {
+                options.pno_cutoff = number("a finite number >= 0", |v| v >= 0.)?
+            }
+            "pair_cutoff" | "t_cut_pairs" => {
+                options.pair_cutoff = number("a finite number >= 0", |v| v >= 0.)?
+            }
+            "doi_cutoff" | "t_cut_do" => {
+                options.doi_cutoff = number("a finite number >= 0", |v| v >= 0.)?
+            }
             "amplitude_tolerance" => {
                 options.amplitude_tolerance = number("a finite number > 0", |v| v > 0.)?
+            }
+            "localization" => {
+                let s = value.as_str().ok_or_else(|| {
+                    invalid("active-space localization must be 'boys' or 'pipek-mezey'")
+                })?;
+                let norm = s.to_ascii_lowercase().replace('_', "-");
+                if norm != "boys" && norm != "pipek-mezey" {
+                    return Err(invalid(format!(
+                        "active-space localization must be 'boys' or 'pipek-mezey', got {s:?}"
+                    )));
+                }
+                options.localization = norm;
+            }
+            "semicanonical" => {
+                options.semicanonical = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("active-space semicanonical must be a boolean"))?
             }
             _ => {
                 options.full_domains = value
@@ -233,17 +273,19 @@ impl<R: MolecularReal> MeanField<R> {
         rotation: &mut DMatrix<Complex<R>>,
         occupations: &[R],
         domain: Vec<usize>,
+        best_effort: bool,
     ) -> Result<()> {
         let basis = self.model_orbitals.map(|v| v.re);
         let mut lab = frame::lab_moments(integrals);
         let mut in_model_frame =
             |block: &DMatrix<R>, operators: bool| lab(&(&basis * block), operators);
-        if !integrals.is_supercell() {
+        if !integrals.is_supercell() && !best_effort {
             frame::fix_cluster_gauge(rotation, occupations, &[domain], &mut in_model_frame)?;
             return Ok(());
         }
-        // A supercell, as `fix_frame`: one cluster at a time, nothing outside a cluster touched,
-        // and a cluster no operator separates left as the eigensolver returned it.
+        // One cluster at a time, nothing outside a cluster touched, and a cluster no operator
+        // separates (e.g. axial delta/phi virtuals under exact spherical RI) left as the
+        // eigensolver returned it.
         for cluster in frame::clusters(occupations, &[domain])? {
             match frame::fix_cluster_gauge(rotation, occupations, &[cluster], &mut in_model_frame) {
                 Ok(_) | Err(mandacaru_math::Error::Unsupported(_)) => {}
@@ -310,10 +352,22 @@ impl<R: MolecularReal> MeanField<R> {
                 "method",
                 "orbitals",
                 "threshold",
+                "occ_min",
+                "occ_max",
+                "max_active_orbitals",
+                "max_qubits",
+                "ranking",
                 "frozen",
                 "symmetry",
                 "correlating_pairs",
                 "pno_cutoff",
+                "t_cut_pno",
+                "pair_cutoff",
+                "t_cut_pairs",
+                "doi_cutoff",
+                "t_cut_do",
+                "localization",
+                "semicanonical",
                 "full_domains",
                 "amplitude_tolerance",
             ]
@@ -343,7 +397,7 @@ impl<R: MolecularReal> MeanField<R> {
         };
         let Some(method) = ActiveSpaceMethod::parse(method_name) else {
             return Err(invalid(format!(
-                "unknown active-space method {method_name:?}; expected 'energy', 'mp2' or 'dlpno-mp2'"
+                "unknown active-space method {method_name:?}; expected 'energy', 'mp2', 'ri-mp2' or 'dlpno-mp2'"
             )));
         };
         if method != ActiveSpaceMethod::Energy {
@@ -396,26 +450,110 @@ impl<R: MolecularReal> MeanField<R> {
         // The requested core: never paired (it is not a bonding orbital), unlike an occupied
         // orbital a count or a threshold freezes below.
         let core = frozen.clone();
-        let threshold = match &spec["threshold"] {
-            Value::Null | Value::Bool(false) => None,
-            Value::Bool(true) => Some(1e-3),
-            v => Some(
-                v.as_f64()
+        // Parse occupation threshold window `(occ_min, occ_max)`:
+        // - `threshold: true` -> `(0.02, 1.98)` for `ri-mp2`, `(1e-3, 1.999)` for legacy `mp2`/`dlpno-mp2`
+        // - `threshold: t` -> `(t, 2 - t)`
+        // - `threshold: [occ_min, occ_max]` or explicit `occ_min`/`occ_max` -> asymmetric window
+        let occ_window: Option<(f64, f64)> = match &spec["threshold"] {
+            Value::Null | Value::Bool(false) => {
+                let lo = spec["occ_min"].as_f64();
+                let hi = spec["occ_max"].as_f64();
+                if !spec["occ_min"].is_null() && lo.is_none() {
+                    return Err(invalid("active-space occ_min must be a number in (0, 2)"));
+                }
+                if !spec["occ_max"].is_null() && hi.is_none() {
+                    return Err(invalid("active-space occ_max must be a number in (0, 2)"));
+                }
+                match (lo, hi) {
+                    (None, None) => None,
+                    (lo, hi) => {
+                        let a = lo.unwrap_or(0.02);
+                        let b = hi.unwrap_or(1.98);
+                        if !(a.is_finite() && b.is_finite() && a > 0. && b < 2. && a < b) {
+                            return Err(invalid(
+                                "active-space occ_min/occ_max must satisfy 0 < occ_min < occ_max < 2",
+                            ));
+                        }
+                        Some((a, b))
+                    }
+                }
+            }
+            Value::Bool(true) => Some(if method == ActiveSpaceMethod::RiMp2 {
+                (0.02, 1.98)
+            } else {
+                (1e-3, 2. - 1e-3)
+            }),
+            Value::Array(arr) if arr.len() == 2 => {
+                let a = arr[0]
+                    .as_f64()
+                    .ok_or_else(|| invalid("threshold pair must hold two numbers"))?;
+                let b = arr[1]
+                    .as_f64()
+                    .ok_or_else(|| invalid("threshold pair must hold two numbers"))?;
+                if !(a.is_finite() && b.is_finite() && a > 0. && b < 2. && a < b) {
+                    return Err(invalid(
+                        "threshold [occ_min, occ_max] must satisfy 0 < occ_min < occ_max < 2",
+                    ));
+                }
+                Some((a, b))
+            }
+            v => {
+                let t = v
+                    .as_f64()
                     .filter(|v| v.is_finite() && *v > 0. && *v < 2.)
                     .ok_or_else(|| {
                         invalid("occupation threshold must be positive and below two")
-                    })?,
-            ),
+                    })?;
+                Some((t, 2. - t))
+            }
         };
-        if threshold.is_some() && method == ActiveSpaceMethod::Energy {
-            return Err(invalid("an occupation threshold requires MP2 ranking"));
+        let threshold = occ_window.map(|(lo, _)| lo);
+        let max_active_orbitals: Option<usize> = {
+            let from_orb = match &spec["max_active_orbitals"] {
+                Value::Null => None,
+                v => {
+                    let n = v
+                        .as_u64()
+                        .and_then(|x| usize::try_from(x).ok())
+                        .filter(|&x| x >= 1)
+                        .ok_or_else(|| invalid("max_active_orbitals must be a positive integer"))?;
+                    Some(n)
+                }
+            };
+            let from_qubits = match &spec["max_qubits"] {
+                Value::Null => None,
+                v => {
+                    let q = v
+                        .as_u64()
+                        .and_then(|x| usize::try_from(x).ok())
+                        .filter(|&x| x >= 2)
+                        .ok_or_else(|| invalid("max_qubits must be an integer >= 2"))?;
+                    Some(q / 2)
+                }
+            };
+            match (from_orb, from_qubits) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        };
+        let ranking = match &spec["ranking"] {
+            Value::Null => "occupation",
+            Value::String(s) if s == "occupation" => "occupation",
+            Value::String(s) if s == "entropy" => "entropy",
+            _ => return Err(invalid("ranking must be 'occupation' or 'entropy'")),
+        };
+        if (occ_window.is_some() || max_active_orbitals.is_some())
+            && method == ActiveSpaceMethod::Energy
+        {
+            return Err(invalid(
+                "occupation thresholds and qubit-budget ranking require MP2 / RI-MP2 / DLPNO-MP2",
+            ));
         }
         if method != ActiveSpaceMethod::Energy && spec["orbitals"].is_array() {
             return Err(invalid("explicit orbital indices require energy ordering"));
         }
         let ctx = &integrals.context;
         let _workspace = ctx.reserve(product(&[m, m, 16, 16])?)?;
-        let eri = R::whole_eri(integrals)?;
         let mut rotation = DMatrix::<Complex<R>>::identity(m, m);
         let mut occupations: Vec<R> = vec![];
         let mut correlation_energy = None;
@@ -429,7 +567,13 @@ impl<R: MolecularReal> MeanField<R> {
             if c.iter().any(|v| v.im.mag() > tolerance) {
                 return Err(invalid("MP2 selection requires real reference orbitals"));
             }
-            let mp2 = if method == ActiveSpaceMethod::DlpnoMp2 {
+            let mp2 = if method == ActiveSpaceMethod::RiMp2 {
+                if open_shell {
+                    super::ri_mp2::open_shell_uno(integrals, self, &frozen)?
+                } else {
+                    super::ri_mp2::closed_shell(integrals, self, &frozen)?
+                }
+            } else if method == ActiveSpaceMethod::DlpnoMp2 {
                 let mp2 = local_correlation::calculate(integrals, self, &frozen, &local)?.mp2;
                 selection = Some(local_correlation::Selection {
                     options: local,
@@ -445,9 +589,10 @@ impl<R: MolecularReal> MeanField<R> {
                     self.particles[1],
                 )?
             } else {
+                let eri_canon = R::whole_eri(integrals)?;
                 let co = c.columns(0, occupied).into_owned();
                 let cv = c.columns(occupied, m - occupied).into_owned();
-                let block = transform::four(ctx, &eri, [&co, &co, &cv, &cv])?;
+                let block = transform::four(ctx, &eri_canon, [&co, &co, &cv, &cv])?;
                 if block.as_slice().iter().any(|v| v.im.mag() > tolerance) {
                     return Err(invalid("MP2 selection requires real integrals"));
                 }
@@ -475,27 +620,55 @@ impl<R: MolecularReal> MeanField<R> {
             });
             occupations.extend_from_slice(mp2.occupied_occupations.as_slice());
             occupations.extend_from_slice(mp2.virtual_occupations.as_slice());
-            // The virtual natural orbitals are arbitrary inside a degenerate occupation: fix
-            // their frame before anything (the threshold, the partners) reads them.
+            // The natural orbitals are arbitrary inside a degenerate occupation: fix their frame
+            // before anything (the threshold, the partners) reads them. Under exact spherical RI,
+            // linear molecules can have axial delta/phi virtual pairs that quadrupole/cubic
+            // operators cannot split, so `ri-mp2` resolves each separable cluster best-effort.
             if self.frame_covered(integrals) {
-                self.fix_rotation_frame(
-                    integrals,
-                    &mut rotation,
-                    &occupations,
-                    (occupied..m).collect(),
-                )?;
+                let best_effort = method == ActiveSpaceMethod::RiMp2
+                    || (method == ActiveSpaceMethod::DlpnoMp2 && integrals.atomic.is_some());
+                if method == ActiveSpaceMethod::RiMp2 && open_shell {
+                    let domain: Vec<usize> = (0..m).filter(|i| !frozen.contains(i)).collect();
+                    self.fix_rotation_frame(integrals, &mut rotation, &occupations, domain, true)?;
+                } else {
+                    if method == ActiveSpaceMethod::RiMp2 {
+                        let occ_domain: Vec<usize> =
+                            (0..occupied).filter(|i| !frozen.contains(i)).collect();
+                        if !occ_domain.is_empty() {
+                            self.fix_rotation_frame(
+                                integrals,
+                                &mut rotation,
+                                &occupations,
+                                occ_domain,
+                                true,
+                            )?;
+                        }
+                    }
+                    self.fix_rotation_frame(
+                        integrals,
+                        &mut rotation,
+                        &occupations,
+                        (occupied..m).collect(),
+                        best_effort,
+                    )?;
+                }
             }
             correlation_energy = Some(mp2.correlation_energy);
-            occupied_density = Some(mp2.occupied_density);
-            if let Some(t) = threshold {
+            // `ri-mp2` already diagonalizes both occupied and virtual natural-orbital blocks into
+            // `rotation`; legacy `mp2` / `dlpno-mp2` diagonalize the active occupied subblock below.
+            if method != ActiveSpaceMethod::RiMp2 {
+                occupied_density = Some(mp2.occupied_density);
+            }
+            if let Some((_, occ_max)) = occ_window {
                 for (i, &n) in occupations[..doubly].iter().enumerate() {
-                    if R::constant(2.) - n < R::constant(t) && !frozen.contains(&i) {
+                    if n > R::constant(occ_max) && !frozen.contains(&i) {
                         frozen.push(i);
                     }
                 }
                 frozen.sort_unstable();
             }
         }
+        let eri = R::whole_eri(integrals)?;
         let candidates: Vec<_> = (0..m).filter(|i| !frozen.contains(i)).collect();
         let mut active = if spec["orbitals"].is_null() {
             candidates
@@ -538,8 +711,58 @@ impl<R: MolecularReal> MeanField<R> {
         } else {
             return Err(invalid("invalid active orbital selection"));
         };
-        if let Some(t) = threshold.filter(|_| !symmetry) {
-            active.retain(|&i| i < occupied || occupations[i] >= R::constant(t));
+        if let Some((occ_min, _)) = occ_window.filter(|_| !symmetry) {
+            active.retain(|&i| i < occupied || occupations[i] >= R::constant(occ_min));
+        }
+        // Qubit-budget mode: rank non-frozen NOs by strongest fractional occupation
+        // `min(n_p, 2 - n_p)` or single-orbital entropy, keeping all singly-occupied open-shell
+        // orbitals and preserving electron-number parity.
+        if let Some(budget) = max_active_orbitals {
+            let singly: Vec<usize> = (doubly..occupied).collect();
+            if budget < singly.len() {
+                return Err(invalid(format!(
+                    "max_active_orbitals={budget} is smaller than the {} singly-occupied open-shell orbital(s)",
+                    singly.len()
+                )));
+            }
+            let score = |i: usize| -> f64 {
+                let n = occupations[i].report().clamp(0.0, 2.0);
+                if ranking == "entropy" {
+                    let p = (0.5 * n).clamp(1e-15, 1.0 - 1e-15);
+                    -(p * p.ln() + (1.0 - p) * (1.0 - p).ln())
+                } else {
+                    n.min(2.0 - n)
+                }
+            };
+            let mut chosen: Vec<usize> = singly;
+            let mut occ_pool: Vec<usize> = active.iter().copied().filter(|&i| i < doubly).collect();
+            let mut virt_pool: Vec<usize> =
+                active.iter().copied().filter(|&i| i >= occupied).collect();
+            occ_pool.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then_with(|| b.cmp(&a)));
+            virt_pool.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then_with(|| a.cmp(&b)));
+            // Seed with at least 1 doubly-occupied and 1 virtual NO when budget allows, so the
+            // active space always supports excitations while preserving spin & particle parity.
+            if chosen.len() + 2 <= budget && !occ_pool.is_empty() && !virt_pool.is_empty() {
+                chosen.push(occ_pool.remove(0));
+                chosen.push(virt_pool.remove(0));
+            }
+            let mut rest: Vec<usize> = occ_pool.into_iter().chain(virt_pool).collect();
+            rest.sort_by(|&a, &b| score(b).total_cmp(&score(a)).then_with(|| a.cmp(&b)));
+            for idx in rest {
+                if chosen.len() >= budget {
+                    break;
+                }
+                chosen.push(idx);
+            }
+            // Any doubly-occupied orbital not chosen becomes inactive (folded into E_core / h_eff).
+            for i in 0..doubly {
+                if !chosen.contains(&i) && !frozen.contains(&i) {
+                    frozen.push(i);
+                }
+            }
+            frozen.sort_unstable();
+            chosen.sort_unstable();
+            active = chosen;
         }
         if let Some(setup) = &integrals.paw_setup {
             mandacaru_basis::diffuse::refuse_energy_ranking(
@@ -643,7 +866,13 @@ impl<R: MolecularReal> MeanField<R> {
                 }
                 // Likewise the occupied natural orbitals of a degenerate density block.
                 if self.frame_covered(integrals) {
-                    self.fix_rotation_frame(integrals, &mut rotation, &occupations, keep.clone())?;
+                    self.fix_rotation_frame(
+                        integrals,
+                        &mut rotation,
+                        &occupations,
+                        keep.clone(),
+                        false,
+                    )?;
                 }
             }
         }
@@ -676,8 +905,8 @@ impl<R: MolecularReal> MeanField<R> {
                 ));
             }
         }
-        let selected = DMatrix::from_fn(m, active.len(), |i, j| rotation[(i, active[j])]);
-        let c = &self.model_orbitals * selected;
+        let rotated_all = &self.model_orbitals * &rotation;
+        let c = DMatrix::from_fn(m, active.len(), |i, j| rotated_all[(i, active[j])]);
         let two = Complex::new(R::constant(2.), R::ZERO);
         let h = DMatrix::from_fn(m, m, |i, j| {
             Complex::new(integrals.one.as_slice()[i * m + j], R::ZERO)
@@ -685,8 +914,7 @@ impl<R: MolecularReal> MeanField<R> {
         let mut effective = h.clone();
         let mut constant = integrals.nuclear;
         if !frozen.is_empty() {
-            let core =
-                DMatrix::from_fn(m, frozen.len(), |i, j| self.model_orbitals[(i, frozen[j])]);
+            let core = DMatrix::from_fn(m, frozen.len(), |i, j| rotated_all[(i, frozen[j])]);
             let density = &core * core.adjoint();
             let (j, k) = scf::jk(&eri, m, &density);
             let potential = j * two - k;

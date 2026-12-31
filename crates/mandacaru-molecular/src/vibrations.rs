@@ -203,7 +203,9 @@ pub fn molecular_ir_raman<R: MolecularReal>(
 ) -> Result<MolecularSpectroscopyResult> {
     let h = request.displacement;
     if !(h.is_finite() && h > 0.0 && h <= 0.2) {
-        return Err(invalid("displacement step must be finite and in (0, 0.2] Bohr"));
+        return Err(invalid(
+            "displacement step must be finite and in (0, 0.2] Bohr",
+        ));
     }
     let natoms = integrals.geometry.numbers().len();
     if natoms == 0 {

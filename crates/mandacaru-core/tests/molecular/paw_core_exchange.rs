@@ -508,8 +508,7 @@ fn open_core_succeeds_for_hf_while_missing_core_states_are_refused_and_hse06_sta
     let open_ops = hartree_fock_onsite_channels(&ctx, &open_data).unwrap();
     assert_eq!(closed_ops.len(), open_ops.len());
     // Species::from_dataset allows HF (core_refusal is None) while keeping hybrid_core_supported = false.
-    let open_species =
-        mandacaru_paw::data::Species::from_dataset(&ctx, &open_data, true).unwrap();
+    let open_species = mandacaru_paw::data::Species::from_dataset(&ctx, &open_data, true).unwrap();
     assert!(open_species.core_refusal.is_none());
     assert!(!open_species.hybrid_core_supported);
     let tables_err = mandacaru_paw::species_tables::SpeciesTables::from_record(

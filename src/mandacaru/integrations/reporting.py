@@ -185,7 +185,7 @@ def write_performance(driver, result, wall_time_s, *, solver_ran):
 def _write_scf(log, driver, result, *, skip_iterations=False, scf_clock_times=()):
     """``[SCF SETUP]`` and ``[SCF ITERATIONS]`` from the native SCF's saved history."""
     snapshot = driver.native_reference.snapshot() if result._problem is not None else result._raw
-    setup = dict(_native.run_log_scf_setup(snapshot, driver._scf_options))
+    setup = dict(_native.run_log_scf_setup(snapshot, driver._scf_options, "sap" if ((driver._basis_spec or {}).get("name") == "NAO" and driver._precision == "float64") else "hcore"))
     setup.update({"compute_device": driver.context.compute_device()} | getattr(driver.native_reference, "raised_thresholds", {}))
     log.write_block("SCF SETUP", setup)
     if not skip_iterations:
@@ -324,7 +324,7 @@ def write_quantum_preface(driver, reference, geometry):
                 spin_orbit=bool(driver._has_spin_orbit_dataset(geometry)), context=driver.context))
         if geometry is not None and driver.native_reference is not None:
             snapshot = driver.native_reference.snapshot()
-            log.write_block("SCF SETUP", {**_native.run_log_scf_setup(snapshot, driver._scf_options), **getattr(driver.native_reference, "raised_thresholds", {})})
+            log.write_block("SCF SETUP", {**_native.run_log_scf_setup(snapshot, driver._scf_options, "sap" if ((driver._basis_spec or {}).get("name") == "NAO" and driver._precision == "float64") else "hcore"), **getattr(driver.native_reference, "raised_thresholds", {})})
             log.write_scf_iterations(_native.run_log_scf_rows(snapshot, unit), unit)
         _write_unframed(log, driver)
         if driver._active_spec is not None and reference is not None:
@@ -419,7 +419,7 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
                 "mp2_scale": dh["mp2_scale"],
                 f"mp2_scaled_energy_{u}": dh["mp2_scaled_energy"],
             })
-            log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_exact_exchange(driver.native_reference, u), **_native.run_log_hubbard(result._raw, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
+            log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_exact_exchange(driver.native_reference, u), **_native.run_log_hubbard(result._raw, u), **_native.run_log_sic(driver.native_reference, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
             write_solvation(log, result)
             ef_opts = getattr(driver, "_electric_field_options", None) or {}
             ef_info = getattr(result.periodic, "electric_field_info", None) if crystal is not None else None

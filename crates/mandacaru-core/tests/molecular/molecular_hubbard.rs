@@ -577,9 +577,7 @@ fn spinor_molecule_dft_plus_u_scf_and_analytic_forces_are_finite_and_nonzero() {
     };
 
     let build_spinor_cuh = |spec: &str| -> MolecularIntegrals {
-        let extra = vec![
-            ("hubbard", serde_json::Value::String(spec.to_string())),
-        ];
+        let extra = vec![("hubbard", serde_json::Value::String(spec.to_string()))];
         molecule_with(
             &ctx,
             &[29, 1],

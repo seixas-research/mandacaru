@@ -11,7 +11,7 @@ use super::super::grid::Symmetric;
 use super::{table, Electrostatics};
 use crate::atom_centered::{
     angular::{count, harmonics},
-    hartree::{place_in, radial_poisson_in, Place},
+    hartree::{place_in, Place},
 };
 use mandacaru_math::{
     gemm::{multiply, real_product, MatrixMut, MatrixRef},
@@ -237,38 +237,11 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     pub(super) fn adjoint_operators(
         &self,
         grid: &PeriodicGrid<R>,
-    ) -> (Vec<Vec<R>>, Vec<Vec<DMatrix<R>>>, Vec<R>) {
+    ) -> (Vec<Vec<R>>, &[Vec<DMatrix<R>>], Vec<R>) {
         let lmax = self.lmax;
         let nlm = count(lmax);
-        let atoms = grid.rules.len();
         let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
-        let ops: Vec<Vec<DMatrix<R>>> = (0..atoms)
-            .map(|a| {
-                let rule = &grid.rules[a];
-                let nr = rule.radial.len();
-                (0..=lmax)
-                    .map(|l| {
-                        let columns: Vec<Vec<R>> = (0..nr)
-                            .into_par_iter()
-                            .map(|k| {
-                                let mut unit = vec![R::ZERO; nr];
-                                let mut solved = vec![R::ZERO; nr];
-                                unit[k] = R::ONE;
-                                radial_poisson_in(
-                                    (rule.radial.step / R::constant(24.), &rule.radial.drdt),
-                                    &nodes[a],
-                                    l,
-                                    &unit,
-                                    &mut solved,
-                                );
-                                solved
-                            })
-                            .collect();
-                        DMatrix::from_fn(nr, nr, |j, k| columns[k][j])
-                    })
-                    .collect()
-            })
-            .collect();
+        let ops = self.radial_adjoint_ops(grid);
         let sphere = &grid.sphere;
         let na = sphere.weight.len();
         let mut ylm = vec![R::ZERO; na * nlm];
@@ -321,7 +294,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let points = near.len();
         let point_of = |i: usize| sweep.map_or(i, |s| s.irr[i] as usize);
         let (lmax, ng) = (self.lmax, self.gvectors.len());
-        let (nlm, nmodel) = (count(lmax), count(self.lmodel));
+        let nlm = count(lmax);
         let atoms = grid.rules.len();
         let l_of = orders(nlm);
         let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
@@ -364,30 +337,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         let waves: Vec<Vec<(R, R)>> = packed
                             .moments
                             .par_iter()
-                            .map(|moments| {
-                                (0..ng)
-                                    .map(|ig| {
-                                        let mut sum = (R::ZERO, R::ZERO);
-                                        for a in 0..atoms {
-                                            let (pc, ps) = self.phase[ig * atoms + a];
-                                            let (mut re, mut im) = (R::ZERO, R::ZERO);
-                                            for lm in 0..nmodel {
-                                                let coefficient =
-                                                    self.model[ig * nmodel + lm] * moments[a][lm];
-                                                match l_of[lm] % 4 {
-                                                    0 => re += coefficient,
-                                                    1 => im -= coefficient,
-                                                    2 => re -= coefficient,
-                                                    _ => im += coefficient,
-                                                }
-                                            }
-                                            sum.0 += re * pc - im * ps;
-                                            sum.1 += re * ps + im * pc;
-                                        }
-                                        sum
-                                    })
-                                    .collect()
-                            })
+                            .map(|moments| self.model_density(moments))
                             .collect();
                         for (b, (moments, mean)) in
                             packed.moments.iter().zip(&packed.means).enumerate()
@@ -574,25 +524,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 let qbar: Vec<Vec<Vec<R>>> = (0..nb)
                     .into_par_iter()
                     .map(|b| {
-                        let mut q = vec![vec![R::ZERO; nmodel]; atoms];
-                        for ig in 0..ng {
-                            for a in 0..atoms {
-                                let (pc, ps) = self.phase[ig * atoms + a];
-                                for lm in 0..nmodel {
-                                    let (re, im): (f64, f64) = match l_of[lm] % 4 {
-                                        0 => (1., 0.),
-                                        1 => (0., -1.),
-                                        2 => (-1., 0.),
-                                        _ => (0., 1.),
-                                    };
-                                    let (re, im) = (R::constant(re), R::constant(im));
-                                    let d0 = re * pc - im * ps;
-                                    let d1 = re * ps + im * pc;
-                                    q[a][lm] += self.model[ig * nmodel + lm]
-                                        * (rc[(b, ig)] * d0 + ri[(b, ig)] * d1);
-                                }
-                            }
-                        }
+                        let recip: Vec<(R, R)> =
+                            (0..ng).map(|ig| (rc[(b, ig)], ri[(b, ig)])).collect();
+                        let mut q = self.model_adjoint(&recip);
                         if let Some(w) = self.omega {
                             let c = self.zero_coefficient(w)
                                 * held.sums[b]
@@ -604,7 +538,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         q
                     })
                     .collect();
-                let values = self.adjoint_finish(grid, (ops, ylm), t, &qbar, Some(&held.sums), nb);
+                let values = self.adjoint_finish(grid, (*ops, ylm), t, &qbar, Some(&held.sums), nb);
                 for (g, value) in values.iter().enumerate() {
                     for b in 0..nb {
                         u[(p0 + b, g)] = value[b];

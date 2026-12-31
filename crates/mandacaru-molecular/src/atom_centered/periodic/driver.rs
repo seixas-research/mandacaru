@@ -596,10 +596,153 @@ fn report_crystal_setup<R: MolecularReal>(
         Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
         None => ctx.device_report(),
     };
+    let is_f64 = std::mem::size_of::<R>() == 8;
+    let has_exact = problem.options.functional.eq_ignore_ascii_case("hf")
+        || mandacaru_models::functional(&problem.options.functional)
+            .map(|f| f.screened_exchange.is_some())
+            .unwrap_or(false);
+    let gamma_only = m == [1, 1, 1] && !problem.options.shifted.iter().any(|&s| s);
+    let unrestricted = problem.options.moment.is_some()
+        || problem.options.free_moment
+        || problem.options.starts.iter().any(|&v| v.abs() > 0.0);
+    let es_raw = problem
+        .options
+        .eigensolver
+        .as_deref()
+        .unwrap_or("auto")
+        .to_ascii_lowercase()
+        .replace('_', "-");
+    let eigensolver_label = if es_raw == "auto" {
+        let pexsi_auto = is_f64
+            && m_orbitals >= 1000
+            && gamma_only
+            && !has_exact
+            && problem.options.smearing > 0.0
+            && problem.options.scheme == mandacaru_math::smearing::Smearing::FermiDirac
+            && !(problem.options.free_moment && unrestricted)
+            && !solid.has_hubbard()
+            && problem.options.solvent.is_none();
+        if pexsi_auto {
+            "pexsi (auto)".to_string()
+        } else {
+            "direct".to_string()
+        }
+    } else {
+        es_raw
+    };
+    let mixer_label = problem
+        .options
+        .algorithm
+        .as_deref()
+        .unwrap_or("pulay-diis")
+        .to_ascii_lowercase();
+    let guess_label = if !problem.options.guess.is_empty() {
+        "warm-start".to_string()
+    } else {
+        match problem.options.initial_guess.as_deref() {
+            None => if is_f64 { "sap" } else { "hcore" }.to_string(),
+            Some(g) if g.eq_ignore_ascii_case("auto") => {
+                if is_f64 { "sap" } else { "hcore" }.to_string()
+            }
+            Some(g) => g.to_ascii_lowercase(),
+        }
+    };
+    let default_precond_label = || match problem.options.kerker_q0.filter(|&q| q > 0.0) {
+        Some(q0) => (format!("kerker (q0={q0:.2})"), true),
+        None if is_f64 && !has_exact => (
+            format!(
+                "resta (q0=0.68, eps0={:.1})",
+                problem.options.resta_eps0.unwrap_or(10.0)
+            ),
+            true,
+        ),
+        None => ("none".to_string(), false),
+    };
+    let (precond_label, has_precond) = match problem.options.preconditioner.as_deref() {
+        Some(p) => match p.to_ascii_lowercase().replace('_', "-").as_str() {
+            "auto" => default_precond_label(),
+            "none" | "off" => ("none".to_string(), false),
+            "kerker" => (
+                format!(
+                    "kerker (q0={:.2})",
+                    problem.options.kerker_q0.unwrap_or(0.6)
+                ),
+                true,
+            ),
+            "resta" => (
+                format!(
+                    "resta (q0={:.2}, eps0={:.1})",
+                    problem.options.kerker_q0.unwrap_or(0.68),
+                    problem.options.resta_eps0.unwrap_or(10.0)
+                ),
+                true,
+            ),
+            "thomas-fermi" | "tf" | "inhomogeneous-kerker" => (
+                format!(
+                    "thomas-fermi (q_max={:.2})",
+                    problem.options.kerker_q0.unwrap_or(1.5)
+                ),
+                true,
+            ),
+            "herbst-levitt" | "hl" | "ldos" => (
+                format!(
+                    "herbst-levitt (eps_r={:.1})",
+                    problem.options.resta_eps0.unwrap_or(1.0)
+                ),
+                true,
+            ),
+            "herbst-levitt-hybrid" | "hl-hybrid" | "hybrid-ldos" => (
+                format!(
+                    "herbst-levitt-hybrid (eps_r={:.1})",
+                    problem.options.resta_eps0.unwrap_or(10.0)
+                ),
+                true,
+            ),
+            other => (other.to_string(), true),
+        },
+        None => default_precond_label(),
+    };
+    let resolved_beta = problem
+        .options
+        .mixing
+        .or(has_precond.then_some(if unrestricted { 0.3 } else { 0.5 }));
+    let resolved_spin_beta = problem
+        .options
+        .spin_mixing
+        .or((unrestricted && has_precond).then_some(0.5));
     ctx.report(|| {
         let mut block = mandacaru_math::progress::Progress::new("setup")
             .text("section", "SCF SETUP")
             .text("functional", &problem.options.functional)
+            .text("scf_eigensolver", &eigensolver_label)
+            .text("scf_mixer", &mixer_label)
+            .text("scf_initial_guess", &guess_label)
+            .text("scf_preconditioner", &precond_label);
+        if let Some(beta) = resolved_beta {
+            block = block.text("scf_mixing", format!("{beta:.3}"));
+        }
+        if let Some(sbeta) = resolved_spin_beta {
+            block = block.text("scf_spin_mixing", format!("{sbeta:.3}"));
+        }
+        if let Some(shift) = problem.options.level_shift.filter(|&s| s > 0.0) {
+            block = block.text("scf_level_shift_Ha", format!("{shift:.3}"));
+        }
+        if has_exact {
+            let exxdiv_label = if problem.options.isolated.iter().any(|&i| i) {
+                "truncated"
+            } else if problem.options.gygi_baldereschi {
+                "gygi-baldereschi (voronoi-sphere)"
+            } else if mandacaru_models::functional(&problem.options.functional)
+                .map(|f| f.screened_exchange.is_some_and(|(range, _)| range > 0.0))
+                .unwrap_or(false)
+            {
+                "none (point-limit)"
+            } else {
+                "gygi-baldereschi (ewald-madelung)"
+            };
+            block = block.text("scf_exxdiv_treatment", exxdiv_label);
+        }
+        block = block
             .text("mesh", format!("({}, {}, {})", m[0], m[1], m[2]))
             .count("nk_full", solid.full_kpoints.len())
             .count("nk_ibz", solid.kpoints.len())

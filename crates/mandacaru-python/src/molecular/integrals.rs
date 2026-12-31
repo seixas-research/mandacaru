@@ -237,7 +237,7 @@ impl PyIntegrals {
     /// `excited_state_options`) adds the energy and gradient of one CIS or TDHF excited state of
     /// a converged reference, collinear or two-component (`"ghf"`). `symmetrize` projects the density onto the molecule's
     /// point group at every iteration (`rhf` and `uhf`; `ghf` refuses it).
-    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None,checkpoint=None,checkpoint_every=None,resume=None,multigrid_scf="auto"))]
+    #[pyo3(signature=(method,num_particles,*,max_iterations=300,tolerance=1e-9,diis=true,guesses=3,symmetrize=false,moment_vectors=None,charge=0,n_electrons=None,excited_state=None,checkpoint=None,checkpoint_every=None,resume=None,multigrid_scf="auto",initial_guess=None))]
     #[allow(clippy::too_many_arguments)]
     fn mean_field(
         &self,
@@ -257,7 +257,19 @@ impl PyIntegrals {
         checkpoint_every: Option<usize>,
         resume: Option<String>,
         multigrid_scf: &str,
+        initial_guess: Option<&str>,
     ) -> PyResult<PyMeanField> {
+        let guess_mode = match initial_guess {
+            None => 0u8, // auto: SAP on float64 NAO, H_core otherwise
+            Some(g) if g.eq_ignore_ascii_case("auto") => 0u8,
+            Some(g) if g.eq_ignore_ascii_case("hcore") => 1u8,
+            Some(g) if g.eq_ignore_ascii_case("sap") => 2u8,
+            Some(other) => {
+                return Err(error(mandacaru_math::Error::Invalid(format!(
+                    "unknown molecular initial_guess {other:?}; use 'auto', 'sap' or 'hcore'"
+                ))));
+            }
+        };
         use mandacaru_molecular::MultigridScf;
         // Hartree-Fock forms its integrals once and has no grid Fock build to coarsen: an
         // explicit mode runs the single level and the run log says why.
@@ -314,6 +326,26 @@ impl PyIntegrals {
             py,
             &integrals.context,
             || -> mandacaru_math::Result<_> {
+                if guess_mode == 2 {
+                    if std::mem::size_of::<R>() == 4 {
+                        return Err(mandacaru_math::Error::Unsupported(
+                            "initial_guess='sap' is built at float64 only".into(),
+                        ));
+                    }
+                    if integrals.atomic.is_none() {
+                        return Err(mandacaru_math::Error::Unsupported(
+                            "initial_guess='sap' is built for the NAO basis only".into(),
+                        ));
+                    }
+                }
+                let use_sap = match guess_mode {
+                    2 => true,
+                    1 => false,
+                    _ => std::mem::size_of::<R>() == 8 && integrals.atomic.is_some(),
+                };
+                if let Some(engine) = integrals.atomic.as_ref() {
+                    engine.set_sap_guess(use_sap);
+                }
                 if solvated {
                     let noncollinear = moment_vectors
                         .as_deref()
@@ -347,7 +379,7 @@ impl PyIntegrals {
     /// gradient of one excited state of the converged reference. `spinor=True` solves the
     /// spinor problem of `spinor_kohn_sham` with the same number of electrons (the reference of
     /// a spin-orbit embedding).
-    #[pyo3(signature = (functional, num_particles, *, spinor=false, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto"))]
+    #[pyo3(signature = (functional, num_particles, *, spinor=false, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto", initial_guess=None, sic=None))]
     #[allow(clippy::too_many_arguments)]
     fn kohn_sham(
         &self,
@@ -365,7 +397,36 @@ impl PyIntegrals {
         width: f64,
         excited_state: Option<Bound<'_, PyExcitedStateTarget>>,
         multigrid_scf: &str,
+        initial_guess: Option<&str>,
+        sic: Option<Bound<'_, PyAny>>,
     ) -> PyResult<PyMeanField> {
+        let sic_options = match sic {
+            None => None,
+            Some(ref obj) if obj.is_none() => None,
+            Some(ref obj) => {
+                if let Ok(b) = obj.extract::<bool>() {
+                    if !b {
+                        None
+                    } else {
+                        Some(mandacaru_molecular::sic::SicOptions::default())
+                    }
+                } else {
+                    let text = crate::request::json_text(obj)?;
+                    Some(mandacaru_molecular::sic::SicOptions::from_json(&text).map_err(error)?)
+                }
+            }
+        };
+        let guess_mode = match initial_guess {
+            None => 0u8, // auto: SAP on float64 NAO, H_core otherwise
+            Some(g) if g.eq_ignore_ascii_case("auto") => 0u8,
+            Some(g) if g.eq_ignore_ascii_case("hcore") => 1u8,
+            Some(g) if g.eq_ignore_ascii_case("sap") => 2u8,
+            Some(other) => {
+                return Err(error(mandacaru_math::Error::Invalid(format!(
+                    "unknown molecular initial_guess {other:?}; use 'auto', 'sap' or 'hcore'"
+                ))));
+            }
+        };
         if spinor {
             return self.spinor_kohn_sham(
                 py,
@@ -392,10 +453,68 @@ impl PyIntegrals {
             symmetrize,
         };
         let target = excited_state.as_ref().map(|t| t.get());
+        if let Some(sic_opts) = sic_options {
+            let super::Molecule::Float64(integrals) = &self.inner else {
+                return Err(error(mandacaru_math::Error::Unsupported(
+                    "Self-Interaction Correction (SIC) is built at float64 only".into(),
+                )));
+            };
+            return crate::cancel::detach_cancellable(
+                py,
+                &integrals.context,
+                || -> mandacaru_math::Result<_> {
+                    if guess_mode == 2 && integrals.atomic.is_none() {
+                        return Err(mandacaru_math::Error::Unsupported(
+                            "initial_guess='sap' is built for the NAO basis only".into(),
+                        ));
+                    }
+                    let use_sap = match guess_mode {
+                        2 => true,
+                        1 => false,
+                        _ => integrals.atomic.is_some(),
+                    };
+                    if let Some(engine) = integrals.atomic.as_ref() {
+                        engine.set_sap_guess(use_sap);
+                    }
+                    let ks_state = integrals.kohn_sham_smeared(
+                        functional,
+                        num_particles,
+                        unrestricted,
+                        &options,
+                        smearing,
+                        width,
+                    )?;
+                    let sic_state = mandacaru_molecular::sic::solve_sic(
+                        integrals, functional, ks_state, &sic_opts, &options,
+                    )?;
+                    finished(integrals, sic_state, target)
+                },
+            );
+        }
         with_molecule!(&self.inner, (R, integrals) => crate::cancel::detach_cancellable(
             py,
             &integrals.context,
             || -> mandacaru_math::Result<_> {
+                if guess_mode == 2 {
+                    if std::mem::size_of::<R>() == 4 {
+                        return Err(mandacaru_math::Error::Unsupported(
+                            "initial_guess='sap' is built at float64 only".into(),
+                        ));
+                    }
+                    if integrals.atomic.is_none() {
+                        return Err(mandacaru_math::Error::Unsupported(
+                            "initial_guess='sap' is built for the NAO basis only".into(),
+                        ));
+                    }
+                }
+                let use_sap = match guess_mode {
+                    2 => true,
+                    1 => false,
+                    _ => std::mem::size_of::<R>() == 8 && integrals.atomic.is_some(),
+                };
+                if let Some(engine) = integrals.atomic.as_ref() {
+                    engine.set_sap_guess(use_sap);
+                }
                 let mut state = if mg_mode != mandacaru_molecular::MultigridScf::Off && target.is_none() {
                     integrals.kohn_sham_multigrid(
                         functional,

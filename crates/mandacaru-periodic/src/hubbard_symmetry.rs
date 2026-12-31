@@ -394,7 +394,10 @@ pub fn check_seed<R: Real>(spec: &Spec, c: &Crystal<R>, seed: &[Vec<C64>]) -> Re
 /// Raises when a kept operation moves an atom of a Hubbard shell. A localized potential shift
 /// (the linear response) on such an atom breaks the symmetry the reduced mesh and the density
 /// completion assume.
-pub fn require_fixed_atoms<R: crate::real::PeriodicReal>(spec: &Spec, c: &Crystal<R>) -> Result<()> {
+pub fn require_fixed_atoms<R: crate::real::PeriodicReal>(
+    spec: &Spec,
+    c: &Crystal<R>,
+) -> Result<()> {
     if c.permutations.is_empty() {
         return Ok(());
     }

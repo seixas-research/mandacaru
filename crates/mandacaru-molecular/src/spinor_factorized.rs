@@ -374,6 +374,49 @@ impl<R: MolecularReal> SpinorFactorized<R> {
             decomposed.push((sign, values, vectors, augmentation));
             Ok(())
         })?;
+        let out = Self::truncate(ctx, n, decomposed, truncation, replay, active_blocks)?;
+        Ok((
+            out,
+            CoreTerms {
+                one: core_one,
+                constant: core_constant,
+            },
+        ))
+    }
+
+    /// The representation of given Hermitian leaves `L_pr` over the `n` spinors, with positive
+    /// sign (no frozen core): the truncation of [`Self::from_eri`] applied to them.
+    pub(crate) fn from_leaves(
+        ctx: &Context,
+        n: usize,
+        leaves: Vec<DMatrix<Complex<R>>>,
+        truncation: f64,
+    ) -> Result<Self> {
+        if !truncation.is_finite() || truncation < 0. {
+            return Err(invalid(
+                "the double-factorized truncation must be a finite, nonnegative energy",
+            ));
+        }
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        let mut decomposed = Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            ctx.check_cancelled()?;
+            let (values, vectors) = eigen((&leaf + leaf.adjoint()) * half)?;
+            decomposed.push((R::ONE, values, vectors, false));
+        }
+        Self::truncate(ctx, n, decomposed, truncation, None, None)
+    }
+
+    /// The truncation of the eigendecomposed leaves `(sign, values, vectors, augmentation)`.
+    fn truncate(
+        ctx: &Context,
+        n: usize,
+        decomposed: Vec<(R, Vec<R>, DMatrix<Complex<R>>, bool)>,
+        truncation: f64,
+        replay: Option<&[usize]>,
+        blocks: Option<MomentumBlocks>,
+    ) -> Result<Self> {
+        let half = R::constant(0.5);
         let candidates = decomposed.len();
         if let Some(kept) = replay {
             if kept.len() != candidates || kept.iter().any(|&k| k > n) {
@@ -480,26 +523,20 @@ impl<R: MolecularReal> SpinorFactorized<R> {
             .map(|l| l.values.len() * (n + 1))
             .sum::<usize>();
         let memory = ctx.reserve(product(&[stored.max(1), word])?)?;
-        Ok((
-            Self {
-                n,
-                truncation,
-                leaves,
-                candidates,
-                eigenpairs: candidates * n,
-                kept,
-                error_bound: bound,
-                augmentation,
-                kept_counts,
-                blocks: active_blocks,
-                crossing: Arc::new(Mutex::new(None)),
-                _memory: memory,
-            },
-            CoreTerms {
-                one: core_one,
-                constant: core_constant,
-            },
-        ))
+        Ok(Self {
+            n,
+            truncation,
+            leaves,
+            candidates,
+            eigenpairs: candidates * n,
+            kept,
+            error_bound: bound,
+            augmentation,
+            kept_counts,
+            blocks,
+            crossing: Arc::new(Mutex::new(None)),
+            _memory: memory,
+        })
     }
 
     pub(crate) fn crossing_slot(&self) -> Arc<Mutex<Option<Crossing>>> {

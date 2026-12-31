@@ -75,11 +75,16 @@ def test_a_spin_orbit_embedding_of_hydrogen_bromide_converges_its_localization()
     assert atoms.calc.result.embedding["localization_converged"]
 
 
-def test_a_double_factorized_spin_orbit_embedding_warns_and_keeps_the_dense_tensor():
-    dense = embedded("Li", 1.6, basis=SPIN_ORBIT).get_potential_energy()
-    with pytest.warns(RuntimeWarning, match="spin-orbit molecule"):
-        energy = embedded("Li", 1.6, basis=SPIN_ORBIT, two_body=2e-1).get_potential_energy()
-    assert energy == pytest.approx(dense, abs=1e-9)
+def test_a_double_factorized_spin_orbit_embedding_is_truncated_and_has_its_force():
+    """Without truncation the model is the dense one; a truncated one differs and keeps a force."""
+    dense = embedded("Li", 1.2, basis=SPIN_ORBIT).get_potential_energy()
+    whole = embedded("Li", 1.2, basis=SPIN_ORBIT, two_body=0.0).get_potential_energy()
+    assert whole == pytest.approx(dense, abs=1e-7)
+    truncated = embedded("Li", 1.2, basis=SPIN_ORBIT, two_body=2e-1)
+    assert abs(truncated.get_potential_energy() - dense) > 1e-4
+    forces = truncated.get_forces()
+    assert forces[1, 2] > 0.5 and forces[0, 2] < -0.5
+    assert np.abs(forces.sum(axis=0)).max() < 1e-6
 
 
 def test_a_spin_orbit_embedding_at_float32_is_refused_by_name():

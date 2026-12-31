@@ -108,6 +108,26 @@ pub fn exchange_gradient_cross<R: GridReal>(
     )
 }
 
+/// The most pairs one pass over the grid takes.
+const PAIR_BATCH: usize = 32;
+
+/// The bytes one pair of a batch holds: its density, the two potentials, the atom fields, the
+/// radial potentials and the adjoint's spread.
+fn pair_bytes<R: GridReal>(engine: &Engine<R>, np: usize) -> usize {
+    let n = engine.grid.len();
+    let atoms = engine.grid.atoms.len();
+    let nlm = (engine.lmax + 1) * (engine.lmax + 1);
+    let nodes: usize = engine.grid.atoms.iter().map(|a| a.radial.len()).sum();
+    let widest = engine.grid.atoms.iter().map(|a| a.radial.len()).max();
+    let spread = n.div_ceil(2048) * nlm * widest.unwrap_or(0);
+    (3 * n + np * (1 + 3 * atoms) + 4 * nlm * nodes + spread) * std::mem::size_of::<R>()
+}
+
+/// The pairs of a batch: what a quarter of the free budget holds, at least one.
+fn pair_batch<R: GridReal>(engine: &Engine<R>, np: usize) -> usize {
+    (engine.free_bytes() / 4 / pair_bytes(engine, np)).clamp(1, PAIR_BATCH)
+}
+
 /// [`exchange_gradient`] over the points of `sweep`; with `cross` (the first-set size of each
 /// channel's columns) only the pairs of one orbital of each set.
 #[allow(clippy::too_many_arguments)]
@@ -157,16 +177,22 @@ pub(super) fn exchange_gradient_on<R: GridReal>(
         let full = chi_whole.as_ref().unwrap_or(&chi);
         let dchi: Vec<DMatrix<R>> = (0..3).map(|a| real_product(&xt, &sweep.dphi[a])).collect();
         let mut t = DMatrix::<R>::zeros(k, np);
-        let mut rho = vec![R::ZERO; n];
-        for i in 0..k {
-            for j in 0..=i {
-                if first_set.is_some_and(|s| (i < s) == (j < s)) {
-                    continue;
-                }
+        let pairs: Vec<(usize, usize)> = (0..k)
+            .flat_map(|i| (0..=i).map(move |j| (i, j)))
+            .filter(|&(i, j)| first_set.is_none_or(|s| (i < s) != (j < s)))
+            .collect();
+        // The pairs go through the Hartree maps in batches, which share the geometry of the grid.
+        let batch = pair_batch(engine, np);
+        for group in pairs.chunks(batch) {
+            let _held = engine.reserve(group.len() * pair_bytes(engine, np))?;
+            let mut rho = vec![R::ZERO; group.len() * n];
+            for (rho, &(i, j)) in rho.chunks_exact_mut(n).zip(group) {
                 for g in 0..n {
                     rho[g] = full[(i, g)] * full[(j, g)];
                 }
-                let (mean, fields) = sweep.mean_and_fields(engine, &rho, kernel)?;
+            }
+            let maps = sweep.means_and_fields(engine, &rho, group.len(), kernel)?;
+            for (&(i, j), (mean, fields)) in group.iter().zip(maps) {
                 let pair = if i == j { R::ONE } else { R::constant(2.) };
                 let cc = c0 * pair;
                 for g in 0..np {

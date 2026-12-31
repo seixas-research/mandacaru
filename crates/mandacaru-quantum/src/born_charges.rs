@@ -18,13 +18,13 @@ use crate::model::{ModelProblem, ProblemOptions};
 use crate::response;
 use crate::{QuantumProblem, SolveOptions};
 use mandacaru_math::{Geometry, LengthUnit, Result};
+use mandacaru_models::spin::SpinRep;
 use mandacaru_molecular::born_charges::{acoustic_sum_rule, impose_asr, AcousticSumRule};
 use mandacaru_molecular::nlo::apply_electric_field;
 use mandacaru_molecular::observables::ActiveDensity;
 use mandacaru_molecular::real::MolecularReal;
 use mandacaru_molecular::transform::Model;
 use mandacaru_molecular::{invalid, multipoles, MeanField, MolecularIntegrals, ScfOptions};
-use mandacaru_models::spin::SpinRep;
 use nalgebra::DMatrix;
 use num_complex::Complex;
 
@@ -340,7 +340,14 @@ pub fn born_effective_charges<R: MolecularReal>(
                             converged_indices,
                             converged_parameters,
                         )?;
-                        quantum_dipole_moment(&ints, &mf, &p_model, &p_prob, &p_state, request.origin)
+                        quantum_dipole_moment(
+                            &ints,
+                            &mf,
+                            &p_model,
+                            &p_prob,
+                            &p_state,
+                            request.origin,
+                        )
                     };
                     let mp = eval(h)?;
                     let mm = eval(-h)?;
@@ -368,8 +375,7 @@ pub fn born_effective_charges<R: MolecularReal>(
                     apply_electric_field(&mut ints, field, request.origin)?;
                     let mf = solve_reference(&ints, reference, &request.scf_options)?;
                     let p_model = perturbed_model(&ints, reference, &mf, model)?;
-                    let p_prob =
-                        p_model.problem_with_as::<R>(&ints.context, &pert_problem_opts)?;
+                    let p_prob = p_model.problem_with_as::<R>(&ints.context, &pert_problem_opts)?;
                     let (p_params, p_state) = reoptimize_sequence(
                         &p_prob,
                         request.solver,
@@ -385,14 +391,8 @@ pub fn born_effective_charges<R: MolecularReal>(
                         }),
                         ..response::Options::default()
                     };
-                    let grad = response::gradient(
-                        &ints,
-                        &mf,
-                        &p_model,
-                        &p_prob,
-                        &p_state,
-                        &resp_opts,
-                    )?;
+                    let grad =
+                        response::gradient(&ints, &mf, &p_model, &p_prob, &p_state, &resp_opts)?;
                     Ok(grad
                         .gradient
                         .as_slice()
@@ -404,7 +404,8 @@ pub fn born_effective_charges<R: MolecularReal>(
                 let fm = eval_force(-ef)?;
                 for atom in 0..natoms {
                     for beta in 0..3 {
-                        z[atom][alpha][beta] = (fp[3 * atom + beta] - fm[3 * atom + beta]) / (2.0 * ef);
+                        z[atom][alpha][beta] =
+                            (fp[3 * atom + beta] - fm[3 * atom + beta]) / (2.0 * ef);
                     }
                 }
             }

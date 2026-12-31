@@ -24,7 +24,7 @@ pub const FUNCTIONALS: [&str; 7] = [
     "hse06+rvv10",
 ];
 /// The keys of `periodic_scf_options` the plane-wave self-consistency reads.
-pub const SCF_KEYS: [&str; 8] = [
+pub const SCF_KEYS: [&str; 11] = [
     "max_iterations",
     "tolerance",
     "density_tolerance",
@@ -32,10 +32,13 @@ pub const SCF_KEYS: [&str; 8] = [
     "width_ha",
     "mixing",
     "history",
+    "algorithm",
+    "spin_mixing",
     "eigensolver",
+    "switch_tolerance",
 ];
-/// The band solvers of the route (the dense `"direct"` is not one).
-pub const EIGENSOLVERS: [&str; 3] = ["davidson", "rmm-diis", "mixed"];
+/// The band solvers of the route (the dense `"direct"` is not one; `"auto"` selects `"davidson"`).
+pub const EIGENSOLVERS: [&str; 4] = ["auto", "davidson", "rmm-diis", "mixed"];
 /// The options of the calculator whose mere presence the route refuses.
 pub const REFUSED_OPTIONS: [&str; 14] = [
     "load_crystal",

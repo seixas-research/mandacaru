@@ -117,13 +117,13 @@ where
     {
         let read = sampler;
         band_structure_in(
-        read,
-        mesh,
-        gw,
-        k_points_frac,
-        &path_bands.eigenvalues,
-        &occ_per_spin
-    )
+            read,
+            mesh,
+            gw,
+            k_points_frac,
+            &path_bands.eigenvalues,
+            &occ_per_spin,
+        )
     }
 }
 

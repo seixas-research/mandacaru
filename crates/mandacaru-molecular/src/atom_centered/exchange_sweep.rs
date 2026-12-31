@@ -20,6 +20,9 @@ use mandacaru_math::Result;
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 
+/// The symmetrized potential of a density at the sweep points and every atom's field there.
+pub(super) type MeanFields<R> = (Vec<R>, Vec<Vec<[R; 3]>>);
+
 /// The sweep of an exchange gradient: `points[q]` is the grid index of sweep point `q`, `weight[q]`
 /// its integration weight (the orbit weight on a wedge), and the orbitals with their gradients
 /// there.
@@ -54,46 +57,54 @@ impl<'a, R: GridReal> Sweep<'a, R> {
 
     /// The mean of the multipole potential of `rho` (whole grid) and its adjoint at the sweep
     /// points, and the per-atom fields `fields[atom][q]` there.
-    #[allow(clippy::type_complexity)]
     pub fn mean_and_fields(
         &self,
         engine: &Engine<R>,
         rho: &[R],
         kernel: Option<&Screened<R>>,
-    ) -> Result<(Vec<R>, Vec<Vec<[R; 3]>>)> {
-        match self.wedge {
+    ) -> Result<MeanFields<R>> {
+        let mut out = self.means_and_fields(engine, rho, 1, kernel)?;
+        Ok(out.remove(0))
+    }
+
+    /// [`Self::mean_and_fields`] of `nb` densities (`rho[b * n + g]`): each map passes over the
+    /// grid once, forming the geometry of a point against an atom once for all of them.
+    pub fn means_and_fields(
+        &self,
+        engine: &Engine<R>,
+        rho: &[R],
+        nb: usize,
+        kernel: Option<&Screened<R>>,
+    ) -> Result<Vec<MeanFields<R>>> {
+        let (grid, lmax) = (&engine.grid, engine.lmax);
+        let n = grid.len();
+        let np = self.points.len();
+        let v = match self.wedge {
             None => {
-                let (_, mean) = engine.hartree_symmetric_with(rho, kernel)?;
-                let fields = hartree::atom_gradients_with(&engine.grid, engine.lmax, rho, kernel)?;
-                Ok((mean, fields))
+                let mut v = vec![R::ZERO; nb * n];
+                hartree::potentials_with(grid, lmax, rho, nb, &mut v, kernel)?;
+                v
             }
-            Some(_) => {
-                let v = hartree::potentials_subset_with(
-                    &engine.grid,
-                    engine.lmax,
-                    rho,
-                    1,
-                    &self.points,
-                    kernel,
-                )?;
-                let u = hartree::adjoint_potential_with(&engine.grid, engine.lmax, rho, kernel)?;
-                let half = R::constant(0.5);
+            Some(_) => hartree::potentials_subset_with(grid, lmax, rho, nb, &self.points, kernel)?,
+        };
+        let u = hartree::adjoint_batch(grid, lmax, rho, nb, kernel, None)?;
+        let subset = self.wedge.map(|_| &self.points[..]);
+        let fields = hartree::atom_gradients_batch(grid, lmax, rho, nb, subset, kernel)?;
+        let half = R::constant(0.5);
+        Ok(fields
+            .into_iter()
+            .enumerate()
+            .map(|(b, fields)| {
+                let (v, u) = (&v[b * np..(b + 1) * np], &u[b * n..(b + 1) * n]);
                 let mean = self
                     .points
                     .iter()
-                    .zip(&v)
+                    .zip(v)
                     .map(|(&p, v)| half * (*v + u[p]))
                     .collect();
-                let fields = hartree::atom_gradients_at(
-                    &engine.grid,
-                    engine.lmax,
-                    rho,
-                    Some(&self.points),
-                    kernel,
-                )?;
-                Ok((mean, fields))
-            }
-        }
+                (mean, fields)
+            })
+            .collect())
     }
 
     /// For each sweep point: the atom whose grid it belongs to, the weight divided by the cell
@@ -119,7 +130,7 @@ impl<'a, R: GridReal> Sweep<'a, R> {
             .iter()
             .zip(self.weight.iter())
             .map(|(&p, &w)| {
-                if engine.grid.cell[p] > R::ZERO {
+                if engine.grid.cell[p] >= R::TINY {
                     w / engine.grid.cell[p]
                 } else {
                     R::ZERO
@@ -131,7 +142,7 @@ impl<'a, R: GridReal> Sweep<'a, R> {
             .iter()
             .zip(own.iter())
             .map(|(&p, &o)| {
-                if engine.grid.cell[p] > R::ZERO {
+                if engine.grid.cell[p] >= R::TINY {
                     weight_derivatives(
                         &engine.grid.centers,
                         &distances,

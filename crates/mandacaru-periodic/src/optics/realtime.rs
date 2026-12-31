@@ -1622,7 +1622,10 @@ where
 /// Propagates the crystal `sampler` holds after the field of `request` (module documentation), in
 /// the scalar of its precision: a float32 crystal and its state are narrowed once and every
 /// matrix, density and sum of the run is float32.
-pub fn propagate<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<CrystalRealTime>
+pub fn propagate<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    request: &Request,
+) -> Result<CrystalRealTime>
 where
     Complex<R>: Scalar,
 {
@@ -1651,7 +1654,10 @@ where
 /// On the whole mesh F1 shares one start (its state does not depend on the direction); F2 moves
 /// the mesh by each field, and a run reduced to the little group of its field has a mesh of its
 /// own for each axis.
-pub fn propagate_axes<R: PeriodicReal>(sampler: &Sampler<'_, R>, request: &Request) -> Result<Vec<CrystalRealTime>>
+pub fn propagate_axes<R: PeriodicReal>(
+    sampler: &Sampler<'_, R>,
+    request: &Request,
+) -> Result<Vec<CrystalRealTime>>
 where
     Complex<R>: Scalar,
 {

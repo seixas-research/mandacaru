@@ -208,8 +208,11 @@ crystal route it sets the grid of the cell.
 
 It is **ignored for `NAO`** (accepted, never an error; the run log says
 so): the integrals, energies, forces, charges, moments, response and
-excited states of that basis live on atom-centered grids, and no uniform
-grid is built for the calculation. Sampled fields are formed on a grid of
+excited states of that basis live on atom-centered grids. The one uniform
+grid of a `NAO` calculation is the box of the implicit solvent (`solvent=`),
+which `grid_spacing` does not set: it is built for 0.40 Bohr with at most 64
+points per axis, stated in the `[IMPLICIT SOLVATION]` run-log block, with a
+`WARNING` line where the cap makes it coarser. Sampled fields are formed on a grid of
 their own, chosen by the `grid_spacing=` or `grid=` argument of the output
 method (`volumetric_field`, `write_cube`, `get_elf`,
 `get_kinetic_energy_density`, `partial_charges`, `get_ldos`, `Viewer3D`, the
@@ -482,6 +485,40 @@ has the wrong parity for the initial magnetic moment, raises
 (`ValueError`): its electron count follows the datasets and
 `charge`.
 
+`NAO` defaults to `tier="auto"`, using an embedded pre-optimized per-element
+recipe table for H–Rn ($Z = 1\text{–}86$) whenever `size` is `"DZP"` (`"standard"`)
+or `"TZ2P"` (`"accurate"`) with default `energy_shift=0.01` eV, `zeta_mode="hydrogenic"`,
+and `polarization_mode="hydrogenic"`. Explicit `tier` presets are `"fast"`
+(Tier-1 with $0.85\times$ compact solid-state cutoffs), `"standard"` (Tier-1,
+`DZP`-class), `"accurate"` (Tier-1 + Tier-2, `TZ2P`-class), and `"off"` (live
+on-the-fly heuristic generator). In live mode, `NAO` confinement defaults to per-shell `energy_shift=0.01` eV (raising each
+valence shell's reference-atom eigenvalue by `energy_shift` under a smooth
+proportional-onset wall while protecting deep core shells at $\le 10^{-4}$ eV,
+with optional `confinement_potential=(scale_Ha, inner_fraction)`, default
+`(3.0, 0.6)`). Setting `energy_shift=None` (or explicit `onset`/`width`) keeps
+the legacy fixed-box wall (`onset=3.0` Å, `width=1.0` Å, `scale=1.0` Ha,
+`valence_tail=0.01`). `relativity` defaults to `"auto"`, enabling
+scalar-relativistic atomic ZORA uniformly across all atoms whenever the
+geometry contains an element with $Z \ge 37$ (Rb–Lr).
+
+### `sic`
+
+*bool, str, or dict, optional, default `None`*
+
+Self-Interaction Correction for molecular all-electron `NAO` Kohn–Sham DFT
+(`method="dft"` with semilocal LDA, GGA, or meta-GGA functionals; `float64`
+only). Accepts `True` / `"pz"` (Perdew–Zunger SIC with Pederson unitary
+optimization), `"flo"` (Fermi–Löwdin Orbital SIC with analytical FOD gradients),
+`"lsic"` (FLO-LSIC with post-SCF iso-orbital scaling $z_\sigma = \tau_\sigma^W / \tau_\sigma$),
+or a dictionary with keys `method` (`"pz"` | `"flo"`), `scale` ($\alpha_{\text{SIC}} \in [0, 1]$,
+default `1.0`), `lsic` (`bool`), `lsic_mode` (`"post-scf"` | `"scf"` | `"off"`),
+`lsic_power` (default `1.0`), `localization` (`"pipek-mezey"` | `"boys"`),
+`pederson_tolerance` (Ha, default `1e-6`), `fod_tolerance` (Ha/Bohr, default `1e-4`),
+`fod_optimizer` (`"lbfgs"` | `"fire"`), `fods` (Å) / `fods_bohr` (Bohr),
+`scf_tolerance` (Ha, default `1e-7`), `max_scf_iterations` (default `80`),
+`max_inner_iterations` (default `100`), and `diis` (`bool`, default `True`).
+Refused on non-DFT methods (`ValueError`) and hybrid/nonlocal functionals (`NotImplementedError`).
+
 ### `scf_options`
 
 *dict, optional*
@@ -489,7 +526,10 @@ has the wrong parity for the initial magnetic moment, raises
 Options of the molecular Hartree-Fock or Kohn-Sham SCF: `max_iterations`
 (default 300), `tolerance` (default 1e-9), `diis` (default
 `True`), `guesses` (default 3, how many staged starting guesses
-the SCF may try), `symmetrize` (default `False`, below) and `multigrid_scf`
+the SCF may try), `initial_guess` (`"auto"`, `"sap"` or `"hcore"`;
+default `"auto"` selects the superposition of atomic potentials `"sap"`
+on `float64` `NAO` runs and `"hcore"` on Gaussian or `float32` runs),
+`symmetrize` (default `False`, below) and `multigrid_scf`
 (default `"auto"`; the `NAO` integration-grid strategy of a Kohn-Sham run:
 `"off"`, `"cascadic"` or `"vcycle"`, with `"auto"` the V-cycle at
 `integration_level` 2 and single-level below; see
@@ -595,11 +635,21 @@ its mesh (`NAO` or `PAW-LCAO`; `"mlwf"` is `PAW-LCAO`, at either precision)
 Reduce the molecular Hamiltonian to an active space before mapping. A dict with the keys:
 `method` (`"energy"`, the default, orders the orbitals by SCF energy; `"mp2"` ranks by
 MP2 natural-orbital occupation on a Hartree-Fock reference, closed or open shell;
-`"dlpno-mp2"` does the same, closed shell only), `orbitals` (a count of spatial
-orbitals, a list of orbital indices, or `{"occupied": n, "virtual": n}`), `frozen` (a
-count, a list of doubly occupied orbital indices, or `"auto"` for the element-based frozen
-core, which is zero for a PAW-LCAO basis), `threshold` (an occupation threshold in (0, 2),
-or `True` for 1e-3; MP2 ranking only), `symmetry` (`True` keeps degenerate orbital
+`"ri-mp2"` computes 3-index RI-V / RI-LVL MP2 natural orbitals on an `NAO` or Cholesky
+reference, closed shell (`RI-MP2-NO`) or open shell spin-averaged (`RI-MP2-UNO`), in
+`float64` only; `"dlpno-mp2"` does local pair natural orbitals, closed shell only),
+`orbitals` (a count of spatial orbitals, a list of orbital indices, or
+`{"occupied": n, "virtual": n}`), `frozen` (a count, a list of doubly occupied orbital
+indices, or `"auto"` for the element-based frozen core, which is zero for a PAW-LCAO
+basis and skips ghost atoms), `threshold` (an occupation threshold in `(0, 2)`, a
+`[occ_min, occ_max]` occupation window, or `True` for `1e-3` on `"mp2"` / `[0.02, 1.98]`
+on `"ri-mp2"`; MP2 ranking only), `occ_min` and `occ_max` (explicit lower/upper natural
+orbital occupation bounds in `[0, 2]`, default `0.02` and `1.98` when either is set),
+`max_active_orbitals` or `max_qubits` (qubit-budget mode: selects up to
+`max_active_orbitals` = `max_qubits // 2` spatial orbitals ranked by `ranking`, preserving
+singly occupied orbitals and electron-number parity), `ranking` (`"occupation"` for
+`min(n_p, 2 - n_p)`, the default, or `"entropy"` for single-orbital occupation entropy),
+`symmetry` (`True` keeps degenerate orbital
 sets whole, found with the point-group operations within 0.02 bohr, which the run log
 reports as `orbital_symmetry_group`; closed shell only; the `[ACTIVE SPACE]` block of the
 run log then also lists the irreps of the active orbitals in an `orbital_irreps` line,
@@ -618,10 +668,13 @@ prunes the `adapt-vqe` pool and refuses the analytic force; a spinor crystal nee
 `NotImplementedError` otherwise: [the spinor labels](#spinor-active-space-symmetry)),
 `correlating_pairs` (`True` keeps the correlating
 partner of every active doubly occupied orbital active; not together with `symmetry`) and,
-for `"dlpno-mp2"` only, `pno_cutoff` (>= 0, default 1e-8), `full_domains` (default
-`False`) and `amplitude_tolerance` (> 0, default 1e-8). A force on a `"dlpno-mp2"`
-space needs `pno_cutoff=0`, `full_domains=True`, `amplitude_tolerance <= 1e-12` and no
-`frozen`, and raises `NotImplementedError` otherwise (the energy does not). A bad key or
+for `"dlpno-mp2"` only, `pno_cutoff` / `t_cut_pno` (>= 0, default `1e-8`), `pair_cutoff` /
+`t_cut_pairs` (>= 0 Ha, default `0.0`), `doi_cutoff` / `t_cut_do` (>= 0, default `1e-2`),
+`localization` (`"boys"`, default, or `"pipek-mezey"`), `semicanonical` (default `False`),
+`full_domains` (default `False`), and `amplitude_tolerance` (> 0, default `1e-8`). A force
+on a `"dlpno-mp2"` space needs `pno_cutoff=0`, `pair_cutoff=0`, `localization="boys"`,
+`semicanonical=False`, `full_domains=True`, `amplitude_tolerance <= 1e-12` and no `frozen`,
+and raises `NotImplementedError` otherwise (the energy does not). A bad key or
 value raises `ValueError` at `run()`. `None` keeps every orbital. A crystal takes it
 (`method="energy"` only under `crystal_orbitals="k-space"`), and the classical methods
 ignore it. Occupied orbitals must be frozen or active; the active space must be nonempty.
@@ -1665,24 +1718,41 @@ Kohn-Sham molecule (spin-orbit dataset) given `smearing` raises
 Options of the periodic SCF: `max_iterations` (default 300),
 `tolerance` (default 1e-7), `density_tolerance` (default 1e-5),
 `smearing`, `width_ha` (the width in Hartree), `mixing` (default
-0.25), `history` (default 7, the mixing history length) and `eigensolver`.
-A `NAO` crystal also takes `multigrid_scf` (`"auto"`, `"off"`,
-`"cascadic"`, `"vcycle"`; an explicit mode runs, or the run log says why it
-could not; see [the NAO guide](#nao-levels)).
+0.25 on PAW/plane-wave grids; on `NAO` crystals 0.5 for restricted and
+0.3 for unrestricted preconditioned runs), `spin_mixing` (default 0.5
+on unrestricted preconditioned `NAO` runs), `history` (default 7 on
+PAW/plane-wave grids, 8 on `NAO` crystals), `algorithm` (`"diis"` /
+`"pulay"`, `"linear"`, `"damped"`), and `eigensolver`.
+A `NAO` crystal also takes `initial_guess` (`"auto"`, `"sap"`,
+`"hcore"`; default `"auto"` uses `"sap"` at `float64` and `"hcore"` at
+`float32`), `preconditioner` (`"auto"`, `"none"`, `"kerker"`,
+`"resta"`, `"thomas-fermi"`, `"herbst-levitt"`,
+`"herbst-levitt-hybrid"`; default `"auto"` selects `"resta"` with
+`kerker_q0=0.68`, `resta_eps0=10.0` on `float64` semilocal `NAO`
+crystals and `"none"` on hybrids or `float32`), `kerker_q0`,
+`resta_eps0`, `level_shift` (in Hartree), and `multigrid_scf`
+(`"auto"`, `"off"`, `"cascadic"`, `"vcycle"`; an explicit mode runs, or
+the run log says why it could not; see [the NAO guide](#nao-levels)).
 An unknown key raises `TypeError` at `run()`. Ignored for molecules.
 
 ### `eigensolver`
 
-*{"davidson", "direct", "rmm-diis", "mixed"}, default "davidson"*
+*{"auto", "direct", "davidson", "rmm-diis", "mixed", "pexsi"}, default "auto"*
 
-Eigensolver algorithm for periodic Kohn-Sham diagonalization. `"direct"`
-performs full dense diagonalization. `"davidson"` uses block Davidson
-subspace iteration. `"rmm-diis"` uses residual minimization with DIIS.
-`"mixed"` begins SCF iterations using Davidson and switches to RMM-DIIS
-once the density residual passes 0.01. Periodic DFT only. A k-point that the SCF
-diagonalizes by irrep of its little group ([the DFT guide](#dft-irrep-blocks)) is
-solved with dense diagonalization of each block whatever this option says; the other
-points follow it.
+Eigensolver algorithm for periodic Kohn-Sham diagonalization. `"auto"`
+selects `"direct"` for `NAO` crystals (automatically promoting to
+`"pexsi"` on large sparse Gamma-point semilocal smeared `float64`
+supercells with at least 1000 orbitals) and `"davidson"` for
+plane-wave and PAW-LCAO crystals. `"direct"` performs full dense
+diagonalization. `"davidson"` uses block Davidson subspace iteration.
+`"rmm-diis"` uses residual minimization with DIIS. `"mixed"` begins SCF
+iterations using Davidson and switches to RMM-DIIS once the density
+residual passes 0.01. `"pexsi"` uses pole expansion and selected
+inversion on sparse Gamma-point semilocal smeared `float64` `NAO`
+supercells. Periodic DFT only. A k-point that the SCF diagonalizes by
+irrep of its little group ([the DFT guide](#dft-irrep-blocks)) is
+solved with dense diagonalization of each block whatever this option
+says; the other points follow it.
 
 ### `symmetry`
 

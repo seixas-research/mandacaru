@@ -3,9 +3,9 @@
 //! cuBLAS natively uses column-major layout (`C = alpha op(A) B + beta C`), matching Mandacaru's
 //! [`GemmJob`] directly without any transpose inversion.
 
+use super::ffi::{CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS};
 use super::{Device, DeviceBuf};
 use crate::{Error, GemmJob, Result};
-use super::ffi::{CUBLAS_OP_N, CUBLAS_OP_T, CUBLAS_STATUS_SUCCESS};
 use std::ffi::c_int;
 
 fn extent_bytes(rows: usize, columns: usize, leading: usize, elem_bytes: usize) -> Result<usize> {
@@ -153,10 +153,7 @@ impl Device {
 
         // Copy results back into host staging vectors, then write only the active rows of each
         // column so caller padding rows (`rows..leading`) are never modified.
-        let mut host_outs: Vec<Vec<f32>> = prepared
-            .iter()
-            .map(|b| vec![0f32; b.c_elems])
-            .collect();
+        let mut host_outs: Vec<Vec<f32>> = prepared.iter().map(|b| vec![0f32; b.c_elems]).collect();
         for (bound, out) in prepared.iter().zip(host_outs.iter_mut()) {
             self.copy_out(&bound.c, out)?;
         }
@@ -203,7 +200,9 @@ impl Device {
         let b_bytes = extent_bytes(k, n, ldb, 8)?;
         let c_bytes = extent_bytes(m, n, ldc, 8)?;
         if a.len() * 8 < a_bytes || b.len() * 8 < b_bytes || c.len() * 8 < c_bytes {
-            return Err(Error("a float64 matrix is shorter than its dimensions".into()));
+            return Err(Error(
+                "a float64 matrix is shorter than its dimensions".into(),
+            ));
         }
         let _guard = self
             .gate

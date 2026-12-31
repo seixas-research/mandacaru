@@ -22,11 +22,7 @@ fn molecular_nao_h2o_born_charges_dipole_vs_finite_field() {
     // H2O in the yz-plane, C2 axis along z, mirror planes xz and yz.
     let geometry = Geometry::new(
         vec![8, 1, 1],
-        vec![
-            [0.0, 0.0, 0.0],
-            [0.0, 1.430, 1.107],
-            [0.0, -1.430, 1.107],
-        ],
+        vec![[0.0, 0.0, 0.0], [0.0, 1.430, 1.107], [0.0, -1.430, 1.107]],
         [[14.0, 0.0, 0.0], [0.0, 14.0, 0.0], [0.0, 0.0, 14.0]],
         [false; 3],
         LengthUnit::Bohr,
@@ -182,7 +178,11 @@ fn periodic_nao_mgo_born_charges_berry_phase() {
         );
         for j in 0..3 {
             if i != j {
-                assert!(z_mg[i][j].abs() < 1e-10, "Mg off-diagonal nonzero: {:?}", z_mg);
+                assert!(
+                    z_mg[i][j].abs() < 1e-10,
+                    "Mg off-diagonal nonzero: {:?}",
+                    z_mg
+                );
                 assert!(z_o[i][j].abs() < 1e-10, "O off-diagonal nonzero: {:?}", z_o);
             }
         }

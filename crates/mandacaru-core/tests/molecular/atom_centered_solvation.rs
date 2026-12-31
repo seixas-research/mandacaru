@@ -24,11 +24,7 @@ fn nao_spec(size: u8, level: u8) -> String {
 fn periodic_spline_3d_interpolates_and_differentiates_analytically() {
     let ctx = Context::new(Some(1), 1 << 28).unwrap();
     let shape = [20, 24, 18];
-    let cell = Matrix3::new(
-        8.0, 1.5, 0.0,
-        0.0, 7.0, 0.5,
-        0.0, 0.0, 9.0,
-    );
+    let cell = Matrix3::new(8.0, 1.5, 0.0, 0.0, 7.0, 0.5, 0.0, 0.0, 9.0);
     let inv = cell.try_inverse().unwrap();
     let f = |r: [f64; 3]| -> (f64, [f64; 3]) {
         let s = inv * nalgebra::Vector3::new(r[0], r[1], r[2]);
@@ -75,13 +71,7 @@ fn periodic_spline_3d_interpolates_and_differentiates_analytically() {
 #[test]
 fn nao_molecular_water_implicit_solvation_energy_and_forces() {
     let ctx = Context::new(Some(2), 1 << 30).unwrap();
-    let water_pos = |dz: f64| {
-        vec![
-            [0.0, 0.0, dz],
-            [0.0, 1.430, 1.107],
-            [0.0, -1.430, 1.107],
-        ]
-    };
+    let water_pos = |dz: f64| vec![[0.0, 0.0, dz], [0.0, 1.430, 1.107], [0.0, -1.430, 1.107]];
     let build = |dz: f64, solvent: Option<SolventModel>| {
         let geometry = Geometry::new(
             vec![8, 1, 1],
@@ -146,7 +136,10 @@ fn nao_molecular_water_implicit_solvation_energy_and_forces() {
     let total = grad.total.as_slice();
     for k in 0..3 {
         let net = total[k] + total[3 + k] + total[6 + k];
-        assert!(net.abs() < 1e-6, "net solvated gradient on axis {k}: {net:e}");
+        assert!(
+            net.abs() < 1e-6,
+            "net solvated gradient on axis {k}: {net:e}"
+        );
     }
 }
 
@@ -179,7 +172,10 @@ fn nao_periodic_solvation_water_electrolyte_and_forces() {
         dg < -0.002 && dg > -0.1,
         "unexpected periodic H2O solvation energy: {dg:.6} Ha"
     );
-    let ss = solv_out.solvation.as_ref().expect("periodic solvation state");
+    let ss = solv_out
+        .solvation
+        .as_ref()
+        .expect("periodic solvation state");
     assert!(ss.e_electrostatic < 0.0);
     assert!(ss.e_cavitation > 0.0);
 
@@ -197,8 +193,7 @@ fn nao_periodic_solvation_water_electrolyte_and_forces() {
         pb_mode: PbMode::Nonlinear,
         ..ElectrolyteConfig::default()
     });
-    let (el_out, _) =
-        driver::solve_filed::<f64>(&ctx, &make_problem(Some(nlpb)), false).unwrap();
+    let (el_out, _) = driver::solve_filed::<f64>(&ctx, &make_problem(Some(nlpb)), false).unwrap();
     assert!(el_out.converged);
     assert!(el_out.solvation.as_ref().unwrap().e_ionic >= 0.0);
 }

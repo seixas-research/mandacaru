@@ -70,11 +70,7 @@ impl LdosWindow {
             ));
         }
         let d_ha = bias_v * EV_TO_HARTREE;
-        let (e_min_ha, e_max_ha) = if d_ha > 0.0 {
-            (0.0, d_ha)
-        } else {
-            (d_ha, 0.0)
-        };
+        let (e_min_ha, e_max_ha) = if d_ha > 0.0 { (0.0, d_ha) } else { (d_ha, 0.0) };
         Ok(Self {
             e_min_ha,
             e_max_ha,
@@ -112,7 +108,12 @@ fn fermi_dirac(x: f64, width: f64) -> f64 {
 }
 
 /// Evaluate the dimensionless window weight $W(\epsilon; E_{\min}, E_{\max}, \sigma) \in [0, 1]$.
-pub fn window_weight(energy_ha: f64, lo_ha: f64, hi_ha: f64, smearing: WindowSmearing) -> Result<f64> {
+pub fn window_weight(
+    energy_ha: f64,
+    lo_ha: f64,
+    hi_ha: f64,
+    smearing: WindowSmearing,
+) -> Result<f64> {
     let w = match smearing {
         WindowSmearing::Step => {
             if energy_ha >= lo_ha && energy_ha <= hi_ha {
@@ -123,14 +124,18 @@ pub fn window_weight(energy_ha: f64, lo_ha: f64, hi_ha: f64, smearing: WindowSme
         }
         WindowSmearing::Gaussian { sigma_ha } => {
             if !(sigma_ha.is_finite() && sigma_ha > 0.0) {
-                return Err(invalid("Gaussian LDOS smearing sigma must be positive and finite"));
+                return Err(invalid(
+                    "Gaussian LDOS smearing sigma must be positive and finite",
+                ));
             }
             let inv = FRAC_1_SQRT_2 / sigma_ha;
             0.5 * (libm::erfc((energy_ha - hi_ha) * inv) - libm::erfc((energy_ha - lo_ha) * inv))
         }
         WindowSmearing::FermiDirac { width_ha } => {
             if !(width_ha.is_finite() && width_ha > 0.0) {
-                return Err(invalid("Fermi-Dirac LDOS smearing width must be positive and finite"));
+                return Err(invalid(
+                    "Fermi-Dirac LDOS smearing width must be positive and finite",
+                ));
             }
             fermi_dirac(energy_ha - hi_ha, width_ha) - fermi_dirac(energy_ha - lo_ha, width_ha)
         }
@@ -282,8 +287,7 @@ pub fn periodic_collinear_ldos_at<R: MolecularReal>(
                         let q: [f64; 3] = std::array::from_fn(|i| p[i] - t.vector[i]);
                         for &o in orbs {
                             let orbital = &basis.orbitals[o];
-                            let d2: f64 =
-                                (0..3).map(|i| (q[i] - orbital.center[i]).powi(2)).sum();
+                            let d2: f64 = (0..3).map(|i| (q[i] - orbital.center[i]).powi(2)).sum();
                             if d2 > radius[o] * radius[o] {
                                 continue;
                             }
@@ -291,9 +295,7 @@ pub fn periodic_collinear_ldos_at<R: MolecularReal>(
                             for (k, kpt) in solid.kpoints.iter().enumerate() {
                                 let angle = 2.0
                                     * PI
-                                    * (0..3)
-                                        .map(|i| kpt.fraction[i] * t.n[i] as f64)
-                                        .sum::<f64>();
+                                    * (0..3).map(|i| kpt.fraction[i] * t.n[i] as f64).sum::<f64>();
                                 chi[k][o] += Complex::new(
                                     R::constant(angle.cos()) * v,
                                     R::constant(angle.sin()) * v,
@@ -351,7 +353,11 @@ pub fn periodic_collinear_ldos_at<R: MolecularReal>(
         let inv = 1.0 / sym.len() as f64;
         let symmed = raw
             .iter()
-            .map(|ch| ch.chunks(sym.len()).map(|c| c.iter().sum::<f64>() * inv).collect())
+            .map(|ch| {
+                ch.chunks(sym.len())
+                    .map(|c| c.iter().sum::<f64>() * inv)
+                    .collect()
+            })
             .collect();
         return Ok((symmed, [lo, hi]));
     }
@@ -444,9 +450,7 @@ pub fn periodic_spinor_ldos_at<R: MolecularReal>(
                         for (k, kpt) in solid.kpoints.iter().enumerate() {
                             let angle = 2.0
                                 * PI
-                                * (0..3)
-                                    .map(|i| kpt.fraction[i] * t.n[i] as f64)
-                                    .sum::<f64>();
+                                * (0..3).map(|i| kpt.fraction[i] * t.n[i] as f64).sum::<f64>();
                             chi[k][o] += Complex::new(
                                 R::constant(angle.cos()) * v,
                                 R::constant(angle.sin()) * v,
@@ -548,8 +552,9 @@ pub fn periodic_ldos_grid<R: MolecularReal>(
         }
     }
     // Column-stored voxel step vectors: `step[cart][axis] = cell[axis][cart] / shape[axis]`.
-    let step_bohr: [[f64; 3]; 3] =
-        std::array::from_fn(|cart| std::array::from_fn(|axis| cell[axis][cart] / shape[axis] as f64));
+    let step_bohr: [[f64; 3]; 3] = std::array::from_fn(|cart| {
+        std::array::from_fn(|axis| cell[axis][cart] / shape[axis] as f64)
+    });
     let dv = solid.grid.cell.volume / npts as f64;
     let integrated_states = total.iter().sum::<f64>() * dv;
 
@@ -602,8 +607,12 @@ pub fn molecular_ldos_grid<R: MolecularReal>(
             let ao_up = &lowdin * c_up;
             let ao_dn = &lowdin * c_dn;
             active_spinor.push((
-                (0..m).map(|r| Complex::new(ao_up[(r, 0)].re.report(), ao_up[(r, 0)].im.report())).collect(),
-                (0..m).map(|r| Complex::new(ao_dn[(r, 0)].re.report(), ao_dn[(r, 0)].im.report())).collect(),
+                (0..m)
+                    .map(|r| Complex::new(ao_up[(r, 0)].re.report(), ao_up[(r, 0)].im.report()))
+                    .collect(),
+                (0..m)
+                    .map(|r| Complex::new(ao_dn[(r, 0)].re.report(), ao_dn[(r, 0)].im.report()))
+                    .collect(),
                 w,
             ));
         }
@@ -765,10 +774,14 @@ pub fn extract_constant_current_height(
 ) -> Result<(Vec<f64>, usize)> {
     let nz = z_coords_bohr.len();
     if nz < 2 || ldos.len() != nx * ny * nz {
-        return Err(invalid("constant-current extraction needs nz >= 2 and matching LDOS slice"));
+        return Err(invalid(
+            "constant-current extraction needs nz >= 2 and matching LDOS slice",
+        ));
     }
     if !(isovalue.is_finite() && isovalue > 0.0) {
-        return Err(invalid("STM constant-current isovalue must be positive and finite"));
+        return Err(invalid(
+            "STM constant-current isovalue must be positive and finite",
+        ));
     }
     let mut heights_ang = vec![0.0f64; nx * ny];
     let mut clamped = 0usize;
@@ -835,7 +848,10 @@ pub fn simulate_stm_periodic<R: MolecularReal>(
                 .iter()
                 .map(|r| r.center[2])
                 .fold(f64::NEG_INFINITY, f64::max);
-            (solid.grid.cell.a, if z_top.is_finite() { z_top } else { 0.0 })
+            (
+                solid.grid.cell.a,
+                if z_top.is_finite() { z_top } else { 0.0 },
+            )
         }
         Held::Folded { held, .. } => return simulate_stm_periodic(held, fermi_ha, request),
         Held::Refold { .. } => {
@@ -960,11 +976,24 @@ mod tests {
     #[test]
     fn window_smearing_and_constant_current_log_linear_exact() {
         // Hard step vs Gaussian vs Fermi-Dirac edge weights.
-        assert_eq!(window_weight(0.0, -0.1, 0.1, WindowSmearing::Step).unwrap(), 1.0);
-        assert_eq!(window_weight(0.2, -0.1, 0.1, WindowSmearing::Step).unwrap(), 0.0);
-        let wg_edge = window_weight(0.1, -1.0, 0.1, WindowSmearing::Gaussian { sigma_ha: 0.01 }).unwrap();
+        assert_eq!(
+            window_weight(0.0, -0.1, 0.1, WindowSmearing::Step).unwrap(),
+            1.0
+        );
+        assert_eq!(
+            window_weight(0.2, -0.1, 0.1, WindowSmearing::Step).unwrap(),
+            0.0
+        );
+        let wg_edge =
+            window_weight(0.1, -1.0, 0.1, WindowSmearing::Gaussian { sigma_ha: 0.01 }).unwrap();
         assert!((wg_edge - 0.5).abs() < 1e-6);
-        let wf_edge = window_weight(0.1, -1.0, 0.1, WindowSmearing::FermiDirac { width_ha: 0.01 }).unwrap();
+        let wf_edge = window_weight(
+            0.1,
+            -1.0,
+            0.1,
+            WindowSmearing::FermiDirac { width_ha: 0.01 },
+        )
+        .unwrap();
         assert!((wf_edge - 0.5).abs() < 1e-6);
 
         // Exact exponential vacuum decay rho(x,y,z) = A(x,y) * exp(-2*kappa*(z - z_surf(x,y))).

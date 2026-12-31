@@ -12,7 +12,7 @@ use crate::atom_centered::spinor::xc_point_fields_weighted;
 use crate::{invalid, real::MolecularReal};
 use mandacaru_basis::Basis;
 use mandacaru_math::{projection::long_sum, smearing::fermi_gapped as fermi, Result};
-use nalgebra::{DMatrix, DVector};
+use nalgebra::DMatrix;
 use num_complex::Complex;
 use rayon::prelude::*;
 
@@ -524,7 +524,13 @@ impl<R: MolecularReal> Solid<R> {
                             omega,
                         )?,
                     };
+                    if options.gygi_baldereschi && self.grid.cell.is_isolated() {
+                        return Err(invalid(
+                            "exxdiv_treatment='gygi-baldereschi' is built for three periodic directions: a chain or a layer takes the point limit of the truncated kernel",
+                        ));
+                    }
                     kernel.gygi_baldereschi = options.gygi_baldereschi;
+                    kernel.k_mesh_size = self.full_kpoints.len().max(1);
                     let _ = self.screened.set(kernel);
                 }
                 if self.kpoints.len() != 1 && !self.fit_on_mesh() && !self.exact_on_mesh() {
@@ -702,18 +708,34 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
             }
+            let solved_k: Vec<Result<(Matrix<R>, Vec<R>)>> = if fixed.is_none() && nk > 1 {
+                let diag_k = |k: usize| -> Result<(Matrix<R>, Vec<R>)> {
+                    let transformed = hermitian(&(x[k].adjoint() * &damped[k] * &x[k]));
+                    let (values, vectors) = blocked_eigen(k, transformed)?;
+                    Ok((&x[k] * vectors, values.to_vec()))
+                };
+                match self.ctx.pool() {
+                    Some(pool) => pool.install(|| (0..nk).into_par_iter().map(diag_k).collect()),
+                    None => (0..nk).map(diag_k).collect(),
+                }
+            } else {
+                (0..nk)
+                    .map(|k| {
+                        if let Some(f) = fixed.as_deref() {
+                            return Ok((f.orbitals.clone(), vec![R::ZERO; m2]));
+                        }
+                        let transformed = hermitian(&(x[k].adjoint() * &damped[k] * &x[k]));
+                        let (values, vectors) = blocked_eigen(k, transformed)?;
+                        Ok((&x[k] * vectors, values.to_vec()))
+                    })
+                    .collect()
+            };
             let mut coefficients = Vec::with_capacity(nk);
             levels.clear();
-            for k in 0..nk {
-                if let Some(f) = fixed.as_deref() {
-                    coefficients.push(f.orbitals.clone());
-                    levels.push(vec![R::ZERO; m2]);
-                    continue;
-                }
-                let transformed = hermitian(&(x[k].adjoint() * &damped[k] * &x[k]));
-                let (values, vectors) = blocked_eigen(k, transformed)?;
-                coefficients.push(&x[k] * vectors);
-                levels.push(values.to_vec());
+            for item in solved_k {
+                let (c, vals) = item?;
+                coefficients.push(c);
+                levels.push(vals);
             }
             let (occupations, mu) = match fixed.as_deref() {
                 Some(f) => (
@@ -1399,35 +1421,19 @@ impl<R: MolecularReal> Solid<R> {
                 continue;
             }
             previous = Some(fock.clone());
+            let max_history = options.history.unwrap_or(8).clamp(1, 32);
             history.push((next.iter().flat_map(flatten).collect(), error));
-            if history.len() > 8 {
+            if history.len() > max_history {
                 history.remove(0);
             }
             let count = history.len();
             let mixing = if count > 1 && iteration >= 2 {
-                let mut gram = DMatrix::<R>::zeros(count + 1, count + 1);
-                for i in 0..count {
-                    for j in 0..count {
-                        gram[(i, j)] = history[i]
-                            .1
-                            .iter()
-                            .zip(&history[j].1)
-                            .map(|(a, b)| *a * *b)
-                            .sum();
-                    }
-                    gram[(i, count)] = -R::ONE;
-                    gram[(count, i)] = -R::ONE;
-                }
-                let mut rhs = DVector::<R>::zeros(count + 1);
-                rhs[count] = -R::ONE;
-                gram.lu()
-                    .solve(&rhs)
-                    .map(|s| s.iter().take(count).copied().collect::<Vec<R>>())
+                super::pulay_crystal_weights(&history, 2 * m2 * m2, &weights)
             } else {
                 None
             };
             fock = match mixing {
-                Some(w) if w.iter().all(|v| v.is_finite_value()) => {
+                Some(w) => {
                     let mut mixed = vec![R::ZERO; history[0].0.len()];
                     for (wi, (f, _)) in w.iter().zip(&history) {
                         for (a, b) in mixed.iter_mut().zip(f) {

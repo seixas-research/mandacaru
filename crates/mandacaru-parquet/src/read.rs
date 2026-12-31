@@ -33,7 +33,8 @@ use crate::{hybrid::require_all_present, hybrid::skip_present_levels_v1};
 use crate::{invalid, ColumnKind, Footer, MAGIC};
 use crate::{
     plain::append_byte_array, plain::append_dictionary_byte_array, plain::decode_dictionary_f64,
-    plain::decode_f32, plain::decode_f64, plain::scan_byte_array, plain::scan_dictionary_byte_array,
+    plain::decode_f32, plain::decode_f64, plain::scan_byte_array,
+    plain::scan_dictionary_byte_array,
 };
 use mandacaru_math::{product, Buffer, Context, Error, Reservation, Result};
 

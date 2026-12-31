@@ -71,7 +71,10 @@ struct Request<'a, 'py> {
     voigt: bool,
 }
 
-fn expand_stress_3x3<T: Real>(data: &[T], shape: &[usize]) -> Result<Vec<T>, mandacaru_math::Error> {
+fn expand_stress_3x3<T: Real>(
+    data: &[T],
+    shape: &[usize],
+) -> Result<Vec<T>, mandacaru_math::Error> {
     if shape == [3, 3] && data.len() == 9 {
         return Ok(data.to_vec());
     }
@@ -100,8 +103,13 @@ impl<'py> Request<'_, 'py> {
         }
         let is_stress_pack = self.quantity == units::Quantity::Stress
             && (self.voigt || (array.shape() == [6] && self.plus.is_some()));
-        let (data, out_shape) = if is_stress_pack || (self.quantity == units::Quantity::Stress && array.shape() == [6]) {
-            (expand_stress_3x3(&raw_data, array.shape()).map_err(error)?, vec![3, 3])
+        let (data, out_shape) = if is_stress_pack
+            || (self.quantity == units::Quantity::Stress && array.shape() == [6])
+        {
+            (
+                expand_stress_3x3(&raw_data, array.shape()).map_err(error)?,
+                vec![3, 3],
+            )
         } else {
             (raw_data, array.shape().to_vec())
         };
@@ -110,7 +118,10 @@ impl<'py> Request<'_, 'py> {
             .map(|p| -> PyResult<Vec<T>> {
                 let arr = p.extract::<PyReadonlyArrayDyn<'py, T>>()?;
                 let v: Vec<T> = arr.as_array().iter().copied().collect();
-                if self.quantity == units::Quantity::Stress && arr.shape() == [6] && out_shape == [3, 3] {
+                if self.quantity == units::Quantity::Stress
+                    && arr.shape() == [6]
+                    && out_shape == [3, 3]
+                {
                     expand_stress_3x3(&v, arr.shape()).map_err(error)
                 } else {
                     Ok(v)
@@ -135,8 +146,7 @@ impl<'py> Request<'_, 'py> {
             let result: Bound<'py, PyArrayDyn<T>> = packed.into_pyarray(py).reshape(vec![6])?;
             return Ok(result.into_any());
         }
-        let result: Bound<'py, PyArrayDyn<T>> =
-            out.into_pyarray(py).reshape(out_shape)?;
+        let result: Bound<'py, PyArrayDyn<T>> = out.into_pyarray(py).reshape(out_shape)?;
         Ok(result.into_any())
     }
     /// A complex array converted in its own precision `T`, part by part.

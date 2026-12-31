@@ -11,7 +11,7 @@
 //!  "spade_electrons": null,            // SPADE: electrons of A (whole orbitals), instead
 //!  "frozen": 0, "active_orbitals": null}
 //! ```
-use super::hamiltonian::{ActiveOptions, EmbeddedHamiltonian};
+use super::hamiltonian::{ActiveOptions, EmbeddedActiveSpace, EmbeddedHamiltonian};
 use super::localize::{Population, LOCALIZERS, UNAVAILABLE};
 use super::operators::ProjectorKind;
 use super::partition::{Region, Selection};
@@ -68,6 +68,10 @@ pub struct EmbeddingSpec {
     /// optionally `"windows"`: `{"outer": [lo, hi], "frozen": [lo, hi]}` in eV, which disentangle a
     /// channel whose outer window holds more bands than it has occupied ones.
     pub wannier: Option<Value>,
+    /// Optional `RI-MP2` or `DLPNO-MP2` active-space compression inside embedded subsystem A.
+    pub active_space: Option<EmbeddedActiveSpace>,
+    /// Raw JSON of `active_space` preserved for `describe()` round-tripping.
+    pub active_space_raw: Option<Value>,
 }
 
 const KEYS: &[&str] = &[
@@ -83,10 +87,153 @@ const KEYS: &[&str] = &[
     "wannier",
     "frozen",
     "active_orbitals",
+    "active_space",
     "buffer",
     "projector",
     "level_shift",
 ];
+
+fn parse_embedded_active_space(value: &Value) -> Result<EmbeddedActiveSpace> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid("embedding active_space must be a mapping"))?;
+    let allowed = [
+        "method",
+        "threshold",
+        "occ_min",
+        "occ_max",
+        "max_active_orbitals",
+        "max_qubits",
+        "ranking",
+        "pno_cutoff",
+        "t_cut_pno",
+        "pair_cutoff",
+        "t_cut_pairs",
+        "semicanonical",
+        "frozen",
+        "orbitals",
+        "localization",
+    ];
+    if let Some(bad) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(invalid(format!(
+            "unknown embedding active_space key {bad:?}"
+        )));
+    }
+    let method_raw = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("ri-mp2");
+    let method = match method_raw {
+        "ri-mp2" | "ri_mp2" => "ri-mp2".to_string(),
+        "dlpno-mp2" | "dlpno_mp2" => "dlpno-mp2".to_string(),
+        other => {
+            return Err(invalid(format!(
+                "embedding active_space method must be 'ri-mp2' or 'dlpno-mp2', got {other:?}"
+            )))
+        }
+    };
+    let occ_window = match obj.get("threshold").unwrap_or(&Value::Null) {
+        Value::Null | Value::Bool(false) => {
+            let lo = obj.get("occ_min").and_then(Value::as_f64);
+            let hi = obj.get("occ_max").and_then(Value::as_f64);
+            match (lo, hi) {
+                (None, None) => None,
+                (lo, hi) => {
+                    let a = lo.unwrap_or(0.02);
+                    let b = hi.unwrap_or(1.98);
+                    if !(a.is_finite() && b.is_finite() && a > 0. && b < 2. && a < b) {
+                        return Err(invalid(
+                            "embedding active_space occ_min/occ_max must satisfy 0 < occ_min < occ_max < 2",
+                        ));
+                    }
+                    Some((a, b))
+                }
+            }
+        }
+        Value::Bool(true) => Some((0.02, 1.98)),
+        Value::Array(arr) if arr.len() == 2 => {
+            let a = arr[0]
+                .as_f64()
+                .ok_or_else(|| invalid("embedding active_space threshold pair must be numbers"))?;
+            let b = arr[1]
+                .as_f64()
+                .ok_or_else(|| invalid("embedding active_space threshold pair must be numbers"))?;
+            if !(a.is_finite() && b.is_finite() && a > 0. && b < 2. && a < b) {
+                return Err(invalid(
+                    "embedding active_space threshold must satisfy 0 < occ_min < occ_max < 2",
+                ));
+            }
+            Some((a, b))
+        }
+        v => {
+            let t = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 0. && *x < 2.)
+                .ok_or_else(|| invalid("embedding active_space threshold must lie in (0, 2)"))?;
+            Some((t, 2. - t))
+        }
+    };
+    let from_orb = obj
+        .get("max_active_orbitals")
+        .or_else(|| obj.get("orbitals"))
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .and_then(|x| usize::try_from(x).ok())
+                .filter(|&x| x >= 2)
+                .ok_or_else(|| {
+                    invalid("embedding active_space max_active_orbitals must be an integer >= 2")
+                })
+        })
+        .transpose()?;
+    let from_qubits = obj
+        .get("max_qubits")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_u64()
+                .and_then(|x| usize::try_from(x).ok())
+                .filter(|&x| x >= 4)
+                .ok_or_else(|| invalid("embedding active_space max_qubits must be an integer >= 4"))
+                .map(|q| q / 2)
+        })
+        .transpose()?;
+    let max_active_orbitals = match (from_orb, from_qubits) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let ranking = match obj.get("ranking").unwrap_or(&Value::Null) {
+        Value::Null => "occupation".to_string(),
+        Value::String(s) if s == "occupation" || s == "entropy" => s.clone(),
+        _ => {
+            return Err(invalid(
+                "embedding active_space ranking must be 'occupation' or 'entropy'",
+            ))
+        }
+    };
+    let pno_cutoff = obj
+        .get("pno_cutoff")
+        .or_else(|| obj.get("t_cut_pno"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1e-7);
+    let pair_cutoff = obj
+        .get("pair_cutoff")
+        .or_else(|| obj.get("t_cut_pairs"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let semicanonical = obj
+        .get("semicanonical")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(EmbeddedActiveSpace {
+        method,
+        occ_window,
+        max_active_orbitals,
+        ranking,
+        pno_cutoff,
+        pair_cutoff,
+        semicanonical,
+    })
+}
 
 /// The `wannier` option checked: `centers` (a restricted reference) or `alpha` and `beta` (each a
 /// mapping with its `centers`), each a nonempty list of three-vectors in Angstrom; `windows`
@@ -342,10 +489,16 @@ impl EmbeddingSpec {
             ),
         };
         let projector = ProjectorKind::parse(&projector_name, level_shift)?;
+        let (active_space, active_space_raw) = match map.get("active_space") {
+            None | Some(Value::Null) => (None, None),
+            Some(v) => (Some(parse_embedded_active_space(v)?), Some(v.clone())),
+        };
         Ok(Self {
             xc,
             reference,
             wannier,
+            active_space,
+            active_space_raw,
             options: EmbeddingOptions {
                 region,
                 localizer,
@@ -398,6 +551,7 @@ impl EmbeddingSpec {
             },
             "frozen": self.active.frozen,
             "active_orbitals": self.active.active_orbitals,
+            "active_space": self.active_space_raw.clone().unwrap_or(Value::Null),
             "buffer": self.active.buffer.map(|r| r * mandacaru_math::units::BOHR_TO_ANGSTROM),
             "projector": self.options.projector.name(),
             "level_shift": self.options.projector.level_shift(),
@@ -424,6 +578,14 @@ impl EmbeddingSpec {
         });
         if self.reference == ReferenceKind::Roks {
             keys.push("Roothaan1960");
+        }
+        if let Some(as_spec) = &self.active_space {
+            keys.push("Moller1934");
+            keys.push("Sosa1989");
+            if as_spec.method == "dlpno-mp2" {
+                keys.push("Pinski2015");
+                keys.push("Pulay1983");
+            }
         }
         keys
     }
@@ -545,6 +707,7 @@ impl<R: MolecularReal> Embedding<R> {
                 "dft_whole_electronic": potential.energy_total.widen(),
                 "dft_active_electronic": potential.energy_a.widen(),
             },
+            "active_space": h.active_space_summary.clone().unwrap_or(Value::Null),
         })
     }
 }
@@ -627,10 +790,18 @@ where
                 "the embedded Kohn-Sham problem of the active subsystem did not converge",
             ));
         }
-        let hamiltonian = embedding.hamiltonian(self, &embedded, &spec.active)?;
+        let hamiltonian = embedding.hamiltonian_compressed(
+            self,
+            &embedded,
+            &spec.active,
+            None,
+            spec.active_space.as_ref(),
+        )?;
         let record = |h: &EmbeddedHamiltonian<R>, model: &mut Model<R>| -> Result<()> {
-            // Only a molecule's model carries the embedding's orbitals to its force.
-            if self.atomic.is_some() && self.paw_supercell.is_none() {
+            // Only a molecule's model carries the embedding's orbitals to its force (MP2-compressed
+            // embedded spaces have no analytic orbital response yet).
+            if self.atomic.is_some() && self.paw_supercell.is_none() && spec.active_space.is_none()
+            {
                 model.embedded = Some(std::sync::Arc::new(super::EmbeddedResponse::new(
                     &embedding,
                     spec,
@@ -656,7 +827,12 @@ where
             "reference": hamiltonian.report.reference_energy.widen(),
         })];
         let mut alternatives = Vec::new();
-        for swap in embedding.swaps(self, &embedded, &spec.active)? {
+        let swaps = if spec.active_space.is_some() {
+            Vec::new()
+        } else {
+            embedding.swaps(self, &embedded, &spec.active)?
+        };
+        for swap in swaps {
             let other = embedding.hamiltonian_with(self, &embedded, &spec.active, Some(&swap))?;
             candidates.push(json!({
                 "swap": {

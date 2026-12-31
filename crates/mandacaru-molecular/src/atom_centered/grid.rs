@@ -147,25 +147,64 @@ impl<R: Real> Grid<R> {
             first += count;
         }
         let _memory = ctx.reserve(first * (3 * 8 + 2 * std::mem::size_of::<R>()))?;
-        let mut points = Vec::with_capacity(first);
-        let mut weight = Vec::with_capacity(first);
-        let mut cell = Vec::with_capacity(first);
-        let mut shares = vec![0.; numbers.len()];
-        for (a, atom) in atoms.iter().enumerate() {
+        let sorted = partition::sorted_centers(&distances);
+        // Parallel per-atom grid assembly with exact core-ball shell shortcuts and O(log N)
+        // triangle-inequality screening (preserves exact deterministic atom-major point order).
+        let build_atom = |(a, atom): (usize, &AtomGrid)| -> (Vec<[f64; 3]>, Vec<R>, Vec<R>) {
+            let count = atom.radial.len() * angular;
+            let mut pts = Vec::with_capacity(count);
+            let mut wts = Vec::with_capacity(count);
+            let mut cells = Vec::with_capacity(count);
+            let d_nearest = sorted[a]
+                .iter()
+                .find(|&&(_, j)| j != a)
+                .map_or(f64::INFINITY, |&(d, _)| d);
             for k in 0..atom.radial.len() {
-                for (direction, w) in sphere.direction.iter().zip(&sphere.weight) {
-                    let r = atom.radial.r[k];
+                let r = atom.radial.r[k];
+                let rw = atom.radial.weight[k];
+                let in_core_ball = d_nearest >= (1.0 + 4.56) * r;
+                for (direction, &aw) in sphere.direction.iter().zip(&sphere.weight) {
                     let point = [
                         centers[a][0] + r * direction[0],
                         centers[a][1] + r * direction[1],
                         centers[a][2] + r * direction[2],
                     ];
-                    partition::weights(centers, &distances, point, &mut shares);
-                    points.push(point);
-                    cell.push(R::constant(shares[a]));
-                    weight.push(R::constant(atom.radial.weight[k] * w * shares[a]));
+                    let share = if in_core_ball {
+                        1.0
+                    } else {
+                        partition::owner_weight_screened(
+                            centers, &distances, &sorted[a], point, a, r,
+                        )
+                    };
+                    pts.push(point);
+                    cells.push(R::constant(share));
+                    wts.push(R::constant(rw * aw * share));
                 }
             }
+            (pts, wts, cells)
+        };
+        let parts: Vec<(Vec<[f64; 3]>, Vec<R>, Vec<R>)> = {
+            use rayon::prelude::*;
+            match ctx.pool() {
+                Some(pool) => pool.install(|| {
+                    atoms
+                        .iter()
+                        .enumerate()
+                        .collect::<Vec<_>>()
+                        .into_par_iter()
+                        .map(build_atom)
+                        .collect()
+                }),
+                None => atoms.iter().enumerate().map(build_atom).collect(),
+            }
+        };
+        let mut points = Vec::with_capacity(first);
+        let mut weight = Vec::with_capacity(first);
+        let mut cell = Vec::with_capacity(first);
+        for (p, w, c) in parts {
+            points.extend(p);
+            weight.extend(w);
+            cell.extend(c);
         }
         Ok(Self {
             atoms,
@@ -184,5 +223,15 @@ impl<R: Real> Grid<R> {
     }
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
+    }
+    /// The pre-partition quadrature weight `w / cell` at `point`, guarded against subnormal
+    /// float32 underflow of `cell` (falling back to zero when the cell weight is negligible).
+    pub fn weight_over_cell(&self, point: usize) -> R {
+        let cell = self.cell[point];
+        if cell >= R::TINY {
+            self.weight[point] / cell
+        } else {
+            R::ZERO
+        }
     }
 }

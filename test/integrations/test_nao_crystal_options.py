@@ -22,11 +22,10 @@ def helium(size=4.5, copies=1, pbc=True, **options):
 
 @pytest.mark.parametrize("name,options,method", [
     ("vdw", {"vdw": "mbd", "xc": "pbe"}, "dft"),
-    ("periodic_scf_options", {"periodic_scf_options": {"mixing": 0.3}}, "dft"),
+    ("periodic_scf_options", {"periodic_scf_options": {"density_tolerance": 1e-5}}, "dft"),
     ("tetrahedron", {"smearing": "tetrahedron"}, "dft"),
     ("active_space", {"active_space": {"orbitals": 1}}, "dft"),
     ("localization", {"embedding": {"active_atoms": [0], "localization": "mlwf", "wannier": {"centers": [[2.25, 2.25, 2.25]]}}}, "vqe"),
-    ("gygi-baldereschi", {"xc": "pbe0", "exxdiv_treatment": "gygi-baldereschi"}, "dft"),
 ])
 def test_an_option_a_crystal_does_not_build_raises_naming_it(name, options, method):
     atoms = helium(kpts=(1, 1, 1), method=method, **options)
@@ -247,14 +246,24 @@ def test_tkatchenko_scheffler_dispersion_of_a_crystal_adds_a_binding_energy_forc
 
 
 def test_an_hse06_crystal_takes_the_voronoi_sphere_divergence_treatment():
-    """The screened exchange of H2 in a small cell has another G = 0 value in each treatment; a full-range hybrid raises."""
+    """Hybrid NAO crystals default to Gygi-Baldereschi (Voronoi sphere for HSE06, BvK Ewald-Madelung
+    for full-range hybrids such as PBE0), and explicit 'none' switches HSE06 to the point limit."""
     energies = []
-    for treatment in ("none", "gygi-baldereschi"):
+    for extra in ({"exxdiv_treatment": "none"}, {"exxdiv_treatment": "gygi-baldereschi"}, {}):
         atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[7.0] * 3, pbc=True)
         atoms.center()
-        atoms.calc = Mandacaru(method="dft", xc="hse06", exxdiv_treatment=treatment, grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False)
+        atoms.calc = Mandacaru(method="dft", xc="hse06", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False, **extra)
         energies.append(atoms.get_potential_energy())
     assert energies[1] - energies[0] > 0.1  # eV: the point limit and the sphere average differ at G = 0
+    assert abs(energies[2] - energies[1]) < 1e-8  # default matches gygi-baldereschi
+    # Full-range PBE0 accepts gygi-baldereschi (BvK Ewald-Madelung) and matches its default
+    e_pbe0 = []
+    for extra in ({}, {"exxdiv_treatment": "gygi-baldereschi"}):
+        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 0.74]], cell=[7.0] * 3, pbc=True)
+        atoms.center()
+        atoms.calc = Mandacaru(method="dft", xc="pbe0", grid_spacing=0.4, basis=BASIS, kpts=(1, 1, 1), trace=False, **extra)
+        e_pbe0.append(atoms.get_potential_energy())
+    assert abs(e_pbe0[0] - e_pbe0[1]) < 1e-8
 
 
 def test_a_double_hybrid_crystal_adds_its_second_order_correlation_and_refuses_its_forces():
@@ -285,7 +294,8 @@ def test_a_periodic_nao_quantum_method_takes_the_density_fit_it_is_given():
 def spaced_chain(vacuum=6.0, **options):
     """H2 (0.74 A, along x) every 3 A of a chain, in a tightly confined basis."""
     atoms = Atoms("H2", positions=[[0, 0, 0], [0.74, 0, 0]], cell=[3.0, 6.0, vacuum], pbc=[True, False, False])
-    atoms.calc = Mandacaru(method="dft", xc="lda", basis={**BASIS, "onset": 2.5, "width": 1.0}, txt=None, **options)
+    options.setdefault("txt", None)
+    atoms.calc = Mandacaru(method="dft", xc="lda", basis={**BASIS, "onset": 2.5, "width": 1.0}, **options)
     return atoms
 
 
@@ -321,3 +331,48 @@ def test_the_optical_response_of_a_chain_needs_float64(request_name):
     atoms.get_potential_energy()
     with pytest.raises(ValueError, match="chain or layer runs at precision=\"float64\""):
         getattr(atoms.calc, request_name)()
+
+
+def test_nao_crystal_scf_kerker_level_shift_damped_and_pexsi_match_direct(tmp_path):
+    """Default NAO crystal SCF (SAP + Resta + fixed-point Pulay + direct) matches un-preconditioned
+    H_core Pulay as well as Kerker, Thomas-Fermi, Herbst-Levitt, virtual level shifting, damped
+    mixing, Davidson, RMM-DIIS and PEXSI, reports its resolved setup in the run log, and float32
+    runs cleanly with auto defaults while refusing explicit float64-only options."""
+    base = dict(kpts=(1, 1, 1), smearing=("fermi-dirac", 0.2), parallelization={"threads": 2})
+    log_path = tmp_path / "default_nao.txt"
+    e_default = spaced_chain(**base, txt=str(log_path), periodic_scf_options={"tolerance": 1e-8}).get_potential_energy()
+    log_text = log_path.read_text()
+    assert "scf_eigensolver: direct" in log_text
+    assert "scf_initial_guess: sap" in log_text
+    assert "scf_preconditioner: resta" in log_text
+    for extra in (
+        dict(periodic_scf_options={"tolerance": 1e-8, "preconditioner": "none", "initial_guess": "hcore"}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "kerker_q0": 0.6, "mixing": 0.5}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "preconditioner": "resta", "resta_eps0": 10.0, "mixing": 0.5}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "preconditioner": "thomas-fermi", "mixing": 0.5}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "preconditioner": "herbst-levitt", "mixing": 0.5}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "preconditioner": "herbst-levitt-hybrid", "mixing": 0.5}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "initial_guess": "sap"}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "level_shift": 0.2, "mixing": 0.5}),
+        dict(periodic_scf_options={"tolerance": 1e-8, "algorithm": "damped", "mixing": 0.5}),
+        dict(eigensolver="davidson", periodic_scf_options={"tolerance": 1e-8}),
+        dict(eigensolver="rmm-diis", periodic_scf_options={"tolerance": 1e-8}),
+        dict(eigensolver="pexsi", periodic_scf_options={"tolerance": 1e-8, "kerker_q0": 0.6, "mixing": 0.5}),
+    ):
+        energy = spaced_chain(**base, **extra).get_potential_energy()
+        assert abs(energy - e_default) < 1e-4
+    # float32 with auto defaults falls back cleanly to hcore + none + direct
+    e_f32 = spaced_chain(precision="float32", **base).get_potential_energy()
+    assert abs(e_f32 - e_default) < 1e-2
+    for bad in (
+        dict(periodic_scf_options={"kerker_q0": 0.6}),
+        dict(periodic_scf_options={"preconditioner": "resta"}),
+        dict(periodic_scf_options={"preconditioner": "thomas-fermi"}),
+        dict(periodic_scf_options={"initial_guess": "sap"}),
+        dict(periodic_scf_options={"level_shift": 0.2}),
+        dict(eigensolver="davidson"),
+        dict(eigensolver="pexsi"),
+        dict(eigensolver="rmm-diis"),
+    ):
+        with pytest.raises((ValueError, NotImplementedError)):
+            spaced_chain(precision="float32", **base, **bad).get_potential_energy()

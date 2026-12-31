@@ -544,7 +544,11 @@ pub(crate) fn electrostatic_in<R: PeriodicReal>(
 
 /// Fast deterministic fingerprint of `(rho_elec, q, excess_e)` to reuse a cached GPE solve
 /// within the same SCF iteration (eliminating redundant GPE solves during energy/reporting).
-fn solvation_fingerprint<R: PeriodicReal>(rho_elec: &[f64], q: &[Complex<R>], excess_e: f64) -> u64 {
+fn solvation_fingerprint<R: PeriodicReal>(
+    rho_elec: &[f64],
+    q: &[Complex<R>],
+    excess_e: f64,
+) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, bits: u64| {
         *h ^= bits;

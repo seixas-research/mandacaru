@@ -20,9 +20,9 @@
 //! is done by its owner in parallel with the others; only the accumulation waits for its turn,
 //! and what it computes are the serial loop's floating-point operations, so the result is the
 //! single-process one at any rank count.
+use crate::real::PeriodicReal;
 use crate::{response::Response, solver::Iteration, Crystal, Options, PeriodicResult};
 use mandacaru_communications::Ranks;
-use crate::real::PeriodicReal;
 use mandacaru_math::{Error, Result};
 use num_complex::Complex;
 use std::ops::Range;

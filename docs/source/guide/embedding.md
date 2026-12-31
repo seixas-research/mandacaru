@@ -84,10 +84,14 @@ frontier) is refused by name: embedding partitions determinants.
 | `"threshold"` | the active weight above which an orbital belongs to A, in (0, 1) |
 | `"frozen"` | the number of A's occupied orbitals per spin folded into the constant |
 | `"active_orbitals"` | the orbitals per spin on the register after the frozen ones |
+| `"active_space"` | optional `{"method": "ri-mp2" | "dlpno-mp2", ...}` natural-orbital compression strictly inside A's space orthogonal to B (`threshold`, `max_qubits`/`max_active_orbitals`, `ranking`, `t_cut_pno`, `t_cut_pairs`, `semicanonical`; `float64` only). Easily built via `ActiveSpaceSelector(...).for_embedding(...)` |
 | `"buffer"` | a radius in Angstrom: A's space beyond its occupied orbitals is spanned by the basis functions of the atoms within it of A's region (orthogonal to B); default the whole basis |
 
-`embedding` cannot be combined with `active_space`, `hamiltonian`, `load_hamiltonian`,
-`native_model`, `n_spatial_orbitals` or `num_particles`: it builds the Hamiltonian itself.
+Top-level `embedding=` cannot be combined with top-level `active_space=`, `hamiltonian`,
+`load_hamiltonian`, `native_model`, `n_spatial_orbitals` or `num_particles`: pass
+`"active_space"` inside the `embedding` dictionary (or via
+`ActiveSpaceSelector(...).for_embedding(...)`) to compress subsystem A before building the
+qubit Hamiltonian.
 
 ## What `result.embedding` reports
 
@@ -184,9 +188,16 @@ measured on a device.
 **Double factorization.** `two_body={"representation": "double-factorized", "truncation": t}` applies
 to the model of a restricted embedding, with its force. An unrestricted embedding (alpha and beta
 orbitals differ) keeps the dense tensor and warns. The truncated energy jumps wherever the set of
-kept eigenpairs changes between geometries (about 1e-5 Ha for a water dimer at `t = 5e-2` Ha), and
+kept eigenpairs changes between geometries (about 1e-5 Ha for a water dimer at `t = 5e-2` eV), and
 the force is the slope of the piece the geometry lies on: use a small `t`, or the dense tensor, for
 a relaxation or molecular dynamics.
+
+The truncated energy also depends slightly on how the active orbitals are rotated (the dense one
+does not). For a restricted model the spread measured on HF with He was 0.3 meV at `t = 1e-3` and
+`1e-2` eV and 3.4 meV at `5e-2` eV. A spin-orbit model has no such spread except where the pair
+matrix has degenerate eigenvalues (molecules of cubic or three-fold symmetry): on CH4 with four He
+it was 0.1 meV at `t = 1e-2` eV, 0.2 meV at `5e-2` eV and 3.6 meV at `5e-1` eV, with a step of
+0.5 meV at the symmetric geometry.
 
 **Spin-orbit molecules.** With `basis={"name": "NAO", "relativity": "scalar", "spin_orbit": True}`
 a closed-shell molecule without initial moment vectors is embedded over spinors: the occupied space
@@ -196,8 +207,9 @@ pairs), the embedded Kohn-Sham problem and the model are two-component, and `fro
 `active_orbitals` count pairs. The energy and the analytic force are available at `float64`; where
 there is no spin-orbit strength (s shells) they are those of the collinear embedding. Refused by
 name: a magnetized or smeared state, a region that splits an atom, a `"buffer"`, an implicit
-solvent and `float32`. A `double-factorized` `two_body` is not yet built for the model of a
-spin-orbit molecule: it keeps the dense tensor and warns.
+solvent and `float32`. A `double-factorized` `two_body` applies to the model of a spin-orbit
+molecule too, with its force: its first factorization is the eigendecomposition of the pair
+matrix of the spinor densities, and Kramers doublets of a factor are kept or dropped together.
 
 On a k mesh every matrix has a block at each point, `F(k)`, `S(k)`, `γ_A(k)`, `γ_B(k)`, and
 

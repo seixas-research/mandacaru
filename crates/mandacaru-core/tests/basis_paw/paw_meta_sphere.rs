@@ -245,8 +245,7 @@ fn the_spheres_of_an_r2scan_run_are_r2scan_and_those_of_every_other_functional_a
             }
         }
         let meta = Species::from_dataset_for(&ctx, &ds, true, Some("r2scan")).unwrap();
-        let with_rvv10 =
-            Species::from_dataset_for(&ctx, &ds, true, Some("r2scan+rvv10")).unwrap();
+        let with_rvv10 = Species::from_dataset_for(&ctx, &ds, true, Some("r2scan+rvv10")).unwrap();
         println!(
             "O constant: PBE {:.9} Ha, r2SCAN {:.9} Ha (shift {:.6e})",
             own.dft_constant,

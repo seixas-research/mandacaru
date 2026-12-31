@@ -48,9 +48,9 @@ def basis_specification(value):
     name = spec.pop("name")
     if name == "NAO":
         from .models.radial import NAO_DEFAULTS, ZETA_NAMES, resolve_zeta
-        if set(spec) - NAO_DEFAULTS.keys():
-            raise TypeError(f"NAO accepts {tuple(NAO_DEFAULTS)}")
-        result = dict(NAO_DEFAULTS, **spec)
+        if set(spec) - NAO_DEFAULTS.keys() or (spec.get("energy_shift") not in (None, False, 0, 0.0) and ("onset" in spec or "width" in spec)):
+            raise TypeError(f"NAO accepts {tuple(NAO_DEFAULTS)} (energy_shift cannot be combined with explicit onset/width)")
+        result = dict(NAO_DEFAULTS, **({"energy_shift": None} if "energy_shift" not in spec and ("onset" in spec or "width" in spec) else {}), **spec)
         result["n_zeta"], result["n_polarization"] = size = resolve_zeta(result.pop("size"))
         if size not in ZETA_NAMES.values() or repr(result["diffuse"]) not in ("0", "1", "2"):
             raise ValueError("NAO size is SZ to QZ2P (1-4 zetas, 0-2 polarization shells) and diffuse is 0, 1 or 2")

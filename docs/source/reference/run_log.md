@@ -597,6 +597,8 @@ The mean-field calculation every method starts from, in the unit of the log:
     scf_max_iterations: 300
     scf_convergence_Hartree: 1e-09 (energy change and residual)
     scf_acceleration: DIIS
+    scf_eigensolver: direct
+    scf_initial_guess: sap
     scf_history: iterations of the lowest-energy start
 
 [SCF ITERATIONS]
@@ -749,21 +751,27 @@ For LiH with `active_space={"frozen": "auto", "orbitals": 2}`:
 
 ```text
 [ACTIVE SPACE]
-    method: energy
+    method: ri-mp2
     frozen_orbitals: 1
+    active_orbitals: 6
+    active_electrons: 6 (3a, 3b)
+    virtual_deleted: 17
+    qubits: 12
+    mp2_correlation_Ha: -0.20956826
+    boundary_occupations: 1.9671 .. 0.0228
     orbitals:
-        index  role
-        -------------
-        0      frozen
-        1      active
-        2      active
+        index  role     occupation
+        --------------------------
+        0      frozen   2.000000
+        1      frozen   1.985612
+        2      active   1.967104
 ```
 
-`method` is the selector (`energy` when none is named, `mp2` for natural orbitals),
-and the table gives each source orbital's fate: `frozen`, `active` or `deleted`. The
-orbital counts are not repeated here: `[BASIS]` owns the number of basis functions and
-`[ELECTRONS]` the number of orbitals of the register. The selector's occupation
-numbers and the reference occupancy are not in the table.
+`method` is the selector (`energy` when none is named, `mp2`, `ri-mp2` or `dlpno-mp2`
+for natural orbitals). The block summarizes `frozen_orbitals`, `active_orbitals`,
+`active_electrons` (when available), `virtual_deleted`, and `qubits`; MP2-based
+selectors also report `mp2_correlation_Ha`, `boundary_occupations`, and an `occupation`
+column in the `orbitals` table.
 
 A `warning` line follows `frozen_orbitals` when the selection splits an exactly degenerate
 orbital group (labels within 1e-8) on a reference whose orbitals no deterministic frame fixes: a

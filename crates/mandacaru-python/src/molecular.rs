@@ -2051,7 +2051,7 @@ impl PyMeanField {
             if let Some(truncation) = two_body_truncation {
                 spin_orbit = problem.model.embedded.as_deref().is_some_and(|data| data.spinor.is_some());
                 spin_blocked = problem.model.spinor && !spin_orbit;
-                if !problem.model.spinor {
+                if !problem.model.spinor || spin_orbit {
                     let models = std::iter::once(&mut problem.model).chain(&mut problem.alternatives);
                     for model in models {
                         *model = py
@@ -2071,15 +2071,56 @@ impl PyMeanField {
             let category = py.get_type::<pyo3::exceptions::PyRuntimeWarning>();
             PyErr::warn(py, &category, c"two_body 'double-factorized' is not built for a spin-blocked embedded model (alpha and beta orbitals differ): the dense two-body tensor is used", 2)?;
         }
-        if spin_orbit {
-            let category = py.get_type::<pyo3::exceptions::PyRuntimeWarning>();
-            PyErr::warn(py, &category, c"two_body 'double-factorized' is not yet built for the embedded model of a spin-orbit molecule (its orbitals are spinors): the dense two-body tensor is used", 2)?;
-        }
         Ok((
             model,
             alternatives,
             crate::request::json_value(py, &diagnostics.to_string())?,
         ))
+    }
+    /// Self-Interaction Correction summary for a molecular `NAO` run with `sic=...`,
+    /// or `None` when solved without SIC.
+    fn sic_info<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        with_held!(&self.held, (R, _integrals, state) => {
+            let Some(rep) = state.sic.as_ref() else {
+                return Ok(None);
+            };
+            let out = PyDict::new(py);
+            out.set_item("method", rep.method.as_str())?;
+            out.set_item("scale", rep.scale)?;
+            out.set_item("lsic", rep.lsic)?;
+            out.set_item("lsic_mode", rep.lsic_mode.as_str())?;
+            out.set_item("lsic_power", rep.lsic_power)?;
+            out.set_item("lsic_mean_z", rep.lsic_mean_z)?;
+            out.set_item("dft_energy_ha", rep.dft_energy_ha)?;
+            out.set_item("sic_energy_ha", rep.sic_energy_ha)?;
+            out.set_item("total_electronic_energy_ha", rep.total_electronic_energy_ha)?;
+            out.set_item("pederson_residual", rep.pederson_residual)?;
+            out.set_item("fod_gradient_norm", rep.fod_gradient_norm)?;
+            if let Some(fods) = &rep.fods_bohr {
+                out.set_item("fods_bohr", fods.clone())?;
+                let bohr_to_ang = 1.0 / mandacaru_math::LengthUnit::Angstrom.to_bohr(1.0);
+                let fods_ang: Vec<Vec<[f64; 3]>> = fods
+                    .iter()
+                    .map(|ch| {
+                        ch.iter()
+                            .map(|p| [p[0] * bohr_to_ang, p[1] * bohr_to_ang, p[2] * bohr_to_ang])
+                            .collect()
+                    })
+                    .collect();
+                out.set_item("fods_angstrom", fods_ang)?;
+            } else {
+                out.set_item("fods_bohr", py.None())?;
+                out.set_item("fods_angstrom", py.None())?;
+            }
+            out.set_item("ov_residual", rep.ov_residual)?;
+            out.set_item("scf_iterations", rep.scf_iterations)?;
+            out.set_item("inner_iterations", rep.inner_iterations)?;
+            out.set_item("converged", rep.converged)?;
+            out.set_item("orbital_sic_energies_ha", rep.orbital_sic_energies_ha.clone())?;
+            out.set_item("homo_ha", rep.homo_ha)?;
+            out.set_item("lumo_ha", rep.lumo_ha)?;
+            Ok(Some(out))
+        })
     }
     /// The implicit continuum solvation summary for a molecular `NAO` run with `solvent=...`,
     /// or `None` when solved in vacuum.
@@ -2095,6 +2136,7 @@ impl PyMeanField {
                     py,
                     &ws.model,
                     s,
+                    &ws.box_txt(),
                     atomic_units,
                 )?)),
                 _ => Ok(None),

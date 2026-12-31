@@ -26,13 +26,13 @@ use crate::{
     bloch_mesh::Sampler, invalid, point_group::PointGroup, response::Response,
     setup::PeriodicSetup, PeriodicResult,
 };
+use crate::{solver::scalar::Scf, Crystal};
+use mandacaru_math::archive::Scalar;
 use mandacaru_math::{linalg::real_eigen, Context, Error, Geometry, LengthUnit, Result};
 use mandacaru_models::ts::tkatchenko_scheffler;
 use nalgebra::{DMatrix, Matrix3, Vector3};
-use std::f64::consts::PI;
-use crate::{solver::scalar::Scf, Crystal};
-use mandacaru_math::archive::Scalar;
 use num_complex::Complex;
+use std::f64::consts::PI;
 
 /// The largest folded change of a coordinate (quanta) a step may make.
 pub const QUARTER: f64 = 0.25;
@@ -244,7 +244,8 @@ where
         return Err(invalid(format!(
             "{name}: the magnetization moved from {} to {} Bohr magnetons, another magnetic \
              state; use a smaller step",
-            ground.magnetization.report(), state.magnetization.report()
+            ground.magnetization.report(),
+            state.magnetization.report()
         )));
     }
     let polarization = (|| {
@@ -993,8 +994,7 @@ pub fn relaxed_piezoelectric_from_responses(
     charges: &[[[f64; 3]; 3]],
     force_constants: &[Vec<f64>],
     lambda: &[[f64; 6]],
-) -> Result<RelaxedResponse>
-{
+) -> Result<RelaxedResponse> {
     let atoms = charges.len();
     let dim = 3 * atoms;
     if atoms == 0 || force_constants.len() != dim || force_constants.iter().any(|r| r.len() != dim)

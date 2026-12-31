@@ -2195,3 +2195,82 @@ fn hexagonal_monolayer_pbe_symmetry_matches_plain_and_keeps_forces_symmetric() {
             && sd.stress[1][2].abs() < 1e-9
     );
 }
+
+#[test]
+fn nao_crystal_pexsi_and_kerker_match_dense_direct() {
+    let ctx = Context::new(Some(2), 1024 * 1024 * 1024).unwrap();
+    let spec: String = r#"{"name":"NAO","n_zeta":1,"n_polarization":0,"onset":3.0,"width":1.5,"wall_radius":4.5,"scale":1.0,"points":1000,"r_max":20.0,"linear_dependence_tol":0.0001,"tail_norm":null,"integration_level":0}"#.into();
+    let make = |kerker_q0: Option<f64>, mixing: Option<f64>, eigensolver: Option<&str>| Problem {
+        numbers: vec![3, 3, 3, 3],
+        positions: vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 5.67],
+            [0.0, 0.0, 11.34],
+            [0.0, 0.0, 17.01],
+        ],
+        cell: [[18.0, 0.0, 0.0], [0.0, 18.0, 0.0], [0.0, 0.0, 22.68]],
+        spec: spec.clone(),
+        ghosts: vec![],
+        options: Options {
+            functional: "pbe".into(),
+            mesh: [1, 1, 1],
+            isolated: [true, true, false],
+            smearing: 0.005,
+            tolerance: 1e-7,
+            max_iterations: 60,
+            kerker_q0,
+            mixing,
+            eigensolver: eigensolver.map(str::to_owned),
+            ..Options::default()
+        },
+    };
+    let direct = solve::<f64>(&ctx, &make(None, None, None)).unwrap();
+    let kerker = solve::<f64>(&ctx, &make(Some(0.6), Some(0.4), None)).unwrap();
+    let pexsi = solve::<f64>(&ctx, &make(None, None, Some("pexsi"))).unwrap();
+    println!(
+        "direct: conv={} iters={} E={:.9} mu={:.9} ent={:.9}",
+        direct.converged, direct.iterations, direct.energy, direct.fermi, direct.entropy_term
+    );
+    println!(
+        "kerker: conv={} iters={} E={:.9} mu={:.9} ent={:.9}",
+        kerker.converged, kerker.iterations, kerker.energy, kerker.fermi, kerker.entropy_term
+    );
+    println!(
+        "pexsi:  conv={} iters={} E={:.9} mu={:.9} ent={:.9}",
+        pexsi.converged, pexsi.iterations, pexsi.energy, pexsi.fermi, pexsi.entropy_term
+    );
+    assert!(
+        direct.converged && kerker.converged && pexsi.converged,
+        "conv: direct={} kerker={} pexsi={}",
+        direct.converged,
+        kerker.converged,
+        pexsi.converged
+    );
+    assert!(
+        (kerker.energy - direct.energy).abs() < 1e-7,
+        "kerker {:.9} vs direct {:.9}",
+        kerker.energy,
+        direct.energy
+    );
+    assert!(
+        (pexsi.energy - direct.energy).abs() < 1e-7,
+        "pexsi {:.9} vs direct {:.9}",
+        pexsi.energy,
+        direct.energy
+    );
+    assert!(
+        (pexsi.fermi - direct.fermi).abs() < 5e-4,
+        "pexsi mu {:.9} vs direct mu {:.9}",
+        pexsi.fermi,
+        direct.fermi
+    );
+    assert!(
+        (pexsi.entropy_term - direct.entropy_term).abs() < 1e-7,
+        "pexsi ent {:.9} vs direct ent {:.9}",
+        pexsi.entropy_term,
+        direct.entropy_term
+    );
+    // Float32 must refuse new float64-only options by name.
+    assert!(solve::<f32>(&ctx, &make(Some(0.6), None, None)).is_err());
+    assert!(solve::<f32>(&ctx, &make(None, None, Some("pexsi"))).is_err());
+}

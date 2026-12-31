@@ -201,8 +201,8 @@ _FORCE_KEYS = {
 _ACTIVE_METHOD_KEYS = {
     "energy": (),
     "mp2": ("Moller1934", "Sosa1989", "TaubeBartlett2005"),
-    "dlpno-mp2": ("Moller1934", "Pinski2015", "FosterBoys1960", "Pulay1983",
-                  "Sosa1989"),
+    "ri-mp2": ("Moller1934", "Sosa1989", "TaubeBartlett2005"),
+    "dlpno-mp2": ("Moller1934", "Pinski2015", "FosterBoys1960", "Pulay1983", "Sosa1989"),
 }
 
 

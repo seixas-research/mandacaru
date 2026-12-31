@@ -15,7 +15,7 @@
 use super::bloch;
 use super::gradient::{
     k_mesh_sets, nuclear_repulsion_forces, nuclear_repulsion_virial, sorted_images_by_atom,
-    weight_derivatives, Part, SweepSet,
+    weight_derivatives_into, Part, SweepSet, WeightScratch,
 };
 use super::grid::PeriodicGrid;
 use super::solid::{Solid, SpinorState};
@@ -369,7 +369,9 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
         .collect();
     let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
-        .map(|(set_index, block_index)| {
+        .map_init(
+            || WeightScratch::new(grid.images.len()),
+            |weight_scratch, (set_index, block_index)| {
             solid.ctx.check_cancelled()?;
             let set = &sets[set_index];
             let sweep = set.sym;
@@ -455,7 +457,7 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                 })
                 .collect();
             let mut weighted: Vec<Vec<R>> = vec![vec![]; preps.len()];
-            let mut near = vec![[R::ZERO; 3]; atoms];
+            let mut near = super::ewald::NearScratch::new(solid.es.lmax, atoms);
             for g in 0..count {
                 // The position in the sweep (the index of the fields) and the grid point.
                 let pos = first + g;
@@ -758,13 +760,15 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                             .es
                             .near_fields(grid, source, at, sweep.is_some(), &mut near);
                         weighted[ip].push(wr);
-                        for j in 0..3 {
-                            let mut field = total[g][j];
-                            for a in 0..atoms {
-                                field += near[a][j];
-                                dedr[a][j] -= wr * near[a][j];
+                        let mut field = total[g];
+                        for &(a, fa) in near.entries() {
+                            for j in 0..3 {
+                                field[j] += fa[j];
+                                dedr[a][j] -= wr * fa[j];
                             }
-                            dedr_other[owner][j] += wr * field;
+                        }
+                        for j in 0..3 {
+                            dedr_other[owner][j] += wr * field[j];
                         }
                     } else {
                         for j in 0..3 {
@@ -806,7 +810,13 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                         - ovl;
                 }
                 let factor = grid.weight_over_share(point, R::constant(orbit)) * f_g;
-                for (j, d) in weight_derivatives(&grid.images, &sorted_images[owner], p, owner) {
+                for &(j, d) in weight_derivatives_into(
+                    &grid.images,
+                    &sorted_images[owner],
+                    p,
+                    owner,
+                    weight_scratch,
+                ) {
                     let a = grid.image_of[j] as usize;
                     for k in 0..3 {
                         dedr[a][k] += factor * R::constant(d[k]);
@@ -825,7 +835,8 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                 }
             }
             Ok((dedr, vir, weighted))
-        })
+        },
+        )
         .collect();
     let mut total = vec![[R::ZERO; 3]; atoms];
     let mut vir = [[R::ZERO; 3]; 3];
