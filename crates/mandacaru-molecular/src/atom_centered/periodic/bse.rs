@@ -151,15 +151,25 @@ struct Transition {
 }
 
 /// Real-embedded Hermitian operator for `mandacaru_math::davidson`:
-/// `[[Re H, -Im H], [Im H, Re H]]`.
-struct EmbeddedHermitian<'a> {
-    h: &'a DMatrix<Complex<f64>>,
+/// `[[Re H, -Im H], [Im H, Re H]]` with `Re H` and `Im H` pre-split once instead of per matvec.
+struct EmbeddedHermitian {
+    h_re: DMatrix<f64>,
+    h_im: DMatrix<f64>,
     diag: Vec<f64>,
 }
 
-impl<'a> Symmetric<f64> for EmbeddedHermitian<'a> {
+impl EmbeddedHermitian {
+    fn new(h: &DMatrix<Complex<f64>>, diag: Vec<f64>) -> Self {
+        let n = h.nrows();
+        let h_re = DMatrix::from_fn(n, n, |i, j| h[(i, j)].re);
+        let h_im = DMatrix::from_fn(n, n, |i, j| h[(i, j)].im);
+        Self { h_re, h_im, diag }
+    }
+}
+
+impl Symmetric<f64> for EmbeddedHermitian {
     fn dimension(&self) -> usize {
-        2 * self.h.nrows()
+        2 * self.h_re.nrows()
     }
 
     fn diagonal(&self) -> Vec<f64> {
@@ -167,14 +177,12 @@ impl<'a> Symmetric<f64> for EmbeddedHermitian<'a> {
     }
 
     fn apply(&self, block: &DMatrix<f64>) -> Result<DMatrix<f64>> {
-        let n = self.h.nrows();
+        let n = self.h_re.nrows();
         let cols = block.ncols();
-        let h_re = DMatrix::from_fn(n, n, |i, j| self.h[(i, j)].re);
-        let h_im = DMatrix::from_fn(n, n, |i, j| self.h[(i, j)].im);
         let x_re = block.rows(0, n).into_owned();
         let x_im = block.rows(n, n).into_owned();
-        let y_re = real_product(&h_re, &x_re) - real_product(&h_im, &x_im);
-        let y_im = real_product(&h_re, &x_im) + real_product(&h_im, &x_re);
+        let y_re = real_product(&self.h_re, &x_re) - real_product(&self.h_im, &x_im);
+        let y_im = real_product(&self.h_re, &x_im) + real_product(&self.h_im, &x_re);
         Ok(DMatrix::from_fn(2 * n, cols, |i, j| {
             if i < n {
                 y_re[(i, j)]
@@ -781,10 +789,7 @@ pub fn bse_cached<R: MolecularReal>(
         for t in 0..n_trans {
             diag2.push(h_mat[(t, t)].re);
         }
-        let op = EmbeddedHermitian {
-            h: &h_mat,
-            diag: diag2,
-        };
+        let op = EmbeddedHermitian::new(&h_mat, diag2);
         let dav_opts = davidson::Options {
             roots: (2 * want).min(2 * n_trans),
             tolerance: 1e-6,

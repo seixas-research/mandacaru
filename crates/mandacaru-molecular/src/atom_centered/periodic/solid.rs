@@ -392,8 +392,16 @@ pub struct Solid<R: MolecularReal> {
     k_groups: std::sync::OnceLock<Vec<Option<kgroups::KGroup<R>>>>,
     /// The work of the collinear Fock builds (`Output::collinear_sweep_points`).
     collinear_sweep_points: std::sync::atomic::AtomicUsize,
+    /// Cached real-space basis and symmetry machinery on `sym.irr` for O(1)-in-nk density and
+    /// Fock assembly.
+    pub(super) realspace: Option<super::realspace::RealSpaceWedge<R>>,
     /// Lazy reaction-field solvation workspace (initialized on first call when `options.solvent` is set).
     pub(super) solvation: std::sync::OnceLock<super::solvation::CrystalSolvation>,
+    /// Cached Born-von Karman supercell Madelung hole constant and its strain derivative.
+    pub(super) mesh_hole_cache: std::sync::OnceLock<(f64, [[f64; 3]; 3])>,
+    /// Cached periodic rVV10 geometry index per cutoff `reach.to_bits()`, reused across SCF steps.
+    pub(super) nonlocal_geo:
+        std::sync::Mutex<Vec<(u64, std::sync::Arc<super::nonlocal::NonlocalGeo<R>>)>>,
 }
 
 mod bands;
@@ -893,62 +901,65 @@ impl<R: MolecularReal> Solid<R> {
         let matching = symmetry.map_or(0., |(_, s)| s.tolerance::<R>());
         // The operations of the crystal that the start moments break, for the run log.
         let mut broken_operations = 0;
-        let (grid, sym) = match symmetry {
-            None => (PeriodicGrid::new(cell, numbers, positions, levels)?, None),
-            Some((tolerance, starts)) => {
-                let signature: Vec<Vec<(usize, i32)>> = (0..positions.len())
-                    .map(|a| {
-                        basis
-                            .orbitals
-                            .iter()
-                            .filter(|o| o.atom == a)
-                            .map(|o| (o.l, o.m))
-                            .collect()
-                    })
-                    .collect();
-                // Atoms are equivalent by species, charge, basis and grid level; an operation
-                // must keep every start moment (a unitary one) or reverse every one (a spin-flip
-                // operation of an antiferromagnet, which relates the two spin channels).
-                let same = |i: usize, j: usize| {
-                    numbers[i] == numbers[j]
-                        && charges[i] == charges[j]
-                        && levels[i] == levels[j]
-                        && signature[i] == signature[j]
-                };
-                // A field keeps the unitary operations that do not turn it.
-                let listed = |o: &super::symmetry::Operation| {
-                    only.is_none_or(|list| {
-                        list.iter().any(|p| p.same_as(o))
-                            && starts.class(o, matching) == Some(false)
-                    })
-                };
-                let admit = |o: &super::symmetry::Operation| {
-                    listed(o)
-                        && match field {
-                            None => starts.class(o, matching).is_some(),
-                            Some(e) => {
-                                starts.class(o, matching) == Some(false)
-                                    && (0..3).all(|i| {
-                                        let turned: f64 =
-                                            (0..3).map(|j| o.rotation[i][j] * e[j]).sum();
-                                        (turned - e[i]).abs() < 1e-8
-                                    })
-                            }
-                        }
-                };
-                if starts.tolerance::<R>() > 0. {
-                    let detect = |keep: &dyn Fn(&super::symmetry::Operation) -> bool| {
-                        super::symmetry::SpaceGroup::detect(
-                            cell, positions, &same, &kpoints, tolerance, keep,
-                        )
-                        .len()
+        let (grid, sym) = {
+            let _stage = ctx.stage("crystal: grid");
+            match symmetry {
+                None => (PeriodicGrid::new(cell, numbers, positions, levels)?, None),
+                Some((tolerance, starts)) => {
+                    let signature: Vec<Vec<(usize, i32)>> = (0..positions.len())
+                        .map(|a| {
+                            basis
+                                .orbitals
+                                .iter()
+                                .filter(|o| o.atom == a)
+                                .map(|o| (o.l, o.m))
+                                .collect()
+                        })
+                        .collect();
+                    // Atoms are equivalent by species, charge, basis and grid level; an operation
+                    // must keep every start moment (a unitary one) or reverse every one (a spin-flip
+                    // operation of an antiferromagnet, which relates the two spin channels).
+                    let same = |i: usize, j: usize| {
+                        numbers[i] == numbers[j]
+                            && charges[i] == charges[j]
+                            && levels[i] == levels[j]
+                            && signature[i] == signature[j]
                     };
-                    broken_operations = detect(&|_| true) - detect(&admit);
+                    // A field keeps the unitary operations that do not turn it.
+                    let listed = |o: &super::symmetry::Operation| {
+                        only.is_none_or(|list| {
+                            list.iter().any(|p| p.same_as(o))
+                                && starts.class(o, matching) == Some(false)
+                        })
+                    };
+                    let admit = |o: &super::symmetry::Operation| {
+                        listed(o)
+                            && match field {
+                                None => starts.class(o, matching).is_some(),
+                                Some(e) => {
+                                    starts.class(o, matching) == Some(false)
+                                        && (0..3).all(|i| {
+                                            let turned: f64 =
+                                                (0..3).map(|j| o.rotation[i][j] * e[j]).sum();
+                                            (turned - e[i]).abs() < 1e-8
+                                        })
+                                }
+                            }
+                    };
+                    if starts.tolerance::<R>() > 0. {
+                        let detect = |keep: &dyn Fn(&super::symmetry::Operation) -> bool| {
+                            super::symmetry::SpaceGroup::detect(
+                                cell, positions, &same, &kpoints, tolerance, keep,
+                            )
+                            .len()
+                        };
+                        broken_operations = detect(&|_| true) - detect(&admit);
+                    }
+                    let (grid, sym) = PeriodicGrid::symmetric(
+                        cell, numbers, positions, levels, &same, &admit, &kpoints, tolerance,
+                    )?;
+                    (grid, sym)
                 }
-                let (grid, sym) = PeriodicGrid::symmetric(
-                    cell, numbers, positions, levels, &same, &admit, &kpoints, tolerance,
-                )?;
-                (grid, sym)
             }
         };
         // The unitary operations (they keep the moments) give the table; the spin-flip ones (a
@@ -1017,9 +1028,14 @@ impl<R: MolecularReal> Solid<R> {
         let sym_present = sym.is_some();
         let bloch = BlochTable::<R>::new(&basis.orbitals, &grid, &stars.points);
         let lmax = crate::atom_centered::grid::multipole_cutoff(levels);
-        let es = match &sym {
-            Some(table) => Electrostatics::<R>::new_symmetric(&grid, lmax, charges, table)?,
-            None => Electrostatics::<R>::new(&grid, lmax, charges)?,
+        let es = {
+            let _stage = ctx.stage("crystal: electrostatics build");
+            let built = match &sym {
+                Some(table) => Electrostatics::<R>::new_symmetric(&grid, lmax, charges, table)?,
+                None => Electrostatics::<R>::new(&grid, lmax, charges)?,
+            };
+            built.attach_context(ctx);
+            built
         };
         let weight: Vec<R> = grid.weight.clone();
         let ones = vec![R::ONE; grid.len()];
@@ -1027,7 +1043,7 @@ impl<R: MolecularReal> Solid<R> {
             |f: &[R]| -> Vec<R> { f.iter().zip(&weight).map(|(f, w)| *f * *w).collect() };
         let w_one = weighted(&ones);
         let w_nuc = weighted(&es.nuclear);
-        let kernel: Vec<R> = bloch::zora_kernel(basis, &grid)
+        let kernel: Vec<R> = bloch::zora_kernel_sym(basis, &grid, sym.as_ref())
             .into_iter()
             .map(R::constant)
             .collect();
@@ -1039,65 +1055,142 @@ impl<R: MolecularReal> Solid<R> {
         let nk = stars.points.len();
         let m = basis.orbitals.len();
         let n = grid.len();
-        let _chunk_mem = ctx.reserve(bloch.working_bytes())?;
-        // For small systems whose full Bloch tables fit inside the cache budget (<= 64 MiB),
-        // populate the cache once and build one-body matrices directly; larger multi-k solids
-        // stream in bounded parallel batches of cache-sized chunks.
+        let lift_shells = if sym_present {
+            super::flip::shells(basis, numbers.len())
+        } else {
+            None
+        };
+        let realspace = {
+            let _stage = ctx.stage("crystal: realspace wedge build");
+            match (&sym, &lift_shells) {
+                (Some(table), Some(shells)) => super::realspace::RealSpaceWedge::build(
+                    ctx,
+                    &bloch,
+                    &grid,
+                    &weight,
+                    table,
+                    &operations,
+                    shells,
+                    &stars.points,
+                ),
+                (None, _) => {
+                    // Build a plain P1 spillable real-space basis cache when streaming would
+                    // otherwise re-evaluate basis functions twice per SCF iteration.
+                    if !bloch.fast_cache() {
+                        super::realspace::RealSpaceWedge::build_plain(
+                            ctx,
+                            &bloch,
+                            &grid,
+                            &weight,
+                            &stars.points,
+                        )
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        let _chunk_mem = ctx.reserve(
+            realspace
+                .as_ref()
+                .map_or_else(|| bloch.working_bytes(), |rs| rs.bytes),
+        )?;
+        // When the real-space wedge cache is active, integrate one-body matrices once on `sym.irr`
+        // and complete via space-group symmetrization + Fourier transform to all k-points.
         let mut overlap: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
         let mut kinetic: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
         let mut nuclear: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
-        if bloch.fast_cache() {
-            for ik in 0..nk {
-                let b = bloch.full(ctx, &grid, ik);
-                overlap[ik] = Cx::cross_in(ctx, &b.value, &b.value, &w_one);
-                let mut t = Matrix::<R>::zeros(m, m);
-                for c in 0..3 {
-                    t += Cx::cross_in(ctx, &b.gradient[c], &b.gradient[c], &w_kin);
-                }
-                kinetic[ik] = t;
-                nuclear[ik] = Cx::cross_in(ctx, &b.value, &b.value, &w_nuc);
-            }
-        } else {
-            let n_chunks = n.div_ceil(CHUNK);
-            let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
-            type OneBodyChunk<T> = (Vec<Matrix<T>>, Vec<Matrix<T>>, Vec<Matrix<T>>);
-            for base in (0..n_chunks).step_by(batch) {
-                ctx.check_cancelled()?;
-                let stop = (base + batch).min(n_chunks);
-                let partials: Vec<OneBodyChunk<R>> = (base..stop)
-                    .into_par_iter()
-                    .map(|ci| {
-                        let first = ci * CHUNK;
-                        let end = (first + CHUNK).min(n);
-                        let pts: Vec<usize> = (first..end).collect();
-                        let real = bloch.eval_real(&grid, &pts, true);
-                        let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
-                        let mut ovl = Vec::with_capacity(nk);
-                        let mut kin = Vec::with_capacity(nk);
-                        let mut nuc = Vec::with_capacity(nk);
-                        let wo = &w_one[first..end];
-                        let wk = &w_kin[first..end];
-                        let wn = &w_nuc[first..end];
-                        for ik in 0..nk {
-                            bloch.project_k(&real, ik, &mut buf);
-                            ovl.push(Cx::cross(&buf.value, &buf.value, wo));
-                            let mut t = Matrix::<R>::zeros(m, m);
-                            for c in 0..3 {
-                                t += Cx::cross(&buf.gradient[c], &buf.gradient[c], wk);
-                            }
-                            kin.push(t);
-                            nuc.push(Cx::cross(&buf.value, &buf.value, wn));
-                        }
-                        (ovl, kin, nuc)
-                    })
-                    .collect();
-                for (ovl, kin, nuc) in partials {
-                    for ik in 0..nk {
-                        overlap[ik] += &ovl[ik];
-                        kinetic[ik] += &kin[ik];
-                        nuclear[ik] += &nuc[ik];
+        {
+            let _stage = ctx.stage("crystal: one-body matrices");
+            if let Some(rs) = &realspace {
+                let (ovl_sum, kin_sum, nuc_sum) = rs.one_body_matrices(&w_one, &w_kin, &w_nuc);
+                overlap = ovl_sum;
+                kinetic = kin_sum;
+                nuclear = nuc_sum;
+            } else if bloch.fast_cache() {
+                for ik in 0..nk {
+                    let b = bloch.full(ctx, &grid, ik);
+                    overlap[ik] = Cx::cross_in(ctx, &b.value, &b.value, &w_one);
+                    let mut t = Matrix::<R>::zeros(m, m);
+                    for c in 0..3 {
+                        t += Cx::cross_in(ctx, &b.gradient[c], &b.gradient[c], &w_kin);
                     }
+                    kinetic[ik] = t;
+                    nuclear[ik] = Cx::cross_in(ctx, &b.value, &b.value, &w_nuc);
                 }
+            } else {
+                let n_chunks = n.div_ceil(CHUNK);
+                let pts: Vec<usize> = (0..n).collect();
+                let all_ks: Vec<usize> = (0..nk).collect();
+                let (ovl_sum, kin_sum, nuc_sum) = (0..n_chunks)
+                    .into_par_iter()
+                    .fold(
+                        || {
+                            (
+                                (0..nk)
+                                    .map(|_| Matrix::<R>::zeros(m, m))
+                                    .collect::<Vec<_>>(),
+                                (0..nk)
+                                    .map(|_| Matrix::<R>::zeros(m, m))
+                                    .collect::<Vec<_>>(),
+                                (0..nk)
+                                    .map(|_| Matrix::<R>::zeros(m, m))
+                                    .collect::<Vec<_>>(),
+                                Vec::<Bloch<R>>::new(),
+                                Vec::<(usize, [R; 4])>::with_capacity(m),
+                            )
+                        },
+                        |(mut ovl, mut kin, mut nuc, mut bufs, mut scratch), ci| {
+                            if ctx.check_cancelled().is_err() {
+                                return (ovl, kin, nuc, bufs, scratch);
+                            }
+                            let first = ci * CHUNK;
+                            let end = (first + CHUNK).min(n);
+                            let slice = &pts[first..end];
+                            bloch.eval_k_subset(
+                                &grid,
+                                slice,
+                                &all_ks,
+                                true,
+                                &mut bufs,
+                                &mut scratch,
+                            );
+                            let wo = &w_one[first..end];
+                            let wk = &w_kin[first..end];
+                            let wn = &w_nuc[first..end];
+                            for (ik, buf) in bufs.iter().enumerate() {
+                                ovl[ik] += Cx::cross(&buf.value, &buf.value, wo);
+                                for c in 0..3 {
+                                    kin[ik] += Cx::cross(&buf.gradient[c], &buf.gradient[c], wk);
+                                }
+                                nuc[ik] += Cx::cross(&buf.value, &buf.value, wn);
+                            }
+                            (ovl, kin, nuc, bufs, scratch)
+                        },
+                    )
+                    .map(|(ovl, kin, nuc, _, _)| (ovl, kin, nuc))
+                    .reduce(
+                        || {
+                            (
+                                (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect(),
+                                (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect(),
+                                (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect(),
+                            )
+                        },
+                        |(mut o1, mut k1, mut n1), (o2, k2, n2)| {
+                            for ik in 0..nk {
+                                o1[ik] += &o2[ik];
+                                k1[ik] += &k2[ik];
+                                n1[ik] += &n2[ik];
+                            }
+                            (o1, k1, n1)
+                        },
+                    );
+                ctx.check_cancelled()?;
+                overlap = ovl_sum;
+                kinetic = kin_sum;
+                nuclear = nuc_sum;
             }
         }
         let half = Complex::new(R::constant(0.5), R::ZERO);
@@ -1127,11 +1220,7 @@ impl<R: MolecularReal> Solid<R> {
             kinetic,
             nuclear,
             sym,
-            lift_shells: if sym_present {
-                super::flip::shells(basis, numbers.len())
-            } else {
-                None
-            },
+            lift_shells,
             signed: Default::default(),
             operations,
             broken_operations,
@@ -1146,8 +1235,36 @@ impl<R: MolecularReal> Solid<R> {
             hubbard: None,
             k_groups: std::sync::OnceLock::new(),
             collinear_sweep_points: Default::default(),
+            realspace,
             solvation: std::sync::OnceLock::new(),
+            mesh_hole_cache: std::sync::OnceLock::new(),
+            nonlocal_geo: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Returns (building once per `reach`) the cached periodic rVV10 spatial index for this solid.
+    pub(super) fn nonlocal_geo(
+        &self,
+        reach: f64,
+    ) -> std::sync::Arc<super::nonlocal::NonlocalGeo<R>> {
+        let key = reach.to_bits();
+        if let Ok(held) = self.nonlocal_geo.lock() {
+            if let Some((_, geo)) = held.iter().find(|(k, _)| *k == key) {
+                return geo.clone();
+            }
+        }
+        let built = std::sync::Arc::new(super::nonlocal::NonlocalGeo::new(
+            &self.grid.points,
+            &self.grid.cell,
+            reach,
+        ));
+        if let Ok(mut held) = self.nonlocal_geo.lock() {
+            if let Some((_, geo)) = held.iter().find(|(k, _)| *k == key) {
+                return geo.clone();
+            }
+            held.push((key, built.clone()));
+        }
+        built
     }
     /// The operations of the space group the grid is invariant under (1: the plain grid).
     pub fn symmetry_operations(&self) -> usize {
@@ -1434,23 +1551,32 @@ impl<R: MolecularReal> Solid<R> {
             if self.atomic_potential.is_empty() {
                 return core_h();
             }
-            let mut v_sap: Vec<R> = (0..n)
-                .into_par_iter()
-                .map(|g| {
-                    let p = self.grid.points[g];
-                    let mut v = 0.;
-                    for (at, pot) in self.atomic_potential.iter().enumerate() {
-                        let Some(pot) = pot else { continue };
-                        let center = self.grid.rules[at].center;
-                        let delta: [f64; 3] = std::array::from_fn(|k| p[k] - center[k]);
-                        for t in self.grid.cell.translations_around(delta, pot.radius()) {
-                            let c: [f64; 3] = std::array::from_fn(|k| center[k] + t.vector[k]);
-                            v += mandacaru_basis::zora_source(pot, p, c).0;
-                        }
+            let eval_at = |g: usize| -> R {
+                let p = self.grid.points[g];
+                let mut v = 0.;
+                for (at, pot) in self.atomic_potential.iter().enumerate() {
+                    let Some(pot) = pot else { continue };
+                    let center = self.grid.rules[at].center;
+                    let delta: [f64; 3] = std::array::from_fn(|k| p[k] - center[k]);
+                    for t in self.grid.cell.translations_around(delta, pot.radius()) {
+                        let c: [f64; 3] = std::array::from_fn(|k| center[k] + t.vector[k]);
+                        v += mandacaru_basis::zora_source(pot, p, c).0;
                     }
-                    R::constant(v)
-                })
-                .collect();
+                }
+                R::constant(v)
+            };
+            let mut v_sap: Vec<R> = if let Some(sym) = &self.sym {
+                let v_irr: Vec<R> = sym.irr.par_iter().map(|&p| eval_at(p as usize)).collect();
+                let mut full = vec![R::ZERO; n];
+                for perm in &sym.perm {
+                    for (i, &p) in sym.irr.iter().enumerate() {
+                        full[perm[p as usize] as usize] = v_irr[i];
+                    }
+                }
+                full
+            } else {
+                (0..n).into_par_iter().map(eval_at).collect()
+            };
             // Shift V_SAP to zero grid-weighted mean so its gauge matches V_nuc + V_H (which
             // have zero cell average in periodic electrostatics); eigenstates are unchanged.
             let w_tot: f64 = self.weight.iter().map(|w| w.report()).sum();
@@ -1735,13 +1861,7 @@ impl<R: MolecularReal> Solid<R> {
         } else {
             1.0
         });
-        let base_beta_spin = options
-            .spin_mixing
-            .unwrap_or(if channels == 2 && has_precond {
-                0.5
-            } else {
-                base_beta_charge
-            });
+        let base_beta_spin = options.spin_mixing.unwrap_or(base_beta_charge);
         let mut adaptive_damp = 1.0_f64;
         let block_k_weights: Vec<R> = (0..blocks)
             .map(|b| R::constant(self.kpoints[nk_of(b)].weight))
@@ -2113,7 +2233,7 @@ impl<R: MolecularReal> Solid<R> {
             } = if let Some(ref ao_ps) = pexsi_ao_densities {
                 self.fock_pass_from_density(options, ao_ps, channels)?
             } else {
-                self.fock_pass(
+                self.fock_pass_scf(
                     options,
                     (exact, omega),
                     &coefficients,
@@ -2260,6 +2380,20 @@ impl<R: MolecularReal> Solid<R> {
             //   `X^+ (F_out - F_in) X` (for Pulay weights, since commutator is blind to diagonal
             //   4f/5d/3d level shifts in open-shell smeared crystals).
             // - PEXSI: AO Fock residual `F_out - F_in`.
+            let channel_electrons: [f64; 2] = if channels == 2 {
+                if pexsi_ao_densities.is_some() {
+                    [populations[0], populations[1]]
+                } else {
+                    let mut ce = [0.0_f64; 2];
+                    for (b, row) in occupations.iter().enumerate() {
+                        ce[b / nk] += (weights[nk_of(b)] * row.iter().copied().sum::<R>()).report();
+                    }
+                    ce
+                }
+            } else {
+                [electrons, 0.0]
+            };
+            let channel_active = |ch: usize| channels == 1 || channel_electrons[ch] > 1e-10;
             let mut error = vec![];
             let mut diis_error = vec![];
             let mut size = R::ZERO;
@@ -2273,11 +2407,16 @@ impl<R: MolecularReal> Solid<R> {
                 for b in 0..blocks {
                     let df = &next[b] - &f_in_ref[b];
                     let sq: R = df.iter().map(|z| z.re * z.re + z.im * z.im).sum();
-                    size += sq;
-                    fock_res_sq += sq;
-                    let flat = flatten(&df);
-                    error.extend(&flat);
-                    diis_error.extend(flat);
+                    if channel_active(b / nk) {
+                        size += sq;
+                        fock_res_sq += sq;
+                        let flat = flatten(&df);
+                        error.extend(&flat);
+                        diis_error.extend(flat);
+                    } else {
+                        error.extend(std::iter::repeat_n(R::ZERO, 2 * m * m));
+                        diis_error.extend(std::iter::repeat_n(R::ZERO, 2 * m * m));
+                    }
                 }
             } else {
                 if level_shift.is_some() {
@@ -2310,10 +2449,18 @@ impl<R: MolecularReal> Solid<R> {
                     size += e.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
                     error.extend(flatten(&e));
                     if has_explicit_beta {
-                        let df_orth =
-                            hermitian(&(x[k].adjoint() * (&next[b] - &f_in_ref[b]) * &x[k]));
-                        fock_res_sq += df_orth.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
-                        diis_error.extend(flatten(&df_orth));
+                        if channel_active(b / nk) {
+                            let df_orth =
+                                hermitian(&(x[k].adjoint() * (&next[b] - &f_in_ref[b]) * &x[k]));
+                            fock_res_sq +=
+                                df_orth.iter().map(|z| z.re * z.re + z.im * z.im).sum::<R>();
+                            diis_error.extend(flatten(&df_orth));
+                        } else {
+                            // An empty spin channel has zero density matrix (and zero commutator);
+                            // omit its virtual Fock residual from DIIS so singular minority GGA
+                            // potentials `(1 - z)^(-1/3)` cannot hijack the Pulay Gram matrix.
+                            diis_error.extend(std::iter::repeat_n(R::ZERO, 2 * m * m));
+                        }
                     }
                 }
             }
@@ -2423,53 +2570,64 @@ impl<R: MolecularReal> Solid<R> {
             // Optional charge-channel SCF preconditioning (Kerker, Resta, or inhomogeneous
             // Thomas-Fermi) on the exact charge residual `delta_rho = rho_out - rho_in` (matching
             // `F_out - F_in` in the Pulay subspace), leaving magnetization untouched.
-            let kerker_shift: Option<Vec<Matrix<R>>> = match (precond_kind, &rho_in) {
-                (Preconditioner::Kerker(q0), Some(old_rho)) => {
-                    let delta_rho: Vec<R> = rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                    let dv_damp = self.es.kerker_damping_potential(&self.grid, &delta_rho, q0);
-                    Some(self.potential_matrices(&dv_damp))
-                }
-                (Preconditioner::Resta { q0, eps0 }, Some(old_rho)) => {
-                    let delta_rho: Vec<R> = rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                    let dv_damp = self
-                        .es
-                        .resta_damping_potential(&self.grid, &delta_rho, q0, eps0);
-                    Some(self.potential_matrices(&dv_damp))
-                }
-                (Preconditioner::ThomasFermi(q_max), Some(old_rho)) => {
-                    let delta_rho: Vec<R> = rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                    let dv_damp = self
-                        .es
-                        .thomas_fermi_damping_potential(&self.grid, &rho, &delta_rho, q_max);
-                    Some(self.potential_matrices(&dv_damp))
-                }
-                (Preconditioner::HerbstLevitt { eps_r }, Some(old_rho)) => {
-                    let delta_rho: Vec<R> = rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                    let dv_damp = if pexsi_ao_densities.is_some() {
-                        // PEXSI holds no eigenvectors; fall back to Thomas-Fermi screening.
-                        self.es.thomas_fermi_damping_potential(
-                            &self.grid,
-                            &rho,
-                            &delta_rho,
-                            kerker_q0.unwrap_or(1.5),
-                        )
-                    } else {
-                        let ldos = self.ldos_grid(
-                            &coefficients,
-                            &eigenvalues,
-                            &mus,
-                            options.scheme,
-                            options.smearing,
-                            degeneracy,
-                            channels,
+            let damp_sym = self.sym.as_ref().filter(|_| flip.is_none());
+            let kerker_shift: Option<Vec<Matrix<R>>> = {
+                let _stage = self.ctx.stage("crystal scf: preconditioner");
+                match (precond_kind, &rho_in) {
+                    (Preconditioner::Kerker(q0), Some(old_rho)) => {
+                        let delta_rho: Vec<R> =
+                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
+                        let dv_damp = self
+                            .es
+                            .kerker_damping_potential(&self.grid, &delta_rho, q0, damp_sym);
+                        Some(self.potential_matrices(&dv_damp))
+                    }
+                    (Preconditioner::Resta { q0, eps0 }, Some(old_rho)) => {
+                        let delta_rho: Vec<R> =
+                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
+                        let dv_damp = self
+                            .es
+                            .resta_damping_potential(&self.grid, &delta_rho, q0, eps0, damp_sym);
+                        Some(self.potential_matrices(&dv_damp))
+                    }
+                    (Preconditioner::ThomasFermi(q_max), Some(old_rho)) => {
+                        let delta_rho: Vec<R> =
+                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
+                        let dv_damp = self.es.thomas_fermi_damping_potential(
+                            &self.grid, &rho, &delta_rho, q_max, damp_sym,
                         );
-                        self.es.herbst_levitt_damping_potential(
-                            &self.grid, &rho, &ldos, &delta_rho, eps_r,
-                        )
-                    };
-                    Some(self.potential_matrices(&dv_damp))
+                        Some(self.potential_matrices(&dv_damp))
+                    }
+                    (Preconditioner::HerbstLevitt { eps_r }, Some(old_rho)) => {
+                        let delta_rho: Vec<R> =
+                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
+                        let dv_damp = if pexsi_ao_densities.is_some() {
+                            // PEXSI holds no eigenvectors; fall back to Thomas-Fermi screening.
+                            self.es.thomas_fermi_damping_potential(
+                                &self.grid,
+                                &rho,
+                                &delta_rho,
+                                kerker_q0.unwrap_or(1.5),
+                                damp_sym,
+                            )
+                        } else {
+                            let ldos = self.ldos_grid(
+                                &coefficients,
+                                &eigenvalues,
+                                &mus,
+                                options.scheme,
+                                options.smearing,
+                                degeneracy,
+                                channels,
+                            );
+                            self.es.herbst_levitt_damping_potential(
+                                &self.grid, &rho, &ldos, &delta_rho, eps_r, damp_sym,
+                            )
+                        };
+                        Some(self.potential_matrices(&dv_damp))
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
 
             let mut target_next = next.clone();
@@ -2493,8 +2651,9 @@ impl<R: MolecularReal> Solid<R> {
             let beta_charge = base_beta_charge * adaptive_damp;
             let beta_spin = base_beta_spin * adaptive_damp;
 
+            let both_channels_active = channels == 2 && channel_active(0) && channel_active(1);
             let mixed_step: Vec<Matrix<R>> = if has_explicit_beta {
-                if channels == 2 && (beta_spin - beta_charge).abs() > 1e-12 {
+                if both_channels_active && (beta_spin - beta_charge).abs() > 1e-12 {
                     let bc = Complex::new(R::constant(beta_charge), R::ZERO);
                     let bs = Complex::new(R::constant(beta_spin), R::ZERO);
                     let mut out_f = vec![Matrix::<R>::zeros(m, m); blocks];
@@ -2898,7 +3057,7 @@ impl<R: MolecularReal> Solid<R> {
                 grid_electrons,
                 e_solvation,
                 solvation_eval,
-            } = self.fock_pass(
+            } = self.fock_pass_scf(
                 options,
                 (exact, omega),
                 &coefficients,
@@ -3080,7 +3239,7 @@ impl<R: MolecularReal> Solid<R> {
             prev_res = res_f;
 
             // Coarse defect evaluation: Delta_F = F_fine[C, occ] - F_coarse[C, occ]
-            let c_pass = coarse.fock_pass(
+            let c_pass = coarse.fock_pass_scf(
                 options,
                 (exact, omega),
                 &coefficients,
@@ -3102,7 +3261,7 @@ impl<R: MolecularReal> Solid<R> {
             for _inner in 0..12 {
                 self.ctx.check_cancelled()?;
                 let (c_in, _, occ_in, _) = diag_and_fill(&fock_c)?;
-                let p_in = coarse.fock_pass(
+                let p_in = coarse.fock_pass_scf(
                     options,
                     (exact, omega),
                     &c_in,

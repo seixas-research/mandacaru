@@ -232,7 +232,7 @@ def run_task(task, manifest_dir, out, layout):
     scratch = folder / "scratch"
     scratch.mkdir(exist_ok=True)
     env = dict(os.environ, MANDACARU_NUM_THREADS=str(layout.threads),
-               OMP_NUM_THREADS=str(layout.threads), TMPDIR=str(scratch))
+               OMP_NUM_THREADS=str(layout.threads), MANDACARU_TMPDIR=str(scratch), TMPDIR=str(scratch))
     if task.point is not None:  # a scan point runs on its own geometry file, in its folder
         task = replace(task, options={**task.options,
                                       "geometry": str(farm_scan.write_geometry(task.point, folder))})

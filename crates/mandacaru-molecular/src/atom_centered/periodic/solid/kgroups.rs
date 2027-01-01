@@ -217,6 +217,8 @@ impl<R: MolecularReal> Solid<R> {
         active: &[Option<&KGroup<R>>],
     ) -> Vec<R> {
         let (n, nk, m) = (self.grid.len(), self.kpoints.len(), self.m());
+        let kg_points: usize = active.iter().flatten().map(|kg| kg.points.len()).sum();
+        let use_kgroups = self.bloch.fast_cache() || kg_points < n;
         let mut rho = vec![R::ZERO; n];
         let mut plain_blocks: Vec<(usize, DMatrix<Complex<R>>, Vec<usize>, Vec<R>)> = vec![];
         for b in 0..state.channels * nk {
@@ -229,7 +231,7 @@ impl<R: MolecularReal> Solid<R> {
             }
             let c = DMatrix::from_fn(m, used.len(), |a, i| state.coefficients[b][(a, used[i])]);
             let wk = R::constant(self.kpoints[k].weight);
-            match active[k] {
+            match active[k].filter(|_| use_kgroups) {
                 Some(kg) => {
                     let np = kg.points.len();
                     let parts: Vec<Vec<R>> = (0..np.div_ceil(CHUNK))
@@ -257,28 +259,43 @@ impl<R: MolecularReal> Solid<R> {
             }
         }
         if !plain_blocks.is_empty() {
+            let mut plain_ks: Vec<usize> = plain_blocks.iter().map(|(k, ..)| *k).collect();
+            plain_ks.sort_unstable();
+            plain_ks.dedup();
+            let k_slot: Vec<usize> = plain_blocks
+                .iter()
+                .map(|(k, ..)| plain_ks.binary_search(k).unwrap())
+                .collect();
             let chunks: Vec<Vec<R>> = (0..n.div_ceil(CHUNK))
                 .into_par_iter()
-                .map(|ci| {
-                    let first = ci * CHUNK;
-                    let end = (first + CHUNK).min(n);
-                    let pts: Vec<usize> = (first..end).collect();
-                    let real = self.bloch.eval_real(&self.grid, &pts, false);
-                    let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
-                    let mut out = vec![R::ZERO; pts.len()];
-                    let mut no_grad: [Vec<R>; 3] = std::array::from_fn(|_| vec![]);
-                    for (k, c, used, occ) in &plain_blocks {
-                        self.bloch.project_k(&real, *k, &mut buf);
-                        let wk = R::constant(self.kpoints[*k].weight);
-                        add_density(
-                            (&buf.value, &buf.gradient),
-                            (c, used.as_slice(), occ.as_slice(), wk),
-                            (false, false),
-                            (&mut out, &mut no_grad, &mut []),
-                        );
-                    }
-                    out
-                })
+                .map_init(
+                    || {
+                        (
+                            Vec::<Bloch<R>>::new(),
+                            Vec::<(usize, [R; 4])>::with_capacity(m),
+                        )
+                    },
+                    |(bufs, scratch), ci| {
+                        let first = ci * CHUNK;
+                        let end = (first + CHUNK).min(n);
+                        let pts: Vec<usize> = (first..end).collect();
+                        self.bloch
+                            .eval_k_subset(&self.grid, &pts, &plain_ks, false, bufs, scratch);
+                        let mut out = vec![R::ZERO; pts.len()];
+                        let mut no_grad: [Vec<R>; 3] = std::array::from_fn(|_| vec![]);
+                        for (bi, (k, c, used, occ)) in plain_blocks.iter().enumerate() {
+                            let buf = &bufs[k_slot[bi]];
+                            let wk = R::constant(self.kpoints[*k].weight);
+                            add_density(
+                                (&buf.value, &buf.gradient),
+                                (c, used.as_slice(), occ.as_slice(), wk),
+                                (false, false),
+                                (&mut out, &mut no_grad, &mut []),
+                            );
+                        }
+                        out
+                    },
+                )
                 .collect();
             for (ci, chunk) in chunks.into_iter().enumerate() {
                 let first = ci * CHUNK;
@@ -321,11 +338,14 @@ impl<R: MolecularReal> Solid<R> {
         (gradient, meta, magnetic): (bool, bool, bool),
     ) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>) {
         let n = self.grid.len();
+        let m = self.m();
+        let kg_points: usize = active.iter().flatten().map(|(kg, _)| kg.points.len()).sum();
+        let use_kgroups = self.bloch.fast_cache() || kg_points < n;
         let (mut rho, mut slope, mut tau) = spinor_arrays::<R>(n, gradient, meta);
         let need_grad = gradient || meta;
         let mut plain_ks = vec![];
         for (k, c) in coefficients.iter().enumerate() {
-            match &active[k] {
+            match active[k].as_ref().filter(|_| use_kgroups) {
                 None => plain_ks.push(k),
                 Some((kg, _)) => {
                     let np = kg.points.len();
@@ -407,26 +427,34 @@ impl<R: MolecularReal> Solid<R> {
         if !plain_ks.is_empty() {
             let parts: Vec<(Vec<Vec<R>>, Vec<[Vec<R>; 3]>, Vec<Vec<R>>)> = (0..n.div_ceil(CHUNK))
                 .into_par_iter()
-                .map(|ci| {
-                    let first = ci * CHUNK;
-                    let end = (first + CHUNK).min(n);
-                    let pts: Vec<usize> = (first..end).collect();
-                    let real = self.bloch.eval_real(&self.grid, &pts, need_grad);
-                    let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
-                    let (mut r, mut s, mut t) = spinor_arrays::<R>(pts.len(), gradient, meta);
-                    for &k in &plain_ks {
-                        self.bloch.project_k(&real, k, &mut buf);
-                        self.accumulate_spinor_density(
-                            k,
-                            &coefficients[k],
-                            &occupations[k],
-                            (&buf.value, &buf.gradient),
-                            (&mut r, &mut s, &mut t),
-                            (gradient, meta),
-                        );
-                    }
-                    (r, s, t)
-                })
+                .map_init(
+                    || {
+                        (
+                            Vec::<Bloch<R>>::new(),
+                            Vec::<(usize, [R; 4])>::with_capacity(m),
+                        )
+                    },
+                    |(bufs, scratch), ci| {
+                        let first = ci * CHUNK;
+                        let end = (first + CHUNK).min(n);
+                        let pts: Vec<usize> = (first..end).collect();
+                        self.bloch
+                            .eval_k_subset(&self.grid, &pts, &plain_ks, need_grad, bufs, scratch);
+                        let (mut r, mut s, mut t) = spinor_arrays::<R>(pts.len(), gradient, meta);
+                        for (bi, &k) in plain_ks.iter().enumerate() {
+                            let buf = &bufs[bi];
+                            self.accumulate_spinor_density(
+                                k,
+                                &coefficients[k],
+                                &occupations[k],
+                                (&buf.value, &buf.gradient),
+                                (&mut r, &mut s, &mut t),
+                                (gradient, meta),
+                            );
+                        }
+                        (r, s, t)
+                    },
+                )
                 .collect();
             for (ci, (pr, ps, pt)) in parts.into_iter().enumerate() {
                 let first = ci * CHUNK;

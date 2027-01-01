@@ -414,15 +414,29 @@ fn gradient_of_terms<R: GridReal>(
     if restricted {
         total *= R::constant(2.);
     }
-    // The fields on the whole grid.
-    let (rho_total, hartree, external) = if only.is_some() {
-        (vec![R::ZERO; n], vec![R::ZERO; n], vec![R::ZERO; n])
+    // The fields on the whole grid (computing `AtomFields` and `v_h` from one `solve_radial`).
+    let (rho_total, hartree, external, fields) = if only.is_some() {
+        (vec![R::ZERO; n], vec![R::ZERO; n], vec![R::ZERO; n], None)
     } else {
         let rho_total = engine.density(&total);
-        let hartree = if part == Part::OneBody {
-            vec![R::ZERO; n]
+        let (hartree, fields) = if part == Part::OneBody {
+            (vec![R::ZERO; n], None)
         } else {
-            engine.hartree_symmetric_with(&rho_total, screened)?.1
+            let (fields, v_h) = super::hartree::AtomFields::new_with_potential(
+                &engine.grid,
+                engine.lmax,
+                &rho_total,
+                screened,
+            )?;
+            let u = super::hartree::adjoint_potential_with(
+                &engine.grid,
+                engine.lmax,
+                &rho_total,
+                screened,
+            )?;
+            let half = R::constant(0.5);
+            let mean: Vec<R> = v_h.iter().zip(&u).map(|(v, u)| half * (*v + *u)).collect();
+            (mean, Some(fields))
         };
         let mut external = if part == Part::Hartree {
             vec![R::ZERO; n]
@@ -440,7 +454,7 @@ fn gradient_of_terms<R: GridReal>(
                 }
             }
         }
-        (rho_total, hartree, external)
+        (rho_total, hartree, external, fields)
     };
     let weights = &engine.grid.weight;
     // A state invariant under the point group of the grid sweeps the orbit representatives with
@@ -622,18 +636,7 @@ fn gradient_of_terms<R: GridReal>(
             })
             .collect()
     };
-    // The field of each atom's share of the Hartree potential (the geometry derivative of the
-    // multipole expansion) and the gradient of the total density.
-    let fields = if only.is_some() || part == Part::OneBody {
-        None
-    } else {
-        Some(super::hartree::AtomFields::new(
-            &engine.grid,
-            engine.lmax,
-            &rho_total,
-            screened,
-        )?)
-    };
+    // `fields` was already built above from the single `solve_radial` call.
     let c_total = real_product(&total, phi_sweep);
     // The orbital-motion terms by blocks of points.
     // Sums over every point of the grid: compensated in float32 ([`Series`]), where the plain
@@ -952,6 +955,173 @@ impl<R: GridReal> Engine<R> {
 
     /// [`Self::exchange_correlation`] with the imaginary parts `imaginary` of complex spin
     /// densities (empty for real ones): a meta-GGA then sees the gauge-invariant kinetic density
+    /// Combined Coulomb + exchange-correlation evaluation for molecular SCF: evaluates spin
+    /// densities once (avoiding redundant `D * phi` GEMM in `coulomb` + `xc`) and fuses
+    /// `v_H + v_xc` into a single local-potential matrix projection per spin channel.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn coulomb_and_xc_current(
+        &self,
+        functional: &str,
+        d: &[DMatrix<R>],
+        imaginary: &[DMatrix<R>],
+    ) -> Result<(R, R, Vec<DMatrix<R>>, Vec<DMatrix<R>>)> {
+        let kind = mandacaru_models::functional(functional)?.semilocal;
+        let gradient = kind.gradient();
+        let n = self.grid.len();
+        let spins = d.len();
+        if spins == 0 || spins > 2 {
+            return Err(invalid("one or two spin densities"));
+        }
+        let restricted = spins == 1;
+        // Delegate to the wedge-specialized path when point-group symmetry is active and valid.
+        if imaginary.is_empty() && self.symmetric_wedge_spins(d).is_some() {
+            let total = if restricted {
+                &d[0] * R::constant(2.)
+            } else {
+                &d[0] + &d[1]
+            };
+            let (e_h, j_mat) = self.coulomb(&total)?;
+            let (e_xc, mut v_xc, current) =
+                self.exchange_correlation_current(functional, d, imaginary)?;
+            for v in &mut v_xc {
+                *v += &j_mat;
+            }
+            return Ok((e_h, e_xc, v_xc, current));
+        }
+        let c: Vec<DMatrix<R>> = d.iter().map(|d| real_product(d, &self.phi)).collect();
+        let rho: Vec<Vec<R>> = c
+            .iter()
+            .map(|c| {
+                (0..n)
+                    .map(|g| c.column(g).dot(&self.phi.column(g)))
+                    .collect()
+            })
+            .collect();
+        let rho_total: Vec<R> = if restricted {
+            let two = R::constant(2.);
+            rho[0].iter().map(|&r| two * r).collect()
+        } else {
+            rho[0].iter().zip(&rho[1]).map(|(&a, &b)| a + b).collect()
+        };
+        let (v_h, v_h_mean) = self.hartree_symmetric(&rho_total)?;
+        let e_h = mandacaru_math::projection::long_sum(
+            rho_total
+                .iter()
+                .zip(&v_h)
+                .zip(&self.grid.weight)
+                .map(|((r, v), w)| *r * *v * *w),
+        ) * R::constant(0.5);
+        let grho: Vec<[Vec<R>; 3]> = if gradient {
+            c.iter()
+                .map(|c| {
+                    std::array::from_fn(|a| {
+                        (0..n)
+                            .map(|g| R::constant(2.) * c.column(g).dot(&self.dphi[a].column(g)))
+                            .collect()
+                    })
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        let mut tau: Vec<Vec<R>> = if kind.meta() {
+            d.iter().map(|d| self.kinetic_density(d)).collect()
+        } else {
+            vec![]
+        };
+        let current: Vec<[Vec<R>; 3]> = if kind.meta() && !imaginary.is_empty() {
+            imaginary
+                .iter()
+                .map(|im| {
+                    let u = real_product(im, &self.phi);
+                    std::array::from_fn(|a| {
+                        (0..n)
+                            .map(|g| u.column(g).dot(&self.dphi[a].column(g)))
+                            .collect()
+                    })
+                })
+                .collect()
+        } else {
+            vec![]
+        };
+        for (s, j) in current.iter().enumerate() {
+            for g in 0..n {
+                let density = rho[s][g];
+                if density > R::ZERO {
+                    let j2: R = (0..3).map(|a| j[a][g] * j[a][g]).sum();
+                    let moved = tau[s][g] - R::constant(0.5) * j2 / density;
+                    tau[s][g] = if moved > R::ZERO { moved } else { R::ZERO };
+                }
+            }
+        }
+        let (e_xc, mut scalar, vector, slope, _) =
+            xc_fields(functional, &self.grid.weight, &rho, &grho, &tau)?;
+        let mut current_weights: Vec<[Vec<R>; 3]> = vec![];
+        for (s, j) in current.iter().enumerate() {
+            let mut weights: [Vec<R>; 3] = std::array::from_fn(|_| vec![R::ZERO; n]);
+            for g in 0..n {
+                let density = rho[s][g];
+                if density > R::ZERO {
+                    let v = slope[s][g];
+                    let j2: R = (0..3).map(|a| j[a][g] * j[a][g]).sum();
+                    scalar[s][g] += R::constant(0.5) * v * j2 / (density * density);
+                    for a in 0..3 {
+                        weights[a][g] = R::constant(0.5) * v / density * j[a][g];
+                    }
+                }
+            }
+            current_weights.push(weights);
+        }
+        let weighted = |f: &[R]| -> Vec<R> {
+            f.iter()
+                .zip(&self.grid.weight)
+                .map(|(v, w)| *v * *w)
+                .collect()
+        };
+        let mut out = vec![];
+        for s in 0..spins {
+            // Fuse Hartree and local XC potentials into a single `matrix_of` GEMM.
+            for g in 0..n {
+                scalar[s][g] += v_h_mean[g];
+            }
+            let mut f = self.matrix_of(&scalar[s]);
+            if gradient {
+                for a in 0..3 {
+                    let part = real_product(
+                        &column_scaled(&self.phi, &weighted(&vector[s][a])),
+                        &self.dphi[a].transpose(),
+                    );
+                    f += &part + part.transpose();
+                }
+            }
+            if kind.meta() {
+                let factor: Vec<R> = weighted(&slope[s])
+                    .iter()
+                    .map(|v| *v * R::constant(0.5))
+                    .collect();
+                for a in 0..3 {
+                    f += real_product(
+                        &column_scaled(&self.dphi[a], &factor),
+                        &self.dphi[a].transpose(),
+                    );
+                }
+            }
+            out.push(f);
+        }
+        let mut imaginary_out = vec![];
+        for weights in &current_weights {
+            let mut p = DMatrix::<R>::zeros(self.m(), self.m());
+            for a in 0..3 {
+                p += real_product(
+                    &column_scaled(&self.phi, &weighted(&weights[a])),
+                    &self.dphi[a].transpose(),
+                );
+            }
+            imaginary_out.push(&p - p.transpose());
+        }
+        Ok((e_h, e_xc, out, imaginary_out))
+    }
+
     /// `tau - |j|^2 / (2 n)` of the paramagnetic current `j = sum_ab Im(D_ba) phi_a grad phi_b`,
     /// and returns, beside the real potential matrices, the real antisymmetric matrices `C` whose
     /// `i C` is the current's imaginary part of the Fock matrix (as in the uniform-grid builder;

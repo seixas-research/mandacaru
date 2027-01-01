@@ -1362,13 +1362,18 @@ where
                     tolerance: eigen_tolerance,
                 };
                 let frozen = super::forces::freeze(&converged, &mut fft)?;
+                let geometry = super::forces::Geometry::new(setup, medium)?;
                 let forces = if request.forces {
-                    Some(super::forces::forces(&converged, &frozen, &mut fft)?)
+                    Some(super::forces::forces(
+                        &converged, &frozen, &geometry, &mut fft,
+                    )?)
                 } else {
                     None
                 };
                 let stress = if request.stress {
-                    Some(super::stress::stress(&converged, &frozen, &mut fft)?)
+                    Some(super::stress::stress(
+                        &converged, &frozen, &geometry, &mut fft,
+                    )?)
                 } else {
                     None
                 };

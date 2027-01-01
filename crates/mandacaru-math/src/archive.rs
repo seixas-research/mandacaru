@@ -3,9 +3,9 @@
 //! An archive is written once, on creation, into the calculation's scratch directory and is then
 //! read by positional I/O only: no seek, no per-read `open`, and no heap allocation (a read goes
 //! through a fixed stack block into the caller's slice). The file lives in a per-calculation
-//! folder under the configured scratch directory or OS temporary directory ([`ScratchDir`]:
-//! `TMPDIR` is honored and folders named `.mandacaru` are refused) and is removed with its owner;
-//! the folders of runs that died without unwinding are swept by the next one
+//! folder under the configured scratch directory, `MANDACARU_TMPDIR`, or the current working
+//! directory ([`ScratchDir`]: folders named `.mandacaru` are refused) and is removed with its
+//! owner; the folders of runs that died without unwinding are swept by the next one
 //! ([`sweep_stale_folders`]).
 //!
 //! Descriptors are bounded: an archive keeps its file open for its whole life while fewer than
@@ -97,6 +97,16 @@ impl Scalar for u64 {
         u64::from_le_bytes(copy_array(bytes))
     }
 }
+impl Scalar for u32 {
+    const BYTES: usize = 4;
+    const TAG: [u8; 4] = *b"IU32";
+    fn encode(self, bytes: &mut [u8]) {
+        bytes.copy_from_slice(&self.to_le_bytes());
+    }
+    fn decode(bytes: &[u8]) -> Self {
+        u32::from_le_bytes(copy_array(bytes))
+    }
+}
 impl Scalar for u8 {
     const BYTES: usize = 1;
     const TAG: [u8; 4] = *b"BY08";
@@ -128,9 +138,21 @@ fn io(error: std::io::Error) -> Error {
     Error::Invalid(format!("calculation scratch array: {error}"))
 }
 
-/// The scratch folder of one calculation: created by the first archive under
-/// its configured parent or `std::env::temp_dir()` (a relative parent is refused), never under a
-/// folder named `.mandacaru`, and removed when its last owner (the [`Context`] and
+/// Default parent directory for per-calculation scratch folders (`mandacaru-scratch-<pid>-<n>`).
+///
+/// Honors `MANDACARU_TMPDIR` if set and non-empty; otherwise uses the current working directory
+/// where the simulation is performed (falling back to `std::env::temp_dir()` only if the current
+/// directory cannot be queried).
+pub(crate) fn default_scratch_base() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MANDACARU_TMPDIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+}
+
+/// The scratch folder of one calculation: created by the first archive under its configured
+/// parent, `MANDACARU_TMPDIR`, or the current working directory (a relative parent is refused),
+/// never under a folder named `.mandacaru`, and removed when its last owner (the [`Context`] and
 /// every archive) is gone.
 #[derive(Debug, Default)]
 pub struct ScratchDir {
@@ -153,10 +175,10 @@ impl ScratchDir {
         if let Some(path) = guard.as_ref() {
             return Ok(path.clone());
         }
-        let base = self.base.clone().unwrap_or_else(std::env::temp_dir);
+        let base = self.base.clone().unwrap_or_else(default_scratch_base);
         if !base.is_absolute() {
             return Err(Error::Invalid(format!(
-                "scratch arrays need an absolute temporary directory, not {}: set TMPDIR to one",
+                "scratch arrays need an absolute directory, not {}: set MANDACARU_TMPDIR or scratch_dir to one",
                 base.display()
             )));
         }
@@ -576,6 +598,205 @@ impl<T: Scalar> Archive<T> {
     }
 }
 
+/// A read-only array that stays in RAM when small (within the [`Context`] offload threshold and
+/// memory budget) and automatically spills to a calculation-scoped temporary [`Archive`] on disk
+/// when large. The temporary file is unlinked automatically in [`Drop`].
+pub enum SpillBuffer<T: Scalar> {
+    Resident(Vec<T>, Reservation),
+    Archived(Archive<T>),
+}
+
+impl<T: Scalar> SpillBuffer<T> {
+    /// Stores `data` in RAM if it fits below `ctx.offloads(...)` and the remaining memory budget;
+    /// otherwise spills it to a temporary scratch [`Archive`] on disk and drops the RAM copy.
+    pub fn from_vec(ctx: &Context, data: Vec<T>) -> Result<Self> {
+        let bytes = product(&[data.len(), T::BYTES])?;
+        if !data.is_empty() && ctx.offloads(bytes) {
+            let archive = Archive::create_empty(ctx, data.len())?;
+            archive.write_range(0, &data)?;
+            archive.finish()?;
+            return Ok(Self::Archived(archive));
+        }
+        match ctx.reserve(bytes) {
+            Ok(res) => Ok(Self::Resident(data, res)),
+            Err(_) if !data.is_empty() => {
+                let archive = Archive::create_empty(ctx, data.len())?;
+                archive.write_range(0, &data)?;
+                archive.finish()?;
+                Ok(Self::Archived(archive))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Streams `length` elements through `fill` directly into RAM or a temporary [`Archive`] on
+    /// disk (never materializing the whole array in RAM when offloaded).
+    pub fn create(
+        ctx: &Context,
+        length: usize,
+        mut fill: impl FnMut(usize) -> Result<T>,
+    ) -> Result<Self> {
+        let bytes = product(&[length, T::BYTES])?;
+        if length > 0 && ctx.offloads(bytes) {
+            return Ok(Self::Archived(Archive::create(ctx, length, fill)?));
+        }
+        match ctx.reserve(bytes) {
+            Ok(res) => {
+                let mut data = Vec::with_capacity(length);
+                for i in 0..length {
+                    data.push(fill(i)?);
+                }
+                Ok(Self::Resident(data, res))
+            }
+            Err(_) if length > 0 => Ok(Self::Archived(Archive::create(ctx, length, fill)?)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Preallocates a writable [`SpillWriter`] of `length` elements (in RAM or a preallocated
+    /// scratch file on disk) so chunks can be written positionally without holding the whole array
+    /// in RAM when offloaded.
+    pub fn create_empty(ctx: &Context, length: usize) -> Result<SpillWriter<T>> {
+        let bytes = product(&[length, T::BYTES])?;
+        if length > 0 && ctx.offloads(bytes) {
+            return Ok(SpillWriter::Archived(Archive::create_empty(ctx, length)?));
+        }
+        match ctx.reserve(bytes) {
+            Ok(res) => Ok(SpillWriter::Resident(vec![T::default(); length], res)),
+            Err(_) if length > 0 => Ok(SpillWriter::Archived(Archive::create_empty(ctx, length)?)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Like [`Self::create_empty`], keeping hot caches resident in RAM up to `ram_cap` bytes
+    /// (bounded by `ctx.memory_limit() / 4`) before automatically spilling to a temporary scratch
+    /// [`Archive`] on disk.
+    pub fn create_empty_with_ram_cap(
+        ctx: &Context,
+        length: usize,
+        ram_cap: usize,
+    ) -> Result<SpillWriter<T>> {
+        let bytes = product(&[length, T::BYTES])?;
+        let effective_cap = ram_cap.min(ctx.memory_limit() / 4);
+        if length > 0 && bytes > effective_cap {
+            return Ok(SpillWriter::Archived(Archive::create_empty(ctx, length)?));
+        }
+        match ctx.reserve(bytes) {
+            Ok(res) => Ok(SpillWriter::Resident(vec![T::default(); length], res)),
+            Err(_) if length > 0 => Ok(SpillWriter::Archived(Archive::create_empty(ctx, length)?)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Like [`Self::from_vec`], keeping hot caches resident in RAM up to `ram_cap` bytes (bounded
+    /// by `ctx.memory_limit() / 4`) before automatically spilling to a temporary scratch [`Archive`].
+    pub fn from_vec_with_ram_cap(ctx: &Context, data: Vec<T>, ram_cap: usize) -> Result<Self> {
+        let bytes = product(&[data.len(), T::BYTES])?;
+        let effective_cap = ram_cap.min(ctx.memory_limit() / 4);
+        if !data.is_empty() && bytes > effective_cap {
+            let archive = Archive::create_empty(ctx, data.len())?;
+            archive.write_range(0, &data)?;
+            archive.finish()?;
+            return Ok(Self::Archived(archive));
+        }
+        match ctx.reserve(bytes) {
+            Ok(res) => Ok(Self::Resident(data, res)),
+            Err(_) if !data.is_empty() => {
+                let archive = Archive::create_empty(ctx, data.len())?;
+                archive.write_range(0, &data)?;
+                archive.finish()?;
+                Ok(Self::Archived(archive))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Resident(v, _) => v.len(),
+            Self::Archived(a) => a.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn is_archived(&self) -> bool {
+        matches!(self, Self::Archived(_))
+    }
+
+    #[must_use]
+    pub fn resident(&self) -> Option<&[T]> {
+        match self {
+            Self::Resident(v, _) => Some(v),
+            Self::Archived(_) => None,
+        }
+    }
+
+    /// Reads elements `start..start + output.len()` into `output` without heap allocation.
+    pub fn read_range_into(&self, start: usize, output: &mut [T]) -> Result<()> {
+        match self {
+            Self::Resident(v, _) => {
+                let end = start.checked_add(output.len()).ok_or(Error::Overflow)?;
+                if end > v.len() {
+                    return Err(Error::Invalid("spill read range is out of bounds".into()));
+                }
+                output.copy_from_slice(&v[start..end]);
+                Ok(())
+            }
+            Self::Archived(a) => a.read_range_into(start, output),
+        }
+    }
+
+    /// Reads the entire buffer into a fresh `Vec<T>`.
+    pub fn read_all(&self) -> Result<Vec<T>> {
+        match self {
+            Self::Resident(v, _) => Ok(v.clone()),
+            Self::Archived(a) => {
+                let mut out = vec![T::default(); a.len()];
+                a.read_range_into(0, &mut out)?;
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// Positional writer paired with [`SpillBuffer::create_empty`].
+pub enum SpillWriter<T: Scalar> {
+    Resident(Vec<T>, Reservation),
+    Archived(Archive<T>),
+}
+
+impl<T: Scalar> SpillWriter<T> {
+    pub fn write_range(&mut self, start: usize, values: &[T]) -> Result<()> {
+        match self {
+            Self::Resident(v, _) => {
+                let end = start.checked_add(values.len()).ok_or(Error::Overflow)?;
+                if end > v.len() {
+                    return Err(Error::Invalid("spill write range is out of bounds".into()));
+                }
+                v[start..end].copy_from_slice(values);
+                Ok(())
+            }
+            Self::Archived(a) => a.write_range(start, values),
+        }
+    }
+
+    pub fn finish(self) -> Result<SpillBuffer<T>> {
+        match self {
+            Self::Resident(v, res) => Ok(SpillBuffer::Resident(v, res)),
+            Self::Archived(a) => {
+                a.finish()?;
+                Ok(SpillBuffer::Archived(a))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,15 +911,16 @@ mod tests {
         assert_eq!(ctx.memory_used(), 0);
     }
     #[test]
-    fn the_scratch_folder_is_under_the_temp_dir_and_leaves_with_its_owners() {
+    fn the_scratch_folder_is_under_the_current_dir_and_leaves_with_its_owners() {
         let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let expected_base = default_scratch_base();
         let ctx = Context::new(Some(1), 1 << 20).unwrap();
         assert!(ctx.scratch().existing().is_none());
         let directory;
         {
             let a = Archive::create(&ctx, 3, |i| Ok(i as f64)).unwrap();
             directory = ctx.scratch().existing().unwrap();
-            assert!(directory.starts_with(std::env::temp_dir()));
+            assert!(directory.starts_with(&expected_base));
             assert!(directory.is_absolute());
             assert!(a.path.starts_with(&directory));
             assert!(directory.is_dir());
@@ -706,5 +928,29 @@ mod tests {
         assert!(directory.is_dir());
         drop(ctx);
         assert!(!directory.exists());
+    }
+    #[test]
+    fn spill_buffer_offloads_above_threshold_and_cleans_up_on_drop() {
+        let _turn = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let ctx = Context::with_offload(Some(1), 1 << 20, 64).unwrap();
+        let small = SpillBuffer::from_vec(&ctx, vec![1.0_f64, 2.0, 3.0]).unwrap();
+        assert!(!small.is_archived());
+        assert_eq!(small.resident().unwrap(), &[1.0, 2.0, 3.0]);
+        let big_data: Vec<f64> = (0..32).map(|i| i as f64 * 1.5).collect();
+        let dir;
+        {
+            let big = SpillBuffer::from_vec(&ctx, big_data.clone()).unwrap();
+            assert!(big.is_archived());
+            assert!(big.resident().is_none());
+            dir = ctx.scratch().existing().unwrap();
+            assert!(dir.is_dir());
+            let mut slice = [0.0_f64; 8];
+            big.read_range_into(10, &mut slice).unwrap();
+            assert_eq!(&slice, &big_data[10..18]);
+            assert_eq!(big.read_all().unwrap(), big_data);
+        }
+        drop(small);
+        drop(ctx);
+        assert!(!dir.exists());
     }
 }

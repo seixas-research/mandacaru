@@ -749,9 +749,16 @@ impl<R: MolecularReal> Solid<R> {
                 }
             };
             // The k-points whose little group the spinors keep sweep the points irreducible under
-            // it; the others the whole grid.
+            // it; the others the whole grid. When streaming (`!fast_cache()`), only use little
+            // groups when their combined point count is strictly below one shared grid sweep.
             let active = if sym.is_some() && self.flip.is_none() {
-                self.active_k_groups_spinor(&coefficients, &occupations)
+                let groups = self.active_k_groups_spinor(&coefficients, &occupations);
+                let kg_points: usize = groups.iter().flatten().map(|(kg, _)| kg.points.len()).sum();
+                if !self.bloch.fast_cache() && kg_points >= n {
+                    (0..nk).map(|_| None).collect()
+                } else {
+                    groups
+                }
             } else {
                 (0..nk).map(|_| None).collect()
             };
@@ -844,12 +851,12 @@ impl<R: MolecularReal> Solid<R> {
                 let sigma: Vec<R> = (0..n)
                     .map(|g| (0..3).map(|a| slope_c[0][a][g] * slope_c[0][a][g]).sum())
                     .collect();
-                let nl = super::super::nonlocal::evaluate(
-                    &self.grid.points,
+                let geo = self.nonlocal_geo(options.nonlocal_reach);
+                let nl = super::super::nonlocal::evaluate_cached(
+                    &geo,
                     &self.weight,
                     (&rho, &sigma),
                     (b, R::WEIGHT_CUTOFF),
-                    (&self.grid.cell, options.nonlocal_reach),
                 );
                 xc.energy += nl.energy;
                 for g in 0..n {
@@ -887,12 +894,13 @@ impl<R: MolecularReal> Solid<R> {
                         }
                     }
                 }
-                let eval = ws.evaluate(
+                let eval = ws.evaluate_with_forces(
                     &self.ctx,
                     self,
                     &rho,
                     &density_k,
                     mandacaru_periodic::solvation::REACTION_TOLERANCE,
+                    false,
                 )?;
                 e_solvation = R::constant(eval.state.e_total);
                 for g in 0..n {

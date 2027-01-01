@@ -17,11 +17,48 @@ use crate::atom_centered::{
     angular::{count, harmonics},
     hartree::{place_in, Place},
 };
-use mandacaru_math::{gemm::real_product, smearing::Erfc, Result};
+use mandacaru_math::{gemm::real_product, smearing::Erfc, Result, SpillBuffer};
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+
+const WAVE_GEO_RAM_CAP: usize = 64 << 20;
+const WAVE_GEO_DISK_CAP: usize = 2usize << 30;
+
+enum WaveYlmStore<R: GridReal> {
+    Ram(Vec<R>),
+    Spill(SpillBuffer<R>),
+}
+
+impl<R: GridReal> WaveYlmStore<R> {
+    fn read_entry<'a>(&'a self, idx: usize, nlm: usize, scratch: &'a mut [R]) -> &'a [R] {
+        let start = idx * nlm;
+        match self {
+            Self::Ram(v) => &v[start..start + nlm],
+            Self::Spill(buf) => {
+                if let Some(s) = buf.resident() {
+                    &s[start..start + nlm]
+                } else {
+                    let _ = buf.read_range_into(start, scratch);
+                    scratch
+                }
+            }
+        }
+    }
+}
+
+/// Geometry-only near-image `(atom, Place, Y_lm)` cache shared by `hartree_wave` and
+/// `adjoint_wave` across all wave vectors `q`, batches, and SCF/response iterations.
+pub(super) struct WaveNearGeo<R: GridReal> {
+    nlm: usize,
+    offsets: Vec<usize>,
+    atoms: Vec<u32>,
+    places: Vec<Place<R>>,
+    /// Per-atom list of `(grid_point, near_pos_in_point, flat_entry_idx)` for fast `adjoint_wave`.
+    atom_entries: Vec<Vec<(u32, u32, u32)>>,
+    ylm: WaveYlmStore<R>,
+}
 
 /// The reciprocal vectors `K = G + q`, the model coefficients and the phases of one wave vector.
 pub struct Wave<R> {
@@ -56,6 +93,132 @@ impl<R: GridReal + Erfc> Wave<R> {
 }
 
 impl<R: GridReal + Erfc> Electrostatics<R> {
+    /// Lazily builds or returns the geometry-only near-image cache for `hartree_wave` /
+    /// `adjoint_wave` (stays in RAM up to 64 MiB, spills to RAII scratch disk up to 2 GiB when a
+    /// `Context` is attached).
+    fn wave_near_geo(&self, grid: &PeriodicGrid<R>) -> Option<&WaveNearGeo<R>> {
+        self.wave_near
+            .get_or_init(|| {
+                let near = self.near_all(grid);
+                let n = near.len();
+                let nlm = count(self.lmax);
+                let atoms_n = grid.rules.len();
+                let mut offsets = Vec::with_capacity(n + 1);
+                let mut total = 0usize;
+                for row in near {
+                    offsets.push(total);
+                    total = total.saturating_add(row.len());
+                }
+                offsets.push(total);
+                let ylm_len = total.saturating_mul(nlm);
+                let ylm_bytes = ylm_len.saturating_mul(std::mem::size_of::<R>());
+                let limit = if self.ctx.get().is_some() {
+                    WAVE_GEO_DISK_CAP
+                } else {
+                    WAVE_GEO_RAM_CAP
+                };
+                if ylm_bytes > limit {
+                    return None;
+                }
+                let mut atoms = Vec::with_capacity(total);
+                let mut places = Vec::with_capacity(total);
+                let mut atom_entries: Vec<Vec<(u32, u32, u32)>> = vec![vec![]; atoms_n];
+                for (g, row) in near.iter().enumerate() {
+                    let base = offsets[g];
+                    for (e, &(a, delta)) in row.iter().enumerate() {
+                        let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                            .sqrt();
+                        atoms.push(a);
+                        places.push(place_in(&grid.rules[a as usize].radial.r, R::constant(d)));
+                        atom_entries[a as usize].push((g as u32, e as u32, (base + e) as u32));
+                    }
+                }
+                let lmax = self.lmax;
+                let ylm = if let Some(ctx) = self.ctx.get() {
+                    let mut writer =
+                        SpillBuffer::<R>::create_empty_with_ram_cap(ctx, ylm_len, WAVE_GEO_RAM_CAP)
+                            .ok()?;
+                    const PT_BATCH: usize = 512;
+                    for start_g in (0..n).step_by(PT_BATCH) {
+                        let end_g = (start_g + PT_BATCH).min(n);
+                        let batch_start = offsets[start_g];
+                        let batch_entries = offsets[end_g] - batch_start;
+                        if batch_entries == 0 {
+                            continue;
+                        }
+                        let mut buf = vec![R::ZERO; batch_entries * nlm];
+                        buf.par_chunks_mut(nlm)
+                            .enumerate()
+                            .for_each(|(loc, y_dst)| {
+                                // Map local entry index back to `(g, e)` via binary search in `offsets`.
+                                let entry = batch_start + loc;
+                                let g = match offsets[start_g..=end_g].binary_search(&entry) {
+                                    Ok(mut idx) => {
+                                        while start_g + idx + 1 < end_g
+                                            && offsets[start_g + idx + 1] == entry
+                                        {
+                                            idx += 1;
+                                        }
+                                        start_g + idx
+                                    }
+                                    Err(idx) => start_g + idx - 1,
+                                };
+                                let e = entry - offsets[g];
+                                let delta = near[g][e].1;
+                                let d = (delta[0] * delta[0]
+                                    + delta[1] * delta[1]
+                                    + delta[2] * delta[2])
+                                    .sqrt();
+                                let u = if d > 0. {
+                                    delta.map(|v| R::constant(v / d))
+                                } else {
+                                    [R::ZERO, R::ZERO, R::ONE]
+                                };
+                                harmonics(lmax, u, y_dst);
+                            });
+                        writer.write_range(batch_start * nlm, &buf).ok()?;
+                    }
+                    WaveYlmStore::Spill(writer.finish().ok()?)
+                } else {
+                    let mut all = vec![R::ZERO; ylm_len];
+                    all.par_chunks_mut(nlm)
+                        .enumerate()
+                        .for_each(|(entry, y_dst)| {
+                            let g = match offsets.binary_search(&entry) {
+                                Ok(mut idx) => {
+                                    while idx + 1 < n && offsets[idx + 1] == entry {
+                                        idx += 1;
+                                    }
+                                    idx
+                                }
+                                Err(idx) => idx - 1,
+                            };
+                            let e = entry - offsets[g];
+                            let delta = near[g][e].1;
+                            let d =
+                                (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
+                                    .sqrt();
+                            let u = if d > 0. {
+                                delta.map(|v| R::constant(v / d))
+                            } else {
+                                [R::ZERO, R::ZERO, R::ONE]
+                            };
+                            harmonics(lmax, u, y_dst);
+                        });
+                    WaveYlmStore::Ram(all)
+                };
+                Some(WaveNearGeo {
+                    nlm,
+                    offsets,
+                    atoms,
+                    places,
+                    atom_entries,
+                    ylm,
+                })
+            })
+            .as_ref()
+    }
+
     /// The data of the map for the wave vector `fraction` (in the basis of the reciprocal lattice).
     pub fn wave(&self, grid: &PeriodicGrid<R>, fraction: [f64; 3]) -> Wave<R> {
         self.wave_of(grid, fraction, false)
@@ -218,6 +381,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let (re, im) = rho;
         let (np, n) = re.shape();
         let near = self.near_all(grid);
+        let wave_geo = self.wave_near_geo(grid);
         let (lmax, ng) = (self.lmax, wave.kvec.len());
         let (nlm, nmodel) = (count(lmax), count(self.lmodel));
         let atoms = grid.rules.len();
@@ -299,61 +463,111 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     .into_par_iter()
                     .map_init(
                         || (vec![R::ZERO; nlm], vec![R::ZERO; nb2]),
-                        |(y, tmp), i| {
+                        |(y_buf, tmp), i| {
                             let g = first + i;
                             let mut acc = vec![R::ZERO; nb2];
-                            for (e, &(a, delta)) in near[g].iter().enumerate() {
-                                let (pc, ps) = wave.near_phase[g][e];
-                                let a = a as usize;
-                                let rule = &grid.rules[a];
-                                let nr = rule.radial.len();
-                                let d = (delta[0] * delta[0]
-                                    + delta[1] * delta[1]
-                                    + delta[2] * delta[2])
-                                    .sqrt();
-                                let u = if d > 0. {
-                                    delta.map(|v| R::constant(v / d))
-                                } else {
-                                    [R::ZERO, R::ZERO, R::ONE]
-                                };
-                                harmonics(lmax, u, y);
-                                let rows = &pot[a];
-                                tmp.fill(R::ZERO);
-                                match place_in(&nodes[a], R::constant(d)) {
-                                    Place::Inside(ratio) => {
-                                        for lm in 0..nlm {
-                                            let base = lm * nr * nb2;
-                                            axpy(
-                                                tmp,
-                                                y[lm] * ratio.powi(l_of[lm]),
-                                                &rows[base..base + nb2],
-                                            );
+                            if let Some(geo) = wave_geo {
+                                let start = geo.offsets[g];
+                                let end = geo.offsets[g + 1];
+                                for entry in start..end {
+                                    let e = entry - start;
+                                    let (pc, ps) = wave.near_phase[g][e];
+                                    let a = geo.atoms[entry] as usize;
+                                    let nr = grid.rules[a].radial.len();
+                                    let y = geo.ylm.read_entry(entry, geo.nlm, y_buf);
+                                    let rows = &pot[a];
+                                    tmp.fill(R::ZERO);
+                                    match &geo.places[entry] {
+                                        Place::Inside(ratio) => {
+                                            for lm in 0..nlm {
+                                                let base = lm * nr * nb2;
+                                                axpy(
+                                                    tmp,
+                                                    y[lm] * ratio.powi(l_of[lm]),
+                                                    &rows[base..base + nb2],
+                                                );
+                                            }
                                         }
-                                    }
-                                    Place::Outside(ratio) => {
-                                        for lm in 0..nlm {
-                                            let base = (lm * nr + nr - 1) * nb2;
-                                            axpy(
-                                                tmp,
-                                                y[lm] * ratio.powi(l_of[lm] + 1),
-                                                &rows[base..base + nb2],
-                                            );
+                                        Place::Outside(ratio) => {
+                                            for lm in 0..nlm {
+                                                let base = (lm * nr + nr - 1) * nb2;
+                                                axpy(
+                                                    tmp,
+                                                    y[lm] * ratio.powi(l_of[lm] + 1),
+                                                    &rows[base..base + nb2],
+                                                );
+                                            }
                                         }
-                                    }
-                                    Place::Between(k0, c) => {
-                                        for lm in 0..nlm {
-                                            let base = (lm * nr + k0) * nb2;
-                                            for (j, cj) in c.iter().enumerate() {
-                                                let at = base + j * nb2;
-                                                axpy(tmp, y[lm] * *cj, &rows[at..at + nb2]);
+                                        Place::Between(k0, c) => {
+                                            for lm in 0..nlm {
+                                                let base = (lm * nr + *k0) * nb2;
+                                                for (j, cj) in c.iter().enumerate() {
+                                                    let at = base + j * nb2;
+                                                    axpy(tmp, y[lm] * *cj, &rows[at..at + nb2]);
+                                                }
                                             }
                                         }
                                     }
+                                    for b in 0..nb {
+                                        let (x, z) = (tmp[b], tmp[nb + b]);
+                                        acc[b] += pc * x - ps * z;
+                                        acc[nb + b] += ps * x + pc * z;
+                                    }
                                 }
-                                for b in 0..nb {
-                                    let (x, z) = (tmp[b], tmp[nb + b]);
-                                    acc[b] += pc * x - ps * z;
-                                    acc[nb + b] += ps * x + pc * z;
+                            } else {
+                                for (e, &(a, delta)) in near[g].iter().enumerate() {
+                                    let (pc, ps) = wave.near_phase[g][e];
+                                    let a = a as usize;
+                                    let rule = &grid.rules[a];
+                                    let nr = rule.radial.len();
+                                    let d = (delta[0] * delta[0]
+                                        + delta[1] * delta[1]
+                                        + delta[2] * delta[2])
+                                        .sqrt();
+                                    let u = if d > 0. {
+                                        delta.map(|v| R::constant(v / d))
+                                    } else {
+                                        [R::ZERO, R::ZERO, R::ONE]
+                                    };
+                                    harmonics(lmax, u, y_buf);
+                                    let rows = &pot[a];
+                                    tmp.fill(R::ZERO);
+                                    match place_in(&nodes[a], R::constant(d)) {
+                                        Place::Inside(ratio) => {
+                                            for lm in 0..nlm {
+                                                let base = lm * nr * nb2;
+                                                axpy(
+                                                    tmp,
+                                                    y_buf[lm] * ratio.powi(l_of[lm]),
+                                                    &rows[base..base + nb2],
+                                                );
+                                            }
+                                        }
+                                        Place::Outside(ratio) => {
+                                            for lm in 0..nlm {
+                                                let base = (lm * nr + nr - 1) * nb2;
+                                                axpy(
+                                                    tmp,
+                                                    y_buf[lm] * ratio.powi(l_of[lm] + 1),
+                                                    &rows[base..base + nb2],
+                                                );
+                                            }
+                                        }
+                                        Place::Between(k0, c) => {
+                                            for lm in 0..nlm {
+                                                let base = (lm * nr + k0) * nb2;
+                                                for (j, cj) in c.iter().enumerate() {
+                                                    let at = base + j * nb2;
+                                                    axpy(tmp, y_buf[lm] * *cj, &rows[at..at + nb2]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    for b in 0..nb {
+                                        let (x, z) = (tmp[b], tmp[nb + b]);
+                                        acc[b] += pc * x - ps * z;
+                                        acc[nb + b] += ps * x + pc * z;
+                                    }
                                 }
                             }
                             acc
@@ -383,6 +597,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let (re, im) = rho;
         let (np, n) = re.shape();
         let near = self.near_all(grid);
+        let wave_geo = self.wave_near_geo(grid);
         let (lmax, ng) = (self.lmax, wave.kvec.len());
         let (nlm, nmodel) = (count(lmax), count(self.lmodel));
         let atoms = grid.rules.len();
@@ -409,29 +624,19 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     let rule = &grid.rules[a];
                     let nr = rule.radial.len();
                     let mut t = vec![R::ZERO; (hi - lo) * nr * nb2];
-                    let mut y = vec![R::ZERO; nlm];
+                    let mut y_buf = vec![R::ZERO; nlm];
                     let mut wt = vec![R::ZERO; nb2];
-                    for g in 0..n {
-                        let (vr, vi) = (wr.column(g), wi.column(g));
-                        for (e, &(atom, delta)) in near[g].iter().enumerate() {
-                            if atom as usize != a {
-                                continue;
-                            }
+                    if let Some(geo) = wave_geo {
+                        for &(g_u, e_u, entry_u) in &geo.atom_entries[a] {
+                            let (g, e, entry) = (g_u as usize, e_u as usize, entry_u as usize);
+                            let (vr, vi) = (wr.column(g), wi.column(g));
                             let (pc, ps) = wave.near_phase[g][e];
                             for b in 0..nb {
                                 wt[b] = pc * vr[b] + ps * vi[b];
                                 wt[nb + b] = pc * vi[b] - ps * vr[b];
                             }
-                            let d =
-                                (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
-                                    .sqrt();
-                            let u = if d > 0. {
-                                delta.map(|v| R::constant(v / d))
-                            } else {
-                                [R::ZERO, R::ZERO, R::ONE]
-                            };
-                            harmonics(lmax, u, &mut y);
-                            match place_in(&nodes[a], R::constant(d)) {
+                            let y = geo.ylm.read_entry(entry, geo.nlm, &mut y_buf);
+                            match &geo.places[entry] {
                                 Place::Inside(ratio) => {
                                     for lm in lo..hi {
                                         let base = (lm - lo) * nr * nb2;
@@ -454,10 +659,65 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                                 }
                                 Place::Between(k0, c) => {
                                     for lm in lo..hi {
-                                        let base = ((lm - lo) * nr + k0) * nb2;
+                                        let base = ((lm - lo) * nr + *k0) * nb2;
                                         for (j, cj) in c.iter().enumerate() {
                                             let at = base + j * nb2;
                                             axpy(&mut t[at..at + nb2], y[lm] * *cj, &wt);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for g in 0..n {
+                            let (vr, vi) = (wr.column(g), wi.column(g));
+                            for (e, &(atom, delta)) in near[g].iter().enumerate() {
+                                if atom as usize != a {
+                                    continue;
+                                }
+                                let (pc, ps) = wave.near_phase[g][e];
+                                for b in 0..nb {
+                                    wt[b] = pc * vr[b] + ps * vi[b];
+                                    wt[nb + b] = pc * vi[b] - ps * vr[b];
+                                }
+                                let d = (delta[0] * delta[0]
+                                    + delta[1] * delta[1]
+                                    + delta[2] * delta[2])
+                                    .sqrt();
+                                let u = if d > 0. {
+                                    delta.map(|v| R::constant(v / d))
+                                } else {
+                                    [R::ZERO, R::ZERO, R::ONE]
+                                };
+                                harmonics(lmax, u, &mut y_buf);
+                                match place_in(&nodes[a], R::constant(d)) {
+                                    Place::Inside(ratio) => {
+                                        for lm in lo..hi {
+                                            let base = (lm - lo) * nr * nb2;
+                                            axpy(
+                                                &mut t[base..base + nb2],
+                                                y_buf[lm] * ratio.powi(l_of[lm]),
+                                                &wt,
+                                            );
+                                        }
+                                    }
+                                    Place::Outside(ratio) => {
+                                        for lm in lo..hi {
+                                            let base = ((lm - lo) * nr + nr - 1) * nb2;
+                                            axpy(
+                                                &mut t[base..base + nb2],
+                                                y_buf[lm] * ratio.powi(l_of[lm] + 1),
+                                                &wt,
+                                            );
+                                        }
+                                    }
+                                    Place::Between(k0, c) => {
+                                        for lm in lo..hi {
+                                            let base = ((lm - lo) * nr + k0) * nb2;
+                                            for (j, cj) in c.iter().enumerate() {
+                                                let at = base + j * nb2;
+                                                axpy(&mut t[at..at + nb2], y_buf[lm] * *cj, &wt);
+                                            }
                                         }
                                     }
                                 }

@@ -208,6 +208,7 @@ examples/*/data/*
 !examples/visualization/data/h2_cube_slice.png
 
 .mandacaru
+mandacaru-scratch-*
 
 *.parquet
 *.npz

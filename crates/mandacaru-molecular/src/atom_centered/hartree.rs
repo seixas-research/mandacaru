@@ -12,7 +12,7 @@ use super::{
     screened::Screened,
 };
 use crate::invalid;
-use mandacaru_math::{Real, Result};
+use mandacaru_math::{Real, Result, SpillBuffer};
 use rayon::prelude::*;
 use std::f64::consts::PI;
 
@@ -342,25 +342,31 @@ fn solve_radial<R: Real>(
     rho: &[R],
     nb: usize,
     screened: Option<&Screened<R>>,
-) -> (Vec<Vec<R>>, Vec<Nodes<R>>) {
+) -> Vec<Vec<R>> {
     let n = grid.len();
     let nlm = count(lmax);
     let sphere = &grid.sphere;
     let na = sphere.weight.len();
-    let mut ylm = vec![R::ZERO; na * nlm];
-    for a in 0..na {
-        let u = sphere.direction[a].map(R::constant);
-        harmonics(lmax, u, &mut ylm[a * nlm..(a + 1) * nlm]);
-    }
+    let owned_ylm;
+    let ylm: &[R] = match grid.sphere_ylm(lmax) {
+        Some(cached) => cached,
+        None => {
+            let mut tmp = vec![R::ZERO; na * nlm];
+            for a in 0..na {
+                let u = sphere.direction[a].map(R::constant);
+                harmonics(lmax, u, &mut tmp[a * nlm..(a + 1) * nlm]);
+            }
+            owned_ylm = tmp;
+            &owned_ylm
+        }
+    };
     let weights: Vec<R> = sphere.weight.iter().map(|&w| R::constant(w)).collect();
-    let per_atom: Vec<(Vec<R>, Nodes<R>)> = grid
-        .atoms
+    grid.atoms
         .par_iter()
         .enumerate()
         .map(|(ia, atom)| {
             let nr = atom.radial.len();
-            let held = Nodes::<R>::new(&atom.radial);
-            let r = &held.r;
+            let r = &grid.nodes[ia].r;
             let mut v = vec![R::ZERO; nb * nlm * nr];
             let mut component = vec![R::ZERO; nr];
             let mut solved = vec![R::ZERO; nr];
@@ -392,16 +398,9 @@ fn solve_radial<R: Real>(
                     v[(b * nlm + lm) * nr..(b * nlm + lm + 1) * nr].copy_from_slice(&solved);
                 }
             }
-            (by_node(&v, nb, nlm, nr), held)
+            by_node(&v, nb, nlm, nr)
         })
-        .collect();
-    let mut radial_potential: Vec<Vec<R>> = Vec::with_capacity(per_atom.len());
-    let mut nodes: Vec<Nodes<R>> = Vec::with_capacity(per_atom.len());
-    for (v, held) in per_atom {
-        radial_potential.push(v);
-        nodes.push(held);
-    }
-    (radial_potential, nodes)
+        .collect()
 }
 
 /// The Hartree potential at the grid points of `nb` densities (`rho[b * n + g]`), written to
@@ -430,12 +429,8 @@ pub fn potentials_with<R: Real>(
         return Err(invalid("a Hartree solve needs one density value per point"));
     }
     let nlm = count(lmax);
-    let (radial_potential, nodes) = solve_radial(grid, lmax, rho, nb, screened);
-    let map = if screened.is_none() {
-        point_map(grid, lmax)
-    } else {
-        None
-    };
+    let radial_potential = solve_radial(grid, lmax, rho, nb, screened);
+    let map = point_map(grid, lmax);
     let chunk = 128;
     let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
         .into_par_iter()
@@ -448,12 +443,10 @@ pub fn potentials_with<R: Real>(
             for g in start..end {
                 for (ia, atom) in grid.atoms.iter().enumerate() {
                     let (site, y) = match map {
-                        Some(map) => (
-                            map.atoms[ia].site[g],
-                            &map.atoms[ia].harmonics[g * nlm..(g + 1) * nlm],
-                        ),
+                        Some(map) => (map.site(ia, g), map.harmonics(ia, g, &mut harmonic)),
                         None => {
-                            let (site, _) = locate(grid, ia, g, lmax, &nodes[ia], &mut harmonic);
+                            let (site, _) =
+                                locate(grid, ia, g, lmax, &grid.nodes[ia], &mut harmonic);
                             (site, harmonic.as_slice())
                         }
                     };
@@ -502,7 +495,6 @@ pub fn atom_gradients_with<R: Real>(
 /// cubic-spline lookups and high-`l` spherical harmonics (error < 1e-12 Ha/Bohr).
 pub(super) struct AtomFields<R> {
     potential: Vec<Vec<R>>,
-    nodes: Vec<Nodes<R>>,
     /// Per atom: `(r_asymp, k_asymp)` beyond which `v_{lm}(r) * r^{l+1}` is constant to < 1e-13
     /// (zero for screened kernels where asymptotic power-law decay does not apply).
     asymp_radius: Vec<Option<(f64, usize)>>,
@@ -529,6 +521,58 @@ impl<R: Real> AtomFields<R> {
         Self::batch(grid, lmax, rho, 1, screened)
     }
 
+    /// Builds [`AtomFields`] and simultaneously evaluates the Hartree potential `v_h` of `rho`
+    /// from the same single `solve_radial` call (used by analytic forces to avoid solving the
+    /// radial Poisson equations twice).
+    pub(super) fn new_with_potential(
+        grid: &Grid<R>,
+        lmax: usize,
+        rho: &[R],
+        screened: Option<&Screened<R>>,
+    ) -> Result<(Self, Vec<R>)> {
+        let n = grid.len();
+        if rho.len() != n {
+            return Err(invalid("a Hartree solve needs one density value per point"));
+        }
+        let radial_potential = solve_radial(grid, lmax, rho, 1, screened);
+        let nlm = count(lmax);
+        let map = point_map(grid, lmax);
+        let chunk = 128;
+        let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
+            .into_par_iter()
+            .map(|block| {
+                let start = block * chunk;
+                let end = (start + chunk).min(n);
+                let mut result = vec![R::ZERO; end - start];
+                let mut harmonic = vec![R::ZERO; nlm];
+                let mut value = vec![R::ZERO; nlm];
+                for g in start..end {
+                    for (ia, _atom) in grid.atoms.iter().enumerate() {
+                        let (site, y) = match map {
+                            Some(map) => (map.site(ia, g), map.harmonics(ia, g, &mut harmonic)),
+                            None => {
+                                let (site, _) =
+                                    locate(grid, ia, g, lmax, &grid.nodes[ia], &mut harmonic);
+                                (site, harmonic.as_slice())
+                            }
+                        };
+                        values_at(&radial_potential[ia], nlm, &site, &mut value);
+                        result[g - start] += contract(y, &value);
+                    }
+                }
+                result
+            })
+            .collect();
+        let mut pot = vec![R::ZERO; n];
+        for (block, result) in blocks.iter().enumerate() {
+            let start = block * chunk;
+            let len = (start + chunk).min(n) - start;
+            pot[start..start + len].copy_from_slice(&result[..len]);
+        }
+        let fields = Self::from_radial(grid, lmax, radial_potential, 1, screened);
+        Ok((fields, pot))
+    }
+
     /// The radial potentials of the `nb` densities `rho[b * n + g]`.
     fn batch(
         grid: &Grid<R>,
@@ -540,7 +584,17 @@ impl<R: Real> AtomFields<R> {
         if rho.len() != nb * grid.len() {
             return Err(invalid("a Hartree solve needs one density value per point"));
         }
-        let (potential, nodes) = solve_radial(grid, lmax, rho, nb, screened);
+        let potential = solve_radial(grid, lmax, rho, nb, screened);
+        Ok(Self::from_radial(grid, lmax, potential, nb, screened))
+    }
+
+    fn from_radial(
+        grid: &Grid<R>,
+        lmax: usize,
+        potential: Vec<Vec<R>>,
+        nb: usize,
+        screened: Option<&Screened<R>>,
+    ) -> Self {
         let nlm = count(lmax);
         let mut asymp_radius = Vec::with_capacity(grid.atoms.len());
         let mut asymp_bound = Vec::with_capacity(grid.atoms.len());
@@ -560,8 +614,6 @@ impl<R: Real> AtomFields<R> {
                         let q_lm = last_row[lm].report() * r_last.powi(l as i32 + 1);
                         l_bound[l] = l_bound[l].max(q_lm.abs());
                         let tol = 1e-13 * q_lm.abs().max(1e-15);
-                        // Scan inward from the outer boundary to find the innermost node where
-                        // `v_{lm}(r)` matches its exact exterior multipole `q_lm / r^{l+1}`.
                         let mut k_first = nr - 1;
                         while k_first > k_asymp {
                             let rk = radii[k_first - 1];
@@ -577,7 +629,6 @@ impl<R: Real> AtomFields<R> {
                         }
                     }
                 }
-                // Guard with 1 extra radial node outside the transition.
                 let k_safe = (k_asymp + 1).min(nr - 1);
                 asymp_radius.push(Some((radii[k_safe], k_safe)));
             } else {
@@ -585,13 +636,12 @@ impl<R: Real> AtomFields<R> {
             }
             asymp_bound.push(l_bound);
         }
-        Ok(Self {
+        Self {
             potential,
-            nodes,
             asymp_radius,
             asymp_bound,
             lmax,
-        })
+        }
     }
 
     pub(super) fn scratch(&self) -> FieldScratch<R> {
@@ -688,7 +738,7 @@ impl<R: Real> AtomFields<R> {
                 return;
             }
         }
-        let (site, weights) = self.nodes[ia].place_with_slopes(&atom.radial.r, d);
+        let (site, weights) = grid.nodes[ia].place_with_slopes(&atom.radial.r, d);
         crate::atom_centered::angular::harmonics_with_gradient(self.lmax, u, y, dy);
         for (total_out, v) in out.iter_mut().zip(self.potential[ia].chunks_exact(rows)) {
             values_at(v, nlm, &site, value);
@@ -783,34 +833,33 @@ pub fn potentials_at<R: Real>(
         return Err(invalid("a Hartree solve needs one density value per point"));
     }
     let nlm = count(lmax);
-    let (radial_potential, nodes) = solve_radial(grid, lmax, rho, 1, None);
-    let values: Vec<R> = subset
-        .par_chunks(128)
+    let radial_potential = solve_radial(grid, lmax, rho, 1, None);
+    let map = wedge_point_map(grid, lmax, subset);
+    let chunk = 128;
+    let values: Vec<R> = (0..subset.len().div_ceil(chunk))
+        .into_par_iter()
         .flat_map_iter(|block| {
-            let mut y = vec![R::ZERO; nlm];
+            let start = block * chunk;
+            let end = (start + chunk).min(subset.len());
+            let mut y_buf = vec![R::ZERO; nlm];
             let mut value = vec![R::ZERO; nlm];
-            block
-                .iter()
-                .map(|&g| {
-                    let point = grid.points[g];
-                    let mut total = R::ZERO;
-                    for (ia, atom) in grid.atoms.iter().enumerate() {
-                        let delta: [f64; 3] = std::array::from_fn(|k| point[k] - atom.center[k]);
-                        let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
-                            .sqrt();
-                        let u = if d > 0. {
-                            delta.map(|v| R::constant(v / d))
-                        } else {
-                            [R::ZERO, R::ZERO, R::ONE]
-                        };
-                        let site = nodes[ia].place(&atom.radial.r, d);
-                        harmonics(lmax, u, &mut y);
-                        values_at(&radial_potential[ia], nlm, &site, &mut value);
-                        total += contract(&y, &value);
-                    }
-                    total
-                })
-                .collect::<Vec<R>>()
+            let mut out = Vec::with_capacity(end - start);
+            for (idx, &g) in (start..end).zip(&subset[start..end]) {
+                let mut total = R::ZERO;
+                for ia in 0..grid.atoms.len() {
+                    let (site, y) = match map {
+                        Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, &mut y_buf)),
+                        None => {
+                            let (site, _) = locate(grid, ia, g, lmax, &grid.nodes[ia], &mut y_buf);
+                            (site, y_buf.as_slice())
+                        }
+                    };
+                    values_at(&radial_potential[ia], nlm, &site, &mut value);
+                    total += contract(y, &value);
+                }
+                out.push(total);
+            }
+            out
         })
         .collect();
     Ok(values)
@@ -837,8 +886,7 @@ pub fn potential_and_gradient_at_points<R: Real>(
     let nlm_full = count(lmax);
     let lmax_eff = lmax.min(4);
     let nlm = count(lmax_eff);
-    let (radial_potential, nodes) = solve_radial(grid, lmax, rho, 1, None);
-    let nodes: Vec<Vec<R>> = nodes.into_iter().map(|n| n.r).collect();
+    let radial_potential = solve_radial(grid, lmax, rho, 1, None);
     let results: Vec<(f64, [f64; 3])> = (0..np)
         .into_par_iter()
         .map_init(
@@ -864,7 +912,7 @@ pub fn potential_and_gradient_at_points<R: Real>(
                     super::angular::harmonics_with_gradient(lmax_eff, u, y, dy);
                     let nr = atom.radial.len();
                     let dd = R::constant(d_safe);
-                    let site = place(&nodes[ia], &atom.radial.r, d);
+                    let site = grid.nodes[ia].place(&atom.radial.r, d);
                     let hermite_s = if let Place::Between(_, _) = site {
                         let interval = atom
                             .radial
@@ -872,7 +920,7 @@ pub fn potential_and_gradient_at_points<R: Real>(
                             .partition_point(|&v| v <= d)
                             .saturating_sub(1)
                             .min(nr - 2);
-                        Some(hermite(&nodes[ia], interval, dd, true).2)
+                        Some(hermite(&grid.nodes[ia].r, interval, dd, true).2)
                     } else {
                         None
                     };
@@ -945,32 +993,34 @@ pub fn potentials_subset_with<R: Real>(
         return Err(invalid("a Hartree solve needs one density value per point"));
     }
     let nlm = count(lmax);
-    let (radial_potential, nodes) = solve_radial(grid, lmax, rho, nb, screened);
+    let radial_potential = solve_radial(grid, lmax, rho, nb, screened);
+    let map = wedge_point_map(grid, lmax, subset);
     let ns = subset.len();
-    let blocks: Vec<Vec<R>> = subset
-        .par_chunks(128)
+    let chunk = 128;
+    let blocks: Vec<Vec<R>> = (0..ns.div_ceil(chunk))
+        .into_par_iter()
         .map(|block| {
-            let mut result = vec![R::ZERO; nb * block.len()];
-            let mut y = vec![R::ZERO; nlm];
+            let start = block * chunk;
+            let end = (start + chunk).min(ns);
+            let blen = end - start;
+            let mut result = vec![R::ZERO; nb * blen];
+            let mut y_buf = vec![R::ZERO; nlm];
             let mut value = vec![R::ZERO; nlm];
-            for (i, &g) in block.iter().enumerate() {
-                let point = grid.points[g];
+            for (i, &g) in subset[start..end].iter().enumerate() {
+                let idx = start + i;
                 for (ia, atom) in grid.atoms.iter().enumerate() {
-                    let delta: [f64; 3] = std::array::from_fn(|k| point[k] - atom.center[k]);
-                    let d =
-                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
-                    let u = if d > 0. {
-                        delta.map(|v| R::constant(v / d))
-                    } else {
-                        [R::ZERO, R::ZERO, R::ONE]
-                    };
                     let nr = atom.radial.len();
-                    let site = nodes[ia].place(&atom.radial.r, d);
-                    harmonics(lmax, u, &mut y);
+                    let (site, y) = match map {
+                        Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, &mut y_buf)),
+                        None => {
+                            let (site, _) = locate(grid, ia, g, lmax, &grid.nodes[ia], &mut y_buf);
+                            (site, y_buf.as_slice())
+                        }
+                    };
                     let v = &radial_potential[ia];
                     for b in 0..nb {
                         values_at(&v[b * nr * nlm..(b + 1) * nr * nlm], nlm, &site, &mut value);
-                        result[b * block.len() + i] += contract(&y, &value);
+                        result[b * blen + i] += contract(y, &value);
                     }
                 }
             }
@@ -1032,66 +1082,141 @@ fn locate<R: Real>(
 }
 
 /// What the multipole maps need of every (point, atom) pair, which does not depend on the density:
-/// the placement among the atom's radial nodes and the real harmonics of the direction.
-pub(super) struct AtomMap<R> {
-    site: Vec<Place<R>>,
-    /// `[point][lm]`.
-    harmonics: Vec<R>,
+/// the placement among the atom's radial nodes and the real harmonics of the direction (stored in a
+/// single flat [`SpillBuffer`] that stays in RAM up to [`MAP_RAM_CAP`] and spills to a temporary
+/// RAII scratch file up to [`MAP_DISK_CAP`]).
+pub(super) struct PointMap<R: Real> {
+    n_pts: usize,
+    nlm: usize,
+    /// Per atom: radial placements `[ia][idx]`.
+    sites: Vec<Vec<Place<R>>>,
+    /// Flat `[(ia * n_pts + idx) * nlm .. + nlm]` harmonics table (RAM or RAII scratch disk).
+    harmonics: SpillBuffer<R>,
 }
 
-/// [`AtomMap`] of every atom.
-pub(super) struct PointMap<R> {
-    atoms: Vec<AtomMap<R>>,
+impl<R: Real> PointMap<R> {
+    #[inline]
+    fn site(&self, ia: usize, idx: usize) -> Place<R> {
+        self.sites[ia][idx]
+    }
+
+    #[inline]
+    fn harmonics<'a>(&'a self, ia: usize, idx: usize, scratch: &'a mut [R]) -> &'a [R] {
+        let start = (ia * self.n_pts + idx) * self.nlm;
+        if let Some(res) = self.harmonics.resident() {
+            &res[start..start + self.nlm]
+        } else {
+            let _ = self.harmonics.read_range_into(start, scratch);
+            scratch
+        }
+    }
 }
 
-/// The most the kept point maps of a grid may hold, bytes.
-const MAP_BUDGET: usize = 512 << 20;
+/// RAM cap (bytes) for keeping a molecular [`PointMap`] resident in RAM before spilling to disk.
+const MAP_RAM_CAP: usize = 64 << 20;
 
-/// The [`PointMap`] of `grid` up to degree `lmax`, formed on first use and kept with the grid: the
-/// Hartree map of every build of a response or a real-time step reads the same placements and
-/// harmonics (the same values, so the same bits, as forming them each time). `None` when the map
-/// would pass [`MAP_BUDGET`] or the grid already holds the map of another `lmax`: the caller then
-/// forms them as it needs them.
-fn point_map<R: Real>(grid: &Grid<R>, lmax: usize) -> Option<&PointMap<R>> {
+/// Disk cap (bytes) for spilling a large molecular [`PointMap`] to an RAII temporary scratch file.
+const MAP_DISK_CAP: usize = 2usize << 30;
+
+fn build_point_map<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    pts: Option<&[usize]>,
+) -> Option<PointMap<R>> {
+    let n_pts = pts.map_or_else(|| grid.len(), <[usize]>::len);
     let nlm = count(lmax);
-    let bytes = grid.len()
-        * grid.atoms.len()
-        * (nlm * std::mem::size_of::<R>() + std::mem::size_of::<Place<R>>());
-    if bytes > MAP_BUDGET {
+    let n_atoms = grid.atoms.len();
+    let total_floats = n_atoms.checked_mul(n_pts)?.checked_mul(nlm)?;
+    let harm_bytes = total_floats.checked_mul(std::mem::size_of::<R>())?;
+    if harm_bytes > MAP_DISK_CAP {
         return None;
     }
-    let (held, map) = grid.point_map.get_or_init(|| {
-        let n = grid.len();
-        let atoms = (0..grid.atoms.len())
-            .map(|ia| {
-                let nodes = Nodes::<R>::new(&grid.atoms[ia].radial);
-                let parts: Vec<(Vec<Place<R>>, Vec<R>)> = (0..n.div_ceil(1024))
-                    .into_par_iter()
-                    .map(|block| {
-                        let (start, end) = (block * 1024, ((block + 1) * 1024).min(n));
-                        let mut site = Vec::with_capacity(end - start);
-                        let mut harmonic = vec![R::ZERO; (end - start) * nlm];
-                        for g in start..end {
-                            let y = &mut harmonic[(g - start) * nlm..(g - start + 1) * nlm];
-                            site.push(locate(grid, ia, g, lmax, &nodes, y).0);
-                        }
-                        (site, harmonic)
-                    })
-                    .collect();
-                let mut atom = AtomMap {
-                    site: Vec::with_capacity(n),
-                    harmonics: Vec::with_capacity(n * nlm),
-                };
-                for (site, harmonic) in parts {
-                    atom.site.extend(site);
-                    atom.harmonics.extend(harmonic);
-                }
-                atom
-            })
-            .collect();
-        (lmax, PointMap { atoms })
-    });
-    (*held == lmax).then_some(map)
+    let mut writer =
+        SpillBuffer::<R>::create_empty_with_ram_cap(&grid.ctx, total_floats, MAP_RAM_CAP).ok()?;
+    let mut sites = Vec::with_capacity(n_atoms);
+    for ia in 0..n_atoms {
+        let nodes = &grid.nodes[ia];
+        let mut atom_sites = Vec::with_capacity(n_pts);
+        const BLOCK: usize = 1024;
+        for block_start in (0..n_pts).step_by(BLOCK) {
+            let block_end = (block_start + BLOCK).min(n_pts);
+            let blen = block_end - block_start;
+            let pairs: Vec<(Place<R>, Vec<R>)> = (block_start..block_end)
+                .into_par_iter()
+                .map(|idx| {
+                    let g = pts.map_or(idx, |s| s[idx]);
+                    let mut y = vec![R::ZERO; nlm];
+                    let site = locate(grid, ia, g, lmax, nodes, &mut y).0;
+                    (site, y)
+                })
+                .collect();
+            let mut flat = Vec::with_capacity(blen * nlm);
+            for (site, y) in pairs {
+                atom_sites.push(site);
+                flat.extend_from_slice(&y);
+            }
+            let write_start = (ia * n_pts + block_start) * nlm;
+            writer.write_range(write_start, &flat).ok()?;
+        }
+        sites.push(atom_sites);
+    }
+    let harmonics = writer.finish().ok()?;
+    Some(PointMap {
+        n_pts,
+        nlm,
+        sites,
+        harmonics,
+    })
+}
+
+/// The [`PointMap`] of `grid` up to degree `lmax`, formed on first use and kept with the grid
+/// (spilling automatically to an RAII temporary scratch file when larger than [`MAP_RAM_CAP`]).
+fn point_map<R: Real>(grid: &Grid<R>, lmax: usize) -> Option<&PointMap<R>> {
+    let nlm = count(lmax);
+    let harm_bytes = grid
+        .len()
+        .saturating_mul(grid.atoms.len())
+        .saturating_mul(nlm)
+        .saturating_mul(std::mem::size_of::<R>());
+    if harm_bytes > MAP_DISK_CAP {
+        return None;
+    }
+    if let Some((held, map)) = grid.point_map.get() {
+        return (*held == lmax).then_some(map);
+    }
+    let built = build_point_map(grid, lmax, None)?;
+    let _ = grid.point_map.set((lmax, built));
+    grid.point_map
+        .get()
+        .and_then(|(held, map)| (*held == lmax).then_some(map))
+}
+
+/// Builds a [`PointMap`] for an arbitrary subset of grid point indices `pts`, indexed by
+/// position `0..pts.len()` in `pts`.
+fn wedge_point_map<'a, R: Real>(
+    grid: &'a Grid<R>,
+    lmax: usize,
+    pts: &[usize],
+) -> Option<&'a PointMap<R>> {
+    let nlm = count(lmax);
+    let n_sub = pts.len();
+    let harm_bytes = n_sub
+        .saturating_mul(grid.atoms.len())
+        .saturating_mul(nlm)
+        .saturating_mul(std::mem::size_of::<R>());
+    if harm_bytes > MAP_DISK_CAP {
+        return None;
+    }
+    if let Some((held_lmax, held_len, map)) = grid.wedge_point_map.get() {
+        return (*held_lmax == lmax && *held_len == n_sub).then_some(map);
+    }
+    let built = build_point_map(grid, lmax, Some(pts))?;
+    let _ = grid.wedge_point_map.set((lmax, n_sub, built));
+    grid.wedge_point_map
+        .get()
+        .and_then(|(held_lmax, held_len, map)| {
+            (*held_lmax == lmax && *held_len == n_sub).then_some(map)
+        })
 }
 
 /// The most the kept unit responses of a grid may hold, bytes.
@@ -1164,7 +1289,7 @@ pub fn adjoint_potential_sweep<R: Real>(
 /// [`adjoint_potential_sweep`] of `nb` densities (`rho[b * n + g]`, `out` in the same layout):
 /// the placement and the harmonics of a point against an atom are formed once for all of them,
 /// and each density is spread with the same arithmetic as alone.
-pub(super) fn adjoint_batch<R: Real>(
+pub(crate) fn adjoint_batch<R: Real>(
     grid: &Grid<R>,
     lmax: usize,
     rho: &[R],
@@ -1179,34 +1304,41 @@ pub(super) fn adjoint_batch<R: Real>(
     let nlm = count(lmax);
     let sphere = &grid.sphere;
     let na = sphere.weight.len();
-    let mut ylm = vec![R::ZERO; na * nlm];
-    for a in 0..na {
-        harmonics(
-            lmax,
-            sphere.direction[a].map(R::constant),
-            &mut ylm[a * nlm..(a + 1) * nlm],
-        );
-    }
-    // The points the spread runs over with their weights: the whole grid, or the representatives
-    // of the orbits of a point group (their orbit weights).
-    let list: Vec<(usize, R)> = match sweep {
+    let owned_ylm;
+    let ylm: &[R] = match grid.sphere_ylm(lmax) {
+        Some(cached) => cached,
+        None => {
+            let mut tmp = vec![R::ZERO; na * nlm];
+            for a in 0..na {
+                harmonics(
+                    lmax,
+                    sphere.direction[a].map(R::constant),
+                    &mut tmp[a * nlm..(a + 1) * nlm],
+                );
+            }
+            owned_ylm = tmp;
+            &owned_ylm
+        }
+    };
+    let list: Vec<(usize, usize, R)> = match sweep {
         Some(s) => s
             .points
             .iter()
             .copied()
             .zip(s.weight.iter().copied())
+            .enumerate()
+            .map(|(idx, (g, w))| (idx, g, w))
             .collect(),
-        None => (0..n).map(|g| (g, grid.weight[g])).collect(),
+        None => (0..n).map(|g| (g, g, grid.weight[g])).collect(),
     };
     let mut moments: Vec<Vec<Vec<R>>> = (0..nb).map(|_| Vec::new()).collect();
-    let map = if screened.is_none() {
-        point_map(grid, lmax)
-    } else {
-        None
+    let map = match sweep {
+        Some(s) => wedge_point_map(grid, lmax, s.points),
+        None => point_map(grid, lmax),
     };
     for (ia, atom) in grid.atoms.iter().enumerate() {
         let nr = atom.radial.len();
-        let held = Nodes::<R>::new(&atom.radial);
+        let held = &grid.nodes[ia];
         // E^T (W rho): the weighted densities spread over the nodes of this atom.
         let spread: Vec<Vec<R>> = list
             .par_chunks(2048)
@@ -1214,17 +1346,14 @@ pub(super) fn adjoint_batch<R: Real>(
                 let mut t = vec![R::ZERO; nb * nlm * nr];
                 let mut harmonic = vec![R::ZERO; nlm];
                 let mut weighted = vec![R::ZERO; nlm];
-                for &(g, point_weight) in block {
+                for &(idx, g, point_weight) in block {
                     if (0..nb).all(|b| point_weight * rho[b * n + g] == R::ZERO) {
                         continue;
                     }
                     let (site, y) = match map {
-                        Some(map) => (
-                            map.atoms[ia].site[g],
-                            &map.atoms[ia].harmonics[g * nlm..(g + 1) * nlm],
-                        ),
+                        Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, &mut harmonic)),
                         None => {
-                            let (site, _) = locate(grid, ia, g, lmax, &held, &mut harmonic);
+                            let (site, _) = locate(grid, ia, g, lmax, held, &mut harmonic);
                             (site, harmonic.as_slice())
                         }
                     };
@@ -1282,7 +1411,7 @@ pub(super) fn adjoint_batch<R: Real>(
         if let Some(s) = sweep {
             (s.complete)(moments);
         }
-        out.extend(adjoint_tail(grid, lmax, screened, &ylm, moments));
+        out.extend(adjoint_tail(grid, lmax, screened, ylm, moments));
     }
     Ok(out)
 }
@@ -1504,7 +1633,7 @@ pub fn point_potential_gradient<R: Real>(
     let atoms = grid.atoms.len();
     let lmax_eff = lmax.min(4);
     let nlm = count(lmax_eff);
-    let (potential, nodes) = solve_radial(grid, lmax, rho, 1, None);
+    let potential = solve_radial(grid, lmax, rho, 1, None);
     let full = count(lmax);
     let potential: Vec<Vec<R>> = potential
         .iter()
@@ -1520,7 +1649,6 @@ pub fn point_potential_gradient<R: Real>(
             out
         })
         .collect();
-    let nodes: Vec<Vec<R>> = nodes.into_iter().map(|n| n.r).collect();
     // The gradient of atom `a`'s potential at the displacement `r` from it.
     let gradient = |a: usize, r: [f64; 3], y: &mut [R], dy: &mut [Vec<R>; 3]| -> [f64; 3] {
         let atom = &grid.atoms[a];
@@ -1530,7 +1658,7 @@ pub fn point_potential_gradient<R: Real>(
         super::angular::harmonics_with_gradient(lmax_eff, u, y, dy);
         let nr = atom.radial.len();
         let dd = R::constant(d_safe);
-        let site = place(&nodes[a], &atom.radial.r, dist);
+        let site = grid.nodes[a].place(&atom.radial.r, dist);
         let slopes = if let Place::Between(_, _) = site {
             let interval = atom
                 .radial
@@ -1538,7 +1666,7 @@ pub fn point_potential_gradient<R: Real>(
                 .partition_point(|&v| v <= dist)
                 .saturating_sub(1)
                 .min(nr - 2);
-            Some(hermite(&nodes[a], interval, dd, true).2)
+            Some(hermite(&grid.nodes[a].r, interval, dd, true).2)
         } else {
             None
         };

@@ -153,12 +153,15 @@ fn projection_strain<R: PeriodicReal>(
     Ok(out)
 }
 
-/// The projector term of the strain. A spinor's two components each take the scalar projectors'
-/// term; its spin-orbit projectors and DFT+U operator add theirs.
-fn projector_term<R: PeriodicReal>(c: &Converged<'_, R>, f: &Frozen<R>) -> Result<Tensor<R>> {
+/// The projector term of the strain, reusing precomputed per-k scalar `proj_strain[k]` across
+/// spin channels and exact exchange.
+fn projector_term<R: PeriodicReal>(
+    c: &Converged<'_, R>,
+    f: &Frozen<R>,
+    proj_strain: &[Vec<DMatrix<Complex<R>>>],
+) -> Result<Tensor<R>> {
     let ctx = &c.medium.context;
     let spinor = c.medium.spinor;
-    let columns = column_tables(c.setup, c.tables)?;
     let so_columns = if spinor && c.spin_orbit.is_some() {
         spin_orbit_tables(c.setup, c.tables)?
     } else {
@@ -171,11 +174,10 @@ fn projector_term<R: PeriodicReal>(c: &Converged<'_, R>, f: &Frozen<R>) -> Resul
         let parts = components(vector, spinor);
         let (waves, bands) = (parts[0].nrows(), vector.ncols());
         let p = c.setup.projectors.len();
-        let held_columns = p + so_columns.len();
         let _held = ctx.reserve(
             9usize
                 .saturating_mul(waves)
-                .saturating_mul(held_columns)
+                .saturating_mul(so_columns.len())
                 .saturating_mul(std::mem::size_of::<Complex<R>>()),
         )?;
         let amplitudes: Vec<DMatrix<Complex<R>>> = parts
@@ -197,7 +199,7 @@ fn projector_term<R: PeriodicReal>(c: &Converged<'_, R>, f: &Frozen<R>) -> Resul
                 *to += extra;
             }
         }
-        let strain = projection_strain(c, &c.setup.projectors, &columns, k)?;
+        let strain = &proj_strain[k];
         // The spin-orbit projectors, their strain and `W` applied to their amplitudes.
         let so = match c.spin_orbit.filter(|_| spinor) {
             Some(term) => {
@@ -240,19 +242,18 @@ fn projector_term<R: PeriodicReal>(c: &Converged<'_, R>, f: &Frozen<R>) -> Resul
     Ok(out)
 }
 
-/// The strain derivative of the exact exchange of a screened hybrid at the fixed coefficients: the
-/// grid pairs, the kernel and the shapes of [`super::exchange::stress`] with the nine `(dP / d eps)^+ c`
-/// of every state.
+/// The strain derivative of the exact exchange of a screened hybrid at the fixed coefficients,
+/// reusing the precomputed per-k `proj_strain[k]`.
 fn exchange_term<R: PeriodicReal>(
     c: &Converged<'_, R>,
     f: &Frozen<R>,
+    proj_strain: &[Vec<DMatrix<Complex<R>>>],
     fft: &mut Fft3<R>,
 ) -> Result<Tensor<R>> {
-    let columns = column_tables(c.setup, c.tables)?;
     let nk = c.medium.points.len();
     let mut strain = Vec::with_capacity(f.vectors.len());
     for (t, vector) in f.vectors.iter().enumerate() {
-        let moved = projection_strain(c, &c.setup.projectors, &columns, t % nk)?;
+        let moved = &proj_strain[t % nk];
         let components = if c.medium.spinor { 2 } else { 1 };
         strain.push(
             moved
@@ -273,15 +274,11 @@ fn exchange_term<R: PeriodicReal>(
     )
 }
 
-/// The short-range local potential: its `t'` term at fixed node values, and the node variation
-/// of the density against `v_ee + v_xc + v_sr`.
-fn local_term<R: PeriodicReal>(
-    c: &Converged<'_, R>,
-    f: &Frozen<R>,
-    fft: &mut Fft3<R>,
-) -> Result<Tensor<R>> {
+/// The short-range local potential: its `t'` term at fixed node values (reusing `f.density_g`
+/// directly without re-FFTing `total_rho`), and the node variation of the density against
+/// `v_ee + v_xc + v_sr`.
+fn local_term<R: PeriodicReal>(c: &Converged<'_, R>, f: &Frozen<R>) -> Result<Tensor<R>> {
     let setup = c.setup;
-    let ctx = &c.medium.context;
     let shape = setup.grid.index.shape();
     let total = setup.grid.index.points();
     let volume = setup.lattice.determinant().abs();
@@ -290,14 +287,10 @@ fn local_term<R: PeriodicReal>(
         .try_inverse()
         .ok_or_else(|| invalid("singular crystal lattice matrix"))?;
     let reciprocal = 2. * PI * inverse.transpose();
-    let mut spectrum = ctx.allocate::<Complex<R>>(total)?;
     let spins = c.medium.spins;
     let total_rho = total_density(c.density, spins, total);
-    for (to, &rho) in spectrum.as_mut_slice().iter_mut().zip(&total_rho) {
-        *to = Complex::new(rho, R::ZERO);
-    }
-    fft.transform(spectrum.as_mut_slice(), false)?;
     let dv = R::constant(c.medium.grid.index.dv());
+    let phase = c.medium.phase.as_slice();
     let mut out = zero::<R>();
     let mut at = 0;
     for ix in 0..shape[0] {
@@ -310,7 +303,7 @@ fn local_term<R: PeriodicReal>(
                         frequency(iz, shape[2]),
                     );
                 let length = g.norm();
-                let density = spectrum.as_slice()[at].conj();
+                let density_dv = f.density_g[at].conj() * phase[at];
                 at += 1;
                 if length < 1e-12 {
                     continue;
@@ -327,7 +320,7 @@ fn local_term<R: PeriodicReal>(
                         for b in 0..3 {
                             let d = value * (-g[a] * g[b]);
                             let d = Complex::new(R::constant(d.re), R::constant(d.im));
-                            out[a][b] += (density * d).re * dv;
+                            out[a][b] += (density_dv * d).re;
                         }
                     }
                 }
@@ -503,10 +496,12 @@ fn spinor_kinetic_density_term<R: PeriodicReal>(
 }
 
 /// `g_ab = dF / d eps_ab` of the converged state at the fixed plane-wave set, symmetrized to the
-/// stress `sigma_ab = (g_ab + g_ba) / (2 Omega)` (Hartree per Bohr^3).
+/// stress `sigma_ab = (g_ab + g_ba) / (2 Omega)` (Hartree per Bohr^3), reusing a shared
+/// [`Geometry`] when both forces and stress are evaluated.
 pub(super) fn stress<R: PeriodicReal>(
     c: &Converged<'_, R>,
     f: &Frozen<R>,
+    geometry: &Geometry,
     fft: &mut Fft3<R>,
 ) -> Result<Tensor<R>>
 where
@@ -515,6 +510,7 @@ where
     let (setup, medium) = (c.setup, c.medium);
     let ctx = &medium.context;
     let n = medium.grid.index.points();
+    let nk = medium.points.len();
     let mut g = kinetic_term(c, f)?;
     let mut add = |term: &Tensor<R>| {
         for a in 0..3 {
@@ -523,19 +519,25 @@ where
             }
         }
     };
-    add(&projector_term(c, f)?);
-    add(&local_term(c, f, fft)?);
+    // Precompute scalar projector strain matrices once per k-point (shared across spins and
+    // exact exchange).
+    let columns = column_tables(setup, c.tables)?;
+    let proj_strain: Vec<Vec<DMatrix<Complex<R>>>> = (0..nk)
+        .map(|k| projection_strain(c, &setup.projectors, &columns, k))
+        .collect::<Result<_>>()?;
+    add(&projector_term(c, f, &proj_strain)?);
+    add(&local_term(c, f)?);
     add(&kinetic_density_term(c, f, fft)?);
     if mandacaru_models::functional(&medium.functional)?
         .screened_exchange
         .is_some()
     {
-        add(&exchange_term(c, f, fft)?);
+        add(&exchange_term(c, f, &proj_strain, fft)?);
     }
+    drop(proj_strain);
 
     // The electrostatics, the dense sums, the constants and the exchange-correlation: the orbital
     // crystal's strain terms.
-    let geometry = Geometry::new(setup, medium)?;
     let cores = geometry.cores();
     let net_charge =
         geometry.atoms().iter().map(|a| a.charge).sum::<f64>() - medium.electrons.report();

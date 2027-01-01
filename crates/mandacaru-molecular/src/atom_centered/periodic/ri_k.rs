@@ -12,7 +12,7 @@
 use super::{ewald::GCUT, exchange::madelung, ri::METRIC_FLOOR, solid::Solid};
 use crate::atom_centered::{engine::column_scaled, ri::inverse_root_above};
 use crate::{invalid, real::MolecularReal};
-use mandacaru_math::{gemm::real_product, Result};
+use mandacaru_math::{gemm::real_product, Context, Result, SpillBuffer};
 use nalgebra::DMatrix;
 use num_complex::Complex;
 use std::sync::Arc;
@@ -22,10 +22,103 @@ type Matrix<R> = DMatrix<Complex<R>>;
 /// The real and imaginary parts of values at the points.
 type Planes<R> = (DMatrix<R>, DMatrix<R>);
 
+/// Maximum total resident RAM (bytes) kept across all cached `WaveTables` `phi_w` planes before
+/// newly built `q`-point tables automatically spill to RAII temporary scratch files on disk.
+const WAVE_PHI_TOTAL_RAM_CAP: usize = 128 << 20;
+
+/// Complex `(re, im)` `naux x n` matrix pair stored in RAM when total wave-table footprint is
+/// within [`WAVE_PHI_TOTAL_RAM_CAP`], or spilled to RAII temporary scratch files on disk (deleted
+/// automatically on `Drop`) for dense k-meshes.
+pub(super) enum SpillPlanes<R: MolecularReal> {
+    Resident(DMatrix<R>, DMatrix<R>),
+    Archived {
+        naux: usize,
+        n: usize,
+        re: SpillBuffer<R>,
+        im: SpillBuffer<R>,
+    },
+}
+
+impl<R: MolecularReal> SpillPlanes<R> {
+    pub(super) fn resident(re: DMatrix<R>, im: DMatrix<R>) -> Self {
+        Self::Resident(re, im)
+    }
+
+    pub(super) fn new(
+        ctx: &Context,
+        re: DMatrix<R>,
+        im: DMatrix<R>,
+        spill_to_disk: bool,
+    ) -> Result<Self> {
+        if !spill_to_disk {
+            return Ok(Self::Resident(re, im));
+        }
+        let (naux, n) = re.shape();
+        let re_vec: Vec<R> = re.data.into();
+        let im_vec: Vec<R> = im.data.into();
+        let re_buf = SpillBuffer::from_vec_with_ram_cap(ctx, re_vec, 0)?;
+        let im_buf = SpillBuffer::from_vec_with_ram_cap(ctx, im_vec, 0)?;
+        Ok(Self::Archived {
+            naux,
+            n,
+            re: re_buf,
+            im: im_buf,
+        })
+    }
+
+    pub(super) fn nrows(&self) -> usize {
+        match self {
+            Self::Resident(re, _) => re.nrows(),
+            Self::Archived { naux, .. } => *naux,
+        }
+    }
+
+    /// Borrows `(re, im)` directly when resident, or loads temporarily from scratch disk when
+    /// archived (dropping the temporary RAM copy immediately after `f` returns).
+    pub(super) fn with_planes<T>(&self, f: impl FnOnce(&DMatrix<R>, &DMatrix<R>) -> T) -> T {
+        match self {
+            Self::Resident(re, im) => f(re, im),
+            Self::Archived { naux, n, re, im } => {
+                let mut re_v = vec![R::ZERO; naux * n];
+                let mut im_v = vec![R::ZERO; naux * n];
+                let _ = re.read_range_into(0, &mut re_v);
+                let _ = im.read_range_into(0, &mut im_v);
+                let m_re = DMatrix::from_vec(*naux, *n, re_v);
+                let m_im = DMatrix::from_vec(*naux, *n, im_v);
+                f(&m_re, &m_im)
+            }
+        }
+    }
+
+    /// Loads only columns `first..first + width` (for chunked local-RI contractions without
+    /// materializing the full `naux x n` matrix when spilled to disk).
+    pub(super) fn columns(&self, first: usize, width: usize) -> (DMatrix<R>, DMatrix<R>) {
+        match self {
+            Self::Resident(re, im) => (
+                re.columns(first, width).into_owned(),
+                im.columns(first, width).into_owned(),
+            ),
+            Self::Archived { naux, re, im, .. } => {
+                let start = first * naux;
+                let len = width * naux;
+                let mut re_v = vec![R::ZERO; len];
+                let mut im_v = vec![R::ZERO; len];
+                let _ = re.read_range_into(start, &mut re_v);
+                let _ = im.read_range_into(start, &mut im_v);
+                (
+                    DMatrix::from_vec(*naux, width, re_v),
+                    DMatrix::from_vec(*naux, width, im_v),
+                )
+            }
+        }
+    }
+}
+
 /// The auxiliary functions at one wave vector, at the grid points, and what the exchange needs.
-pub(super) struct WaveTables<R> {
-    /// `w_g Phi_P(g)` (`Phi_P = K_q chi^q_P`; `naux x points`, real and imaginary parts).
-    pub phi_w: (DMatrix<R>, DMatrix<R>),
+pub(super) struct WaveTables<R: MolecularReal> {
+    /// `w_g Phi_P(g)` (`Phi_P = K_q chi^q_P`; `naux x points`, real and imaginary parts,
+    /// automatically spilled to RAII scratch disk for large k-meshes).
+    pub phi_w: SpillPlanes<R>,
     /// `R` with `R R^dagger = V^-1` (`naux x rank`).
     pub root: (DMatrix<R>, DMatrix<R>),
     /// The Hermitian metric `V` (empty for the Gamma tables, whose metric is in [`super::ri`]).
@@ -36,7 +129,7 @@ pub(super) struct WaveTables<R> {
 }
 
 /// The tables of the pair densities at one wave vector: the Gamma ones (real), or a wave's.
-pub(super) enum PairTables<'a, R> {
+pub(super) enum PairTables<'a, R: MolecularReal> {
     Gamma {
         phi_w: &'a DMatrix<R>,
         root: &'a DMatrix<R>,
@@ -90,16 +183,18 @@ impl<R: MolecularReal> Solid<R> {
         self.mesh_hole().0
     }
 
-    /// [`Self::mesh_madelung`] and its strain derivative (per electron).
+    /// [`Self::mesh_madelung`] and its strain derivative (per electron), cached once per solid.
     pub(super) fn mesh_hole(&self) -> (f64, [[f64; 3]; 3]) {
-        let n = self.mesh_of();
-        let cell = self
-            .grid
-            .cell
-            .scaled(n)
-            .expect("the supercell of a cell is a cell");
-        let gvectors = cell.half_space(GCUT);
-        madelung(&cell, &gvectors)
+        *self.mesh_hole_cache.get_or_init(|| {
+            let n = self.mesh_of();
+            let cell = self
+                .grid
+                .cell
+                .scaled(n)
+                .expect("the supercell of a cell is a cell");
+            let gvectors = cell.half_space(GCUT);
+            madelung(&cell, &gvectors)
+        })
     }
 
     /// The tables of the wave vector `fraction` (reduced to the first zone), built once per
@@ -126,12 +221,25 @@ impl<R: MolecularReal> Solid<R> {
             .stage("exact-exchange factors (periodic density fit, k mesh)");
         let es = self.exchange_es(omega);
         let (n, naux) = (self.grid.len(), fit.orbitals.len());
-        let _memory = self.ctx.reserve(10 * naux * n * std::mem::size_of::<R>())?;
+        let plane_bytes = 2usize
+            .saturating_mul(naux)
+            .saturating_mul(n)
+            .saturating_mul(std::mem::size_of::<R>());
+        let existing_waves = fit.waves.lock().map_or(0, |h| h.len());
+        let ram_cap = WAVE_PHI_TOTAL_RAM_CAP.min(self.ctx.memory_limit() / 4);
+        let spill = existing_waves.saturating_add(1).saturating_mul(plane_bytes) > ram_cap;
+        let _memory = self.ctx.reserve(if spill {
+            plane_bytes
+        } else {
+            2usize.saturating_mul(plane_bytes)
+        })?;
         let (phi, (a, b)) = self.wave_potentials(es, q)?;
-        let phi_w = (
+        let phi_w = SpillPlanes::new(
+            &self.ctx,
             column_scaled(&phi.0, &self.weight),
             column_scaled(&phi.1, &self.weight),
-        );
+            spill,
+        )?;
         if fit.local {
             let local =
                 super::ri_local_k::local_blocks_complex(&a, &b, &fit.atom, self.grid.rules.len())?;
@@ -208,9 +316,12 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 PairTables::Wave(t) => {
                     // T = Phi_w^dagger rho and B = R^dagger T.
-                    let (pr, pi) = (&t.phi_w.0, &t.phi_w.1);
-                    let tre = real_product(pr, &re) + real_product(pi, &im);
-                    let tim = real_product(pr, &im) - real_product(pi, &re);
+                    let (tre, tim) = t.phi_w.with_planes(|pr, pi| {
+                        (
+                            real_product(pr, &re) + real_product(pi, &im),
+                            real_product(pr, &im) - real_product(pi, &re),
+                        )
+                    });
                     let (rr, ri) = (t.root.0.transpose(), t.root.1.transpose());
                     (
                         real_product(&rr, &tre) + real_product(&ri, &tim),

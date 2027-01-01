@@ -168,12 +168,52 @@ impl<'a, R: Real> Augmentation<'a, R> {
     /// `T_a(G) = hat_a(Q) e^{+i G.r0} / dv`, `(channels, n)` row-major, for the pairs of two
     /// points whose wave vectors differ by `k_diff = q - k`. `Q` is the box vector of the grid
     /// index shifted by `k_diff` and wrapped into the FFT box, as the kernel's `Q` is; `G` is
-    /// that `Q` minus `k_diff`. Rows are built in blocks reserved from the context.
-    ///
-    /// The shapes are a table of the geometry: each block is built in float64 (the transform, the
-    /// origin phase) and rounded once to the scalar of the crystal as it is stored.
-    pub fn pair_shapes(&self, c: &Crystal<R>, k_diff: [f64; 3]) -> Result<Buffer<Complex<R>>> {
-        self.shape_rows(c, k_diff, None)
+    /// that `Q` minus `k_diff`. Rows are built in blocks reserved from the context and cached on
+    /// `c.pair_shapes_cache` (spilling automatically to RAII temporary scratch files when total
+    /// cached shapes exceed 128 MiB).
+    pub fn pair_shapes(&self, c: &Crystal<R>, k_diff: [f64; 3]) -> Result<Buffer<Complex<R>>>
+    where
+        R: crate::real::PeriodicReal,
+    {
+        const PAIR_SHAPES_RAM_CAP: usize = 128 << 20;
+        let key = k_diff.map(|v| (v * 1e9).round() as i64);
+        if let Ok(cache) = c.pair_shapes_cache.lock() {
+            if let Some(samples) = cache.get(&key) {
+                let len = samples.len();
+                let mut out = c.context.allocate::<Complex<R>>(len)?;
+                if let Some(res) = R::resident(samples) {
+                    out.as_mut_slice().copy_from_slice(res);
+                } else {
+                    let _ = R::rows(samples, 0, out.as_mut_slice())?;
+                }
+                return Ok(out);
+            }
+        }
+        let out = self.shape_rows(c, k_diff, None)?;
+        let len = out.as_slice().len();
+        if len > 0 {
+            let entry_bytes = len.saturating_mul(std::mem::size_of::<Complex<R>>());
+            let ram_cap = PAIR_SHAPES_RAM_CAP.min(c.context.memory_limit() / 4);
+            let existing = c.pair_shapes_cache.lock().map_or(0, |m| m.len());
+            let spill = existing.saturating_add(1).saturating_mul(entry_bytes) > ram_cap;
+            let stored = if spill {
+                R::archived(&c.context, out.as_slice()).ok()
+            } else {
+                match c.context.allocate::<Complex<R>>(len) {
+                    Ok(mut copy) => {
+                        copy.as_mut_slice().copy_from_slice(out.as_slice());
+                        Some(R::stored(copy))
+                    }
+                    Err(_) => R::archived(&c.context, out.as_slice()).ok(),
+                }
+            };
+            if let (Some(samples), Ok(mut cache)) = (stored, c.pair_shapes_cache.lock()) {
+                cache
+                    .entry(key)
+                    .or_insert_with(|| std::sync::Arc::new(samples));
+            }
+        }
+        Ok(out)
     }
 
     /// `dT_a/dR_{atom(a)}^axis = -i Q_axis T_a`: the derivative of [`Augmentation::pair_shapes`]

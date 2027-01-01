@@ -4,9 +4,12 @@
 //!
 //! [`BlochTable`] evaluates Bloch sums on demand in small point chunks from the real-space
 //! orbitals so multi-k calculations never materialize all `nk x 8 x m x n` dense arrays at once.
-use super::{grid::PeriodicGrid, lattice::KPoint};
+use super::{
+    grid::PeriodicGrid,
+    lattice::{KPoint, Translation},
+};
 use crate::atom_centered::engine::column_scaled;
-use mandacaru_basis::{Basis, Orbital, RadialMemo};
+use mandacaru_basis::{shell::AtomShells, Basis, Orbital, RadialMemo};
 use mandacaru_math::{
     gemm::{quadrature_product, quadrature_product_in, real_product},
     Context, Result,
@@ -202,11 +205,39 @@ pub struct BlochTable<R: GridReal> {
     atom_centers: Vec<[f64; 3]>,
     radius: Vec<f64>,
     largest: Vec<f64>,
+    pub(super) atom_shells: Vec<AtomShells>,
+    pub(super) atom_translations: Vec<Vec<Translation>>,
+    atom_phases: Vec<Vec<Vec<(R, R)>>>,
     kpoints: Vec<KPoint>,
     complex: Vec<bool>,
     cache: Vec<OnceLock<Arc<Bloch<R>>>>,
     cache_allowed: bool,
     dense_bytes: usize,
+}
+
+/// Computes the tight bounding sphere `(center, radius)` of `points`.
+fn points_bounding_sphere(points: &[[f64; 3]]) -> ([f64; 3], f64) {
+    if points.is_empty() {
+        return ([0.0; 3], 0.0);
+    }
+    let inv = 1.0 / points.len() as f64;
+    let mut c = [0.0_f64; 3];
+    for p in points {
+        c[0] += p[0];
+        c[1] += p[1];
+        c[2] += p[2];
+    }
+    c[0] *= inv;
+    c[1] *= inv;
+    c[2] *= inv;
+    let mut r2 = 0.0_f64;
+    for p in points {
+        let d2 = (p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2);
+        if d2 > r2 {
+            r2 = d2;
+        }
+    }
+    (c, r2.sqrt())
 }
 
 impl<R: GridReal> BlochTable<R> {
@@ -228,6 +259,45 @@ impl<R: GridReal> BlochTable<R> {
             .iter()
             .map(|orbs| orbs.iter().map(|&o| radius[o]).fold(0., f64::max))
             .collect();
+        let atom_shells = mandacaru_basis::shell::group_by_atom(orbitals, atoms, &atom_centers);
+        let (p_center, p_radius) = points_bounding_sphere(&grid.points);
+        let atom_translations: Vec<Vec<Translation>> = (0..atoms)
+            .map(|at| {
+                if by_atom[at].is_empty() || !largest[at].is_finite() || largest[at] <= 0.0 {
+                    vec![]
+                } else {
+                    let center = atom_shells[at].center;
+                    let delta = [
+                        p_center[0] - center[0],
+                        p_center[1] - center[1],
+                        p_center[2] - center[2],
+                    ];
+                    grid.cell
+                        .translations_around(delta, p_radius + largest[at] + 1e-6)
+                }
+            })
+            .collect();
+        let atom_phases: Vec<Vec<Vec<(R, R)>>> = (0..atoms)
+            .map(|at| {
+                kpoints
+                    .iter()
+                    .map(|kp| {
+                        let frac = kp.fraction;
+                        atom_translations[at]
+                            .iter()
+                            .map(|t| {
+                                let angle = 2.
+                                    * PI
+                                    * (frac[0] * t.n[0] as f64
+                                        + frac[1] * t.n[1] as f64
+                                        + frac[2] * t.n[2] as f64);
+                                (R::constant(angle.cos()), R::constant(angle.sin()))
+                            })
+                            .collect()
+                    })
+                    .collect()
+            })
+            .collect();
         let complex: Vec<bool> = kpoints.iter().map(is_complex).collect();
         let m = orbitals.len();
         let n = grid.len();
@@ -244,6 +314,9 @@ impl<R: GridReal> BlochTable<R> {
             atom_centers,
             radius,
             largest,
+            atom_shells,
+            atom_translations,
+            atom_phases,
             kpoints: kpoints.to_vec(),
             complex,
             cache,
@@ -277,7 +350,8 @@ impl<R: GridReal> BlochTable<R> {
         }
     }
 
-    /// Evaluates real-space orbitals once for every point index in `pts`.
+    /// Evaluates real-space orbitals once for every point index in `pts` using shell-grouped
+    /// simultaneous `(value, gradient)` evaluation and precomputed candidate translations.
     pub fn eval_real(
         &self,
         grid: &PeriodicGrid<R>,
@@ -290,42 +364,43 @@ impl<R: GridReal> BlochTable<R> {
         let mut memo = RadialMemo::<R>::default();
         for (col, &g) in pts.iter().enumerate() {
             let p = grid.points[g];
-            for (at, orbs) in self.by_atom.iter().enumerate() {
-                if orbs.is_empty() {
+            for (at, shells) in self.atom_shells.iter().enumerate() {
+                if self.by_atom[at].is_empty() {
                     continue;
                 }
-                let center = self.atom_centers[at];
-                let delta: [f64; 3] = std::array::from_fn(|k| p[k] - center[k]);
-                for t in grid.cell.translations_around(delta, self.largest[at]) {
-                    let q: [f64; 3] = std::array::from_fn(|k| p[k] - t.vector[k]);
-                    let mut tid: Option<u32> = None;
-                    for &o in orbs {
-                        let orbital = &self.orbitals[o];
-                        let d2: f64 = (0..3).map(|k| (q[k] - orbital.center[k]).powi(2)).sum();
-                        if d2 > self.radius[o] * self.radius[o] {
-                            continue;
-                        }
-                        let trans = *tid.get_or_insert_with(|| {
-                            *trans_map.entry(t.n).or_insert_with(|| {
-                                let id = translations.len() as u32;
-                                translations.push(t.n);
-                                id
-                            })
-                        });
-                        let v = orbital.evaluate_from_in(q, &mut memo);
-                        let val = if need_gradient {
-                            let gr = orbital.gradient_from_in(q, &mut memo);
-                            [v, gr[0], gr[1], gr[2]]
-                        } else {
-                            [v, R::ZERO, R::ZERO, R::ZERO]
-                        };
-                        entries.push(RealEntry {
-                            col: col as u32,
-                            orb: o as u32,
-                            trans,
-                            val,
-                        });
+                let center = shells.center;
+                let max_r2 = shells.max_radius * shells.max_radius;
+                for t in &self.atom_translations[at] {
+                    let q = [p[0] - t.vector[0], p[1] - t.vector[1], p[2] - t.vector[2]];
+                    let d2 = (q[0] - center[0]).powi(2)
+                        + (q[1] - center[1]).powi(2)
+                        + (q[2] - center[2]).powi(2);
+                    if d2 > max_r2 {
+                        continue;
                     }
+                    let mut tid: Option<u32> = None;
+                    shells.evaluate_into(
+                        &self.orbitals,
+                        q,
+                        d2,
+                        need_gradient,
+                        &mut memo,
+                        |o, val| {
+                            let trans = *tid.get_or_insert_with(|| {
+                                *trans_map.entry(t.n).or_insert_with(|| {
+                                    let id = translations.len() as u32;
+                                    translations.push(t.n);
+                                    id
+                                })
+                            });
+                            entries.push(RealEntry {
+                                col: col as u32,
+                                orb: o as u32,
+                                trans,
+                                val,
+                            });
+                        },
+                    );
                 }
             }
         }
@@ -334,6 +409,136 @@ impl<R: GridReal> BlochTable<R> {
             need_gradient,
             translations,
             entries,
+        }
+    }
+
+    /// Fused real-space evaluation and k-point phase projection directly into reusable per-thread
+    /// `bufs` (one [`Bloch`] per entry of `ks`), avoiding any intermediate `RealEntry` allocation,
+    /// `HashMap` lookup, or per-point `translations_around` call.
+    pub fn eval_k_subset(
+        &self,
+        grid: &PeriodicGrid<R>,
+        pts: &[usize],
+        ks: &[usize],
+        need_gradient: bool,
+        bufs: &mut Vec<Bloch<R>>,
+        orb_scratch: &mut Vec<(usize, [R; 4])>,
+    ) {
+        let m = self.orbitals.len();
+        let n = pts.len();
+        if bufs.len() != ks.len() {
+            bufs.clear();
+            bufs.reserve(ks.len());
+            for &ik in ks {
+                bufs.push(Bloch::zeros(
+                    self.kpoints[ik].fraction,
+                    m,
+                    n,
+                    self.complex[ik],
+                    need_gradient,
+                ));
+            }
+        } else {
+            for (buf, &ik) in bufs.iter_mut().zip(ks) {
+                let complex = self.complex[ik];
+                if buf.value.re.nrows() != m
+                    || buf.value.re.ncols() != n
+                    || buf.value.im.is_some() != complex
+                    || (need_gradient && buf.gradient[0].re.ncols() != n)
+                {
+                    *buf = Bloch::zeros(self.kpoints[ik].fraction, m, n, complex, need_gradient);
+                } else {
+                    buf.fraction = self.kpoints[ik].fraction;
+                    buf.clear();
+                }
+            }
+        }
+        let mut memo = RadialMemo::<R>::default();
+        for (col, &g) in pts.iter().enumerate() {
+            let p = grid.points[g];
+            let base = col * m;
+            for (at, shells) in self.atom_shells.iter().enumerate() {
+                if self.by_atom[at].is_empty() {
+                    continue;
+                }
+                let center = shells.center;
+                let max_r2 = shells.max_radius * shells.max_radius;
+                let phases_at = &self.atom_phases[at];
+                for (ti, t) in self.atom_translations[at].iter().enumerate() {
+                    let q = [p[0] - t.vector[0], p[1] - t.vector[1], p[2] - t.vector[2]];
+                    let d2 = (q[0] - center[0]).powi(2)
+                        + (q[1] - center[1]).powi(2)
+                        + (q[2] - center[2]).powi(2);
+                    if d2 > max_r2 {
+                        continue;
+                    }
+                    orb_scratch.clear();
+                    shells.evaluate_into(
+                        &self.orbitals,
+                        q,
+                        d2,
+                        need_gradient,
+                        &mut memo,
+                        |o, val| orb_scratch.push((o, val)),
+                    );
+                    if orb_scratch.is_empty() {
+                        continue;
+                    }
+                    if need_gradient {
+                        for (buf, &ik) in bufs.iter_mut().zip(ks) {
+                            let (c, s) = phases_at[ik][ti];
+                            let vr = buf.value.re.as_mut_slice();
+                            let [g0, g1, g2] = &mut buf.gradient;
+                            let (g0r, g1r, g2r) = (
+                                g0.re.as_mut_slice(),
+                                g1.re.as_mut_slice(),
+                                g2.re.as_mut_slice(),
+                            );
+                            if let Some(vi) = buf.value.im.as_mut().map(|x| x.as_mut_slice()) {
+                                let g0i = g0.im.as_mut().unwrap().as_mut_slice();
+                                let g1i = g1.im.as_mut().unwrap().as_mut_slice();
+                                let g2i = g2.im.as_mut().unwrap().as_mut_slice();
+                                for &(o, val) in orb_scratch.iter() {
+                                    let idx = base + o;
+                                    vr[idx] += c * val[0];
+                                    g0r[idx] += c * val[1];
+                                    g1r[idx] += c * val[2];
+                                    g2r[idx] += c * val[3];
+                                    vi[idx] += s * val[0];
+                                    g0i[idx] += s * val[1];
+                                    g1i[idx] += s * val[2];
+                                    g2i[idx] += s * val[3];
+                                }
+                            } else {
+                                for &(o, val) in orb_scratch.iter() {
+                                    let idx = base + o;
+                                    vr[idx] += c * val[0];
+                                    g0r[idx] += c * val[1];
+                                    g1r[idx] += c * val[2];
+                                    g2r[idx] += c * val[3];
+                                }
+                            }
+                        }
+                    } else {
+                        for (buf, &ik) in bufs.iter_mut().zip(ks) {
+                            let (c, s) = phases_at[ik][ti];
+                            let vr = buf.value.re.as_mut_slice();
+                            if let Some(vi) = buf.value.im.as_mut().map(|x| x.as_mut_slice()) {
+                                for &(o, val) in orb_scratch.iter() {
+                                    let idx = base + o;
+                                    vr[idx] += c * val[0];
+                                    vi[idx] += s * val[0];
+                                }
+                            } else {
+                                for &(o, val) in orb_scratch.iter() {
+                                    let idx = base + o;
+                                    vr[idx] += c * val[0];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -491,16 +696,10 @@ impl<R: GridReal> BlochTable<R> {
         pts: &[usize],
         need_gradient: bool,
     ) -> Bloch<R> {
-        let real = self.eval_real(grid, pts, need_gradient);
-        let mut buf = Bloch::zeros(
-            self.kpoints[ik].fraction,
-            self.orbitals.len(),
-            pts.len(),
-            self.complex[ik],
-            need_gradient,
-        );
-        self.project_k(&real, ik, &mut buf);
-        buf
+        let mut bufs = Vec::with_capacity(1);
+        let mut scratch = Vec::with_capacity(self.orbitals.len());
+        self.eval_k_subset(grid, pts, &[ik], need_gradient, &mut bufs, &mut scratch);
+        bufs.pop().unwrap()
     }
 
     /// The functions of k-point `ik` at the points of `grid`, any set of points: nothing is
@@ -596,7 +795,7 @@ fn build_single_k_unreserved<R: GridReal>(
     orbitals: &[Orbital],
     by_atom: &[Vec<usize>],
     atom_centers: &[[f64; 3]],
-    radius: &[f64],
+    _radius: &[f64],
     largest: &[f64],
     grid: &PeriodicGrid<R>,
     k: &KPoint,
@@ -633,7 +832,41 @@ fn build_single_k_unreserved<R: GridReal>(
 
     let step = (CHUNK * m).max(1);
     if m > 0 && n > 0 {
+        let atom_shells =
+            mandacaru_basis::shell::group_by_atom(orbitals, by_atom.len(), atom_centers);
+        let (p_center, p_radius) = points_bounding_sphere(&grid.points);
+        let atom_translations: Vec<Vec<Translation>> = (0..by_atom.len())
+            .map(|at| {
+                if by_atom[at].is_empty() || !largest[at].is_finite() || largest[at] <= 0.0 {
+                    vec![]
+                } else {
+                    let center = atom_shells[at].center;
+                    let delta = [
+                        p_center[0] - center[0],
+                        p_center[1] - center[1],
+                        p_center[2] - center[2],
+                    ];
+                    grid.cell
+                        .translations_around(delta, p_radius + largest[at] + 1e-6)
+                }
+            })
+            .collect();
         if complex {
+            let atom_phases: Vec<Vec<(R, R)>> = atom_translations
+                .iter()
+                .map(|ts| {
+                    ts.iter()
+                        .map(|t| {
+                            let angle = 2.
+                                * PI
+                                * (frac[0] * t.n[0] as f64
+                                    + frac[1] * t.n[1] as f64
+                                    + frac[2] * t.n[2] as f64);
+                            (R::constant(angle.cos()), R::constant(angle.sin()))
+                        })
+                        .collect()
+                })
+                .collect();
             val_re
                 .par_chunks_mut(step)
                 .zip(g0_re.par_chunks_mut(step))
@@ -652,41 +885,43 @@ fn build_single_k_unreserved<R: GridReal>(
                         for local in 0..count {
                             let p = grid.points[start + local];
                             let base = local * m;
-                            for (at, orbs) in by_atom.iter().enumerate() {
-                                if orbs.is_empty() {
+                            for (at, shells) in atom_shells.iter().enumerate() {
+                                if by_atom[at].is_empty() {
                                     continue;
                                 }
-                                let center = atom_centers[at];
-                                let delta: [f64; 3] = std::array::from_fn(|i| p[i] - center[i]);
-                                for t in grid.cell.translations_around(delta, largest[at]) {
-                                    let q: [f64; 3] = std::array::from_fn(|i| p[i] - t.vector[i]);
-                                    let angle = 2.
-                                        * PI
-                                        * (frac[0] * t.n[0] as f64
-                                            + frac[1] * t.n[1] as f64
-                                            + frac[2] * t.n[2] as f64);
-                                    let (c, s) =
-                                        (R::constant(angle.cos()), R::constant(angle.sin()));
-                                    for &o in orbs {
-                                        let orbital = &orbitals[o];
-                                        let d2: f64 = (0..3)
-                                            .map(|i| (q[i] - orbital.center[i]).powi(2))
-                                            .sum();
-                                        if d2 > radius[o] * radius[o] {
-                                            continue;
-                                        }
-                                        let v = orbital.evaluate_from_in(q, &mut memo);
-                                        let gr = orbital.gradient_from_in(q, &mut memo);
-                                        let idx = base + o;
-                                        vr[idx] += c * v;
-                                        x0r[idx] += c * gr[0];
-                                        x1r[idx] += c * gr[1];
-                                        x2r[idx] += c * gr[2];
-                                        vi[idx] += s * v;
-                                        x0i[idx] += s * gr[0];
-                                        x1i[idx] += s * gr[1];
-                                        x2i[idx] += s * gr[2];
+                                let center = shells.center;
+                                let max_r2 = shells.max_radius * shells.max_radius;
+                                for (ti, t) in atom_translations[at].iter().enumerate() {
+                                    let q = [
+                                        p[0] - t.vector[0],
+                                        p[1] - t.vector[1],
+                                        p[2] - t.vector[2],
+                                    ];
+                                    let d2 = (q[0] - center[0]).powi(2)
+                                        + (q[1] - center[1]).powi(2)
+                                        + (q[2] - center[2]).powi(2);
+                                    if d2 > max_r2 {
+                                        continue;
                                     }
+                                    let (c, s) = atom_phases[at][ti];
+                                    shells.evaluate_into(
+                                        orbitals,
+                                        q,
+                                        d2,
+                                        true,
+                                        &mut memo,
+                                        |o, v| {
+                                            let idx = base + o;
+                                            vr[idx] += c * v[0];
+                                            x0r[idx] += c * v[1];
+                                            x1r[idx] += c * v[2];
+                                            x2r[idx] += c * v[3];
+                                            vi[idx] += s * v[0];
+                                            x0i[idx] += s * v[1];
+                                            x1i[idx] += s * v[2];
+                                            x2i[idx] += s * v[3];
+                                        },
+                                    );
                                 }
                             }
                         }
@@ -706,29 +941,28 @@ fn build_single_k_unreserved<R: GridReal>(
                     for local in 0..count {
                         let p = grid.points[start + local];
                         let base = local * m;
-                        for (at, orbs) in by_atom.iter().enumerate() {
-                            if orbs.is_empty() {
+                        for (at, shells) in atom_shells.iter().enumerate() {
+                            if by_atom[at].is_empty() {
                                 continue;
                             }
-                            let center = atom_centers[at];
-                            let delta: [f64; 3] = std::array::from_fn(|i| p[i] - center[i]);
-                            for t in grid.cell.translations_around(delta, largest[at]) {
-                                let q: [f64; 3] = std::array::from_fn(|i| p[i] - t.vector[i]);
-                                for &o in orbs {
-                                    let orbital = &orbitals[o];
-                                    let d2: f64 =
-                                        (0..3).map(|i| (q[i] - orbital.center[i]).powi(2)).sum();
-                                    if d2 > radius[o] * radius[o] {
-                                        continue;
-                                    }
-                                    let v = orbital.evaluate_from_in(q, &mut memo);
-                                    let gr = orbital.gradient_from_in(q, &mut memo);
-                                    let idx = base + o;
-                                    vr[idx] += v;
-                                    x0r[idx] += gr[0];
-                                    x1r[idx] += gr[1];
-                                    x2r[idx] += gr[2];
+                            let center = shells.center;
+                            let max_r2 = shells.max_radius * shells.max_radius;
+                            for t in &atom_translations[at] {
+                                let q =
+                                    [p[0] - t.vector[0], p[1] - t.vector[1], p[2] - t.vector[2]];
+                                let d2 = (q[0] - center[0]).powi(2)
+                                    + (q[1] - center[1]).powi(2)
+                                    + (q[2] - center[2]).powi(2);
+                                if d2 > max_r2 {
+                                    continue;
                                 }
+                                shells.evaluate_into(orbitals, q, d2, true, &mut memo, |o, v| {
+                                    let idx = base + o;
+                                    vr[idx] += v[0];
+                                    x0r[idx] += v[1];
+                                    x1r[idx] += v[2];
+                                    x2r[idx] += v[3];
+                                });
                             }
                         }
                     }
@@ -804,29 +1038,225 @@ pub fn build_orbitals<R: GridReal>(
     Ok(result)
 }
 
+/// Like [`build_orbitals`], evaluating ONLY the orbital values (no gradient planes): uses 4x less
+/// peak RAM and skips all spatial derivative evaluations (used by RI auxiliary potentials).
+pub fn build_orbitals_values<R: GridReal>(
+    ctx: &Context,
+    orbitals: &[Orbital],
+    grid: &PeriodicGrid<R>,
+    kpoints: &[KPoint],
+) -> Result<Vec<Cx<R>>> {
+    let m = orbitals.len();
+    let n = grid.len();
+    let planes: usize = kpoints
+        .iter()
+        .map(|k| if is_complex(k) { 2 } else { 1 })
+        .sum();
+    let _memory = ctx.reserve(planes * m * n * std::mem::size_of::<R>())?;
+    let atoms = grid.rules.len();
+    let mut by_atom: Vec<Vec<usize>> = vec![vec![]; atoms];
+    for (o, orbital) in orbitals.iter().enumerate() {
+        by_atom[orbital.atom].push(o);
+    }
+    let atom_centers: Vec<[f64; 3]> = (0..atoms)
+        .map(|at| {
+            by_atom[at]
+                .first()
+                .map_or(grid.rules[at].center, |&o| orbitals[o].center)
+        })
+        .collect();
+    let radius: Vec<f64> = orbitals.iter().map(orbital_radius).collect();
+    let largest: Vec<f64> = by_atom
+        .iter()
+        .map(|orbs| orbs.iter().map(|&o| radius[o]).fold(0., f64::max))
+        .collect();
+    let atom_shells = mandacaru_basis::shell::group_by_atom(orbitals, atoms, &atom_centers);
+    let cell = &grid.cell;
+    let atom_translations: Vec<Vec<super::lattice::Translation>> = (0..atoms)
+        .map(|at| {
+            if by_atom[at].is_empty() {
+                vec![]
+            } else {
+                let mut r_cell = 0.0_f64;
+                for p in &grid.points {
+                    let d = ((p[0] - atom_centers[at][0]).powi(2)
+                        + (p[1] - atom_centers[at][1]).powi(2)
+                        + (p[2] - atom_centers[at][2]).powi(2))
+                    .sqrt();
+                    if d > r_cell {
+                        r_cell = d;
+                    }
+                }
+                cell.translations_around([0.0; 3], largest[at] + r_cell)
+            }
+        })
+        .collect();
+
+    let mut result = Vec::with_capacity(kpoints.len());
+    for k in kpoints {
+        let complex = is_complex(k);
+        let mut val_re = vec![R::ZERO; m * n];
+        let mut val_im = if complex {
+            vec![R::ZERO; m * n]
+        } else {
+            vec![]
+        };
+        if m > 0 && n > 0 {
+            let step = CHUNK * m;
+            if complex {
+                let atom_phases: Vec<Vec<(R, R)>> = atom_translations
+                    .iter()
+                    .map(|ts| {
+                        ts.iter()
+                            .map(|t| {
+                                let angle = 2.
+                                    * PI
+                                    * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
+                                (R::constant(angle.cos()), R::constant(angle.sin()))
+                            })
+                            .collect()
+                    })
+                    .collect();
+                val_re
+                    .par_chunks_mut(step)
+                    .zip(val_im.par_chunks_mut(step))
+                    .enumerate()
+                    .for_each(|(chunk_idx, (vr, vi))| {
+                        let start = chunk_idx * CHUNK;
+                        let count = vr.len() / m;
+                        let mut memo = RadialMemo::<R>::default();
+                        for local in 0..count {
+                            let p = grid.points[start + local];
+                            let base = local * m;
+                            for (at, shells) in atom_shells.iter().enumerate() {
+                                if by_atom[at].is_empty() {
+                                    continue;
+                                }
+                                let center = shells.center;
+                                let max_r2 = shells.max_radius * shells.max_radius;
+                                for (ti, t) in atom_translations[at].iter().enumerate() {
+                                    let q = [
+                                        p[0] - t.vector[0],
+                                        p[1] - t.vector[1],
+                                        p[2] - t.vector[2],
+                                    ];
+                                    let d2 = (q[0] - center[0]).powi(2)
+                                        + (q[1] - center[1]).powi(2)
+                                        + (q[2] - center[2]).powi(2);
+                                    if d2 > max_r2 {
+                                        continue;
+                                    }
+                                    let (c, s) = atom_phases[at][ti];
+                                    shells.evaluate_into(
+                                        orbitals,
+                                        q,
+                                        d2,
+                                        false,
+                                        &mut memo,
+                                        |o, v| {
+                                            let idx = base + o;
+                                            vr[idx] += c * v[0];
+                                            vi[idx] += s * v[0];
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    });
+            } else {
+                val_re
+                    .par_chunks_mut(step)
+                    .enumerate()
+                    .for_each(|(chunk_idx, vr)| {
+                        let start = chunk_idx * CHUNK;
+                        let count = vr.len() / m;
+                        let mut memo = RadialMemo::<R>::default();
+                        for local in 0..count {
+                            let p = grid.points[start + local];
+                            let base = local * m;
+                            for (at, shells) in atom_shells.iter().enumerate() {
+                                if by_atom[at].is_empty() {
+                                    continue;
+                                }
+                                let center = shells.center;
+                                let max_r2 = shells.max_radius * shells.max_radius;
+                                for t in &atom_translations[at] {
+                                    let q = [
+                                        p[0] - t.vector[0],
+                                        p[1] - t.vector[1],
+                                        p[2] - t.vector[2],
+                                    ];
+                                    let d2 = (q[0] - center[0]).powi(2)
+                                        + (q[1] - center[1]).powi(2)
+                                        + (q[2] - center[2]).powi(2);
+                                    if d2 > max_r2 {
+                                        continue;
+                                    }
+                                    shells.evaluate_into(
+                                        orbitals,
+                                        q,
+                                        d2,
+                                        false,
+                                        &mut memo,
+                                        |o, v| {
+                                            vr[base + o] += v[0];
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    });
+            }
+        }
+        result.push(Cx {
+            re: DMatrix::from_vec(m, n, val_re),
+            im: complex.then(|| DMatrix::from_vec(m, n, val_im)),
+        });
+    }
+    Ok(result)
+}
+
 /// The atomic ZORA kernel `1 / (1 - V / 2c^2)` at every point, `V` the superposed free-atom
 /// potentials of the atoms and their lattice images (empty for a nonrelativistic basis).
 pub fn zora_kernel<R: GridReal>(basis: &Basis, grid: &PeriodicGrid<R>) -> Vec<f64> {
+    zora_kernel_sym(basis, grid, None)
+}
+
+/// [`zora_kernel`] exploiting space-group invariance when `sym` is present (evaluating only on
+/// `sym.irr` and unfolding along the orbits).
+pub fn zora_kernel_sym<R: GridReal>(
+    basis: &Basis,
+    grid: &PeriodicGrid<R>,
+    sym: Option<&super::grid::Symmetric>,
+) -> Vec<f64> {
     if basis.zora.is_empty() {
         return vec![];
     }
-    (0..grid.len())
-        .into_par_iter()
-        .map(|g| {
-            let p = grid.points[g];
-            let mut v = 0.;
-            for (at, potential) in basis.zora.iter().enumerate() {
-                let Some(potential) = potential else { continue };
-                let center = grid.rules[at].center;
-                let delta: [f64; 3] = std::array::from_fn(|k| p[k] - center[k]);
-                for t in grid.cell.translations_around(delta, potential.radius()) {
-                    let c: [f64; 3] = std::array::from_fn(|k| center[k] + t.vector[k]);
-                    v += mandacaru_basis::zora_source(potential, p, c).0;
-                }
+    let eval_at = |g: usize| -> f64 {
+        let p = grid.points[g];
+        let mut v = 0.;
+        for (at, potential) in basis.zora.iter().enumerate() {
+            let Some(potential) = potential else { continue };
+            let center = grid.rules[at].center;
+            let delta: [f64; 3] = std::array::from_fn(|k| p[k] - center[k]);
+            for t in grid.cell.translations_around(delta, potential.radius()) {
+                let c: [f64; 3] = std::array::from_fn(|k| center[k] + t.vector[k]);
+                v += mandacaru_basis::zora_source(potential, p, c).0;
             }
-            mandacaru_basis::zora_kernel(v)
-        })
-        .collect()
+        }
+        mandacaru_basis::zora_kernel(v)
+    };
+    if let Some(s) = sym {
+        let irr: Vec<f64> = s.irr.par_iter().map(|&p| eval_at(p as usize)).collect();
+        let mut out = vec![0.0_f64; grid.len()];
+        for perm in &s.perm {
+            for (i, &p) in s.irr.iter().enumerate() {
+                out[perm[p as usize] as usize] = irr[i];
+            }
+        }
+        return out;
+    }
+    (0..grid.len()).into_par_iter().map(eval_at).collect()
 }
 
 /// The gradient of the superposed free-atom potential (atoms and lattice images) at every point

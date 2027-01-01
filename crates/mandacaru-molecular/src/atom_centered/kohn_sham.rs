@@ -126,35 +126,39 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
     } else {
         &spins[0] + &spins[1]
     };
-    let (mut e_hartree, mut coulomb) = engine.coulomb(&total)?;
-    if let Some(solv) = &integrals.solvent {
-        let (e_solv, v_solv) = solv.evaluate(&integrals.context, engine, &total)?;
-        e_hartree += e_solv;
-        coulomb += v_solv;
-    }
-    let (e_xc, v, current) = match frozen {
+    let (mut e_hartree, e_xc, mut j_plus_v, current) = match frozen {
         // The reference's potential matrices, to first order in the density change.
         Some(frozen) => {
+            let (e_h, coulomb) = engine.coulomb(&total)?;
             let mut e = frozen.energy;
+            let mut combined = Vec::with_capacity(frozen.potentials.len());
             for (s, v0) in frozen.potentials.iter().enumerate() {
                 let weight = if restricted { R::constant(2.) } else { R::ONE };
                 let change = &spins[s] - &frozen.densities[s];
                 e += weight * (v0.transpose() * change).trace();
+                combined.push(&coulomb + v0);
             }
-            (e, frozen.potentials.clone(), vec![])
+            (e_h, e, combined, vec![])
         }
         None => {
-            let (mut e, mut v, current) =
-                engine.exchange_correlation_current(name, &spins, &imaginary)?;
+            let (e_h, mut e, mut jv, current) =
+                engine.coulomb_and_xc_current(name, &spins, &imaginary)?;
             if let Some((e_nl, v_nl)) = nonlocal_terms(integrals, name, &spins)? {
                 e += e_nl;
-                for (v, extra) in v.iter_mut().zip(&v_nl) {
+                for (v, extra) in jv.iter_mut().zip(&v_nl) {
                     *v += extra;
                 }
             }
-            (e, v, current)
+            (e_h, e, jv, current)
         }
     };
+    if let Some(solv) = &integrals.solvent {
+        let (e_solv, v_solv) = solv.evaluate(&integrals.context, engine, &total)?;
+        e_hartree += e_solv;
+        for v in &mut j_plus_v {
+            *v += &v_solv;
+        }
+    }
     let eri = match exact {
         Some((0., _)) => Some(integrals.grid_eri()?),
         Some((omega, _)) => Some(short_range_eri(integrals, omega)?),
@@ -170,7 +174,7 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
                 one_body.add(weight * density[(a, b)].re * h[(b, a)].re);
             }
         }
-        let g = l.transpose() * (&coulomb + &v[s]) * l;
+        let g = l.transpose() * &j_plus_v[s] * l;
         let c = current.get(s).map(|c| l.transpose() * c * l);
         let mut fock = Matrix::<R>::from_fn(m, m, |a, b| {
             Complex::new(

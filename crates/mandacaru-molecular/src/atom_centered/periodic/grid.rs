@@ -403,6 +403,20 @@ pub(super) fn rule_blocks(
     images: &[[f64; 3]],
     a: usize,
 ) -> Vec<Vec<(usize, f64, f64)>> {
+    rule_blocks_masked(center, radial, sphere, images, a, None)
+}
+
+/// [`rule_blocks`] restricted to directions where `mask[d]` is `true` (when `Some`), so an atom
+/// with a site symmetry stabilizer evaluates Stratmann partition weights only on the canonical
+/// representative of each angular orbit before replicating across the orbit.
+fn rule_blocks_masked(
+    center: [f64; 3],
+    radial: &Radial,
+    sphere: &Sphere,
+    images: &[[f64; 3]],
+    a: usize,
+    mask: Option<&[bool]>,
+) -> Vec<Vec<(usize, f64, f64)>> {
     let mut sorted: Vec<(f64, usize)> = images
         .iter()
         .enumerate()
@@ -419,7 +433,11 @@ pub(super) fn rule_blocks(
             let rr = radial.r[k];
             // Core shells well inside the nearest neighbor have cell function 1 everywhere.
             if d_nearest >= (1. + SKIP) * rr {
-                return sphere.shell(rr).map(|d| (d, 1., 1.)).collect();
+                return sphere
+                    .shell(rr)
+                    .filter(|&d| mask.is_none_or(|m| m[d]))
+                    .map(|d| (d, 1., 1.))
+                    .collect();
             }
             let own_end = sorted.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
             let own_cands = &sorted[..own_end];
@@ -428,6 +446,11 @@ pub(super) fn rule_blocks(
             let mut r_extra = vec![];
             let mut active = vec![];
             for d in sphere.shell(rr) {
+                if let Some(m) = mask {
+                    if !m[d] {
+                        continue;
+                    }
+                }
                 let direction = &sphere.direction[d];
                 let p = [
                     center[0] + rr * direction[0],
@@ -441,13 +464,10 @@ pub(super) fn rule_blocks(
                     rmin = rmin.min(dist);
                 }
                 // Cell function of owning atom `a` using only candidates within `(1 + SKIP) * rr`.
+                // `own_cands[idx].0` is already `distance(center, images[c]) = distance(images[a], images[c])`.
                 let mut own = 1.;
-                for (idx, &(_, c)) in own_cands.iter().enumerate() {
-                    if c == a || r_own[idx] >= SKIP * rr {
-                        continue;
-                    }
-                    let dij = distance(images[a], images[c]);
-                    if dij <= 1e-300 {
+                for (idx, &(dij, c)) in own_cands.iter().enumerate() {
+                    if c == a || r_own[idx] >= SKIP * rr || dij <= 1e-300 {
                         continue;
                     }
                     own *= step((rr - r_own[idx]) / dij);
@@ -725,40 +745,53 @@ impl<R: Real> PeriodicGrid<R> {
                         .collect()
                 }
                 _ => {
-                    let blocks = rule_blocks(center, &radial, &sphere, &images, a);
-                    let mut table: Vec<(usize, usize, f64)> = blocks
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(k, b)| b.iter().map(move |&(d, p, _)| (k, d, p)))
-                        .collect();
-                    if let Some((g, maps)) = group {
-                        // The rule of an atom with a site symmetry is made invariant: every
-                        // direction of an orbit takes the value of its lowest member.
-                        let stabilizer: Vec<&Vec<u32>> = g
+                    let stabilizer: Vec<&Vec<u32>> = match group {
+                        Some((g, maps)) => g
                             .ops
                             .iter()
                             .zip(maps)
                             .filter(|(o, _)| o.partner[a] == a)
                             .map(|(_, m)| m)
+                            .collect(),
+                        None => vec![],
+                    };
+                    if stabilizer.len() > 1 {
+                        // Compute Stratmann partition weights only on the canonical representative
+                        // of each site-symmetry angular orbit, then replicate across the orbit
+                        // (bit-identical to evaluating every direction and overwriting).
+                        let canonical_of: Vec<usize> = (0..na)
+                            .map(|d| stabilizer.iter().map(|m| m[d] as usize).min().unwrap_or(d))
                             .collect();
-                        if stabilizer.len() > 1 {
-                            let mut value = vec![f64::NAN; radial.len() * na];
-                            for &(k, d, p) in &table {
+                        let keep_dir: Vec<bool> = (0..na).map(|d| canonical_of[d] == d).collect();
+                        let blocks = rule_blocks_masked(
+                            center,
+                            &radial,
+                            &sphere,
+                            &images,
+                            a,
+                            Some(&keep_dir),
+                        );
+                        let mut value = vec![f64::NAN; radial.len() * na];
+                        for (k, b) in blocks.iter().enumerate() {
+                            for &(d, p, _) in b {
                                 value[k * na + d] = p;
                             }
-                            let canonical = |d: usize| {
-                                stabilizer.iter().map(|m| m[d] as usize).min().unwrap_or(d)
-                            };
-                            table = (0..radial.len())
-                                .flat_map(|k| (0..na).map(move |d| (k, d)))
-                                .filter_map(|(k, d)| {
-                                    let p = value[k * na + canonical(d)];
-                                    (!p.is_nan()).then_some((k, d, p))
-                                })
-                                .collect();
                         }
+                        (0..radial.len())
+                            .flat_map(|k| (0..na).map(move |d| (k, d)))
+                            .filter_map(|(k, d)| {
+                                let p = value[k * na + canonical_of[d]];
+                                (!p.is_nan()).then_some((k, d, p))
+                            })
+                            .collect()
+                    } else {
+                        let blocks = rule_blocks_masked(center, &radial, &sphere, &images, a, None);
+                        blocks
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(k, b)| b.iter().map(move |&(d, p, _)| (k, d, p)))
+                            .collect()
                     }
-                    table
                 }
             };
             let mut reach_a: f64 = 0.;

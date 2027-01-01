@@ -40,7 +40,7 @@ type Short = (Vec<Orbital>, Vec<Vec<Compensation>>);
 
 /// The auxiliary basis of a crystal's basis: the densities as orbitals at the cell atoms, the
 /// atom of each, and the tables built per kernel.
-pub(super) struct Fit<R> {
+pub(super) struct Fit<R: MolecularReal> {
     pub orbitals: Vec<Orbital>,
     aux: AuxiliaryBasis,
     centers: Vec<[f64; 3]>,
@@ -322,8 +322,9 @@ impl<R: MolecularReal> Solid<R> {
             weight: 1.,
         }];
         let mut phi = {
-            let mut sums = bloch::build_orbitals::<R>(&self.ctx, potentials, &self.grid, &gamma)?;
-            sums.swap_remove(0).value.re
+            let mut sums =
+                bloch::build_orbitals_values::<R>(&self.ctx, potentials, &self.grid, &gamma)?;
+            sums.swap_remove(0).re
         };
         phi += es.fit_reciprocal(&fit.aux, numbers, &fit.centers, None).0;
         let mut row = 0;
@@ -367,8 +368,9 @@ impl<R: MolecularReal> Solid<R> {
         }];
         let (mut re, mut im) = {
             let _stage = self.ctx.stage("fit: lattice potentials");
-            let mut sums = bloch::build_orbitals::<R>(&self.ctx, potentials, &self.grid, &point)?;
-            let value = sums.swap_remove(0).value;
+            let mut sums =
+                bloch::build_orbitals_values::<R>(&self.ctx, potentials, &self.grid, &point)?;
+            let value = sums.swap_remove(0);
             let im = value
                 .im
                 .unwrap_or_else(|| DMatrix::zeros(value.re.nrows(), value.re.ncols()));

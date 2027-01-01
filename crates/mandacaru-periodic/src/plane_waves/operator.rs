@@ -41,6 +41,8 @@ pub struct KOperator<'a, R: Real> {
     dual_sphere: Option<(&'a DMatrix<Complex<R>>, &'a DMatrix<Complex<R>>)>,
     fft: &'a mut Fft3<R>,
     boxes: Buffer<Complex<R>>,
+    /// Preallocated scratch buffer for gathering chunked bands from the FFT box in `local`.
+    gathered: Vec<Complex<R>>,
     /// The mean kinetic energy scale of the preconditioner is set from each residual.
     applications: usize,
 }
@@ -60,6 +62,7 @@ impl<'a, R: Real> KOperator<'a, R> {
         fft: &'a mut Fft3<R>,
     ) -> Result<Self> {
         let boxes = ctx.allocate::<Complex<R>>(CHUNK * sphere.box_len())?;
+        let gathered = vec![Complex::new(R::ZERO, R::ZERO); CHUNK * sphere.len()];
         Ok(Self {
             sphere,
             kinetic,
@@ -72,6 +75,7 @@ impl<'a, R: Real> KOperator<'a, R> {
             dual_sphere: None,
             fft,
             boxes,
+            gathered,
             applications: 0,
         })
     }
@@ -123,11 +127,11 @@ impl<'a, R: Real> KOperator<'a, R> {
                 }
                 self.fft.transform_sphere(one, false, support)?;
             }
-            let mut gathered = vec![Complex::new(R::ZERO, R::ZERO); count * n];
-            self.sphere.gather(count, boxes, &mut gathered)?;
+            let gathered = &mut self.gathered[..count * n];
+            self.sphere.gather(count, boxes, gathered)?;
             for (to, from) in out.as_mut_slice()[start * n..(start + count) * n]
                 .iter_mut()
-                .zip(&gathered)
+                .zip(gathered.iter())
             {
                 *to += *from;
             }

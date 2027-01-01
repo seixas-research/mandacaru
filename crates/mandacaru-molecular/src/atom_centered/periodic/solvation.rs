@@ -84,6 +84,9 @@ pub struct CrystalSolvationEval {
     /// The strain derivative of the discrete energy at fixed density matrices beside what the
     /// atom-centered grid carries (Hartree).
     pub continuum_virial: [[f64; 3]; 3],
+    /// Whether `nuclear_forces` and `continuum_virial` have been evaluated (`false` during SCF
+    /// iterations to skip expensive box-force and 18-point virial loops).
+    pub forces_ready: bool,
 }
 
 /// The points and the edge lengths (Bohr) of the solvent box of the cell `a`, one lattice vector
@@ -117,6 +120,10 @@ pub struct CrystalSolvation {
     bloch_box: std::sync::OnceLock<Vec<DMatrix<Complex<f64>>>>,
     /// Short-range nuclear-core exclusion density preventing solvent intrusion onto bare nuclei.
     core_box: std::sync::OnceLock<Vec<f64>>,
+    /// Cached static nuclear Ewald potential & gradient on `core_box < rho_cut * 1.05`.
+    nuc_box: std::sync::OnceLock<(Vec<f64>, [Vec<f64>; 3])>,
+    /// Cached 3D FFT plan reused across vacuum, reaction-field, and adjoint solves.
+    fft: Mutex<Option<Fft3>>,
     warm_phi_pol: Mutex<Vec<f64>>,
     last_eval: Mutex<Option<CrystalSolvationEval>>,
 }
@@ -163,6 +170,8 @@ impl CrystalSolvation {
             box_points,
             bloch_box: std::sync::OnceLock::new(),
             core_box: std::sync::OnceLock::new(),
+            nuc_box: std::sync::OnceLock::new(),
+            fft: Mutex::new(None),
             warm_phi_pol: Mutex::new(Vec::new()),
             last_eval: Mutex::new(None),
         })
@@ -287,7 +296,7 @@ impl CrystalSolvation {
     }
 
     /// Evaluate periodic `NAO` solvation for collinear density matrices (or spinor density
-    /// summed over spin) on `solid`.
+    /// summed over spin) on `solid`, including analytic nuclear forces and continuum virial.
     ///
     /// * `rho_atom`: total all-electron density on `solid.grid` (already computed by SCF).
     /// * `density_k`: per-k total spin-summed AO density matrix `D(k) = sum_s f_s C_s(k) C_s(k)^+`
@@ -299,6 +308,20 @@ impl CrystalSolvation {
         rho_atom: &[R],
         density_k: &[DMatrix<Complex<R>>],
         tolerance: f64,
+    ) -> Result<CrystalSolvationEval> {
+        self.evaluate_with_forces(ctx, solid, rho_atom, density_k, tolerance, true)
+    }
+
+    /// Like [`Self::evaluate`], skipping `box_forces`, nuclear force, and 18-point virial work
+    /// when `compute_forces` is `false` (during SCF iterations).
+    pub fn evaluate_with_forces<R: MolecularReal>(
+        &self,
+        ctx: &Context,
+        solid: &Solid<R>,
+        rho_atom: &[R],
+        density_k: &[DMatrix<Complex<R>>],
+        tolerance: f64,
+        compute_forces: bool,
     ) -> Result<CrystalSolvationEval> {
         let nk = solid.kpoints.len();
         let m = solid.m();
@@ -437,15 +460,41 @@ impl CrystalSolvation {
         };
         let mask: Vec<bool> = rho_cav.iter().map(|&r| r < rho_cut * 1.05).collect();
 
-        // 3. Exact periodic all-electron vacuum potential & gradient on masked points (FFT Ewald!)
-        let (phi_vac, grad_phi_vac) = solid.es.vacuum_potential_and_gradient(
-            ctx,
+        let shape = self.box_grid.index.shape();
+        let mut fft_guard = self
+            .fft
+            .lock()
+            .map_err(|_| invalid("crystal solvation FFT lock poisoned"))?;
+        if fft_guard.is_none() {
+            *fft_guard = Some(Fft3::new(ctx, shape)?);
+        }
+        let fft = fft_guard.as_mut().unwrap();
+
+        // 3. Exact periodic all-electron vacuum potential & gradient on masked points (cached
+        //    static nuclear Ewald + shared `atom_potentials` + cached FFT plan).
+        if self.nuc_box.get().is_none() {
+            let static_mask: Vec<bool> = core_box.iter().map(|&r| r < rho_cut * 1.05).collect();
+            let nuc = solid.es.nuclear_box_potential_and_gradient(
+                &solid.grid,
+                &solid.charges,
+                shape,
+                &self.box_points,
+                &static_mask,
+                fft,
+            )?;
+            let _ = self.nuc_box.set(nuc);
+        }
+        let nuc_ref = self.nuc_box.get().map(|(v, g)| (v.as_slice(), g));
+        let atom_pots = solid.es.atom_potentials(&solid.grid, rho_atom);
+        let (phi_vac, grad_phi_vac) = solid.es.vacuum_potential_and_gradient_with(
             &solid.grid,
-            rho_atom,
+            &atom_pots,
             &solid.charges,
-            self.box_grid.index.shape(),
+            shape,
             &self.box_points,
             &mask,
+            fft,
+            nuc_ref,
         )?;
 
         let n_elec: f64 = rho_atom
@@ -457,7 +506,6 @@ impl CrystalSolvation {
         let net_charge = n_elec - sum_z;
 
         // 4. Solve cusp-free reaction-field SCCS-GPE
-        let mut fft = Fft3::new(ctx, self.box_grid.index.shape())?;
         let rf = {
             let mut warm = self
                 .warm_phi_pol
@@ -466,7 +514,7 @@ impl CrystalSolvation {
             let start = (!warm.is_empty()).then_some(warm.as_slice());
             let out = solve_solvation_reaction_field(
                 &self.box_grid,
-                &mut fft,
+                fft,
                 &self.model,
                 &rho_cav,
                 &phi_vac,
@@ -481,7 +529,6 @@ impl CrystalSolvation {
         };
 
         // 5. Cubic B-spline interpolation back to atom-centered grid and nuclei
-        let shape = self.box_grid.index.shape();
         let phi_spline = PeriodicSpline3D::new(ctx, shape, [0.0; 3], self.cell_cols, &rf.phi_pol)?;
 
         let n_atom = solid.grid.len();
@@ -519,7 +566,7 @@ impl CrystalSolvation {
             PeriodicSpline3D::adjoint(ctx, shape, [0.0; 3], self.cell_cols, &points, &weights)?;
         let adjoint = reaction_field_adjoint(
             &self.box_grid,
-            &mut fft,
+            fft,
             &self.model,
             &rho_cav,
             &phi_vac,
@@ -529,48 +576,50 @@ impl CrystalSolvation {
             &dphi,
             tolerance.min(ADJOINT_TOLERANCE),
         )?;
-        let (vacuum, vacuum_forces, vacuum_virial) = solid.es.vacuum_adjoint(
-            ctx,
+        let (vacuum, vacuum_forces, vacuum_virial) = solid.es.vacuum_adjoint_with(
             &solid.grid,
-            rho_atom,
+            &atom_pots,
             &solid.charges,
             shape,
             &self.box_points,
             &mask,
             &adjoint.phi_vac,
             &adjoint.grad_phi_vac,
+            fft,
+            compute_forces,
         )?;
+        drop(fft_guard);
         let v_solv_atom: Vec<f64> = (0..n_atom)
             .map(|g| 0.5 * phi_atom[g] + vacuum[g].report() + adjoint.net_charge)
             .collect();
         let grad_v_solv_atom: Vec<[f64; 3]> =
             grad_phi_atom.iter().map(|g| g.map(|v| 0.5 * v)).collect();
-        for (f, v) in nuclear_forces.iter_mut().zip(&vacuum_forces) {
-            for k in 0..3 {
-                f[k] += v[k];
+        let mut virial = [[0.0f64; 3]; 3];
+        if compute_forces {
+            for (f, v) in nuclear_forces.iter_mut().zip(&vacuum_forces) {
+                for k in 0..3 {
+                    f[k] += v[k];
+                }
             }
-        }
-        let (sampled, sampled_virial) = self.box_forces(solid, &d_f64, &adjoint.density);
-        for (f, v) in nuclear_forces.iter_mut().zip(&sampled) {
-            for k in 0..3 {
-                f[k] += v[k];
+            let (sampled, sampled_virial) = self.box_forces(solid, &d_f64, &adjoint.density);
+            for (f, v) in nuclear_forces.iter_mut().zip(&sampled) {
+                for k in 0..3 {
+                    f[k] += v[k];
+                }
             }
-        }
-        // The strain derivative at fixed density matrices beside what moves with the
-        // atom-centered grid: the box terms, and the spline sampled at points whose offsets
-        // from their atoms do not strain.
-        let mut virial = adjoint.virial;
-        for i in 0..3 {
-            for j in 0..3 {
-                virial[i][j] += vacuum_virial[i][j] + sampled_virial[i][j];
-            }
-        }
-        for g in 0..n_atom {
-            let center = solid.grid.rules[solid.grid.owner[g] as usize].center;
-            let offset: [f64; 3] = std::array::from_fn(|k| solid.grid.points[g][k] - center[k]);
+            virial = adjoint.virial;
             for i in 0..3 {
                 for j in 0..3 {
-                    virial[i][j] -= 0.5 * charge_atom[g] * grad_phi_atom[g][i] * offset[j];
+                    virial[i][j] += vacuum_virial[i][j] + sampled_virial[i][j];
+                }
+            }
+            for g in 0..n_atom {
+                let center = solid.grid.rules[solid.grid.owner[g] as usize].center;
+                let offset: [f64; 3] = std::array::from_fn(|k| solid.grid.points[g][k] - center[k]);
+                for i in 0..3 {
+                    for j in 0..3 {
+                        virial[i][j] -= 0.5 * charge_atom[g] * grad_phi_atom[g][i] * offset[j];
+                    }
                 }
             }
         }
@@ -588,6 +637,7 @@ impl CrystalSolvation {
             box_potential: adjoint.density,
             nuclear_forces,
             continuum_virial: virial,
+            forces_ready: compute_forces,
         };
         if let Ok(mut guard) = self.last_eval.lock() {
             *guard = Some(eval.clone());

@@ -149,34 +149,58 @@ fn kernel<R: PeriodicReal>(
     omega: f64,
     exxdiv: Divergence,
     volume: f64,
-) -> Result<Vec<R>> {
+) -> Result<std::sync::Arc<Vec<R>>> {
+    let tag: u8 = match exxdiv {
+        Divergence::Truncated => 0,
+        Divergence::Periodic(ExxDivTreatment::None) => 1,
+        Divergence::Periodic(ExxDivTreatment::GygiBaldereschi) => 2,
+    };
+    let key = (
+        kappa.map(|v| (v * 1e9).round() as i64),
+        weight.to_bits(),
+        omega.to_bits(),
+        tag,
+    );
+    if let Ok(cache) = medium.exchange_kernel_cache.lock() {
+        if let Some(hit) = cache.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
     let symbols = reciprocal::bloch(ctx, &medium.grid, kappa)?;
     let squares = symbols.squares.as_slice();
     let exxdiv = match exxdiv {
         Divergence::Periodic(treatment) => treatment,
-        Divergence::Truncated if medium.open.is_some() => return Ok(Vec::new()),
+        Divergence::Truncated if medium.open.is_some() => {
+            return Ok(std::sync::Arc::new(Vec::new()))
+        }
         Divergence::Truncated => {
             return Err(invalid(
                 "a cluster in a box needs its open-space solver: the crystal has none",
             ))
         }
     };
-    Ok(squares
-        .iter()
-        .map(|&q2| {
-            R::constant(if q2 > 1e-12 {
-                screened_kernel(q2, omega)
-            } else {
-                match exxdiv {
-                    ExxDivTreatment::GygiBaldereschi => {
-                        let qc = (6.0 * PI * PI * weight / volume).cbrt();
-                        gygi_baldereschi_screened_kernel(qc, omega)
+    let built = std::sync::Arc::new(
+        squares
+            .iter()
+            .map(|&q2| {
+                R::constant(if q2 > 1e-12 {
+                    screened_kernel(q2, omega)
+                } else {
+                    match exxdiv {
+                        ExxDivTreatment::GygiBaldereschi => {
+                            let qc = (6.0 * PI * PI * weight / volume).cbrt();
+                            gygi_baldereschi_screened_kernel(qc, omega)
+                        }
+                        ExxDivTreatment::None => screened_kernel(0.0, omega),
                     }
-                    ExxDivTreatment::None => screened_kernel(0.0, omega),
-                }
+                })
             })
-        })
-        .collect())
+            .collect::<Vec<R>>(),
+    );
+    if let Ok(mut cache) = medium.exchange_kernel_cache.lock() {
+        cache.entry(key).or_insert_with(|| built.clone());
+    }
+    Ok(built)
 }
 
 /// The constants of the pair loop of a crystal: the grid and the compensation channels.
@@ -394,7 +418,7 @@ struct Pairing<R: Real> {
     /// The weight of the source's point (the `Q = 0` treatment reads it).
     weight: f64,
     kappa: [f64; 3],
-    table: Vec<R>,
+    table: std::sync::Arc<Vec<R>>,
     shapes: mandacaru_math::Buffer<Complex<R>>,
 }
 

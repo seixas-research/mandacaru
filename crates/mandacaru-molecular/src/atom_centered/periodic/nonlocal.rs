@@ -273,6 +273,129 @@ fn pair<R: Real>(hi: R, hj: R, x: R, reach: f64) -> Option<Pair<R>> {
     })
 }
 
+/// Cached geometry-only spatial index and lattice shift table for periodic rVV10, built once per
+/// `(grid, reach)` and reused across every SCF iteration.
+pub(crate) struct NonlocalGeo<R: Real> {
+    points_r: Vec<[R; 3]>,
+    index: Index<R>,
+    order: Vec<u32>,
+    starts: Vec<usize>,
+    packed_at: [Vec<R>; 3],
+    reach: f64,
+}
+
+impl<R: Real> NonlocalGeo<R> {
+    pub(crate) fn new(points: &[[f64; 3]], cell: &Cell, reach: f64) -> Self {
+        let points_r: Vec<[R; 3]> = points.iter().map(|p| p.map(R::constant)).collect();
+        let dummy: Vec<Source<R>> = points_r
+            .iter()
+            .map(|&at| Source {
+                wt: R::ONE,
+                h: R::ZERO,
+                at,
+                owner: 0,
+            })
+            .collect();
+        let refs: Vec<&Source<R>> = dummy.iter().collect();
+        let index = Index::new(&refs, &points_r, cell, reach);
+        let (order, starts) = index.layout();
+        let m = order.len();
+        let mut packed_at: [Vec<R>; 3] = std::array::from_fn(|_| Vec::with_capacity(m));
+        for &g in &order {
+            let p = points_r[g as usize];
+            for k in 0..3 {
+                packed_at[k].push(p[k]);
+            }
+        }
+        Self {
+            points_r,
+            index,
+            order,
+            starts,
+            packed_at,
+            reach,
+        }
+    }
+}
+
+/// Evaluates periodic rVV10 using a precomputed [`NonlocalGeo`], skipping repeated cell-list
+/// binning and lattice-shift discovery on every SCF iteration.
+pub(crate) fn evaluate_cached<R: Real>(
+    geo: &NonlocalGeo<R>,
+    weight: &[R],
+    (n, sigma): (&[R], &[R]),
+    (b, cutoff): (f64, R),
+) -> Nonlocal<R> {
+    let count = geo.points_r.len();
+    let local = locals(n, sigma, b, cutoff);
+    let m = geo.order.len();
+    let mut packed_wt = vec![R::ZERO; m];
+    let mut packed_h = vec![R::ZERO; m];
+    let floor = R::constant(SOURCE_FLOOR);
+    for (s, &g_u) in geo.order.iter().enumerate() {
+        let g = g_u as usize;
+        if let Some(l) = &local[g] {
+            let wt = weight[g] * l.t;
+            if wt > floor {
+                packed_wt[s] = wt;
+                packed_h[s] = l.h;
+            }
+        }
+    }
+    let active: Vec<usize> = (0..count).filter(|&g| local[g].is_some()).collect();
+    let reach = geo.reach;
+    let sums: Vec<(R, R)> = active
+        .par_iter()
+        .map(|&g| {
+            let pi = geo.points_r[g];
+            let hi = local[g].as_ref().unwrap().h;
+            let (mut f, mut gsum) = (R::ZERO, R::ZERO);
+            geo.index.runs(&geo.starts, pi, |first, last, t| {
+                for s in first..last {
+                    let wt = packed_wt[s];
+                    if wt == R::ZERO {
+                        continue;
+                    }
+                    let d0 = pi[0] - geo.packed_at[0][s] - t[0];
+                    let d1 = pi[1] - geo.packed_at[1][s] - t[1];
+                    let d2 = pi[2] - geo.packed_at[2][s] - t[2];
+                    let x = d0 * d0 + d1 * d1 + d2 * d2;
+                    if let Some(p) = pair(hi, packed_h[s], x, reach) {
+                        f += wt * p.k;
+                        gsum += wt * p.dh;
+                    }
+                }
+            });
+            (f, gsum)
+        })
+        .collect();
+    let mut out = Nonlocal {
+        energy: R::ZERO,
+        weight_derivative: vec![R::ZERO; count],
+        density: vec![R::ZERO; count],
+        sigma: vec![R::ZERO; count],
+    };
+    let correction = R::constant(beta(b));
+    let three_halves = R::constant(1.5);
+    for g in 0..count {
+        if local[g].is_some() {
+            out.energy += correction * weight[g] * n[g];
+            out.density[g] = correction;
+            out.weight_derivative[g] = correction * n[g];
+        }
+    }
+    for (k, &g) in active.iter().enumerate() {
+        let l = local[g].as_ref().unwrap();
+        let (f, gsum) = sums[k];
+        let wt = weight[g] * l.t;
+        out.energy -= R::constant(0.75) * wt * f;
+        out.weight_derivative[g] -= three_halves * l.t * f;
+        out.density[g] -= three_halves * (f * l.dt_dn + l.t * gsum * l.dh_dn);
+        out.sigma[g] -= three_halves * l.t * gsum * l.dh_ds;
+    }
+    out
+}
+
 /// The nonlocal energy and its derivatives on the points of one cell, the sources summed over
 /// the lattice images within [`REACH`].
 pub fn evaluate<R: Real>(

@@ -160,15 +160,41 @@ pub fn evaluate_spin_sic(
         vec![0.0_f64; n_pts],
     ];
 
-    // Evaluate each localized orbital's self-Hartree and self-XC in parallel across orbitals.
+    // 1. Batched self-Hartree and adjoint evaluation across all `n_occ` orbitals at once:
+    //    shares every `PointMap` lookup, `Nodes::place`, and spherical harmonic across orbitals
+    //    instead of calling `hartree_symmetric` (`nb = 1`) `n_occ` times in a nested parallel loop.
+    let mut rho_all = vec![0.0_f64; n_occ * n_pts];
+    for i in 0..n_occ {
+        let dst = &mut rho_all[i * n_pts..(i + 1) * n_pts];
+        for g in 0..n_pts {
+            let v = phi_occ[(i, g)];
+            dst[g] = v * v;
+        }
+    }
+    let mut v_h_all = vec![0.0_f64; n_occ * n_pts];
+    hartree::potentials(&engine.grid, engine.lmax, &rho_all, n_occ, &mut v_h_all)?;
+    let adj_all = match local_weights {
+        None => hartree::adjoint_batch(&engine.grid, engine.lmax, &rho_all, n_occ, None, None)?,
+        Some(z_s) => {
+            let mut z_rho_all = vec![0.0_f64; n_occ * n_pts];
+            for i in 0..n_occ {
+                let src = &rho_all[i * n_pts..(i + 1) * n_pts];
+                let dst = &mut z_rho_all[i * n_pts..(i + 1) * n_pts];
+                for g in 0..n_pts {
+                    dst[g] = z_s[g] * src[g];
+                }
+            }
+            hartree::adjoint_batch(&engine.grid, engine.lmax, &z_rho_all, n_occ, None, None)?
+        }
+    };
+
+    // 2. Evaluate each localized orbital's self-XC and AO SIC potential in parallel.
     let per_orb: Result<Vec<(f64, f64, f64, DMatrix<f64>)>> = (0..n_occ)
         .into_par_iter()
         .map(|i| {
-            let mut rho_i = vec![0.0_f64; n_pts];
-            for g in 0..n_pts {
-                let v = phi_occ[(i, g)];
-                rho_i[g] = v * v;
-            }
+            let rho_slice = &rho_all[i * n_pts..(i + 1) * n_pts];
+            let v_h = &v_h_all[i * n_pts..(i + 1) * n_pts];
+            let v_adj = &adj_all[i * n_pts..(i + 1) * n_pts];
             let grho_i: Option<[Vec<f64>; 3]> = if gradient {
                 let dp = dphi_occ.as_ref().expect("dphi_occ built for GGA/meta");
                 Some(std::array::from_fn(|a| {
@@ -195,49 +221,45 @@ pub fn evaluate_spin_sic(
                 None
             };
 
-            // 1. Self-Hartree energy and exact fixed-`z` symmetric multipole potential:
-            //    E_H^{LSIC}[rho_i] = 1/2 <z * rho_i, H rho_i>_w
-            //    dE_H^{LSIC} / drho_i = 1/2 (z * H rho_i + H^dagger (z * rho_i))
-            //    (reduces bit-for-bit to `hartree_symmetric(&rho_i)` when `local_weights` is None
-            //    or `z == 1` everywhere, with identical 2-pass cost).
             let (e_h, v_h_eff): (f64, Vec<f64>) = match local_weights {
                 None => {
-                    let (v_h, v_h_mean) = engine.hartree_symmetric(&rho_i)?;
                     let e_h = 0.5
                         * long_sum(
-                            rho_i
+                            rho_slice
                                 .iter()
-                                .zip(&v_h)
+                                .zip(v_h)
                                 .zip(&engine.grid.weight)
                                 .map(|((&r, &v), &w)| r * v * w),
                         );
-                    (e_h, v_h_mean)
+                    let eff: Vec<f64> = v_h
+                        .iter()
+                        .zip(v_adj)
+                        .map(|(&vh, &va)| 0.5 * (vh + va))
+                        .collect();
+                    (e_h, eff)
                 }
                 Some(z_s) => {
-                    let v_h = engine.hartree_potential(&rho_i)?;
-                    let z_rho: Vec<f64> = rho_i.iter().zip(z_s).map(|(&r, &z)| z * r).collect();
-                    let v_h_z_adj =
-                        hartree::adjoint_potential_with(&engine.grid, engine.lmax, &z_rho, None)?;
                     let e_h = 0.5
                         * long_sum(
-                            z_rho
+                            rho_slice
                                 .iter()
-                                .zip(&v_h)
+                                .zip(z_s)
+                                .zip(v_h)
                                 .zip(&engine.grid.weight)
-                                .map(|((&zr, &v), &w)| zr * v * w),
+                                .map(|(((&r, &z), &v), &w)| z * r * v * w),
                         );
                     let eff: Vec<f64> = z_s
                         .iter()
-                        .zip(&v_h)
-                        .zip(&v_h_z_adj)
+                        .zip(v_h)
+                        .zip(v_adj)
                         .map(|((&z, &vh), &va)| 0.5 * (z * vh + va))
                         .collect();
                     (e_h, eff)
                 }
             };
 
-            // 2. Spin-polarized single-orbital XC `(rho_i, 0)`.
-            let rho_pair = [rho_i, zeros_n.clone()];
+            // Spin-polarized single-orbital XC `(rho_i, 0)`.
+            let rho_pair = [rho_slice.to_vec(), zeros_n.clone()];
             let grho_pair: Vec<[Vec<f64>; 3]> = match grho_i {
                 Some(g) => vec![g, zero_grho.clone()],
                 None => vec![],

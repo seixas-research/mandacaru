@@ -140,6 +140,18 @@ pub struct Crystal<R: Real = f64> {
     /// The exact one-center Hartree of the spheres ([`super::sphere_hartree`]), built on first
     /// use from the setup block.
     pub(crate) sphere: std::sync::OnceLock<std::sync::Arc<super::sphere_hartree::SphereHartree<R>>>,
+    /// Cached compensation pair shapes `T_a(G; k_diff)` keyed by quantized `k_diff`, kept in RAM
+    /// up to 128 MiB total and spilled automatically to RAII temporary scratch files when larger.
+    pub(crate) pair_shapes_cache: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<[i64; 3], std::sync::Arc<ComplexSamples>>>,
+    >,
+    /// Cached screened-exchange reciprocal kernels `v^omega(G + kappa)` keyed by
+    /// `(quantized kappa, weight_bits, omega_bits, exxdiv_tag)`.
+    pub(crate) exchange_kernel_cache: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<([i64; 3], u64, u64, u8), std::sync::Arc<Vec<R>>>,
+        >,
+    >,
     pub context: Context,
     pub grid: SpatialGrid,
     pub m: usize,
@@ -665,6 +677,12 @@ impl<R: Real> Crystal<R> {
             identity: super::kept_bands::Identity::fresh(),
             response_tables: super::response::Cache::default(),
             sphere: std::sync::OnceLock::new(),
+            pair_shapes_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            exchange_kernel_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             context: ctx.clone(),
             grid: c.grid,
             m: c.m,
@@ -792,6 +810,12 @@ impl<R: Real> Crystal<R> {
             identity: super::kept_bands::Identity::fresh(),
             response_tables: super::response::Cache::default(),
             sphere: std::sync::OnceLock::new(),
+            pair_shapes_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            exchange_kernel_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             context: ctx.clone(),
             grid: self.grid.clone(),
             m: self.m,
@@ -1361,6 +1385,12 @@ impl Crystal {
             identity: super::kept_bands::Identity::fresh(),
             response_tables: super::response::Cache::default(),
             sphere: std::sync::OnceLock::new(),
+            pair_shapes_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            exchange_kernel_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             context: ctx.clone(),
             grid,
             m,

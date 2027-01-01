@@ -897,6 +897,61 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
         })
         .collect::<Result<_>>()?;
     let sorted_images = sorted_images_by_atom(grid);
+    // Precompute per-atom lattice translations and k-point Bloch phases once for all grid points
+    // (reusing `bloch.atom_translations` whenever ZORA does not extend past the orbital reach),
+    // eliminating per-point `translations_around` allocations and `cos`/`sin` recomputation.
+    let atom_search_r: Vec<f64> = (0..atoms)
+        .map(|at| {
+            let zora_r = if any_kernel {
+                basis
+                    .zora
+                    .get(at)
+                    .and_then(|opt| opt.as_ref())
+                    .map_or(0.0, |pot| pot.radius())
+            } else {
+                0.0
+            };
+            largest[at].max(zora_r)
+        })
+        .collect();
+    let atom_ts: Vec<Vec<super::lattice::Translation>> = (0..atoms)
+        .map(|at| {
+            if atom_search_r[at] <= largest[at] && !solid.bloch.atom_translations[at].is_empty() {
+                solid.bloch.atom_translations[at].clone()
+            } else {
+                let c = grid.rules[at].center;
+                let mut r_cell = 0.0_f64;
+                for p in &grid.points {
+                    let d = ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2))
+                        .sqrt();
+                    if d > r_cell {
+                        r_cell = d;
+                    }
+                }
+                grid.cell
+                    .translations_around([0.0; 3], atom_search_r[at] + r_cell)
+            }
+        })
+        .collect();
+    let atom_phases: Vec<Vec<Vec<Cx<R>>>> = atom_ts
+        .iter()
+        .map(|ts| {
+            ts.iter()
+                .map(|t| {
+                    solid
+                        .kpoints
+                        .iter()
+                        .map(|k| {
+                            let angle = 2.
+                                * PI
+                                * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
+                            Cx::new(R::constant(angle.cos()), R::constant(angle.sin()))
+                        })
+                        .collect()
+                })
+                .collect()
+        })
+        .collect();
     let blocks_max = preps.iter().map(|p| p.blocks).max().unwrap_or(0);
     let chunk = 256;
     // A chunk's gradient and tensor, and per pass the weighted density at its points (empty
@@ -1135,55 +1190,41 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                 // without blocks carries only the terms of the whole density).
                 for at in 0..(if set.blocks.is_empty() { 0 } else { atoms }) {
                     let c = &grid.rules[at].center;
-                    // Search directly around the actual grid point `p` with the exact maximum of
-                    // the atom's orbital cutoff and ZORA potential radius (instead of the far
-                    // larger `owner.reach + largest[at]` sphere around the owner nucleus).
-                    let zora_r = if any_kernel {
-                        basis
-                            .zora
-                            .get(at)
-                            .and_then(|opt| opt.as_ref())
-                            .map_or(0.0, |pot| pot.radius())
-                    } else {
-                        0.0
-                    };
-                    let search_r = largest[at].max(zora_r);
-                    let delta: [f64; 3] = std::array::from_fn(|k| p[k] - c[k]);
-                    let mut phases: Vec<Cx<R>> = Vec::with_capacity(nk);
-                    for t in grid.cell.translations_around(delta, search_r) {
+                    let search_r2 = atom_search_r[at] * atom_search_r[at];
+                    let largest_r2 = largest[at] * largest[at];
+                    for (ti, t) in atom_ts[at].iter().enumerate() {
                         let q: [f64; 3] = std::array::from_fn(|k| p[k] - t.vector[k]);
+                        let dist2_atom: f64 = (0..3).map(|k| (q[k] - c[k]).powi(2)).sum();
+                        if dist2_atom > search_r2 {
+                            continue;
+                        }
                         if let (true, Some(Some(potential))) = (any_kernel, basis.zora.get(at)) {
-                            // The kernel follows the atom image: dk/dR = -k^2/(2c^2) grad V.
-                            let image: [f64; 3] =
-                                std::array::from_fn(|k| grid.rules[at].center[k] + t.vector[k]);
-                            let (_, dv) = mandacaru_basis::zora_source(potential, p, image);
-                            let slope = mandacaru_basis::zora_kernel_slope(kernel_g.report());
-                            for j in 0..3 {
-                                let term = w * kin_kernel * R::constant(-slope * dv[j]);
-                                if !(cancel_own && at == owner) {
-                                    dedr[at][j] += term;
-                                    dedr_other[owner][j] -= term;
-                                }
-                                if stress {
-                                    for l in 0..3 {
-                                        let sep = image[l] - grid.rules[owner].center[l];
-                                        vir[j][l] += term * R::constant(sep);
+                            let zora_r = potential.radius();
+                            if dist2_atom <= zora_r * zora_r {
+                                // The kernel follows the atom image: dk/dR = -k^2/(2c^2) grad V.
+                                let image: [f64; 3] =
+                                    std::array::from_fn(|k| grid.rules[at].center[k] + t.vector[k]);
+                                let (_, dv) = mandacaru_basis::zora_source(potential, p, image);
+                                let slope = mandacaru_basis::zora_kernel_slope(kernel_g.report());
+                                for j in 0..3 {
+                                    let term = w * kin_kernel * R::constant(-slope * dv[j]);
+                                    if !(cancel_own && at == owner) {
+                                        dedr[at][j] += term;
+                                        dedr_other[owner][j] -= term;
+                                    }
+                                    if stress {
+                                        for l in 0..3 {
+                                            let sep = image[l] - grid.rules[owner].center[l];
+                                            vir[j][l] += term * R::constant(sep);
+                                        }
                                     }
                                 }
                             }
                         }
-                        let dist2_atom: f64 = (0..3).map(|k| (q[k] - c[k]).powi(2)).sum();
-                        if dist2_atom > largest[at] * largest[at] {
+                        if dist2_atom > largest_r2 {
                             continue;
                         }
-                        // Precompute Bloch phase e^{i k.T} once per translation across all orbitals.
-                        phases.clear();
-                        for k in &solid.kpoints {
-                            let angle = 2.
-                                * PI
-                                * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
-                            phases.push(Cx::new(R::constant(angle.cos()), R::constant(angle.sin())));
-                        }
+                        let phases = &atom_phases[at][ti];
                         for &o in &by_atom[at] {
                             let orbital = &basis.orbitals[o];
                             let d2: f64 = (0..3).map(|k| (q[k] - orbital.center[k]).powi(2)).sum();
@@ -1399,7 +1440,41 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                 }
             }
             if let Some(solv) = &state.solvation {
-                for (e, nf) in enn.iter_mut().zip(&solv.nuclear_forces) {
+                let resolved;
+                let solv_ref = if solv.forces_ready {
+                    solv
+                } else if let Some(ws) = solid.solvation.get() {
+                    let nk = solid.kpoints.len();
+                    let m = solid.m();
+                    let mut density_k: Vec<super::solid::Matrix<R>> = (0..nk)
+                        .map(|_| super::solid::Matrix::<R>::zeros(m, m))
+                        .collect();
+                    for (b, (c, occ)) in state
+                        .coefficients
+                        .iter()
+                        .zip(&state.occupations)
+                        .enumerate()
+                    {
+                        let k = b % nk;
+                        for (i, &f) in occ.iter().enumerate() {
+                            if f.mag() > R::constant(1e-14) {
+                                let col = c.column(i);
+                                density_k[k] += (col * col.adjoint()) * Complex::new(f, R::ZERO);
+                            }
+                        }
+                    }
+                    resolved = ws.evaluate(
+                        &solid.ctx,
+                        solid,
+                        &state.adjoint_density,
+                        &density_k,
+                        mandacaru_periodic::solvation::REACTION_TOLERANCE,
+                    )?;
+                    &resolved
+                } else {
+                    solv
+                };
+                for (e, nf) in enn.iter_mut().zip(&solv_ref.nuclear_forces) {
                     for k in 0..3 {
                         e[k] += nf[k];
                     }
@@ -1476,18 +1551,22 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
     // The stress of a chain or a layer is that of its periodic directions, per the volume of the
     // cell as given.
     let volume = grid.cell.given_volume();
+    let solv_virial: [[f64; 3]; 3] = if whole {
+        match &state.solvation {
+            Some(s) if s.forces_ready => s.continuum_virial,
+            Some(_) => solid
+                .solvation
+                .get()
+                .and_then(|ws| ws.last_eval())
+                .filter(|e| e.forces_ready)
+                .map_or([[0.0; 3]; 3], |e| e.continuum_virial),
+            None => [[0.0; 3]; 3],
+        }
+    } else {
+        [[0.0; 3]; 3]
+    };
     let raw: [[f64; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            let cont = if whole {
-                state
-                    .solvation
-                    .as_ref()
-                    .map_or(0.0, |s| s.continuum_virial[i][j])
-            } else {
-                0.0
-            };
-            (partial[i][j]).report() + enn[i][j] + cont
-        })
+        std::array::from_fn(|j| (partial[i][j]).report() + enn[i][j] + solv_virial[i][j])
     });
     let raw = grid.cell.periodic_strain(raw);
     let sigma =

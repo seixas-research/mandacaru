@@ -914,7 +914,38 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
                 }
             }
             if let Some(solv) = &state.solvation {
-                for (e, nf) in enn.iter_mut().zip(&solv.nuclear_forces) {
+                let resolved;
+                let solv_ref = if solv.forces_ready {
+                    solv
+                } else if let Some(ws) = solid.solvation.get() {
+                    let nk = solid.kpoints.len();
+                    let m = solid.m();
+                    let mut density_k: Vec<super::solid::Matrix<R>> = (0..nk)
+                        .map(|_| super::solid::Matrix::<R>::zeros(m, m))
+                        .collect();
+                    for k in 0..nk {
+                        let c = &state.coefficients[k];
+                        for (i, &f) in state.occupations[k].iter().enumerate() {
+                            if f.mag() > R::constant(1e-14) {
+                                let ca = c.view((0, i), (m, 1));
+                                let cb = c.view((m, i), (m, 1));
+                                density_k[k] += (ca * ca.adjoint() + cb * cb.adjoint())
+                                    * Complex::new(f, R::ZERO);
+                            }
+                        }
+                    }
+                    resolved = ws.evaluate(
+                        &solid.ctx,
+                        solid,
+                        &state.adjoint_density,
+                        &density_k,
+                        mandacaru_periodic::solvation::REACTION_TOLERANCE,
+                    )?;
+                    &resolved
+                } else {
+                    solv
+                };
+                for (e, nf) in enn.iter_mut().zip(&solv_ref.nuclear_forces) {
                     for k in 0..3 {
                         e[k] += nf[k];
                     }
@@ -992,18 +1023,22 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
         Some(v) => v,
     };
     let volume = grid.cell.given_volume();
+    let solv_virial: [[f64; 3]; 3] = if whole {
+        match &state.solvation {
+            Some(s) if s.forces_ready => s.continuum_virial,
+            Some(_) => solid
+                .solvation
+                .get()
+                .and_then(|ws| ws.last_eval())
+                .filter(|e| e.forces_ready)
+                .map_or([[0.0; 3]; 3], |e| e.continuum_virial),
+            None => [[0.0; 3]; 3],
+        }
+    } else {
+        [[0.0; 3]; 3]
+    };
     let raw: [[f64; 3]; 3] = std::array::from_fn(|i| {
-        std::array::from_fn(|j| {
-            let cont = if whole {
-                state
-                    .solvation
-                    .as_ref()
-                    .map_or(0.0, |s| s.continuum_virial[i][j])
-            } else {
-                0.0
-            };
-            partial[i][j].report() + enn[i][j] + cont
-        })
+        std::array::from_fn(|j| partial[i][j].report() + enn[i][j] + solv_virial[i][j])
     });
     let raw = grid.cell.periodic_strain(raw);
     let sigma =

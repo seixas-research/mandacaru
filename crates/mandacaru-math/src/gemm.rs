@@ -57,6 +57,7 @@ pub trait Real:
     + nalgebra::RealField
     + rustfft::FftNum
     + mandacaru_kernels::planewave::PhaseScalar
+    + crate::archive::Scalar
     + sealed::Sealed
 {
     /// Zero.

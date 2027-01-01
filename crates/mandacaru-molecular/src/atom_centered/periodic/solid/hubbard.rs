@@ -36,6 +36,8 @@ pub(super) struct CrystalHubbard<R: MolecularReal> {
     /// The eigenvectors of `S_k` and the square roots of its eigenvalues.
     vectors: Vec<Matrix<R>>,
     roots: Vec<Vec<R>>,
+    /// Cached Wigner `D^l` rotation matrices per `(space_group_op_idx, l)`, built once.
+    wigner_cache: std::sync::OnceLock<Vec<Vec<Option<DMatrix<R>>>>>,
 }
 
 /// The occupation matrices of one correlated shell (real harmonics, `(2l+1)^2` row-major, one per
@@ -141,6 +143,7 @@ impl<R: MolecularReal> Solid<R> {
             root,
             vectors,
             roots,
+            wigner_cache: std::sync::OnceLock::new(),
         });
         Ok(self)
     }
@@ -274,8 +277,29 @@ impl<R: MolecularReal> Solid<R> {
                         .collect()
                 })
                 .collect();
-            for (op, partner) in sym.rotations.iter().zip(&sym.atom) {
-                let mut wigners: Vec<Option<DMatrix<R>>> = vec![None; 8];
+            let cached = h.wigner_cache.get_or_init(|| {
+                let mut used_ls = [false; 8];
+                for shell in &h.model.shells {
+                    if shell.l < 8 {
+                        used_ls[shell.l] = true;
+                    }
+                }
+                sym.rotations
+                    .iter()
+                    .map(|op| {
+                        (0..8)
+                            .map(|l| {
+                                used_ls[l].then(|| {
+                                    let w = super::super::symmetry::wigner(op, l);
+                                    let p = 2 * l + 1;
+                                    DMatrix::from_fn(p, p, |i, j| R::constant(w[i][j]))
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect()
+            });
+            for (op_idx, (op, partner)) in sym.rotations.iter().zip(&sym.atom).enumerate() {
                 for (s, shell) in h.model.shells.iter().enumerate() {
                     let target = partner[shell.atom] as usize;
                     let Some(t) = h
@@ -286,13 +310,19 @@ impl<R: MolecularReal> Solid<R> {
                     else {
                         continue;
                     };
-                    let d = wigners[shell.l].get_or_insert_with(|| {
+                    let owned_d;
+                    let d = if let Some(Some(mat)) =
+                        cached.get(op_idx).and_then(|row| row.get(shell.l))
+                    {
+                        mat
+                    } else {
                         let w = super::super::symmetry::wigner(op, shell.l);
                         let p = 2 * shell.l + 1;
-                        DMatrix::from_fn(p, p, |i, j| R::constant(w[i][j]))
-                    });
+                        owned_d = DMatrix::from_fn(p, p, |i, j| R::constant(w[i][j]));
+                        &owned_d
+                    };
                     for c in 0..channels {
-                        let rotated = &*d * &n[c][s] * d.transpose();
+                        let rotated = d * &n[c][s] * d.transpose();
                         out[c][t] += rotated * inverse;
                     }
                 }

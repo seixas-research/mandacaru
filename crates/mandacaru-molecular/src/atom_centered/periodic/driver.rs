@@ -709,7 +709,7 @@ fn report_crystal_setup<R: MolecularReal>(
     let resolved_spin_beta = problem
         .options
         .spin_mixing
-        .or((unrestricted && has_precond).then_some(0.5));
+        .or(unrestricted.then_some(resolved_beta).flatten());
     ctx.report(|| {
         let mut block = mandacaru_math::progress::Progress::new("setup")
             .text("section", "SCF SETUP")
@@ -1771,6 +1771,12 @@ fn response_rows<R: MolecularReal>(
     } else {
         problem.clone()
     };
+    if std::mem::size_of::<R>() == 8 {
+        // Linear-response susceptibilities (and especially finite-difference shifts `alpha ~ 1e-3`)
+        // depend linearly on orbital/occupation residuals while energy is quadratic; tighten the
+        // ground-state SCF tolerance in float64 so `chi0` and `chi` are independent of mixing path.
+        base.options.tolerance = base.options.tolerance.min(1e-10);
+    }
     base.options.hubbard = Some(bare_request);
     base.options.hubbard_shift = vec![];
     let spinor = base.options.spinor;
@@ -1837,6 +1843,9 @@ fn response_rows<R: MolecularReal>(
                 let mut n = [R::ZERO; 2];
                 for (i, sign) in [1., -1.].iter().enumerate() {
                     let mut options = base.options.clone();
+                    if std::mem::size_of::<R>() == 8 {
+                        options.tolerance = options.tolerance.min(1e-11);
+                    }
                     options.hubbard_shift = vec![(group.symbol.clone(), sign * alpha)];
                     let shifted = if spinor {
                         solid

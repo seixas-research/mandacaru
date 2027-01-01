@@ -121,6 +121,8 @@ impl<R: GridReal> Engine<R> {
             DMatrix::<R>::zeros(m, n),
         ];
         if m > 0 {
+            let atom_shells =
+                mandacaru_basis::shell::group_by_atom(&basis.orbitals, centers.len(), centers);
             let [dx, dy, dz] = &mut dphi;
             phi.as_mut_slice()
                 .par_chunks_mut(m)
@@ -131,12 +133,24 @@ impl<R: GridReal> Engine<R> {
                 .for_each(|(g, (((value, gx), gy), gz))| {
                     let point = grid.points[g];
                     let mut memo = RadialMemo::<R>::default();
-                    for (k, orbital) in basis.orbitals.iter().enumerate() {
-                        value[k] = orbital.evaluate_from_in(point, &mut memo);
-                        let d = orbital.gradient_from_in(point, &mut memo);
-                        gx[k] = d[0];
-                        gy[k] = d[1];
-                        gz[k] = d[2];
+                    for shells in &atom_shells {
+                        let d2: f64 = (0..3).map(|i| (point[i] - shells.center[i]).powi(2)).sum();
+                        if d2 > shells.max_radius * shells.max_radius {
+                            continue;
+                        }
+                        shells.evaluate_into(
+                            &basis.orbitals,
+                            point,
+                            d2,
+                            true,
+                            &mut memo,
+                            |k, v| {
+                                value[k] = v[0];
+                                gx[k] = v[1];
+                                gy[k] = v[2];
+                                gz[k] = v[3];
+                            },
+                        );
                     }
                 });
         }

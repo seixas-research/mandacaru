@@ -329,29 +329,22 @@ fn projector_term<R: PeriodicReal>(
 }
 
 /// `dE_sr / dR_a` of `E_sr = int rho v_sr`, with `v_sr(G) = sum_a t_a(|G|) exp(-i G . R_a) / Omega`:
-/// `dv * sum_G Re conj(F(G)) (-i G) v_a(G)`, `F` the unnormalized transform of `rho`.
+/// `dv * sum_G Re conj(F(G)) (-i G) v_a(G)`, reusing `f.density_g = dv * phase * F(G)` directly
+/// without re-FFTing `total_rho`.
 fn short_range_term<R: PeriodicReal>(
     c: &Converged<'_, R>,
-    fft: &mut Fft3<R>,
+    f: &Frozen<R>,
     out: &mut [[R; 3]],
 ) -> Result<()> {
     let setup = c.setup;
-    let ctx = &c.medium.context;
     let shape = setup.grid.index.shape();
-    let total = setup.grid.index.points();
     let volume = setup.lattice.determinant().abs();
     let inverse = setup
         .lattice
         .try_inverse()
         .ok_or_else(|| crate::invalid("singular crystal lattice matrix"))?;
     let reciprocal = 2. * PI * inverse.transpose();
-    let mut spectrum = ctx.allocate::<Complex<R>>(total)?;
-    let total_rho = total_density(c.density, c.medium.spins, total);
-    for (to, &rho) in spectrum.as_mut_slice().iter_mut().zip(&total_rho) {
-        *to = Complex::new(rho, R::ZERO);
-    }
-    fft.transform(spectrum.as_mut_slice(), false)?;
-    let dv = R::constant(c.medium.grid.index.dv());
+    let phase = c.medium.phase.as_slice();
     let mut at = 0;
     for ix in 0..shape[0] {
         for iy in 0..shape[1] {
@@ -363,7 +356,8 @@ fn short_range_term<R: PeriodicReal>(
                         frequency(iz, shape[2]),
                     );
                 let length = g.norm();
-                let density = spectrum.as_slice()[at].conj();
+                // `f.density_g[at] = dv * phase[at] * F(G)` => `dv * conj(F(G)) = conj(density_g) * phase`.
+                let density_dv = f.density_g[at].conj() * phase[at];
                 at += 1;
                 for (atom, &species) in setup.atoms_species.iter().enumerate() {
                     if setup.is_ghost(atom) {
@@ -377,7 +371,7 @@ fn short_range_term<R: PeriodicReal>(
                         // -i G v
                         let d = Complex64::new(0., -g[axis]) * value;
                         let d = Complex::new(R::constant(d.re), R::constant(d.im));
-                        out[atom][axis] += (density * d).re * dv;
+                        out[atom][axis] += (density_dv * d).re;
                     }
                 }
             }
@@ -628,10 +622,12 @@ pub(super) fn freeze<R: PeriodicReal>(
     })
 }
 
-/// The force on every atom (Hartree per Bohr, Cartesian) at the frozen state `f` of `c`.
+/// The force on every atom (Hartree per Bohr, Cartesian) at the frozen state `f` of `c`,
+/// reusing a shared [`Geometry`] when both forces and stress are evaluated.
 pub(super) fn forces<R: PeriodicReal>(
     c: &Converged<'_, R>,
     f: &Frozen<R>,
+    geometry: &Geometry,
     fft: &mut Fft3<R>,
 ) -> Result<Vec<[R; 3]>>
 where
@@ -642,7 +638,7 @@ where
     let atoms = setup.centers.len();
     let mut dedr = vec![[R::ZERO; 3]; atoms];
     projector_term(c, f, &mut dedr)?;
-    short_range_term(c, fft, &mut dedr)?;
+    short_range_term(c, f, &mut dedr)?;
     if mandacaru_models::functional(&medium.functional)?
         .screened_exchange
         .is_some()
@@ -662,7 +658,6 @@ where
     }
 
     // The electrostatics and the partial core, through the orbital crystal's own contraction.
-    let geometry = Geometry::new(setup, medium)?;
     let cores = geometry.cores();
     let provider = SetupDerivatives::new(
         ctx,

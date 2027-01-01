@@ -2,13 +2,72 @@
 //! Fourier transforms ([`mandacaru_math::nufft`]), whose cost is linear in the points and the
 //! vectors up to the logarithm of the mesh. The float32 route keeps the direct sums.
 use super::{batch::orders, *};
-use mandacaru_math::gemm::real_product;
+use mandacaru_math::{gemm::real_product, nufft::NufftPlan};
 use nalgebra::DMatrix;
 
 /// The vectors of one matrix product of the model sums.
 const VECTORS: usize = 1024;
 
 impl<R: GridReal + Erfc> Electrostatics<R> {
+    /// `sum_G a_G cos(G.r) - b_G sin(G.r)` using a precomputed [`NufftPlan`] (float64) or direct
+    /// plane-wave sum at `points` (float32).
+    pub(super) fn at_points_planned(
+        &self,
+        coefficients: &[(R, R)],
+        points: &[usize],
+        plan: &NufftPlan,
+    ) -> Vec<R> {
+        if std::mem::size_of::<R>() == 4 {
+            return self.at_points(coefficients, points);
+        }
+        let c: Vec<(f64, f64)> = coefficients
+            .iter()
+            .map(|c| (c.0.report(), c.1.report()))
+            .collect();
+        self.nufft
+            .evaluate_planned(&c, plan)
+            .into_iter()
+            .map(R::constant)
+            .collect()
+    }
+
+    /// `(sum_i w_i cos(G.r_i), -sum_i w_i sin(G.r_i))` using a precomputed [`NufftPlan`] (float64).
+    pub(super) fn to_vectors_planned(
+        &self,
+        plan: &NufftPlan,
+        weight: impl Fn(usize) -> R + Sync,
+    ) -> Vec<(R, R)> {
+        self.nufft
+            .project_planned(plan, |i| weight(i).report())
+            .into_iter()
+            .map(|c| (R::constant(c.0), R::constant(c.1)))
+            .collect()
+    }
+
+    /// The gradient of `sum_G a_G cos(G.r) - b_G sin(G.r)` using a precomputed [`NufftPlan`].
+    pub(super) fn gradient_at_points_planned(
+        &self,
+        coefficients: &[(R, R)],
+        points: &[usize],
+        plan: &NufftPlan,
+    ) -> Vec<[R; 3]> {
+        let mut out = vec![[R::ZERO; 3]; points.len()];
+        for j in 0..3 {
+            let c: Vec<(R, R)> = coefficients
+                .iter()
+                .zip(&self.gvectors)
+                .map(|(c, (_, g))| {
+                    let g = R::constant(g[j]);
+                    (-c.1 * g, c.0 * g)
+                })
+                .collect();
+            for (o, v) in out.iter_mut().zip(self.at_points_planned(&c, points, plan)) {
+                o[j] = v;
+            }
+        }
+        out
+    }
+
     /// `sum_G a_G cos(G.r) - b_G sin(G.r)` at every point of `points`.
     pub(super) fn at_points(&self, coefficients: &[(R, R)], points: &[usize]) -> Vec<R> {
         if std::mem::size_of::<R>() == 4 {

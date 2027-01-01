@@ -157,7 +157,7 @@ impl<R: MolecularReal> Solid<R> {
             .collect();
         let empty = || DMatrix::<R>::zeros(0, 0);
         Ok(WaveTables {
-            phi_w: (t.phi_w.clone(), DMatrix::zeros(naux, n)),
+            phi_w: super::ri_k::SpillPlanes::resident(t.phi_w.clone(), DMatrix::zeros(naux, n)),
             root: (empty(), empty()),
             metric: (empty(), empty()),
             local,
@@ -223,7 +223,7 @@ impl<R: MolecularReal> Solid<R> {
         bra_basis: &Bloch<R>,
         ket_basis: &Bloch<R>,
     ) -> Planes<R> {
-        let (naux, n, m) = (tables.phi_w.0.nrows(), self.grid.len(), self.m());
+        let (naux, n, m) = (tables.phi_w.nrows(), self.grid.len(), self.m());
         let mut t = (
             DMatrix::<R>::zeros(naux, m * m),
             DMatrix::<R>::zeros(naux, m * m),
@@ -231,8 +231,7 @@ impl<R: MolecularReal> Solid<R> {
         for first in (0..n).step_by(CHUNK) {
             let width = CHUNK.min(n - first);
             let (rr, ri) = self.pair_rho(bra_basis, ket_basis, first, width);
-            let pr = tables.phi_w.0.columns(first, width).into_owned();
-            let pi = tables.phi_w.1.columns(first, width).into_owned();
+            let (pr, pi) = tables.phi_w.columns(first, width);
             t.0 += real_product(&pr, &rr) + real_product(&pi, &ri);
             t.1 += real_product(&pr, &ri) - real_product(&pi, &rr);
         }
@@ -480,7 +479,9 @@ impl<R: MolecularReal> Solid<R> {
         for (q, pairs) in wave_groups(self, mesh, true) {
             let gamma_group = reduced(q).1;
             let tables = self.local_wave_tables(omega, q)?;
-            let phi = self.unweighted(&tables.phi_w);
+            let phi = tables
+                .phi_w
+                .with_planes(|pr, pi| self.unweighted_ref(pr, pi));
             let naux = phi.0.nrows();
             let mut sums = Sums {
                 r: (DMatrix::<R>::zeros(naux, n), DMatrix::<R>::zeros(naux, n)),
@@ -509,13 +510,9 @@ impl<R: MolecularReal> Solid<R> {
             if gamma_group {
                 at_gamma = Some(sums);
             } else {
-                self.wave_motion(
-                    (es, q),
-                    (&tables.phi_w.0, &tables.phi_w.1),
-                    (sums.r, sums.gamma),
-                    stress,
-                    &mut rest,
-                )?;
+                tables.phi_w.with_planes(|pr, pi| {
+                    self.wave_motion((es, q), (pr, pi), (sums.r, sums.gamma), stress, &mut rest)
+                })?;
             }
         }
         let tables = self.fit_tables(omega)?;

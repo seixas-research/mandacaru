@@ -260,7 +260,9 @@ impl<R: MolecularReal> Solid<R> {
         let naux = fit.orbitals.len();
         let zeros = || DMatrix::<R>::zeros(naux, n);
         // `Phi_P = K_q chi^q_P` from its weighted table, and the inverse metric `R R^dagger`.
-        let phi = self.unweighted(&tables.phi_w);
+        let phi = tables
+            .phi_w
+            .with_planes(|pr, pi| self.unweighted_ref(pr, pi));
         let (rr, ri) = (&tables.root.0, &tables.root.1);
         let inverse: Planes<R> = (
             real_product(rr, &rr.transpose()) + real_product(ri, &ri.transpose()),
@@ -295,10 +297,12 @@ impl<R: MolecularReal> Solid<R> {
                     }
                 }
                 // T = Phi_w^dagger rho and the fit coefficients `c = V^-1 T`.
-                let t = (
-                    real_product(&tables.phi_w.0, &re) + real_product(&tables.phi_w.1, &im),
-                    real_product(&tables.phi_w.0, &im) - real_product(&tables.phi_w.1, &re),
-                );
+                let t = tables.phi_w.with_planes(|pr, pi| {
+                    (
+                        real_product(pr, &re) + real_product(pi, &im),
+                        real_product(pr, &im) - real_product(pi, &re),
+                    )
+                });
                 let c = product((&inverse.0, &inverse.1), (&t.0, &t.1));
                 let weights: Vec<R> = bra_occupations[bra]
                     .iter()
@@ -338,18 +342,14 @@ impl<R: MolecularReal> Solid<R> {
             }
         }
         let gamma = floor_coupling_wave(tables, &r_sum, gamma)?;
-        self.wave_motion(
-            (es, q),
-            (&tables.phi_w.0, &tables.phi_w.1),
-            (r_sum, gamma),
-            stress,
-            terms,
-        )
+        tables.phi_w.with_planes(|pr, pi| {
+            self.wave_motion((es, q), (pr, pi), (r_sum, gamma), stress, terms)
+        })
     }
 
     /// A table weighted by the grid weights, without them.
-    pub(super) fn unweighted(&self, weighted: &Planes<R>) -> Planes<R> {
-        let (naux, n) = (weighted.0.nrows(), self.grid.len());
+    pub(super) fn unweighted_ref(&self, re: &DMatrix<R>, im: &DMatrix<R>) -> Planes<R> {
+        let (naux, n) = (re.nrows(), self.grid.len());
         let unweight = |m: &DMatrix<R>| {
             DMatrix::from_fn(naux, n, |p, g| {
                 if self.weight[g] > R::ZERO {
@@ -359,7 +359,7 @@ impl<R: MolecularReal> Solid<R> {
                 }
             })
         };
-        (unweight(&weighted.0), unweight(&weighted.1))
+        (unweight(re), unweight(im))
     }
 }
 
@@ -382,11 +382,12 @@ fn floor_coupling_wave<R: MolecularReal>(
     let top = values.iter().copied().fold(R::ZERO, R::larger);
     let floor = top * R::constant(METRIC_FLOOR);
     let naux = values.len();
-    let (pr, pi) = (&tables.phi_w.0, &tables.phi_w.1);
-    let mix = join(
-        &(real_product(&r_sum.0, &pr.transpose()) + real_product(&r_sum.1, &pi.transpose())),
-        &(real_product(&r_sum.1, &pr.transpose()) - real_product(&r_sum.0, &pi.transpose())),
-    );
+    let mix = tables.phi_w.with_planes(|pr, pi| {
+        join(
+            &(real_product(&r_sum.0, &pr.transpose()) + real_product(&r_sum.1, &pi.transpose())),
+            &(real_product(&r_sum.1, &pr.transpose()) - real_product(&r_sum.0, &pi.transpose())),
+        )
+    });
     let turned = vectors.transpose() * mix * vectors.conjugate();
     let mut coupling = Matrix::<R>::zeros(naux, naux);
     for a in (0..naux).filter(|&a| values[a] > floor) {

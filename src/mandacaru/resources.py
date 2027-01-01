@@ -14,10 +14,16 @@ Two options configure a calculation's native context, each with one parser here:
 """
 
 from __future__ import annotations
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import RLock
 from . import _native
+
+
+def default_scratch_parent() -> Path:
+    """``MANDACARU_TMPDIR`` if set, else the current working directory."""
+    return Path(os.environ["MANDACARU_TMPDIR"]).absolute() if os.environ.get("MANDACARU_TMPDIR") else Path.cwd()
 
 #: The levels of ``parallelization``, outermost first.
 PARALLEL_LEVELS = ("kpts", "bands", "threads")
@@ -132,7 +138,7 @@ class CalculationResources:
             )
         self.lock = RLock()
         scratch_dir = settings.get("scratch_dir")
-        self._scratch_parent = None if scratch_dir is None else Path(scratch_dir)
+        self._scratch_parent = Path(scratch_dir) if scratch_dir else default_scratch_parent()
         self._scratch = None
         self.closed = False
 
@@ -142,11 +148,8 @@ class CalculationResources:
             if self.closed:
                 raise RuntimeError("calculation resources are closed")
             if self._scratch is None:
-                if self._scratch_parent is not None:
-                    self._scratch_parent.mkdir(parents=True, exist_ok=True)
-                self._scratch = TemporaryDirectory(
-                    prefix="mandacaru-", dir=self._scratch_parent
-                )
+                self._scratch_parent.mkdir(parents=True, exist_ok=True)
+                self._scratch = TemporaryDirectory(prefix="mandacaru-scratch-", dir=self._scratch_parent)
             return Path(self._scratch.name)
 
     def close(self):

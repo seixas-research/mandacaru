@@ -80,7 +80,11 @@ fn the_scratch_folder_follows_the_context_and_leaves_with_it() {
     {
         let crystal = Crystal::load(&ctx, &path).unwrap();
         directory = ctx.scratch().existing().expect("psi went to disk");
-        assert!(directory.starts_with(std::env::temp_dir()));
+        let expected_base = std::env::var_os("MANDACARU_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()));
+        assert!(directory.starts_with(&expected_base));
         assert!(std::fs::read_dir(&directory).unwrap().count() >= crystal.points.len());
     }
     // No archive is left; the folder goes with the last owner.

@@ -10,17 +10,25 @@ use super::{batch::BLOCK, Electrostatics, GCUT};
 use mandacaru_math::{
     gemm::{real_product, real_product_into},
     smearing::Erfc,
+    SpillBuffer,
 };
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 use std::f64::consts::PI;
+use std::sync::{Arc, OnceLock};
 
 /// `K^2 / 4 omega^2` beyond which a vector is left out (`exp(-40)` is 4e-18).
 const CUT: f64 = 40.;
 
+/// RAM cap for caching long-range `(cos, sin)` phase matrices before spilling to temporary disk.
+const LONG_PHASE_RAM_CAP: usize = 64 << 20;
+
+/// Disk cap for spilling long-range `(cos, sin)` phase matrices to RAII temporary scratch files.
+const LONG_PHASE_DISK_CAP: usize = 1usize << 30;
+
 /// The vectors of one wave vector and `v(K) / V` of each (twice it on a half space).
-pub(super) struct Set<R> {
+pub(super) struct Set<R: GridReal> {
     k: Vec<[f64; 3]>,
     /// The integers of `K = n . b + q`, the largest `|n_i|`, the reciprocal vectors `b` and the
     /// wave vector `q`: a phase is the product of one factor per reciprocal axis.
@@ -29,6 +37,9 @@ pub(super) struct Set<R> {
     b: [[f64; 3]; 3],
     q: [f64; 3],
     weight: Vec<R>,
+    /// Cached `(cos, sin)` phase tables (`ng x n_grid`, column-major) spilled to RAII temporary
+    /// disk when exceeding [`LONG_PHASE_RAM_CAP`], eliminating repeated `sin_cos` computation.
+    phases_cache: OnceLock<Option<(SpillBuffer<R>, SpillBuffer<R>)>>,
 }
 
 impl<R: GridReal> Set<R> {
@@ -69,10 +80,16 @@ type Tensor<R> = [[R; 3]; 3];
 
 impl<R: GridReal + Erfc> Electrostatics<R> {
     /// The vectors of the real densities (`fraction` absent: the half space) or of the densities
-    /// of the wave vector `fraction` (in the basis of the reciprocal lattice). `None` without a
-    /// long-range part to remove.
-    pub(super) fn long_set(&self, fraction: Option<[f64; 3]>) -> Option<Set<R>> {
+    /// of the wave vector `fraction` (in the basis of the reciprocal lattice), cached per
+    /// `(omega, fraction)`. `None` without a long-range part to remove.
+    pub(super) fn long_set(&self, fraction: Option<[f64; 3]>) -> Option<Arc<Set<R>>> {
         let omega = self.omega?;
+        let key = fraction.map(|f| f.map(|v| (v * 1e9).round() as i64));
+        if let Ok(held) = self.long_sets.lock() {
+            if let Some((_, existing)) = held.iter().find(|(k, _)| *k == key) {
+                return Some(existing.clone());
+            }
+        }
         let cell = &self.cell;
         let cut = if cell.is_isolated() {
             GCUT
@@ -117,14 +134,65 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 weight.push(R::constant(both * 4. * PI * factor / (k2 * cell.volume)));
             }
         }
-        Some(Set {
+        let built = Arc::new(Set {
             k,
             n,
             span,
             b: cell.b,
             q,
             weight,
-        })
+            phases_cache: OnceLock::new(),
+        });
+        if let Ok(mut held) = self.long_sets.lock() {
+            if let Some((_, existing)) = held.iter().find(|(k, _)| *k == key) {
+                return Some(existing.clone());
+            }
+            held.push((key, built.clone()));
+        }
+        Some(built)
+    }
+
+    /// Lazily caches `(cos, sin)` of `K . r` across all grid points in `set.phases_cache`
+    /// (RAM up to 64 MiB, RAII temporary scratch disk up to 1 GiB when `self.ctx` is attached).
+    fn cached_long_phases<'a>(
+        &self,
+        grid: &PeriodicGrid<R>,
+        set: &'a Set<R>,
+    ) -> Option<&'a (SpillBuffer<R>, SpillBuffer<R>)> {
+        let ng = set.k.len();
+        let n = grid.len();
+        let total = ng.checked_mul(n)?;
+        let total_bytes = total.checked_mul(2 * std::mem::size_of::<R>())?;
+        if total == 0 || total_bytes > LONG_PHASE_DISK_CAP {
+            return None;
+        }
+        let ctx = self.ctx.get()?;
+        set.phases_cache
+            .get_or_init(|| {
+                let ram_cap = LONG_PHASE_RAM_CAP / 2;
+                let mut wc =
+                    SpillBuffer::<R>::create_empty_with_ram_cap(ctx, total, ram_cap).ok()?;
+                let mut ws =
+                    SpillBuffer::<R>::create_empty_with_ram_cap(ctx, total, ram_cap).ok()?;
+                for first in (0..n).step_by(BLOCK) {
+                    let width = BLOCK.min(n - first);
+                    let mut bc = vec![R::ZERO; ng * width];
+                    let mut bs = vec![R::ZERO; ng * width];
+                    bc.par_chunks_mut(ng)
+                        .zip(bs.par_chunks_mut(ng))
+                        .enumerate()
+                        .for_each_init(Vec::new, |table, (i, (cc, ss))| {
+                            set.phases(grid.points[first + i], table, |ig, c, s| {
+                                cc[ig] = c;
+                                ss[ig] = s;
+                            });
+                        });
+                    wc.write_range(first * ng, &bc).ok()?;
+                    ws.write_range(first * ng, &bs).ok()?;
+                }
+                Some((wc.finish().ok()?, ws.finish().ok()?))
+            })
+            .as_ref()
     }
 
     /// A matrix of zeros in one of the tables given back by an earlier use, when there is one.
@@ -144,7 +212,8 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         }
     }
 
-    /// `(cos, sin)` of `K . r` (vectors x points) at the points `first..first + width`.
+    /// `(cos, sin)` of `K . r` (vectors x points) at the points `first..first + width`,
+    /// reading from the cached/spilled phase table when available.
     fn long_phases(
         &self,
         grid: &PeriodicGrid<R>,
@@ -155,6 +224,14 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let ng = set.k.len();
         let mut c = self.table_of(ng, width);
         let mut s = self.table_of(ng, width);
+        if let Some((buf_c, buf_s)) = self.cached_long_phases(grid, set) {
+            let start = first * ng;
+            if buf_c.read_range_into(start, c.as_mut_slice()).is_ok()
+                && buf_s.read_range_into(start, s.as_mut_slice()).is_ok()
+            {
+                return (c, s);
+            }
+        }
         c.as_mut_slice()
             .par_chunks_mut(ng)
             .zip(s.as_mut_slice().par_chunks_mut(ng))

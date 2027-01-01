@@ -29,6 +29,26 @@ struct Stencil {
     value: [[f64; WIDTH]; 3],
 }
 
+/// Precomputed NUFFT spreading/interpolation stencils and slab bucketing for a fixed point set,
+/// avoiding redundant `3 * WIDTH` `exp+sqrt` kernel evaluations and slab rebuilds across SCF,
+/// preconditioner, and response iterations.
+pub struct NufftPlan {
+    stencils: Vec<Stencil>,
+    members: Vec<Vec<usize>>,
+}
+
+impl NufftPlan {
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.stencils.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stencils.is_empty()
+    }
+}
+
 /// The transforms of one list of vectors.
 pub struct Nufft {
     mesh: [usize; 3],
@@ -170,6 +190,125 @@ impl Nufft {
         out
     }
 
+    /// Precomputes spreading/interpolation stencils and slab bucketing once for a fixed set of
+    /// `count` fractional coordinates `point(0..count)`.
+    #[must_use]
+    pub fn plan(&self, count: usize, point: impl Fn(usize) -> [f64; 3] + Sync) -> NufftPlan {
+        let n0 = self.mesh[0];
+        let slabs = n0.div_ceil(SLAB);
+        let stencils: Vec<Stencil> = (0..count)
+            .into_par_iter()
+            .map(|p| self.stencil(point(p)))
+            .collect();
+        let mut members: Vec<Vec<usize>> = vec![vec![]; slabs];
+        for (p, s) in stencils.iter().enumerate() {
+            members[s.first[0] / SLAB].push(p);
+        }
+        NufftPlan { stencils, members }
+    }
+
+    /// [`Self::evaluate`] using precomputed stencils from [`Self::plan`].
+    ///
+    /// # Panics
+    ///
+    /// When the coefficients are not one per vector.
+    #[must_use]
+    pub fn evaluate_planned(&self, coefficients: &[(f64, f64)], plan: &NufftPlan) -> Vec<f64> {
+        assert_eq!(coefficients.len(), self.modes.len());
+        let [n0, n1, n2] = self.mesh;
+        let mut values = vec![Complex::default(); n0 * n1 * n2];
+        for (&(at, factor), &(a, b)) in self.modes.iter().zip(coefficients) {
+            values[at] += Complex::new(a * factor, b * factor);
+        }
+        self.transform(&mut values, &self.backward);
+        let real: Vec<f64> = values.into_par_iter().map(|v| v.re).collect();
+        let mut out = vec![0.; plan.stencils.len()];
+        out.par_chunks_mut(BLOCK)
+            .enumerate()
+            .for_each(|(block, out)| {
+                let base = block * BLOCK;
+                for (i, out) in out.iter_mut().enumerate() {
+                    let s = &plan.stencils[base + i];
+                    let mut total = 0.;
+                    for x in 0..WIDTH {
+                        let plane = (s.first[0] + x) % n0;
+                        let mut in_plane = 0.;
+                        for y in 0..WIDTH {
+                            let row = (plane * n1 + (s.first[1] + y) % n1) * n2;
+                            let line = &real[row..row + n2];
+                            let mut sum = 0.;
+                            let mut at = s.first[2];
+                            for v in s.value[2] {
+                                sum += v * line[at];
+                                at = if at + 1 == n2 { 0 } else { at + 1 };
+                            }
+                            in_plane += s.value[1][y] * sum;
+                        }
+                        total += s.value[0][x] * in_plane;
+                    }
+                    *out = total;
+                }
+            });
+        out
+    }
+
+    /// [`Self::project`] using precomputed stencils and slab buckets from [`Self::plan`].
+    #[must_use]
+    pub fn project_planned(
+        &self,
+        plan: &NufftPlan,
+        weight: impl Fn(usize) -> f64 + Sync,
+    ) -> Vec<(f64, f64)> {
+        let [n0, n1, n2] = self.mesh;
+        let plane = n1 * n2;
+        let mut values = vec![Complex::default(); n0 * plane];
+        const TOGETHER: usize = 8;
+        for (batch, group) in plan.members.chunks(TOGETHER).enumerate() {
+            let parts: Vec<Vec<f64>> = group
+                .par_iter()
+                .map(|points| {
+                    let mut own = vec![0.; (SLAB + WIDTH) * plane];
+                    for &p in points {
+                        let w = weight(p);
+                        if w == 0. {
+                            continue;
+                        }
+                        let s = &plan.stencils[p];
+                        let start = s.first[0] % SLAB;
+                        for x in 0..WIDTH {
+                            let a = w * s.value[0][x];
+                            for y in 0..WIDTH {
+                                let row = ((start + x) * n1 + (s.first[1] + y) % n1) * n2;
+                                let line = &mut own[row..row + n2];
+                                let b = a * s.value[1][y];
+                                let mut at = s.first[2];
+                                for v in s.value[2] {
+                                    line[at] += b * v;
+                                    at = if at + 1 == n2 { 0 } else { at + 1 };
+                                }
+                            }
+                        }
+                    }
+                    own
+                })
+                .collect();
+            for (k, own) in parts.iter().enumerate() {
+                let start = (batch * TOGETHER + k) * SLAB;
+                for (i, from) in own.chunks(plane).enumerate() {
+                    let at = (start + i) % n0 * plane;
+                    for (to, &v) in values[at..at + plane].iter_mut().zip(from) {
+                        to.re += v;
+                    }
+                }
+            }
+        }
+        self.transform(&mut values, &self.forward);
+        self.modes
+            .iter()
+            .map(|&(at, factor)| (values[at].re * factor, values[at].im * factor))
+            .collect()
+    }
+
     /// `sum_G a_G cos(G.r) - b_G sin(G.r)` at the points of fractional coordinates
     /// `point(0..count)`, `coefficients[G] = (a_G, b_G)`.
     ///
@@ -231,11 +370,17 @@ impl Nufft {
     ) -> Vec<(f64, f64)> {
         let [n0, n1, n2] = self.mesh;
         let plane = n1 * n2;
-        // The points by the slab of their first plane, in their own order.
+        // The points by the slab of their first plane, in their own order (computing only
+        // `first[0]` here instead of a redundant full 36-element stencil).
         let slabs = n0.div_ceil(SLAB);
         let slab_of: Vec<u32> = (0..count)
             .into_par_iter()
-            .map(|p| (self.stencil(point(p)).first[0] / SLAB) as u32)
+            .map(|p| {
+                let f0 = point(p)[0];
+                let t = (f0 - f0.floor()) * n0 as f64;
+                let first0 = ((t - WIDTH as f64 / 2.).ceil() as i64).rem_euclid(n0 as i64) as usize;
+                (first0 / SLAB) as u32
+            })
             .collect();
         let mut members: Vec<Vec<usize>> = vec![vec![]; slabs];
         for (p, &s) in slab_of.iter().enumerate() {
@@ -339,6 +484,15 @@ mod tests {
                 im -= w * x.sin();
             }
             assert!((sums[g].0 - re).abs() < 1e-8 && (sums[g].1 - im).abs() < 1e-8);
+        }
+        let cached = plan.plan(points.len(), |p| points[p]);
+        let planned_vals = plan.evaluate_planned(&coefficients, &cached);
+        let planned_sums = plan.project_planned(&cached, |p| weights[p]);
+        for (a, b) in values.iter().zip(&planned_vals) {
+            assert!((a - b).abs() < 1e-15);
+        }
+        for (a, b) in sums.iter().zip(&planned_sums) {
+            assert!((a.0 - b.0).abs() < 1e-15 && (a.1 - b.1).abs() < 1e-15);
         }
     }
 }

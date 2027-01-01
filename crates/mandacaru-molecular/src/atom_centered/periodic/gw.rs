@@ -237,50 +237,85 @@ fn collinear_vxc_diagonal<R: MolecularReal>(
                 .collect()
         };
         let m = solid.m();
-        let n_chunks = n.div_ceil(CHUNK);
-        let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
-        let mut mats: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
-        for base in (0..n_chunks).step_by(batch) {
-            let stop = (base + batch).min(n_chunks);
-            let partials: Vec<Vec<Matrix<R>>> = (base..stop)
-                .into_par_iter()
-                .map(|ci| {
-                    let first = ci * CHUNK;
-                    let end = (first + CHUNK).min(n);
-                    let count = end - first;
-                    let pts: Vec<usize> = (first..end).collect();
-                    let real = solid.bloch.eval_real(&solid.grid, &pts, need_grad);
-                    let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
-                    let ones = vec![R::ONE; count];
-                    (0..nk)
-                        .map(|k| {
-                            solid.bloch.project_k(&real, k, &mut buf);
-                            let mut f = Cx::cross(&buf.value, &buf.value, &v_xc[first..end]);
-                            if let Some(u) = &field {
-                                let grad = Cx::combine_slices(
-                                    &buf.gradient,
-                                    [&u[0][first..end], &u[1][first..end], &u[2][first..end]],
-                                );
-                                let cross = Cx::cross(&buf.value, &grad, &ones);
-                                f += &cross + cross.adjoint();
-                            }
-                            if !tau_w.is_empty() {
-                                let w = &tau_w[first..end];
-                                for ax in 0..3 {
-                                    f += Cx::cross(&buf.gradient[ax], &buf.gradient[ax], w);
-                                }
-                            }
-                            f
-                        })
-                        .collect()
+        let mats: Vec<Matrix<R>> = if let Some(rs) =
+            solid.realspace.as_ref().filter(|rs| rs.is_plain())
+        {
+            rs.fock_matrices_from_wedge(
+                &v_xc,
+                field.as_ref(),
+                (!tau_w.is_empty()).then_some(tau_w.as_slice()),
+            )
+        } else if solid.bloch.fast_cache() {
+            let ones = vec![R::ONE; n];
+            (0..nk)
+                .map(|k| {
+                    let bch = solid.bloch_k(k);
+                    let mut f = Cx::cross_in(&solid.ctx, &bch.value, &bch.value, &v_xc);
+                    if let Some(u) = &field {
+                        let grad = Cx::combine(&bch.gradient, u);
+                        let cross = Cx::cross_in(&solid.ctx, &bch.value, &grad, &ones);
+                        f += &cross + cross.adjoint();
+                    }
+                    if !tau_w.is_empty() {
+                        for ax in 0..3 {
+                            f += Cx::cross_in(
+                                &solid.ctx,
+                                &bch.gradient[ax],
+                                &bch.gradient[ax],
+                                &tau_w,
+                            );
+                        }
+                    }
+                    f
                 })
-                .collect();
-            for part in partials {
-                for (dst, src) in mats.iter_mut().zip(part) {
-                    *dst += src;
+                .collect()
+        } else {
+            let n_chunks = n.div_ceil(CHUNK);
+            let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
+            let mut mats: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
+            for base in (0..n_chunks).step_by(batch) {
+                let stop = (base + batch).min(n_chunks);
+                let partials: Vec<Vec<Matrix<R>>> = (base..stop)
+                    .into_par_iter()
+                    .map(|ci| {
+                        let first = ci * CHUNK;
+                        let end = (first + CHUNK).min(n);
+                        let count = end - first;
+                        let pts: Vec<usize> = (first..end).collect();
+                        let real = solid.bloch.eval_real(&solid.grid, &pts, need_grad);
+                        let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
+                        let ones = vec![R::ONE; count];
+                        (0..nk)
+                            .map(|k| {
+                                solid.bloch.project_k(&real, k, &mut buf);
+                                let mut f = Cx::cross(&buf.value, &buf.value, &v_xc[first..end]);
+                                if let Some(u) = &field {
+                                    let grad = Cx::combine_slices(
+                                        &buf.gradient,
+                                        [&u[0][first..end], &u[1][first..end], &u[2][first..end]],
+                                    );
+                                    let cross = Cx::cross(&buf.value, &grad, &ones);
+                                    f += &cross + cross.adjoint();
+                                }
+                                if !tau_w.is_empty() {
+                                    let w = &tau_w[first..end];
+                                    for ax in 0..3 {
+                                        f += Cx::cross(&buf.gradient[ax], &buf.gradient[ax], w);
+                                    }
+                                }
+                                f
+                            })
+                            .collect()
+                    })
+                    .collect();
+                for part in partials {
+                    for (dst, src) in mats.iter_mut().zip(part) {
+                        *dst += src;
+                    }
                 }
             }
-        }
+            mats
+        };
         let mut per_k = Vec::with_capacity(nk);
         for k in 0..nk {
             let c = &coefficients[ch][k];
@@ -938,7 +973,14 @@ pub(crate) fn compute_screening<R: MolecularReal>(
     let nk = data.nk();
     let ctx = &data.solid.ctx;
     data.solid.es.cache_images();
-    let fit = Fit::<R>::build_default(ctx, basis, &data.solid.numbers)?;
+    let owned_fit;
+    let fit: &Fit<R> = match data.solid.fit.as_ref().filter(|f| !f.local) {
+        Some(existing) => existing,
+        None => {
+            owned_fit = Fit::<R>::build_default(ctx, basis, &data.solid.numbers)?;
+            &owned_fit
+        }
+    };
 
     // Precompute real-space orbitals for every (ch, k) once.
     let all_planes: Vec<Vec<Vec<Planes<R>>>> = (0..data.channels)
@@ -990,7 +1032,7 @@ pub(crate) fn compute_screening<R: MolecularReal>(
     for &q in &reps {
         ctx.check_cancelled()?;
         let qf = data.q_frac(q);
-        let projector = build_ri_projector(&data.solid, &fit, 0.0, qf)?;
+        let projector = build_ri_projector(&data.solid, fit, 0.0, qf)?;
         let rank = projector.rank;
         if rank == 0 {
             rep_blocks.push((

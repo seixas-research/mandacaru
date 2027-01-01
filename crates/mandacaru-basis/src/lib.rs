@@ -16,6 +16,7 @@ pub mod nao_recipes;
 pub mod pao;
 pub mod radial;
 pub mod sampling;
+pub mod shell;
 pub mod table;
 mod zora;
 use mandacaru_math::spline::Cubic;

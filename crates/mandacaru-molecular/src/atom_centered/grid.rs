@@ -85,6 +85,12 @@ pub struct Grid<R: Real> {
     /// The cell function of the owning atom at each point.
     pub cell: Vec<R>,
     pub centers: Vec<[f64; 3]>,
+    /// Context for automatic temporary-disk spill of large geometry caches (`PointMap`).
+    pub(super) ctx: Context,
+    /// Precomputed radial Hermite node tables per atom (reused across all Hartree/adjoint solves).
+    pub(super) nodes: Vec<super::hartree::Nodes<R>>,
+    /// Cached real spherical harmonics on `sphere.direction` (`(lmax, [a * nlm + lm])`).
+    pub(super) sphere_ylm: std::sync::OnceLock<(usize, Vec<R>)>,
     /// The unit responses of every atom's radial Poisson solves (the transposed solves of the
     /// adjoint Hartree map), built on the first adjoint potential and kept for the next ones:
     /// the highest multipole they were built for, and `[atom][(l * nodes + k) * nodes + j]`.
@@ -92,6 +98,9 @@ pub struct Grid<R: Real> {
     /// The density-independent placements and harmonics of the multipole maps
     /// ([`super::hartree`]), built on the first Hartree map and kept for the next ones.
     pub(super) point_map: std::sync::OnceLock<(usize, super::hartree::PointMap<R>)>,
+    /// Wedge-scoped [`super::hartree::PointMap`] indexed by `(lmax, points.len())`, so symmetric
+    /// molecules (e.g. `CH4` on its `Td` wedge) cache placements only for the irreducible points.
+    pub(super) wedge_point_map: std::sync::OnceLock<(usize, usize, super::hartree::PointMap<R>)>,
     _memory: Reservation,
 }
 
@@ -206,6 +215,10 @@ impl<R: Real> Grid<R> {
             weight.extend(w);
             cell.extend(c);
         }
+        let nodes = atoms
+            .iter()
+            .map(|a| super::hartree::Nodes::<R>::new(&a.radial))
+            .collect();
         Ok(Self {
             atoms,
             sphere,
@@ -213,10 +226,28 @@ impl<R: Real> Grid<R> {
             weight,
             cell,
             centers: centers.to_vec(),
+            ctx: ctx.clone(),
+            nodes,
+            sphere_ylm: std::sync::OnceLock::new(),
             responses: std::sync::OnceLock::new(),
             point_map: std::sync::OnceLock::new(),
+            wedge_point_map: std::sync::OnceLock::new(),
             _memory,
         })
+    }
+    /// Cached real spherical harmonics `Y_lm` on `self.sphere.direction` (`[a * nlm + lm]`).
+    pub(super) fn sphere_ylm(&self, lmax: usize) -> Option<&[R]> {
+        let (held, table) = self.sphere_ylm.get_or_init(|| {
+            let nlm = super::angular::count(lmax);
+            let na = self.sphere.weight.len();
+            let mut ylm = vec![R::ZERO; na * nlm];
+            for a in 0..na {
+                let u = self.sphere.direction[a].map(R::constant);
+                super::angular::harmonics(lmax, u, &mut ylm[a * nlm..(a + 1) * nlm]);
+            }
+            (lmax, ylm)
+        });
+        (*held == lmax).then_some(table.as_slice())
     }
     pub fn len(&self) -> usize {
         self.points.len()

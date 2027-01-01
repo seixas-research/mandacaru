@@ -21,8 +21,8 @@ def write_forces(driver, result, geometry, *, internal, translated):
     forces = driver.results["forces"]
     history = getattr(driver, "_optimization_history", None)
     if history is None or not isinstance(history, DiskOptimizationHistory):
-        scratch = getattr(getattr(driver, "resources", None), "_scratch_parent", None)
-        history = DiskOptimizationHistory(scratch_dir=scratch)
+        res = getattr(driver, "resources", None)
+        history = DiskOptimizationHistory(scratch_dir=None if (res is None or getattr(res, "closed", True)) else str(res.scratch))
         driver._optimization_history = history
     summary = _native.force_summary(np.ascontiguousarray(forces, dtype=float))
     entry = dict(energy=float(driver.results["energy"]),

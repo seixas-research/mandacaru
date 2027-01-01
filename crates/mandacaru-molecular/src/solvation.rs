@@ -539,6 +539,10 @@ pub struct MolecularSolvation {
     /// physical SCCS cavity surface, >= 0.0052 inside r <= 0.81 Bohr of any nucleus) preventing
     /// solvent dielectric intrusion onto bare nuclear cusps.
     core_box: OnceLock<Vec<f64>>,
+    /// Cached static nuclear `-Z/r` potential and `+Z r/r^3` gradient on box points outside cores.
+    nuc_box: OnceLock<(Vec<f64>, [Vec<f64>; 3])>,
+    /// Cached 3D FFT plan reused across SCF iterations (taken for a solve and returned on exit).
+    fft_pool: Mutex<Option<Fft3>>,
     live: AtomicBool,
     warm_phi_pol: Mutex<Vec<f64>>,
     last_eval: Mutex<Option<MolecularSolvationEval>>,
@@ -623,6 +627,8 @@ impl MolecularSolvation {
             box_points,
             ao_box,
             core_box: OnceLock::new(),
+            nuc_box: OnceLock::new(),
+            fft_pool: Mutex::new(None),
             live: AtomicBool::new(true),
             warm_phi_pol: Mutex::new(Vec::new()),
             last_eval: Mutex::new(None),
@@ -790,28 +796,54 @@ impl MolecularSolvation {
             &self.box_points,
             &mask,
         )?;
+        let (nuc_val, nuc_grad) = self.nuc_box.get_or_init(|| {
+            let mut phi_n = vec![0.0; n_box];
+            let mut grad_n = [vec![0.0; n_box], vec![0.0; n_box], vec![0.0; n_box]];
+            let parts: Vec<(f64, [f64; 3])> = (0..n_box)
+                .into_par_iter()
+                .map(|idx| {
+                    if core_box[idx] >= rho_cut * 1.05 {
+                        return (0.0, [0.0; 3]);
+                    }
+                    let p = self.box_points[idx];
+                    let mut v = 0.0;
+                    let mut g = [0.0; 3];
+                    for (ia, &za) in engine.charges.iter().enumerate() {
+                        if za == 0.0 {
+                            continue;
+                        }
+                        let c = engine.grid.centers[ia];
+                        let dx = p[0] - c[0];
+                        let dy = p[1] - c[1];
+                        let dz = p[2] - c[2];
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        let r = r2.sqrt().max(1e-12);
+                        let inv_r = 1.0 / r;
+                        let inv_r3 = inv_r / (r * r);
+                        v -= za * inv_r;
+                        g[0] += za * dx * inv_r3;
+                        g[1] += za * dy * inv_r3;
+                        g[2] += za * dz * inv_r3;
+                    }
+                    (v, g)
+                })
+                .collect();
+            for (idx, (v, g)) in parts.into_iter().enumerate() {
+                phi_n[idx] = v;
+                grad_n[0][idx] = g[0];
+                grad_n[1][idx] = g[1];
+                grad_n[2][idx] = g[2];
+            }
+            (phi_n, grad_n)
+        });
         for idx in 0..n_box {
             if !mask[idx] {
                 continue;
             }
-            let p = self.box_points[idx];
-            for (ia, &za) in engine.charges.iter().enumerate() {
-                if za == 0.0 {
-                    continue;
-                }
-                let c = engine.grid.centers[ia];
-                let dx = p[0] - c[0];
-                let dy = p[1] - c[1];
-                let dz = p[2] - c[2];
-                let r2 = dx * dx + dy * dy + dz * dz;
-                let r = r2.sqrt().max(1e-12);
-                let inv_r = 1.0 / r;
-                let inv_r3 = inv_r / (r * r);
-                phi_vac[idx] -= za * inv_r;
-                grad_phi_vac[0][idx] += za * dx * inv_r3;
-                grad_phi_vac[1][idx] += za * dy * inv_r3;
-                grad_phi_vac[2][idx] += za * dz * inv_r3;
-            }
+            phi_vac[idx] += nuc_val[idx];
+            grad_phi_vac[0][idx] += nuc_grad[0][idx];
+            grad_phi_vac[1][idx] += nuc_grad[1][idx];
+            grad_phi_vac[2][idx] += nuc_grad[2][idx];
         }
 
         // Net charge in electron-positive convention: Q_tot = N_e - sum Z_A
@@ -824,7 +856,10 @@ impl MolecularSolvation {
         let net_charge = n_elec - sum_z;
 
         // 4. Solve cusp-free reaction-field SCCS-GPE on the Cartesian box
-        let mut fft = Fft3::new(ctx, self.box_grid.index.shape())?;
+        let mut fft = match self.fft_pool.lock().ok().and_then(|mut g| g.take()) {
+            Some(plan) => plan,
+            None => Fft3::new(ctx, self.box_grid.index.shape())?,
+        };
         let rf = {
             let mut warm = self
                 .warm_phi_pol
@@ -954,6 +989,9 @@ impl MolecularSolvation {
             &dphi,
             tolerance.min(ADJOINT_TOLERANCE),
         )?;
+        if let Ok(mut guard) = self.fft_pool.lock() {
+            *guard = Some(fft);
+        }
         let vacuum = hartree::adjoint_at_points(
             &engine.grid,
             engine.lmax,

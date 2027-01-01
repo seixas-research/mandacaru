@@ -238,17 +238,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         &self,
         grid: &PeriodicGrid<R>,
     ) -> (Vec<Vec<R>>, &[Vec<DMatrix<R>>], Vec<R>) {
-        let lmax = self.lmax;
-        let nlm = count(lmax);
         let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
         let ops = self.radial_adjoint_ops(grid);
-        let sphere = &grid.sphere;
-        let na = sphere.weight.len();
-        let mut ylm = vec![R::ZERO; na * nlm];
-        for a in 0..na {
-            harmonics(lmax, sphere.direction[a], &mut ylm[a * nlm..(a + 1) * nlm]);
-        }
-        (nodes, ops, ylm)
+        (nodes, ops, self.sphere_ylm.clone())
     }
 
     /// The adjoint Hartree potentials of the rows of `rho`: row `p` of the result is

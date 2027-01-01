@@ -70,6 +70,7 @@ fn invalid(message: impl Into<String>) -> crate::Error {
     crate::Error::Invalid(message.into())
 }
 pub mod archive;
+pub use archive::{SpillBuffer, SpillWriter};
 
 pub use context::{
     default_threads, hardware_threads, share_node_threads, worker_threads, Buffer, Context, Layout,

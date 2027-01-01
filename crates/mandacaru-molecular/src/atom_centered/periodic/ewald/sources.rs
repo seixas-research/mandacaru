@@ -170,7 +170,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         }
         let lmax = self.lmax;
         let hartree = rho.map(|rho| {
-            let (potential, raw_nodes, moments, _) = self.atom_potentials(grid, rho);
+            let (potential, raw_nodes, moments, _) = self.atom_potentials_sym(grid, rho, sym);
             let half = R::constant(0.5);
             for (a, row) in self.hartree_coefficients(&moments).iter().enumerate() {
                 for (ig, &(re, im)) in row.iter().enumerate() {
