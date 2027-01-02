@@ -21,9 +21,11 @@ use super::{
     symmetry::{wigner, Operation},
 };
 use crate::atom_centered::quadrature::{
-    chunk_bounding_sphere, chunk_density_into, chunk_gga_fused_op_into, chunk_scalar_op_into,
-    gather_slice_submatrix_into, min_dist2_to_point, octant_chunks, parallel_range_reduce,
-    scatter_submatrix_into, BasisChunkScratch, CACHE_RAM_CAP, STREAM_BLOCK_SIZE,
+    chunk_bounding_sphere, chunk_density_into, chunk_gga_fused_op_accum, chunk_gga_fused_op_into,
+    chunk_scalar_op_accum, chunk_scalar_op_into, chunk_scalar_op_lower_into, contiguous_runs,
+    gather_slice_runs_sym_into, min_dist2_to_point, mirror_lower_to_upper, octant_chunks,
+    parallel_range_reduce, scatter_runs_into, scatter_submatrix_into, BasisChunkScratch,
+    CACHE_RAM_CAP, STREAM_BLOCK_SIZE,
 };
 use crate::real::MolecularReal;
 use mandacaru_basis::{shell::AtomShells, Orbital, RadialMemo};
@@ -33,6 +35,10 @@ use num_complex::Complex;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::PI;
+
+/// Target points per octant-cone chunk for `RealSpaceWedge`: 192 points gives ~3x fewer
+/// gather/scatter passes than 64 while keeping chunks spatially tight inside each 1/32 cone.
+const REALSPACE_BLOCK_SIZE: usize = 192;
 
 struct ActiveImage {
     atom: usize,
@@ -54,9 +60,14 @@ struct WedgeChunkMeta {
     /// (empty in `gamma_plain` mode).
     pair_block: Vec<u32>,
     /// Deduplicated global orbital indices for each row `0..k_rows` in `gamma_plain` mode
-    /// (empty in pair-block mode).
+    /// (empty in pair-block mode or when `dense_full` is true).
     glob_orbs: Vec<usize>,
+    /// Contiguous `(local_start, global_start, len)` runs of `glob_orbs` for AVX2 gather/scatter.
+    runs: Vec<(usize, usize, usize)>,
     k_rows: usize,
+    /// True in `gamma_plain` mode when almost all orbitals (`>= 95%`) are active on this chunk,
+    /// enabling direct `m x m` BLAS (`beta = 1`) with zero gather/scatter overhead.
+    dense_full: bool,
 }
 
 struct ResidentChunk<R: MolecularReal> {
@@ -107,6 +118,7 @@ enum AtomRot<R: MolecularReal> {
 }
 
 struct RealSymOp<R: MolecularReal> {
+    partner: Vec<usize>,
     rot: Vec<AtomRot<R>>,
     block_target: Vec<u32>,
 }
@@ -191,51 +203,99 @@ fn eval_chunk_basis<R: MolecularReal>(
         (&mut [][..], &mut [][..], &mut [][..])
     };
     if gamma_plain {
-        for (row, &glob_o) in chunk.glob_orbs.iter().enumerate() {
-            row_lookup[glob_o] = row;
-        }
-        for (col, &g) in chunk.grid_pts.iter().enumerate() {
-            let p = grid_points[g];
-            let col_base = col * k_rows;
-            for im in &chunk.images {
-                let shells = &atom_shells[im.atom];
-                let tv = atom_t_vecs[im.atom][im.t_idx];
-                let q = [p[0] - tv[0], p[1] - tv[1], p[2] - tv[2]];
-                let center = shells.center;
-                let d2 = (q[0] - center[0]).powi(2)
-                    + (q[1] - center[1]).powi(2)
-                    + (q[2] - center[2]).powi(2);
-                if d2 > shells.max_radius * shells.max_radius {
-                    continue;
+        if chunk.dense_full {
+            for (col, &g) in chunk.grid_pts.iter().enumerate() {
+                let p = grid_points[g];
+                let col_base = col * k_rows;
+                for im in &chunk.images {
+                    let shells = &atom_shells[im.atom];
+                    let tv = atom_t_vecs[im.atom][im.t_idx];
+                    let q = [p[0] - tv[0], p[1] - tv[1], p[2] - tv[2]];
+                    let center = shells.center;
+                    let d2 = (q[0] - center[0]).powi(2)
+                        + (q[1] - center[1]).powi(2)
+                        + (q[2] - center[2]).powi(2);
+                    if d2 > shells.max_radius * shells.max_radius {
+                        continue;
+                    }
+                    if need_grad {
+                        shells.evaluate_shells_into(
+                            orbitals,
+                            &im.shells,
+                            q,
+                            d2,
+                            true,
+                            &mut memo,
+                            |o, val| {
+                                let idx = col_base + o;
+                                phi_s[idx] += val[0];
+                                dx_s[idx] += val[1];
+                                dy_s[idx] += val[2];
+                                dz_s[idx] += val[3];
+                            },
+                        );
+                    } else {
+                        shells.evaluate_shells_into(
+                            orbitals,
+                            &im.shells,
+                            q,
+                            d2,
+                            false,
+                            &mut memo,
+                            |o, val| {
+                                phi_s[col_base + o] += val[0];
+                            },
+                        );
+                    }
                 }
-                if need_grad {
-                    shells.evaluate_shells_into(
-                        orbitals,
-                        &im.shells,
-                        q,
-                        d2,
-                        true,
-                        &mut memo,
-                        |o, val| {
-                            let idx = col_base + row_lookup[o];
-                            phi_s[idx] += val[0];
-                            dx_s[idx] += val[1];
-                            dy_s[idx] += val[2];
-                            dz_s[idx] += val[3];
-                        },
-                    );
-                } else {
-                    shells.evaluate_shells_into(
-                        orbitals,
-                        &im.shells,
-                        q,
-                        d2,
-                        false,
-                        &mut memo,
-                        |o, val| {
-                            phi_s[col_base + row_lookup[o]] += val[0];
-                        },
-                    );
+            }
+        } else {
+            for (row, &glob_o) in chunk.glob_orbs.iter().enumerate() {
+                row_lookup[glob_o] = row;
+            }
+            for (col, &g) in chunk.grid_pts.iter().enumerate() {
+                let p = grid_points[g];
+                let col_base = col * k_rows;
+                for im in &chunk.images {
+                    let shells = &atom_shells[im.atom];
+                    let tv = atom_t_vecs[im.atom][im.t_idx];
+                    let q = [p[0] - tv[0], p[1] - tv[1], p[2] - tv[2]];
+                    let center = shells.center;
+                    let d2 = (q[0] - center[0]).powi(2)
+                        + (q[1] - center[1]).powi(2)
+                        + (q[2] - center[2]).powi(2);
+                    if d2 > shells.max_radius * shells.max_radius {
+                        continue;
+                    }
+                    if need_grad {
+                        shells.evaluate_shells_into(
+                            orbitals,
+                            &im.shells,
+                            q,
+                            d2,
+                            true,
+                            &mut memo,
+                            |o, val| {
+                                let idx = col_base + row_lookup[o];
+                                phi_s[idx] += val[0];
+                                dx_s[idx] += val[1];
+                                dy_s[idx] += val[2];
+                                dz_s[idx] += val[3];
+                            },
+                        );
+                    } else {
+                        shells.evaluate_shells_into(
+                            orbitals,
+                            &im.shells,
+                            q,
+                            d2,
+                            false,
+                            &mut memo,
+                            |o, val| {
+                                phi_s[col_base + row_lookup[o]] += val[0];
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -395,9 +455,8 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         if bloch.atom_shells.iter().any(|s| !s.max_radius.is_finite()) {
             return None;
         }
-        let gamma_plain = order == 1
-            && kpoints.len() == 1
-            && kpoints[0].fraction.iter().all(|f| f.abs() <= 1e-12);
+        let gamma_plain =
+            kpoints.len() == 1 && kpoints[0].fraction.iter().all(|f| f.abs() <= 1e-12);
 
         // Per-atom orbital lists and global -> local lookup.
         let mut atom_orbs: Vec<Vec<usize>> = vec![vec![]; n_atoms];
@@ -451,7 +510,7 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
             |g| grid.node[g] as usize,
             &grid.points,
             &atom_centers,
-            STREAM_BLOCK_SIZE,
+            REALSPACE_BLOCK_SIZE,
         );
 
         // Discover per-shell active `(atom, t_idx)` images per chunk in parallel using O(1)
@@ -528,20 +587,65 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                         }
                     }
                 }
-                if gamma_plain {
+                let dense_full = gamma_plain && glob_orbs.len() * 20 >= m * 19;
+                let runs = if dense_full {
+                    glob_orbs.clear();
+                    k_rows = m;
+                    Vec::new()
+                } else if gamma_plain {
                     glob_orbs.sort_unstable();
                     k_rows = glob_orbs.len();
-                }
+                    contiguous_runs(&glob_orbs)
+                } else {
+                    Vec::new()
+                };
                 WedgeChunkMeta {
                     irr_idx: slice,
                     grid_pts,
                     images,
                     pair_block: Vec::new(),
                     glob_orbs,
+                    runs,
                     k_rows,
+                    dense_full,
                 }
             })
             .collect();
+
+        // Merge consecutive `dense_full` Gamma chunks up to 256 points so BLAS `dgemm_` runs at
+        // optimal inner dimension (`k = 256`) with 4x fewer calls and zero gather/scatter.
+        if gamma_plain {
+            const DENSE_BLOCK_SIZE: usize = 256;
+            let mut merged: Vec<WedgeChunkMeta> = Vec::with_capacity(chunks.len());
+            for c in chunks {
+                let can_merge = merged.last().is_some_and(|prev| {
+                    prev.dense_full
+                        && c.dense_full
+                        && prev.grid_pts.len() + c.grid_pts.len() <= DENSE_BLOCK_SIZE
+                });
+                if can_merge {
+                    let prev = merged.last_mut().expect("checked");
+                    prev.irr_idx.extend_from_slice(&c.irr_idx);
+                    prev.grid_pts.extend_from_slice(&c.grid_pts);
+                    for im in c.images {
+                        if let Some(existing) = prev
+                            .images
+                            .iter_mut()
+                            .find(|e| e.atom == im.atom && e.t_idx == im.t_idx)
+                        {
+                            existing.shells.extend_from_slice(&im.shells);
+                            existing.shells.sort_unstable();
+                            existing.shells.dedup();
+                        } else {
+                            prev.images.push(im);
+                        }
+                    }
+                } else {
+                    merged.push(c);
+                }
+            }
+            chunks = merged;
+        }
 
         let total_floats: usize = chunks.iter().fold(0usize, |acc, c| {
             acc.saturating_add(4 * c.k_rows * c.irr_idx.len())
@@ -550,7 +654,7 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         let ram_cap = CACHE_RAM_CAP.min(ctx.memory_limit() / 4);
         let resident = bytes <= ram_cap;
 
-        // Build pair-block + symmetry + Fourier tables only when `!gamma_plain`.
+        // Build pair-block + Fourier tables only when `!gamma_plain` (multi-k or non-Gamma).
         let mut pairs: Vec<PairKey> = Vec::new();
         let mut block_offset: Vec<usize> = Vec::new();
         let mut total_block_len = if gamma_plain { m * m } else { 0 };
@@ -558,9 +662,9 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         let mut pair_r_idx: Vec<usize> = Vec::new();
         let mut k_phases: Vec<Vec<Complex<R>>> = Vec::new();
         let mut sym_ops: Vec<RealSymOp<R>> = Vec::new();
+        let mut pair_map: HashMap<(usize, usize, [i32; 3]), usize> = HashMap::new();
 
         if !gamma_plain {
-            let mut pair_map: HashMap<(usize, usize, [i32; 3]), usize> = HashMap::new();
             let mut seed_pairs: Vec<(usize, usize, [i32; 3])> = Vec::new();
             for chunk in &chunks {
                 for im1 in &chunk.images {
@@ -661,97 +765,6 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                 chunk.pair_block = pb;
             }
 
-            if let Some((_, operations, lift_shells)) = symmetry {
-                sym_ops.reserve(order);
-                for (g, op) in operations.iter().enumerate() {
-                    let mut rot = Vec::with_capacity(n_atoms);
-                    for a in 0..n_atoms {
-                        let pa = op.partner[a];
-                        let ma = atom_orbs[a].len();
-                        if atom_orbs[pa].len() != ma {
-                            return None;
-                        }
-                        let mut blocks = Vec::with_capacity(lift_shells[a].len());
-                        let mut contiguous = true;
-                        for (from_shell, to_shell) in lift_shells[a].iter().zip(&lift_shells[pa]) {
-                            let len = from_shell.len();
-                            if len == 0 || to_shell.len() != len {
-                                contiguous = false;
-                                break;
-                            }
-                            let src_start = local_pos[from_shell[0]];
-                            let dst_start = local_pos[to_shell[0]];
-                            let ok = from_shell
-                                .iter()
-                                .enumerate()
-                                .all(|(i, &o)| local_pos[o] == src_start + i)
-                                && to_shell
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(i, &o)| local_pos[o] == dst_start + i);
-                            if !ok {
-                                contiguous = false;
-                                break;
-                            }
-                            let ell = (len - 1) / 2;
-                            let w = wigner(&op.rotation, ell);
-                            let mut flat = Vec::with_capacity(len * len);
-                            for row in &w {
-                                for &val in row {
-                                    flat.push(R::constant(val));
-                                }
-                            }
-                            let identity = len == 1 && (w[0][0] - 1.0).abs() < 1e-14;
-                            blocks.push(ShellRotBlock {
-                                src_start,
-                                dst_start,
-                                len,
-                                w: flat,
-                                identity,
-                            });
-                        }
-                        if contiguous {
-                            rot.push(AtomRot::Blocks(blocks));
-                        } else {
-                            let mut mat = DMatrix::<R>::zeros(ma, ma);
-                            for (from_shell, to_shell) in
-                                lift_shells[a].iter().zip(&lift_shells[pa])
-                            {
-                                let ell = (from_shell.len() - 1) / 2;
-                                let w = wigner(&op.rotation, ell);
-                                for (mp, &to_orb) in to_shell.iter().enumerate() {
-                                    for (mm, &from_orb) in from_shell.iter().enumerate() {
-                                        mat[(local_pos[to_orb], local_pos[from_orb])] =
-                                            R::constant(w[mp][mm]);
-                                    }
-                                }
-                            }
-                            let d_rot_t = mat.transpose();
-                            rot.push(AtomRot::Dense {
-                                d_rot: mat,
-                                d_rot_t,
-                            });
-                        }
-                    }
-                    let mut block_target = Vec::with_capacity(pairs.len());
-                    for pk in &pairs {
-                        let pa = op.partner[pk.a];
-                        let pb = op.partner[pk.b];
-                        let na = offset_ns[g][pk.a];
-                        let nb = offset_ns[g][pk.b];
-                        let sr = mat_mul_i32(&s_ints[g], pk.r);
-                        let rp = [
-                            sr[0] + nb[0] - na[0],
-                            sr[1] + nb[1] - na[1],
-                            sr[2] + nb[2] - na[2],
-                        ];
-                        let target = *pair_map.get(&(pa, pb, rp))?;
-                        block_target.push(target as u32);
-                    }
-                    sym_ops.push(RealSymOp { rot, block_target });
-                }
-            }
-
             k_phases = kpoints
                 .iter()
                 .map(|kp| {
@@ -767,6 +780,104 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                         .collect()
                 })
                 .collect();
+        }
+
+        if let Some((_, operations, lift_shells)) = symmetry {
+            sym_ops.reserve(order);
+            for (g, op) in operations.iter().enumerate() {
+                let mut rot = Vec::with_capacity(n_atoms);
+                for a in 0..n_atoms {
+                    let pa = op.partner[a];
+                    let ma = atom_orbs[a].len();
+                    if atom_orbs[pa].len() != ma {
+                        return None;
+                    }
+                    let mut blocks = Vec::with_capacity(lift_shells[a].len());
+                    let mut contiguous = true;
+                    for (from_shell, to_shell) in lift_shells[a].iter().zip(&lift_shells[pa]) {
+                        let len = from_shell.len();
+                        if len == 0 || to_shell.len() != len {
+                            contiguous = false;
+                            break;
+                        }
+                        let src_start = local_pos[from_shell[0]];
+                        let dst_start = local_pos[to_shell[0]];
+                        let ok = from_shell
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &o)| local_pos[o] == src_start + i)
+                            && to_shell
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &o)| local_pos[o] == dst_start + i);
+                        if !ok {
+                            contiguous = false;
+                            break;
+                        }
+                        let ell = (len - 1) / 2;
+                        let w = wigner(&op.rotation, ell);
+                        let mut flat = Vec::with_capacity(len * len);
+                        for row in &w {
+                            for &val in row {
+                                flat.push(R::constant(val));
+                            }
+                        }
+                        let identity = len == 1 && (w[0][0] - 1.0).abs() < 1e-14;
+                        blocks.push(ShellRotBlock {
+                            src_start,
+                            dst_start,
+                            len,
+                            w: flat,
+                            identity,
+                        });
+                    }
+                    if contiguous {
+                        rot.push(AtomRot::Blocks(blocks));
+                    } else {
+                        let mut mat = DMatrix::<R>::zeros(ma, ma);
+                        for (from_shell, to_shell) in lift_shells[a].iter().zip(&lift_shells[pa]) {
+                            let ell = (from_shell.len() - 1) / 2;
+                            let w = wigner(&op.rotation, ell);
+                            for (mp, &to_orb) in to_shell.iter().enumerate() {
+                                for (mm, &from_orb) in from_shell.iter().enumerate() {
+                                    mat[(local_pos[to_orb], local_pos[from_orb])] =
+                                        R::constant(w[mp][mm]);
+                                }
+                            }
+                        }
+                        let d_rot_t = mat.transpose();
+                        rot.push(AtomRot::Dense {
+                            d_rot: mat,
+                            d_rot_t,
+                        });
+                    }
+                }
+                let block_target = if gamma_plain {
+                    Vec::new()
+                } else {
+                    let mut bt = Vec::with_capacity(pairs.len());
+                    for pk in &pairs {
+                        let pa = op.partner[pk.a];
+                        let pb = op.partner[pk.b];
+                        let na = offset_ns[g][pk.a];
+                        let nb = offset_ns[g][pk.b];
+                        let sr = mat_mul_i32(&s_ints[g], pk.r);
+                        let rp = [
+                            sr[0] + nb[0] - na[0],
+                            sr[1] + nb[1] - na[1],
+                            sr[2] + nb[2] - na[2],
+                        ];
+                        let target = *pair_map.get(&(pa, pb, rp))?;
+                        bt.push(target as u32);
+                    }
+                    bt
+                };
+                sym_ops.push(RealSymOp {
+                    partner: op.partner.clone(),
+                    rot,
+                    block_target,
+                });
+            }
         }
 
         let atom_t_vecs: Vec<Vec<[f64; 3]>> = bloch
@@ -1051,7 +1162,8 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                     d_mat += tmp;
                 }
             }
-            return d_mat.data.into();
+            let sym_d = self.symmetrize_gamma_mat(&d_mat, R::constant(1.0 / self.order as f64));
+            return sym_d.data.into();
         }
         let mut p_ks: Vec<Option<Matrix<R>>> = Vec::with_capacity(kpoints.len());
         for (k, kp) in kpoints.iter().enumerate() {
@@ -1096,7 +1208,8 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
     /// (used by PEXSI, which works directly on AO density matrices without eigenvectors).
     pub fn density_from_real_gamma(&self, p: &DMatrix<R>) -> Vec<R> {
         if self.gamma_plain {
-            return p.as_slice().to_vec();
+            let sym_p = self.symmetrize_gamma_mat(p, R::constant(1.0 / self.order as f64));
+            return sym_p.data.into();
         }
         let mut d_ibz = vec![R::ZERO; self.total_block_len];
         for (idx, pk) in self.pairs.iter().enumerate() {
@@ -1149,28 +1262,59 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         meta: bool,
     ) -> (Vec<R>, [Vec<R>; 3], Vec<R>) {
         let need_grad = gradient || meta;
-        let parts: Vec<(&[usize], Vec<R>, [Vec<R>; 3], Vec<R>)> = (0..self.chunks.len())
-            .into_par_iter()
-            .map_init(
-                || (BasisChunkScratch::<R>::default(), Vec::<usize>::new()),
-                |(scratch, row_lookup), ci| {
-                    let chunk = &self.chunks[ci];
-                    let b_len = chunk.irr_idx.len();
-                    let mut rho = vec![R::ZERO; b_len];
-                    let mut grho: [Vec<R>; 3] = if gradient {
-                        std::array::from_fn(|_| vec![R::ZERO; b_len])
-                    } else {
-                        std::array::from_fn(|_| vec![])
-                    };
-                    let mut tau = if meta { vec![R::ZERO; b_len] } else { vec![] };
-                    if chunk.k_rows == 0 || b_len == 0 {
-                        return (chunk.irr_idx.as_slice(), rho, grho, tau);
+        let d_full = self
+            .gamma_plain
+            .then(|| DMatrix::from_column_slice(self.m, self.m, d_sym));
+        let worker_bytes = (4 * self.m * 256 + self.m * self.m) * std::mem::size_of::<R>();
+        let parts = parallel_range_reduce(
+            self.chunks.len(),
+            worker_bytes.max(1 << 20),
+            self.memory_limit,
+            || {
+                (
+                    Vec::<(&[usize], Vec<R>, [Vec<R>; 3], Vec<R>)>::new(),
+                    (BasisChunkScratch::<R>::default(), Vec::<usize>::new()),
+                )
+            },
+            |acc, (scratch, row_lookup), ci| {
+                let chunk = &self.chunks[ci];
+                let b_len = chunk.irr_idx.len();
+                let mut rho = vec![R::ZERO; b_len];
+                let mut grho: [Vec<R>; 3] = if gradient {
+                    std::array::from_fn(|_| vec![R::ZERO; b_len])
+                } else {
+                    std::array::from_fn(|_| vec![])
+                };
+                let mut tau = if meta { vec![R::ZERO; b_len] } else { vec![] };
+                if chunk.k_rows == 0 || b_len == 0 {
+                    acc.push((chunk.irr_idx.as_slice(), rho, grho, tau));
+                    return;
+                }
+                if self.gamma_plain && chunk.dense_full {
+                    let d_ref = d_full.as_ref().expect("gamma_plain sets d_full");
+                    let mut c_mat = std::mem::replace(&mut scratch.c_mat, DMatrix::zeros(0, 0));
+                    {
+                        let (phi, dphi) = self.load_chunk(ci, need_grad, scratch, row_lookup);
+                        chunk_density_into(
+                            phi,
+                            need_grad.then_some(dphi),
+                            d_ref,
+                            &mut c_mat,
+                            gradient,
+                            meta,
+                            &mut rho,
+                            &mut grho,
+                            &mut tau,
+                        );
                     }
+                    scratch.c_mat = c_mat;
+                } else {
                     if self.gamma_plain {
-                        gather_slice_submatrix_into(
+                        gather_slice_runs_sym_into(
                             d_sym,
                             self.m,
-                            &chunk.glob_orbs,
+                            &chunk.runs,
+                            chunk.k_rows,
                             &mut scratch.d_local,
                         );
                     } else {
@@ -1194,10 +1338,11 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                     }
                     scratch.d_local = d_local;
                     scratch.c_mat = c_mat;
-                    (chunk.irr_idx.as_slice(), rho, grho, tau)
-                },
-            )
-            .collect();
+                }
+                acc.push((chunk.irr_idx.as_slice(), rho, grho, tau));
+            },
+            |a, b| a.extend(b),
+        );
 
         let mut rho = vec![R::ZERO; self.n_irr];
         let mut grho: [Vec<R>; 3] = if gradient {
@@ -1267,9 +1412,132 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         out
     }
 
-    fn real_to_gamma_k(&self, mat: &DMatrix<R>) -> Vec<Matrix<R>> {
+    /// Applies `scale * sum_{g in G} U_g * mat * U_g^T` directly on a real `m x m` Gamma matrix
+    /// using block-diagonal per-shell Wigner rotations (`O(order * m^2 * avg_shell_len)`).
+    fn symmetrize_gamma_mat(&self, mat: &DMatrix<R>, scale: R) -> DMatrix<R> {
         let m = self.m;
-        let fk = Matrix::<R>::from_fn(m, m, |i, j| Complex::new(mat[(i, j)], R::ZERO));
+        if self.order == 1 {
+            if scale == R::ONE {
+                return mat.clone();
+            }
+            return mat.map(|v| v * scale);
+        }
+        let n_atoms = self.atom_orbs.len();
+        let src_s = mat.as_slice();
+        let acc_bytes = 2 * m * m * std::mem::size_of::<R>();
+        let mut out = parallel_range_reduce(
+            self.sym_ops.len(),
+            acc_bytes,
+            self.memory_limit,
+            || (DMatrix::<R>::zeros(m, m), vec![R::ZERO; m * m]),
+            |acc, tmp_s, oi| {
+                let op = &self.sym_ops[oi];
+                // Step 1: `tmp = U_g * mat` (column-by-column left shell rotations).
+                for col in 0..m {
+                    let s_col = &src_s[col * m..(col + 1) * m];
+                    let t_col = &mut tmp_s[col * m..(col + 1) * m];
+                    for a in 0..n_atoms {
+                        let pa = op.partner[a];
+                        let oa = &self.atom_orbs[a];
+                        let opa = &self.atom_orbs[pa];
+                        match &op.rot[a] {
+                            AtomRot::Blocks(blks) => {
+                                for blk in blks {
+                                    if blk.identity {
+                                        t_col[opa[blk.dst_start]] = s_col[oa[blk.src_start]];
+                                    } else {
+                                        let len = blk.len;
+                                        for mp in 0..len {
+                                            let w_row = &blk.w[mp * len..(mp + 1) * len];
+                                            let mut sum = R::ZERO;
+                                            for mm in 0..len {
+                                                sum += w_row[mm] * s_col[oa[blk.src_start + mm]];
+                                            }
+                                            t_col[opa[blk.dst_start + mp]] = sum;
+                                        }
+                                    }
+                                }
+                            }
+                            AtomRot::Dense { d_rot, .. } => {
+                                let ma = oa.len();
+                                for mp in 0..ma {
+                                    let mut sum = R::ZERO;
+                                    for mm in 0..ma {
+                                        sum += d_rot[(mp, mm)] * s_col[oa[mm]];
+                                    }
+                                    t_col[opa[mp]] = sum;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Step 2: `acc += tmp * U_g^T` (contiguous column-major AXPY right rotations).
+                let acc_s = acc.as_mut_slice();
+                for b in 0..n_atoms {
+                    let pb = op.partner[b];
+                    let ob = &self.atom_orbs[b];
+                    let opb = &self.atom_orbs[pb];
+                    match &op.rot[b] {
+                        AtomRot::Blocks(blks) => {
+                            for blk in blks {
+                                if blk.identity {
+                                    let t_col =
+                                        &tmp_s[ob[blk.src_start] * m..(ob[blk.src_start] + 1) * m];
+                                    let d_col = &mut acc_s
+                                        [opb[blk.dst_start] * m..(opb[blk.dst_start] + 1) * m];
+                                    for row in 0..m {
+                                        d_col[row] += t_col[row];
+                                    }
+                                } else {
+                                    let len = blk.len;
+                                    for mp in 0..len {
+                                        let w_row = &blk.w[mp * len..(mp + 1) * len];
+                                        let d_idx = opb[blk.dst_start + mp];
+                                        let d_col = &mut acc_s[d_idx * m..(d_idx + 1) * m];
+                                        for mm in 0..len {
+                                            let coeff = w_row[mm];
+                                            let s_idx = ob[blk.src_start + mm];
+                                            let t_col = &tmp_s[s_idx * m..(s_idx + 1) * m];
+                                            for row in 0..m {
+                                                d_col[row] += coeff * t_col[row];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AtomRot::Dense { d_rot, .. } => {
+                            let mb = ob.len();
+                            for mp in 0..mb {
+                                let d_idx = opb[mp];
+                                let d_col = &mut acc_s[d_idx * m..(d_idx + 1) * m];
+                                for mm in 0..mb {
+                                    let coeff = d_rot[(mp, mm)];
+                                    let s_idx = ob[mm];
+                                    let t_col = &tmp_s[s_idx * m..(s_idx + 1) * m];
+                                    for row in 0..m {
+                                        d_col[row] += coeff * t_col[row];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            |a, b| *a += b,
+        );
+        if scale != R::ONE {
+            for v in out.as_mut_slice() {
+                *v *= scale;
+            }
+        }
+        out
+    }
+
+    fn real_to_gamma_k(&self, mat: &DMatrix<R>) -> Vec<Matrix<R>> {
+        let sym = self.symmetrize_gamma_mat(mat, R::ONE);
+        let m = self.m;
+        let fk = Matrix::<R>::from_fn(m, m, |i, j| Complex::new(sym[(i, j)], R::ZERO));
         vec![hermitian(&fk)]
     }
 
@@ -1372,27 +1640,70 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                                 u_buf[1].as_slice(),
                                 u_buf[2].as_slice(),
                             ];
-                            chunk_gga_fused_op_into(phi, dphi, w_buf, u_refs, &mut h_t, &mut buf);
-                            scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, true);
+                            if chunk.dense_full && tau_w_irr.is_none() {
+                                chunk_gga_fused_op_accum(phi, dphi, w_buf, u_refs, &mut h_t, f_acc);
+                            } else {
+                                chunk_gga_fused_op_into(
+                                    phi, dphi, w_buf, u_refs, &mut h_t, &mut buf,
+                                );
+                                if chunk.dense_full {
+                                    let f_s = f_acc.as_mut_slice();
+                                    let b_s = buf.as_slice();
+                                    for j in 0..m {
+                                        for i in 0..m {
+                                            f_s[j * m + i] += b_s[j * m + i] + b_s[i * m + j];
+                                        }
+                                    }
+                                } else if tau_w_irr.is_some() {
+                                    scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, true);
+                                } else {
+                                    // Defer symmetrization (`F + F^T`) to a single O(m^2) pass
+                                    // after worker merge, using contiguous-run AVX2 scatter.
+                                    scatter_runs_into(f_acc, &buf, &chunk.runs, false);
+                                }
+                            }
+                        } else if chunk.dense_full {
+                            chunk_scalar_op_accum(phi, w_buf, &mut h_t, f_acc);
                         } else {
-                            chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
-                            scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, false);
+                            chunk_scalar_op_lower_into(phi, w_buf, &mut h_t, &mut buf, false);
+                            scatter_runs_into(f_acc, &buf, &chunk.runs, true);
                         }
                         if let Some(tw) = tau_w_irr {
                             for (col, &ip) in chunk.irr_idx.iter().enumerate() {
                                 w_buf[col] = tw[ip];
                             }
-                            for ax in 0..3 {
-                                chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
-                                scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, false);
+                            if chunk.dense_full {
+                                for ax in 0..3 {
+                                    chunk_scalar_op_accum(&dphi[ax], w_buf, &mut h_t, f_acc);
+                                }
+                            } else {
+                                for ax in 0..3 {
+                                    chunk_scalar_op_lower_into(
+                                        &dphi[ax],
+                                        w_buf,
+                                        &mut h_t,
+                                        &mut buf,
+                                        ax > 0,
+                                    );
+                                }
+                                if u_irr.is_some() {
+                                    mirror_lower_to_upper(&mut buf);
+                                    scatter_runs_into(f_acc, &buf, &chunk.runs, false);
+                                } else {
+                                    scatter_runs_into(f_acc, &buf, &chunk.runs, true);
+                                }
                             }
                         }
                         if let (Some(sh_w), Some(sh_acc)) = (shift_irr, s_acc.as_mut()) {
                             for (col, &ip) in chunk.irr_idx.iter().enumerate() {
                                 w_buf[col] = sh_w[ip];
                             }
-                            chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
-                            scatter_submatrix_into(sh_acc, &buf, &chunk.glob_orbs, false);
+                            if chunk.dense_full {
+                                chunk_scalar_op_accum(phi, w_buf, &mut h_t, sh_acc);
+                            } else {
+                                chunk_scalar_op_lower_into(phi, w_buf, &mut h_t, &mut buf, false);
+                                scatter_runs_into(sh_acc, &buf, &chunk.runs, true);
+                            }
                         }
                     }
                     scratch.h_t = h_t;
@@ -1405,6 +1716,25 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                     }
                 },
             );
+            let f_mat = if u_irr.is_some() && tau_w_irr.is_none() {
+                let mut sym = DMatrix::<R>::zeros(m, m);
+                for j in 0..m {
+                    for i in 0..m {
+                        sym[(i, j)] = f_mat[(i, j)] + f_mat[(j, i)];
+                    }
+                }
+                sym
+            } else if u_irr.is_none() {
+                let mut sym = f_mat;
+                mirror_lower_to_upper(&mut sym);
+                sym
+            } else {
+                f_mat
+            };
+            let s_mat = s_mat.map(|mut sm| {
+                mirror_lower_to_upper(&mut sm);
+                sm
+            });
             return (
                 self.real_to_gamma_k(&f_mat),
                 s_mat.map(|sm| self.real_to_gamma_k(&sm)),
@@ -1567,9 +1897,21 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                         {
                             w_buf[col] = w_kin_grid[g] * self.mult_over_order[ip];
                         }
-                        for ax in 0..3 {
-                            chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
-                            scatter_submatrix_into(k_acc, &buf, &chunk.glob_orbs, false);
+                        if chunk.dense_full {
+                            for ax in 0..3 {
+                                chunk_scalar_op_accum(&dphi[ax], w_buf, &mut h_t, k_acc);
+                            }
+                        } else {
+                            for ax in 0..3 {
+                                chunk_scalar_op_lower_into(
+                                    &dphi[ax],
+                                    w_buf,
+                                    &mut h_t,
+                                    &mut buf,
+                                    ax > 0,
+                                );
+                            }
+                            scatter_runs_into(k_acc, &buf, &chunk.runs, true);
                         }
                     }
                     scratch.h_t = h_t;
@@ -1577,6 +1919,8 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                 },
                 |a, b| *a += b,
             );
+            let mut k_mat = k_mat;
+            mirror_lower_to_upper(&mut k_mat);
             let mut ks = self.real_to_gamma_k(&k_mat);
             for mat in &mut ks {
                 *mat = hermitian(&mat.map(|z| z * half));
@@ -1632,18 +1976,29 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         ks
     }
 
-    /// Builds the one-body matrices `(overlap, kinetic_raw, nuclear)` for all irreducible k-points
-    /// (`w_one`, `w_kin`, `w_nuc` already include `grid.weight`).
+    /// Builds the one-body matrices `(overlap, kinetic_raw, nuclear, zora_diff_raw)` for all
+    /// irreducible k-points (`w_one`, `w_kin`, `w_nuc`, and optional `w_zora_diff` already include
+    /// `grid.weight`). When `w_zora_diff` is `Some`, accumulates the core-localized ZORA scaling
+    /// difference `int w_zora_diff |grad phi|^2` in the same basis sweep (skipping all outer chunks
+    /// where `w_zora_diff == 0`).
     pub fn one_body_matrices(
         &self,
         w_one: &[R],
         w_kin: &[R],
         w_nuc: &[R],
-    ) -> (Vec<Matrix<R>>, Vec<Matrix<R>>, Vec<Matrix<R>>) {
-        let acc_bytes = 3 * self.total_block_len * std::mem::size_of::<R>();
+        w_zora_diff: Option<&[R]>,
+    ) -> (
+        Vec<Matrix<R>>,
+        Vec<Matrix<R>>,
+        Vec<Matrix<R>>,
+        Vec<Matrix<R>>,
+    ) {
+        let has_zora = w_zora_diff.is_some();
+        let acc_bytes =
+            (3 + usize::from(has_zora)) * self.total_block_len * std::mem::size_of::<R>();
         if self.gamma_plain {
             let m = self.m;
-            let (o_mat, k_mat, n_mat) = parallel_range_reduce(
+            let (mut o_mat, mut k_mat, mut n_mat, z_mat) = parallel_range_reduce(
                 self.chunks.len(),
                 acc_bytes,
                 self.memory_limit,
@@ -1653,15 +2008,16 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                             DMatrix::<R>::zeros(m, m),
                             DMatrix::<R>::zeros(m, m),
                             DMatrix::<R>::zeros(m, m),
+                            has_zora.then(|| DMatrix::<R>::zeros(m, m)),
                         ),
                         (
                             BasisChunkScratch::<R>::default(),
                             Vec::<usize>::new(),
-                            Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                            Vec::<R>::with_capacity(REALSPACE_BLOCK_SIZE),
                         ),
                     )
                 },
-                |(o_acc, k_acc, n_acc), (scratch, row_lookup, w_buf), ci| {
+                |(o_acc, k_acc, n_acc, z_acc), (scratch, row_lookup, w_buf), ci| {
                     let chunk = &self.chunks[ci];
                     if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
                         return;
@@ -1677,44 +2033,109 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                         {
                             w_buf[col] = w_one[g] * self.mult_over_order[ip];
                         }
-                        chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
-                        scatter_submatrix_into(o_acc, &buf, &chunk.glob_orbs, false);
+                        if chunk.dense_full {
+                            chunk_scalar_op_accum(phi, w_buf, &mut h_t, o_acc);
+                        } else {
+                            chunk_scalar_op_lower_into(phi, w_buf, &mut h_t, &mut buf, false);
+                            scatter_runs_into(o_acc, &buf, &chunk.runs, true);
+                        }
 
                         for (col, (&ip, &g)) in
                             chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
                         {
                             w_buf[col] = w_nuc[g] * self.mult_over_order[ip];
                         }
-                        chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
-                        scatter_submatrix_into(n_acc, &buf, &chunk.glob_orbs, false);
+                        if chunk.dense_full {
+                            chunk_scalar_op_accum(phi, w_buf, &mut h_t, n_acc);
+                        } else {
+                            chunk_scalar_op_lower_into(phi, w_buf, &mut h_t, &mut buf, false);
+                            scatter_runs_into(n_acc, &buf, &chunk.runs, true);
+                        }
 
                         for (col, (&ip, &g)) in
                             chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
                         {
                             w_buf[col] = w_kin[g] * self.mult_over_order[ip];
                         }
-                        for ax in 0..3 {
-                            chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
-                            scatter_submatrix_into(k_acc, &buf, &chunk.glob_orbs, false);
+                        if chunk.dense_full {
+                            for ax in 0..3 {
+                                chunk_scalar_op_accum(&dphi[ax], w_buf, &mut h_t, k_acc);
+                            }
+                        } else {
+                            for ax in 0..3 {
+                                chunk_scalar_op_lower_into(
+                                    &dphi[ax],
+                                    w_buf,
+                                    &mut h_t,
+                                    &mut buf,
+                                    ax > 0,
+                                );
+                            }
+                            scatter_runs_into(k_acc, &buf, &chunk.runs, true);
+                        }
+
+                        if let (Some(wz), Some(za)) = (w_zora_diff, z_acc.as_mut()) {
+                            let mut any_nz = false;
+                            for (col, (&ip, &g)) in
+                                chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
+                            {
+                                let v = wz[g] * self.mult_over_order[ip];
+                                w_buf[col] = v;
+                                if v != R::ZERO {
+                                    any_nz = true;
+                                }
+                            }
+                            if any_nz {
+                                if chunk.dense_full {
+                                    for ax in 0..3 {
+                                        chunk_scalar_op_accum(&dphi[ax], w_buf, &mut h_t, za);
+                                    }
+                                } else {
+                                    for ax in 0..3 {
+                                        chunk_scalar_op_lower_into(
+                                            &dphi[ax],
+                                            w_buf,
+                                            &mut h_t,
+                                            &mut buf,
+                                            ax > 0,
+                                        );
+                                    }
+                                    scatter_runs_into(za, &buf, &chunk.runs, true);
+                                }
+                            }
                         }
                     }
                     scratch.h_t = h_t;
                     scratch.buf = buf;
                 },
-                |(oa, ka, na), (ob, kb, nb)| {
+                |(oa, ka, na, za), (ob, kb, nb, zb)| {
                     *oa += ob;
                     *ka += kb;
                     *na += nb;
+                    if let (Some(a), Some(b)) = (za.as_mut(), zb) {
+                        *a += b;
+                    }
                 },
             );
+            mirror_lower_to_upper(&mut o_mat);
+            mirror_lower_to_upper(&mut k_mat);
+            mirror_lower_to_upper(&mut n_mat);
+            let z_mats = match z_mat {
+                Some(mut zm) => {
+                    mirror_lower_to_upper(&mut zm);
+                    self.real_to_gamma_k(&zm)
+                }
+                None => vec![],
+            };
             return (
                 self.real_to_gamma_k(&o_mat),
                 self.real_to_gamma_k(&k_mat),
                 self.real_to_gamma_k(&n_mat),
+                z_mats,
             );
         }
 
-        let (ovl_w, kin_w, nuc_w) = parallel_range_reduce(
+        let (ovl_w, kin_w, nuc_w, zora_w) = parallel_range_reduce(
             self.chunks.len(),
             acc_bytes,
             self.memory_limit,
@@ -1724,15 +2145,16 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                         vec![R::ZERO; self.total_block_len],
                         vec![R::ZERO; self.total_block_len],
                         vec![R::ZERO; self.total_block_len],
+                        has_zora.then(|| vec![R::ZERO; self.total_block_len]),
                     ),
                     (
                         BasisChunkScratch::<R>::default(),
                         Vec::<usize>::new(),
-                        Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                        Vec::<R>::with_capacity(REALSPACE_BLOCK_SIZE),
                     ),
                 )
             },
-            |(o_acc, k_acc, n_acc), (scratch, row_lookup, w_buf), ci| {
+            |(o_acc, k_acc, n_acc, z_acc), (scratch, row_lookup, w_buf), ci| {
                 let chunk = &self.chunks[ci];
                 if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
                     return;
@@ -1759,14 +2181,41 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                         w_buf[col] = w_kin[g] * self.mult_over_order[ip];
                     }
                     for ax in 0..3 {
-                        chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
-                        self.scatter_pair_local(chunk, &buf, k_acc);
+                        chunk_scalar_op_lower_into(&dphi[ax], w_buf, &mut h_t, &mut buf, ax > 0);
+                    }
+                    mirror_lower_to_upper(&mut buf);
+                    self.scatter_pair_local(chunk, &buf, k_acc);
+
+                    if let (Some(wz), Some(za)) = (w_zora_diff, z_acc.as_mut()) {
+                        let mut any_nz = false;
+                        for (col, (&ip, &g)) in
+                            chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
+                        {
+                            let v = wz[g] * self.mult_over_order[ip];
+                            w_buf[col] = v;
+                            if v != R::ZERO {
+                                any_nz = true;
+                            }
+                        }
+                        if any_nz {
+                            for ax in 0..3 {
+                                chunk_scalar_op_lower_into(
+                                    &dphi[ax],
+                                    w_buf,
+                                    &mut h_t,
+                                    &mut buf,
+                                    ax > 0,
+                                );
+                            }
+                            mirror_lower_to_upper(&mut buf);
+                            self.scatter_pair_local(chunk, &buf, za);
+                        }
                     }
                 }
                 scratch.h_t = h_t;
                 scratch.buf = buf;
             },
-            |(oa, ka, na), (ob, kb, nb)| {
+            |(oa, ka, na, za), (ob, kb, nb, zb)| {
                 for (d, s) in oa.iter_mut().zip(ob) {
                     *d += s;
                 }
@@ -1776,11 +2225,20 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                 for (d, s) in na.iter_mut().zip(nb) {
                     *d += s;
                 }
+                if let (Some(a), Some(b)) = (za.as_mut(), zb) {
+                    for (d, s) in a.iter_mut().zip(b) {
+                        *d += s;
+                    }
+                }
             },
         );
         let ovl = self.fourier_to_k(&self.symmetrize(&ovl_w, R::ONE));
         let kin = self.fourier_to_k(&self.symmetrize(&kin_w, R::ONE));
         let nuc = self.fourier_to_k(&self.symmetrize(&nuc_w, R::ONE));
-        (ovl, kin, nuc)
+        let zora = match zora_w {
+            Some(zw) => self.fourier_to_k(&self.symmetrize(&zw, R::ONE)),
+            None => vec![],
+        };
+        (ovl, kin, nuc, zora)
     }
 }

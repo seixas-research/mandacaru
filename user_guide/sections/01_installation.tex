@@ -43,6 +43,28 @@ python -c "from mandacaru import Mandacaru; print(Mandacaru(method='rhf').method
 The install pulls in NumPy, SciPy, ASE, Matplotlib, Qiskit, Qiskit Aer, Qiskit
 IBM Runtime, the Amazon Braket SDK, Cirq and pytest.
 
+\section{Native BLAS and LAPACK acceleration}
+\label{sec:blas}
+
+No Fortran compiler or separate BLAS installation is required. At runtime, the
+Rust core dynamically probes for an optimized native BLAS/LAPACK library
+(\opt{dgemm}, \opt{dsyrk}, \opt{dsyevd}/\opt{zheevd}) in the following order:
+
+\begin{enumerate}
+  \item \opt{MANDACARU\_BLAS\_LIB}, if explicitly set to a shared library path.
+  \item Intel oneAPI MKL (\file{libmkl\_rt.so}) or system OpenBLAS
+    (\file{libopenblas.so.0}) on Linux.
+  \item SciPy's bundled OpenBLAS wheel (\file{libscipy\_openblas-*.so}),
+    already installed automatically with Mandacaru's Python dependencies.
+  \item Apple \opt{Accelerate} on macOS.
+  \item Mandacaru's built-in pure-Rust linear algebra fallback when no external
+    library is present.
+\end{enumerate}
+
+The active math backend and resolved library path are printed in the
+\opt{Native Libraries:} section of the startup banner on both standard output
+and \file{output.txt}.
+
 \section{The PAW-LCAO datasets}
 \label{sec:paw}
 

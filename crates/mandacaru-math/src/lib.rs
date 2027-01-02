@@ -25,6 +25,7 @@ pub mod index;
 pub mod isosurface;
 pub mod kernels;
 pub mod lanczos;
+mod lapack;
 pub mod lattice;
 pub mod linalg;
 pub mod localization;
@@ -92,6 +93,12 @@ pub use units::LengthUnit;
 /// Release freed memory pages back to the operating system.
 pub fn release_freed_memory() -> bool {
     mandacaru_kernels::heap::release_freed_memory()
+}
+
+/// Active native BLAS / LAPACK backend name and resolved shared-library path (empty when using
+/// the built-in pure-Rust fallback).
+pub fn math_backend_info() -> (String, String) {
+    lapack::backend_info()
 }
 
 #[derive(Debug, Clone, PartialEq)]

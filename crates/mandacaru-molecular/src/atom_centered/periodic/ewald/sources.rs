@@ -12,8 +12,9 @@ pub(in super::super) struct ForceSources<R> {
     /// Per-atom Hartree remainder potentials, cached Hermite `Nodes`, f64 radii, and per-`l`
     /// radial tail cutoffs (`|v_{lm}(r)| > 1e-14`).
     hartree: Option<(Vec<Vec<R>>, Vec<Nodes<R>>, Vec<Vec<f64>>, Vec<Vec<f64>>)>,
-    /// The nuclear charges and precomputed near-nuclear `(atom, offset)` lists per sweep point.
-    charges: Option<(Vec<f64>, Vec<Vec<(u32, [f64; 3])>>)>,
+    /// The nuclear charges and precomputed near-nuclear `(atom, offset)` flat CSR lists per sweep
+    /// point (`(charges, offsets, entries)` — zero per-point heap allocations).
+    charges: Option<(Vec<f64>, Vec<usize>, Vec<(u32, [f64; 3])>)>,
     /// The reciprocal coefficients of the nuclear field plus half the Hartree field,
     /// `[G * atoms + atom]`.
     atom: Vec<(R, R)>,
@@ -229,30 +230,66 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             })
             .collect();
         let points = sweep_points(grid, sym);
-        let field = self.gradient_at_points(&total, &points);
+        let plan = match sym {
+            Some(s) => self.plan_for_irr_slice(&s.irr),
+            None => self.plan_for_all(),
+        };
+        let field = self.gradient_at_points_planned(&total, &points, plan);
         let charges_with_near = charges.map(|z| {
-            let near_nuc: Vec<Vec<(u32, [f64; 3])>> = points
+            // Precompute all periodic images within `NUCLEAR_REACH` of any grid point ONCE per atom
+            // (eliminates `N_grid * N_atoms = 24.5M` heap-allocating `translations_around` calls).
+            let mut max_g_r = 0.0_f64;
+            for p in &grid.points {
+                let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+                if d > max_g_r {
+                    max_g_r = d;
+                }
+            }
+            let atom_nuc_imgs: Vec<(u32, Vec<[f64; 3]>)> = grid
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|&(a, _)| z[a] != 0.0)
+                .map(|(a, rule)| {
+                    let c = rule.center;
+                    let cn = (c[0] * c[0] + c[1] * c[1] + c[2] * c[2]).sqrt();
+                    let r_search = NUCLEAR_REACH + max_g_r + cn + 1e-6;
+                    let imgs: Vec<[f64; 3]> = self
+                        .cell
+                        .translations_around([0.0; 3], r_search)
+                        .into_iter()
+                        .map(|t| [c[0] + t.vector[0], c[1] + t.vector[1], c[2] + t.vector[2]])
+                        .collect();
+                    (a as u32, imgs)
+                })
+                .collect();
+            let nr2 = NUCLEAR_REACH * NUCLEAR_REACH;
+            let per_pt: Vec<Vec<(u32, [f64; 3])>> = points
                 .par_iter()
                 .map(|&point| {
                     let p = grid.points[point];
-                    let mut list = Vec::new();
-                    for (a, rule) in grid.rules.iter().enumerate() {
-                        if z[a] == 0.0 {
-                            continue;
-                        }
-                        let delta: [f64; 3] = std::array::from_fn(|k| p[k] - rule.center[k]);
-                        for t in self.cell.translations_around(delta, NUCLEAR_REACH) {
-                            let r: [f64; 3] = std::array::from_fn(|k| delta[k] - t.vector[k]);
+                    let mut list = Vec::with_capacity(16);
+                    for (a, imgs) in &atom_nuc_imgs {
+                        for &c in imgs {
+                            let r = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
                             let d2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
-                            if d2 < NUCLEAR_REACH * NUCLEAR_REACH && d2 > 1e-24 {
-                                list.push((a as u32, r));
+                            if d2 < nr2 && d2 > 1e-24 {
+                                list.push((*a, r));
                             }
                         }
                     }
                     list
                 })
                 .collect();
-            (z.to_vec(), near_nuc)
+            let total_entries: usize = per_pt.iter().map(Vec::len).sum();
+            let mut offsets = Vec::with_capacity(per_pt.len() + 1);
+            let mut entries = Vec::with_capacity(total_entries);
+            offsets.push(0);
+            for list in per_pt {
+                entries.extend_from_slice(&list);
+                offsets.push(entries.len());
+            }
+            (z.to_vec(), offsets, entries)
         });
         Some(ForceSources {
             hartree,
@@ -274,10 +311,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         scratch: &mut NearScratch<R>,
     ) {
         scratch.clear();
-        if let Some((z, near_nuc)) = &sources.charges {
+        if let Some((z, offsets, entries)) = &sources.charges {
             let sa = ALPHA.sqrt();
             let two_sqrt_a_pi = 2. * (ALPHA / PI).sqrt();
-            for &(a, r) in &near_nuc[position] {
+            for &(a, r) in &entries[offsets[position]..offsets[position + 1]] {
                 let a = a as usize;
                 let d2 = r[0] * r[0] + r[1] * r[1] + r[2] * r[2];
                 let d = d2.sqrt();
@@ -327,7 +364,11 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     ) -> Vec<[R; 3]> {
         let points = sweep_points(grid, sym);
         assert_eq!(points.len(), weights.len());
-        let sums = self.to_vectors(points.len(), |i| points[i], |i| weights[i]);
+        let plan = match sym {
+            Some(s) => self.plan_for_irr_slice(&s.irr),
+            None => self.plan_for_all(),
+        };
+        let sums = self.to_vectors_planned(plan, |i| weights[i]);
         let atoms = grid.rules.len();
         (0..atoms)
             .into_par_iter()

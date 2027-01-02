@@ -32,9 +32,9 @@ zero_sloc = 2974
 "analysis/excitations.py" = { cmp = 2, sloc = 113 }
 "analysis/expressibility.py" = { sloc = 15 }
 "analysis/fields.py" = { sloc = 90 }
-"analysis/properties.py" = { sloc = 573 }
 "analysis/kspace.py" = { cmp = 1, tern = 1, sloc = 67 }
 "analysis/nlo.py" = { sloc = 6 }
+"analysis/properties.py" = { sloc = 573 }
 "analysis/proposals.py" = { bi = 1, arith = 1, arithmax = 1, cmp = 2, tern = 1, sloc = 73 }
 "analysis/quasiparticle.py" = { sloc = 10 }
 "analysis/real_time.py" = { sloc = 52 }
@@ -76,7 +76,6 @@ zero_sloc = 2974
 "integrations/basis_recipe.py" = { cmp = 1, sloc = 73 }
 "integrations/basis_report.py" = { bi = 7, sloc = 160 }
 "integrations/berry.py" = { addsub = 1, cmp = 8, nloops = 1, sloc = 208 }
-"integrations/properties_ext.py" = { sloc = 597 }
 "integrations/bloch.py" = { cmp = 4, sloc = 174 }
 "integrations/circuits.py" = { cmp = 5, nloops = 2, sloc = 247 }
 "integrations/device_forces.py" = { cmp = 1, sloc = 107 }
@@ -87,7 +86,7 @@ zero_sloc = 2974
 "integrations/kspace.py" = { cmp = 2, nloops = 1, sloc = 86 }
 "integrations/measurement_scheme.py" = { sloc = 36 }
 "integrations/nao_bands.py" = { sloc = 16 }
-"integrations/nao_crystal.py" = { sloc = 115 }
+"integrations/nao_crystal.py" = { sloc = 99 }
 "integrations/nao_field.py" = { sloc = 21 }
 "integrations/nao_forces.py" = { sloc = 28 }
 "integrations/nao_spectrum.py" = { sloc = 15 }
@@ -96,10 +95,11 @@ zero_sloc = 2974
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
 "integrations/paw_molecular.py" = { sloc = 80, category = "hand-off" }
 "integrations/plane_wave_analysis.py" = { sloc = 97 }
-"integrations/plane_waves.py" = { sloc = 140 }
+"integrations/plane_waves.py" = { sloc = 120 }
+"integrations/properties_ext.py" = { sloc = 597 }
 "integrations/quasiparticle.py" = { sloc = 54 }
 "integrations/real_time.py" = { addsub = 1, sloc = 57 }
-"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 343 }
+"integrations/reporting.py" = { addsub = 1, cmp = 1, sloc = 321 }
 "integrations/search.py" = { bi = 1, arith = 2, arithmax = 2, cmp = 6, nloops = 1, sloc = 136 }
 "integrations/setup_block.py" = { bi = 2, addsub = 1, sloc = 92 }
 "integrations/tapering.py" = { sloc = 13 }
@@ -137,7 +137,7 @@ zero_sloc = 2974
 "structure.py" = { cmp = 2, sloc = 103 }
 "units.py" = { cmp = 1, tern = 1, sloc = 47 }
 "utils/__init__.py" = { bi = 1, sloc = 35 }
-"utils/banner.py" = { addsub = 2, tern = 1, nloops = 2, sloc = 70 }
+"utils/banner.py" = { sloc = 70 }
 "utils/bibliography.py" = { bi = 2, addsub = 5, nloops = 1, sloc = 65 }
 "utils/bxsf.py" = { sloc = 17 }
 "utils/citations.py" = { addsub = 6, nloops = 2, sloc = 276 }

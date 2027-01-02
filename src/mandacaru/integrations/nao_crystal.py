@@ -74,7 +74,7 @@ def _paw_request(driver, geometry):
     symbols = [chemical_symbols[int(z)] for z in atoms.numbers]; unique = list(dict.fromkeys(symbols))
     datasets = [family.get(s, opts.get("paw_dataset")) for s in unique]
     _warn_functional_mismatch(datasets, driver.xc); driver._basis_report = dict(options=opts, species=dict(zip(unique, datasets)))
-    return dict(pbc=[bool(p) for p in geometry.pbc], numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(), dataset_paths=[str(ds.source) for ds in datasets], atoms_species=[unique.index(s) for s in symbols], recipes_json=[json.dumps(element_recipe(family, opts, s, None)) for s in unique], integration_level=int(opts["integration_level"]), functional=driver.xc, mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=bool(driver._unrestricted), charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, free_moment=bool(popts.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments], **({"smearing_ha": float(popts["width_ha"])} if "width_ha" in popts else {}), **{k: popts[k] for k in ("tolerance", "max_iterations", "smearing", "mixing", "history", "kerker_q0", "preconditioner", "resta_eps0") if k in popts})
+    return dict(pbc=[bool(p) for p in geometry.pbc], numbers=[int(z) for z in atoms.numbers], positions=np.ascontiguousarray(to_bohr(atoms.positions), dtype=float).tolist(), cell=np.ascontiguousarray(to_bohr(np.asarray(atoms.cell)), dtype=float).tolist(), dataset_paths=[str(ds.source) for ds in datasets], atoms_species=[unique.index(s) for s in symbols], recipes_json=[json.dumps(element_recipe(family, opts, s, None)) for s in unique], integration_level=int(opts["integration_level"]), functional=driver.xc, mesh=[int(n) for n in size], gamma=bool(gamma), unrestricted=bool(driver._unrestricted), charge=float(driver._charge), precision=driver._precision, project_translation=driver._project_translation is True, free_moment=bool(popts.get("free_moment", False)), moments=[float(v) for v in geometry.magnetic_moments], **({"smearing_ha": float(popts["width_ha"])} if "width_ha" in popts else {}), **{k: popts[k] for k in ("tolerance", "max_iterations", "smearing", "mixing", "spin_mixing", "history", "algorithm", "kerker_q0", "level_shift", "initial_guess", "preconditioner", "resta_eps0") if k in popts}, **({"eigensolver": eig} if (eig := (driver._constructor_options.get("periodic_scf_options") or {}).get("eigensolver") or (None if driver._constructor_options.get("eigensolver") in (None, "auto") else driver._constructor_options.get("eigensolver"))) is not None else {}))
 
 
 class NaoCrystalResult(CalculationResult):
@@ -132,22 +132,3 @@ def solve(driver, geometry):
 def hubbard_response(driver, result, alpha, scale, unit, self_consistent):
     """The linear-response ``U`` per element of the ``hubbard_u`` shells of the crystal's state."""
     return _native.nao_crystal_hubbard_response(driver.context, hubbard_u=driver._hubbard_u, alpha_hartree=float(alpha), energy_scale=scale, unit=unit, self_consistent=bool(self_consistent), **{k: v for k, v in result._request.items() if k not in ("project_translation", "ghosts", "hubbard_u")})
-
-
-def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), header_written=False, scf_clock_times=()):
-    """The blocks of a ``NAO`` or ``PAW-NAO`` crystal run in ``targets``."""
-    from ..models.radial import ZETA_NAMES
-    from ..utils.logging import Logger
-    from .reporting import write_solvation, write_system
-    raw, spec = result._raw, driver._basis_spec
-    with Logger(targets, n_qubits=None, append=True if header_written else None, banner=not header_written, advance_step=not header_written) as log:
-        if not header_written: write_system(log, geometry)
-        if "BASIS" not in live_emitted:
-            bname, opts = ("PAW-NAO", driver._basis_report["options"]) if spec is None else (NAME, spec)
-            bsize = opts.get("size", "DZP") if spec is None else next(name for name, counts in ZETA_NAMES.items() if counts == (spec["n_zeta"], spec["n_polarization"]))
-            log.write_basis({"name": bname, "size": bsize, "integration_level": opts.get("integration_level", 1), **({k: opts[k] for k in ("radial_grid", "angular_pruning", "partition") if k in opts}), **({k: opts[k] for k in ("radial_points", "angular_degree") if opts.get(k) is not None}), "m_orbitals": raw["m_orbitals"], "n_points": raw["n_points"], "precision": driver._precision, "integration_grid": "atom-centered (grid_spacing ignored for integration)"})
-        if "SCF SETUP" not in live_emitted:
-            log.write_block("SCF SETUP", {"functional": (req := result._request)["functional"], "scf_eigensolver": req.get("eigensolver", "direct"), "scf_mixer": req.get("algorithm", "pulay-diis"), "scf_initial_guess": req.get("initial_guess") or ("sap" if driver._precision == "float64" else "hcore"), "scf_preconditioner": req.get("preconditioner") or (f"kerker (q0={req['kerker_q0']})" if req.get("kerker_q0") else ("resta (q0=0.68, eps0=10.0)" if driver._precision == "float64" and req["functional"] not in ("hf", "hse06", "pbe0", "b3lyp", "b2plyp", "pbe0-dh", "hse06-dh") else "none")), "mesh": str(tuple(req["mesh"])), "nk_full": len(raw["kpoints_fractional"]), "nk_ibz": len(raw["ibz_kpoints_fractional"]), "symmetry_operations": raw["symmetry_operations"], "n_points": raw["n_points"], "m_orbitals": raw["m_orbitals"], "bloch_memory_mib": f"{raw['bloch_memory_mib']:.3f}", "compute_device": driver.context.compute_device()})
-        if "SCF ITERATIONS" not in live_emitted: log.write_scf_iterations(raw.get("scf_iterations", ()), result.energy_unit, energy_name="free_energy", clock_times=scf_clock_times)
-        log.write_block("SCF SUMMARY", {"converged": result.success, "iterations": raw["n_iterations"], f"energy_{result.energy_unit}": result.optimal_energy, **({"multigrid_scf": raw["multigrid_scf"]} if raw.get("multigrid_scf") else {})}, framed=True)
-        write_solvation(log, result)

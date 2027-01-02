@@ -558,17 +558,9 @@ fn report_crystal_setup<R: MolecularReal>(
     // The resolved specification holds the size as its two counts, both already validated by
     // the basis build.
     let spec = serde_json::from_str::<serde_json::Value>(&problem.spec).unwrap_or_default();
-    let zeta = match spec["n_zeta"].as_u64() {
-        Some(1) => "SZ",
-        Some(2) => "DZ",
-        Some(3) => "TZ",
-        _ => "QZ",
-    };
-    let size = match spec["n_polarization"].as_u64() {
-        Some(0) => zeta.to_string(),
-        Some(1) => format!("{zeta}P"),
-        _ => format!("{zeta}2P"),
-    };
+    let n_zeta = spec["n_zeta"].as_u64().unwrap_or(2) as usize;
+    let n_pol = spec["n_polarization"].as_u64().unwrap_or(1) as usize;
+    let size = mandacaru_basis::nao::zeta_size_label(n_zeta, n_pol);
     let precision = if std::mem::size_of::<R>() == 4 {
         "float32"
     } else {
@@ -577,7 +569,11 @@ fn report_crystal_setup<R: MolecularReal>(
     let n_points = solid.grid.len();
     let m_orbitals = basis.orbitals.len();
     let m = problem.options.mesh;
-    let bloch_mib = solid.bloch.working_bytes() as f64 / (1024. * 1024.);
+    let bloch_mib = solid
+        .realspace
+        .as_ref()
+        .map_or_else(|| solid.bloch.working_bytes(), |rs| rs.bytes) as f64
+        / (1024. * 1024.);
     ctx.report(|| {
         let mut p = mandacaru_math::progress::Progress::new("setup")
             .text("section", "BASIS")
@@ -590,6 +586,9 @@ fn report_crystal_setup<R: MolecularReal>(
                 basis.grid_options.angular_pruning.as_str(),
             )
             .text("partition", basis.grid_options.partition.as_str());
+        if let Some(rp) = basis.grid_options.radial_points {
+            p = p.count("radial_points", rp);
+        }
         if let Some(d) = basis.grid_options.angular_degree {
             p = p.count("angular_degree", d);
         }
@@ -605,120 +604,57 @@ fn report_crystal_setup<R: MolecularReal>(
         Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
         None => ctx.device_report(),
     };
-    let is_f64 = std::mem::size_of::<R>() == 8;
     let has_exact = problem.options.functional.eq_ignore_ascii_case("hf")
         || mandacaru_models::functional(&problem.options.functional)
             .map(|f| f.screened_exchange.is_some())
             .unwrap_or(false);
-    let gamma_only = m == [1, 1, 1] && !problem.options.shifted.iter().any(|&s| s);
-    let unrestricted = problem.options.moment.is_some()
-        || problem.options.free_moment
-        || problem.options.starts.iter().any(|&v| v.abs() > 0.0);
-    let es_raw = problem
-        .options
-        .eigensolver
-        .as_deref()
-        .unwrap_or("auto")
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    let eigensolver_label = if es_raw == "auto" {
-        let pexsi_auto = is_f64
-            && m_orbitals >= 1000
-            && gamma_only
-            && !has_exact
-            && problem.options.smearing > 0.0
-            && problem.options.scheme == mandacaru_math::smearing::Smearing::FermiDirac
-            && !(problem.options.free_moment && unrestricted)
-            && !solid.has_hubbard()
-            && problem.options.solvent.is_none();
-        if pexsi_auto {
-            "pexsi (auto)".to_string()
-        } else {
-            "direct".to_string()
-        }
-    } else {
-        es_raw
-    };
-    let mixer_label = problem
-        .options
-        .algorithm
-        .as_deref()
-        .unwrap_or("pulay-diis")
-        .to_ascii_lowercase();
-    let guess_label = if !problem.options.guess.is_empty() {
-        "warm-start".to_string()
-    } else {
-        match problem.options.initial_guess.as_deref() {
-            None => if is_f64 { "sap" } else { "hcore" }.to_string(),
-            Some(g) if g.eq_ignore_ascii_case("auto") => {
-                if is_f64 { "sap" } else { "hcore" }.to_string()
+    // Use the single canonical SCF policy resolver (`Solid::resolve_scf_policy`) so `[SCF SETUP]`
+    // can never disagree with the solver. Spinor crystal SCF uses direct double-group eigensolve,
+    // HCore + SO guess, and unpreconditioned Pulay DIIS.
+    let (
+        eigensolver_label,
+        mixer_label,
+        guess_label,
+        precond_label,
+        resolved_beta,
+        resolved_spin_beta,
+        level_shift_opt,
+    ) = if problem.options.spinor {
+        (
+            "direct".to_string(),
+            "pulay-diis".to_string(),
+            if problem.options.guess.is_empty() {
+                "hcore"
+            } else {
+                "warm-start"
             }
-            Some(g) => g.to_ascii_lowercase(),
-        }
+            .to_string(),
+            "none".to_string(),
+            None,
+            None,
+            None,
+        )
+    } else if let Ok(p) = solid.resolve_scf_policy(&problem.options, has_exact) {
+        (
+            p.eigensolver.as_str().to_string(),
+            p.algorithm.log_label().to_string(),
+            p.initial_guess_label().to_string(),
+            p.preconditioner.describe(),
+            p.reported_mixing,
+            p.reported_spin_mixing,
+            p.level_shift,
+        )
+    } else {
+        (
+            "direct".to_string(),
+            "pulay-diis".to_string(),
+            "hcore".to_string(),
+            "none".to_string(),
+            None,
+            None,
+            None,
+        )
     };
-    let default_precond_label = || match problem.options.kerker_q0.filter(|&q| q > 0.0) {
-        Some(q0) => (format!("kerker (q0={q0:.2})"), true),
-        None if is_f64 && !has_exact => (
-            format!(
-                "resta (q0=0.68, eps0={:.1})",
-                problem.options.resta_eps0.unwrap_or(10.0)
-            ),
-            true,
-        ),
-        None => ("none".to_string(), false),
-    };
-    let (precond_label, has_precond) = match problem.options.preconditioner.as_deref() {
-        Some(p) => match p.to_ascii_lowercase().replace('_', "-").as_str() {
-            "auto" => default_precond_label(),
-            "none" | "off" => ("none".to_string(), false),
-            "kerker" => (
-                format!(
-                    "kerker (q0={:.2})",
-                    problem.options.kerker_q0.unwrap_or(0.6)
-                ),
-                true,
-            ),
-            "resta" => (
-                format!(
-                    "resta (q0={:.2}, eps0={:.1})",
-                    problem.options.kerker_q0.unwrap_or(0.68),
-                    problem.options.resta_eps0.unwrap_or(10.0)
-                ),
-                true,
-            ),
-            "thomas-fermi" | "tf" | "inhomogeneous-kerker" => (
-                format!(
-                    "thomas-fermi (q_max={:.2})",
-                    problem.options.kerker_q0.unwrap_or(1.5)
-                ),
-                true,
-            ),
-            "herbst-levitt" | "hl" | "ldos" => (
-                format!(
-                    "herbst-levitt (eps_r={:.1})",
-                    problem.options.resta_eps0.unwrap_or(1.0)
-                ),
-                true,
-            ),
-            "herbst-levitt-hybrid" | "hl-hybrid" | "hybrid-ldos" => (
-                format!(
-                    "herbst-levitt-hybrid (eps_r={:.1})",
-                    problem.options.resta_eps0.unwrap_or(10.0)
-                ),
-                true,
-            ),
-            other => (other.to_string(), true),
-        },
-        None => default_precond_label(),
-    };
-    let resolved_beta = problem
-        .options
-        .mixing
-        .or(has_precond.then_some(if unrestricted { 0.3 } else { 0.5 }));
-    let resolved_spin_beta = problem
-        .options
-        .spin_mixing
-        .or(unrestricted.then_some(resolved_beta).flatten());
     ctx.report(|| {
         let mut block = mandacaru_math::progress::Progress::new("setup")
             .text("section", "SCF SETUP")
@@ -733,7 +669,7 @@ fn report_crystal_setup<R: MolecularReal>(
         if let Some(sbeta) = resolved_spin_beta {
             block = block.text("scf_spin_mixing", format!("{sbeta:.3}"));
         }
-        if let Some(shift) = problem.options.level_shift.filter(|&s| s > 0.0) {
+        if let Some(shift) = level_shift_opt {
             block = block.text("scf_level_shift_Ha", format!("{shift:.3}"));
         }
         if has_exact {
@@ -1092,6 +1028,17 @@ fn folded<R: MolecularReal>(
         &mut output.grid_electrons,
     ] {
         *v /= copies;
+    }
+    // Scale folded SCF history to per-primitive-cell energies and moments so `[SCF ITERATIONS]`
+    // agrees with `[SCF SUMMARY]`.
+    for row in &mut output.scf_iterations {
+        row.energy /= copies;
+        if let Some(d) = row.delta.as_mut() {
+            *d /= copies;
+        }
+        if let Some(m) = row.moment.as_mut() {
+            *m /= copies;
+        }
     }
     // The `+U` shells of the first copy of the cell.
     output.hubbard.retain(|shell| shell.atom < atoms);

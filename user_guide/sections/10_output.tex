@@ -22,12 +22,12 @@ print(blocks["summary"]["optimal_energy_eV"])
 \toprule
 Block & Content \\
 \midrule
-banner & program version, machine, package versions (once per file) \\
+banner & program version, machine, Python packages, and active native BLAS/LAPACK backend (once per file) \\
 \opt{[SYSTEM]} & geometry, cell, periodicity \\
-\opt{[BASIS]} & the basis that ran, with its defaults resolved, and the precision \\
+\opt{[BASIS]} & unified molecule/crystal basis block (tier/size, quadrature grid, pruning, partition, orbital/point counts, precision) \\
 \opt{[ELECTRONS]} & grid, mapping, number of Pauli terms, electrons, qubits \\
 \opt{[SYMMETRY]} & point or space group and how the k mesh was reduced \\
-\opt{[SCF SETUP]}, \opt{[SCF ITERATIONS]} & the mean-field calculation \\
+\opt{[SCF SETUP]}, \opt{[SCF ITERATIONS]} & unified mean-field setup (eigensolver, mixer, initial guess, preconditioner) and live per-iteration progress \\
 \opt{[OPTIMIZATION SETUP]} & optimizer, pool, thresholds, device, shots \\
 \opt{[ITERATIONS]} & one row per accepted ADAPT operator \\
 \opt{[SCF SUMMARY]}, \opt{[VARIATIONAL QUANTUM SUMMARY]} & final energy and termination \\

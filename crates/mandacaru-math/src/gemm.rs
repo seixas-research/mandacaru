@@ -230,6 +230,25 @@ pub trait Real:
         alpha: Self,
         beta: Self,
     );
+    /// `C = alpha * A * B^T + beta * C` (`A` is `m x k`, `B` is `n x k`) on the calling thread.
+    #[doc(hidden)]
+    fn multiply_nt_platform(
+        a: &MatrixRef<'_, Self>,
+        b: &MatrixRef<'_, Self>,
+        c: &mut MatrixMut<'_, Self>,
+        alpha: Self,
+        beta: Self,
+    );
+    /// `C = alpha * A * A^T + beta * C` (lower triangle `'L'`) on the calling thread; returns
+    /// `true` when executed by a native `SYRK` kernel (caller falls back to `multiply_nt_platform`
+    /// if `false`).
+    #[doc(hidden)]
+    fn syrk_lower_platform(
+        a: &MatrixRef<'_, Self>,
+        c: &mut MatrixMut<'_, Self>,
+        alpha: Self,
+        beta: Self,
+    ) -> bool;
     /// `C = alpha op(A) B + beta C` of complex matrices by the platform's complex product, `op`
     /// the identity or the conjugate transpose; `false` when the platform has none.
     #[doc(hidden)]
@@ -312,7 +331,8 @@ macro_rules! real_scalar {
      $hermitian:expr, $normalized:expr, $overlap:expr, $unit:expr, $compensated:expr,
      $pulay_minimum_norm:expr, $pulay_truncation:expr, $pulay_margin:expr, $device:ident,
      $transform:path, $solve:path, $pages:path, $pages_bytes:path, $view:path,
-     $view_mut:path, $gram:path, $complex:ident) => {
+     $view_mut:path, $gram:path, $complex:ident, $linux_blas:ident, $linux_complex:ident,
+     $linux_nt:ident, $linux_syrk:ident) => {
         impl sealed::Sealed for $t {}
         impl Real for $t {
             const ZERO: Self = 0.;
@@ -437,6 +457,10 @@ macro_rules! real_scalar {
                 if accelerate::$accelerate(transpose_a, a, b, c, alpha, beta) {
                     return;
                 }
+                #[cfg(target_os = "linux")]
+                if crate::lapack::$linux_blas(transpose_a, a, b, c, alpha, beta) {
+                    return;
+                }
                 let left =
                     DMatrixView::from_slice_with_strides(a.values, a.rows, a.columns, 1, a.leading);
                 let right =
@@ -454,6 +478,47 @@ macro_rules! real_scalar {
                     result.gemm(alpha, &left, &right, beta);
                 }
             }
+            fn multiply_nt_platform(
+                a: &MatrixRef<'_, Self>,
+                b: &MatrixRef<'_, Self>,
+                c: &mut MatrixMut<'_, Self>,
+                alpha: Self,
+                beta: Self,
+            ) {
+                #[cfg(target_os = "linux")]
+                if crate::lapack::$linux_nt(a, b, c, alpha, beta) {
+                    return;
+                }
+                let left =
+                    DMatrixView::from_slice_with_strides(a.values, a.rows, a.columns, 1, a.leading);
+                let right_t =
+                    DMatrixView::from_slice_with_strides(b.values, b.rows, b.columns, 1, b.leading)
+                        .transpose();
+                let mut result = DMatrixViewMut::from_slice_with_strides_mut(
+                    &mut *c.values,
+                    c.rows,
+                    c.columns,
+                    1,
+                    c.leading,
+                );
+                result.gemm(alpha, &left, &right_t, beta);
+            }
+            fn syrk_lower_platform(
+                a: &MatrixRef<'_, Self>,
+                c: &mut MatrixMut<'_, Self>,
+                alpha: Self,
+                beta: Self,
+            ) -> bool {
+                #[cfg(target_os = "linux")]
+                {
+                    crate::lapack::$linux_syrk(a, c, alpha, beta)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let _ = (a, c, alpha, beta);
+                    false
+                }
+            }
             fn complex_platform(
                 adjoint_a: bool,
                 a: &ComplexRef<'_, Self>,
@@ -466,7 +531,11 @@ macro_rules! real_scalar {
                 {
                     accelerate::$complex(adjoint_a, a, b, c, alpha, beta)
                 }
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "linux")]
+                {
+                    crate::lapack::$linux_complex(adjoint_a, a, b, c, alpha, beta)
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     let _ = (adjoint_a, a, b, c, alpha, beta);
                     false
@@ -505,7 +574,11 @@ real_scalar!(
     crate::device::no_view,
     crate::device::no_view_mut,
     crate::device::float64_gram_tile,
-    multiply_complex_f64
+    multiply_complex_f64,
+    dgemm_local,
+    zgemm_local,
+    dgemm_nt_local,
+    dsyrk_local
 );
 real_scalar!(
     f32,
@@ -537,7 +610,11 @@ real_scalar!(
     crate::device::float32_view,
     crate::device::float32_view_mut,
     crate::device::float32_gram_tile,
-    multiply_complex_f32
+    multiply_complex_f32,
+    sgemm_local,
+    cgemm_local,
+    sgemm_nt_local,
+    ssyrk_local
 );
 
 /// Float64 matrix product on CUDA when the device supports float64 (`cublasDgemm_v2`).
@@ -1087,6 +1164,143 @@ pub fn real_product_into<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>, out: &mut DMat
     result.expect("the checked dimensions of a matrix product agree");
 }
 
+/// Calling-thread matrix product `out = a * b` (no nested Rayon task splitting — for use inside
+/// parallel chunk loops where outer threads already saturate the CPU).
+pub fn real_product_local_into<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>, out: &mut DMatrix<T>) {
+    assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
+    assert_eq!(
+        out.shape(),
+        (a.nrows(), b.ncols()),
+        "matrix product dimensions disagree"
+    );
+    multiply_block(
+        false,
+        MatrixRef::from_slice(a.as_slice(), a.nrows(), a.ncols()),
+        MatrixRef::from_slice(b.as_slice(), b.nrows(), b.ncols()),
+        MatrixMut::from_slice(out.as_mut_slice(), a.nrows(), b.ncols()),
+        T::ONE,
+        T::ZERO,
+    )
+    .expect("the checked dimensions of a matrix product agree");
+}
+
+/// Calling-thread matrix accumulation `out += a * b` (`beta = 1`, no nested Rayon splitting).
+pub fn real_product_local_accum<T: Real>(a: &DMatrix<T>, b: &DMatrix<T>, out: &mut DMatrix<T>) {
+    assert_eq!(a.ncols(), b.nrows(), "matrix product dimensions disagree");
+    assert_eq!(
+        out.shape(),
+        (a.nrows(), b.ncols()),
+        "matrix product dimensions disagree"
+    );
+    multiply_block(
+        false,
+        MatrixRef::from_slice(a.as_slice(), a.nrows(), a.ncols()),
+        MatrixRef::from_slice(b.as_slice(), b.nrows(), b.ncols()),
+        MatrixMut::from_slice(out.as_mut_slice(), a.nrows(), b.ncols()),
+        T::ONE,
+        T::ONE,
+    )
+    .expect("the checked dimensions of a matrix product agree");
+}
+
+/// Calling-thread general matrix product `C = alpha op(A) B + beta C` without nested Rayon task
+/// splitting (for use inside outer parallel worker loops).
+pub fn multiply_local<T: Real>(
+    transpose_a: bool,
+    a: MatrixRef<'_, T>,
+    b: MatrixRef<'_, T>,
+    c: MatrixMut<'_, T>,
+    alpha: T,
+    beta: T,
+) -> Result<()> {
+    multiply_block(transpose_a, a, b, c, alpha, beta)
+}
+
+/// Calling-thread `out = alpha * a * b^T + beta * out` (`a` is `m x k`, `b` is `n x k`,
+/// unit-stride column-major inputs with zero transpose copy).
+pub fn real_product_nt_local<T: Real>(
+    a: &DMatrix<T>,
+    b: &DMatrix<T>,
+    out: &mut DMatrix<T>,
+    alpha: T,
+    beta: T,
+) {
+    assert_eq!(a.ncols(), b.ncols(), "matrix product dimensions disagree");
+    assert_eq!(
+        out.shape(),
+        (a.nrows(), b.nrows()),
+        "matrix product dimensions disagree"
+    );
+    let m = a.nrows();
+    let n = b.nrows();
+    let k = a.ncols();
+    if m == 0 || n == 0 {
+        return;
+    }
+    if k == 0 {
+        if beta == T::ZERO {
+            out.fill(T::ZERO);
+        } else if beta != T::ONE {
+            for v in out.as_mut_slice() {
+                *v *= beta;
+            }
+        }
+        return;
+    }
+    T::multiply_nt_platform(
+        &MatrixRef::from_slice(a.as_slice(), m, k),
+        &MatrixRef::from_slice(b.as_slice(), n, k),
+        &mut MatrixMut::from_slice(out.as_mut_slice(), m, n),
+        alpha,
+        beta,
+    );
+}
+
+/// Calling-thread lower-triangle symmetric rank-k update `out = alpha * a * a^T + beta * out`
+/// (`a` is `n x k`, `out` is `n x n`, updates lower triangle `i >= j`). Uses native `dsyrk_`/`ssyrk_`
+/// when available (halving FLOPs vs `dgemm`), falling back cleanly to `real_product_nt_local`.
+pub fn real_syrk_lower_local<T: Real>(
+    a: &DMatrix<T>,
+    k_cols: usize,
+    out: &mut DMatrix<T>,
+    alpha: T,
+    beta: T,
+) {
+    let n = a.nrows();
+    assert_eq!(out.shape(), (n, n), "syrk output must be n x n");
+    assert!(k_cols <= a.ncols(), "k_cols exceeds a.ncols()");
+    if n == 0 {
+        return;
+    }
+    if k_cols == 0 {
+        if beta == T::ZERO {
+            let s = out.as_mut_slice();
+            for j in 0..n {
+                s[j * n + j..(j + 1) * n].fill(T::ZERO);
+            }
+        } else if beta != T::ONE {
+            let s = out.as_mut_slice();
+            for j in 0..n {
+                for i in j..n {
+                    s[j * n + i] *= beta;
+                }
+            }
+        }
+        return;
+    }
+    let a_ref = MatrixRef {
+        values: &a.as_slice()[..n * k_cols],
+        rows: n,
+        columns: k_cols,
+        leading: n,
+    };
+    let mut c_mut = MatrixMut::from_slice(out.as_mut_slice(), n, n);
+    if T::syrk_lower_platform(&a_ref, &mut c_mut, alpha, beta) {
+        return;
+    }
+    T::multiply_nt_platform(&a_ref, &a_ref, &mut c_mut, alpha, beta);
+}
+
 /// The inner dimension of one tile of [`quadrature_product_in`] in float32.
 const QUADRATURE_TILE: usize = 1024;
 
@@ -1202,6 +1416,17 @@ pub struct MatrixRef<'a, T = f64> {
     pub columns: usize,
     pub leading: usize,
 }
+impl<'a, T> MatrixRef<'a, T> {
+    #[inline]
+    pub fn from_slice(values: &'a [T], rows: usize, columns: usize) -> Self {
+        Self {
+            values,
+            rows,
+            columns,
+            leading: rows,
+        }
+    }
+}
 impl<T> Clone for MatrixRef<'_, T> {
     fn clone(&self) -> Self {
         *self
@@ -1214,6 +1439,17 @@ pub struct MatrixMut<'a, T = f64> {
     pub rows: usize,
     pub columns: usize,
     pub leading: usize,
+}
+impl<'a, T> MatrixMut<'a, T> {
+    #[inline]
+    pub fn from_slice(values: &'a mut [T], rows: usize, columns: usize) -> Self {
+        Self {
+            values,
+            rows,
+            columns,
+            leading: rows,
+        }
+    }
 }
 /// A column-major complex matrix read in place: `rows x columns` with `leading` entries between
 /// the starts of consecutive columns.

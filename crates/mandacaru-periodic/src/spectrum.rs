@@ -1,7 +1,7 @@
 //! Metallic occupations, reciprocal meshes and spectral observables.
 use super::invalid;
 use mandacaru_math::{product, Buffer, Context, Real, Reservation, Result};
-pub use mandacaru_math::{smearing::fermi, smearing::Smearing};
+pub use mandacaru_math::{smearing::fermi, smearing::fermi_gapped, smearing::Smearing};
 use std::{collections::HashMap, f64::consts::PI};
 pub struct Mesh {
     pub full: Vec<[f64; 3]>,

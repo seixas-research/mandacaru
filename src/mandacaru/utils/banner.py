@@ -25,12 +25,7 @@ never breaks the banner.
 
 from __future__ import annotations
 
-import getpass
-import importlib.metadata
-import importlib.util
-import os
-import platform
-import sys
+import getpass, importlib.metadata, importlib.util, os, platform, sys
 from socket import gethostname
 
 from ..version import __version__
@@ -47,16 +42,11 @@ WORDMARK = (
 #: Left margin of the wordmark: it centers the 57 columns under the 65-column
 #: rule and lines up with the indented block below it.
 INDENT = "    "
+_DEPS = ("ase", "numpy", "scipy", "matplotlib", "qiskit")
 
 
 def _write(line: str = "") -> None:
-    """Write one line to standard output.
-
-    The wordmark is not ASCII, and a console is not always UTF-8 (``LANG=C``,
-    a redirected stream on an old locale).  A banner must never be the reason a
-    calculation does not start, so a stream that cannot encode a line gets it
-    with the unencodable characters replaced instead of a ``UnicodeEncodeError``.
-    """
+    """Write one line to standard output without failing on non-UTF-8 locales."""
     text = f"{line}\n"
     try:
         sys.stdout.write(text)
@@ -66,11 +56,7 @@ def _write(line: str = "") -> None:
 
 
 def _dep(name: str) -> tuple[str, str]:
-    """``(version, directory)`` of an installed dependency, or ``("n/a", "")``.
-
-    The package is located and its distribution metadata read; it is not
-    imported, so printing the banner loads none of the heavy dependencies.
-    """
+    """``(version, directory)`` of an installed dependency, or ``("n/a", "")`` without importing it."""
     try:
         spec = importlib.util.find_spec(name)
     except (ImportError, ValueError):
@@ -78,10 +64,9 @@ def _dep(name: str) -> tuple[str, str]:
     if spec is None:
         return "n/a", ""
     try:
-        version = importlib.metadata.version(name)
+        return importlib.metadata.version(name), os.path.dirname(spec.origin or "")
     except importlib.metadata.PackageNotFoundError:
-        version = "n/a"
-    return version, os.path.dirname(spec.origin or "")
+        return "n/a", os.path.dirname(spec.origin or "")
 
 
 def _username() -> str:
@@ -91,44 +76,50 @@ def _username() -> str:
         return os.environ.get("USER", "?")
 
 
-def lines() -> list[str]:
-    """The banner and environment block, as a list of lines (no line endings).
+def _tree(rows: list[str]) -> list[str]:
+    return [*(f"├── {row}" for row in rows[:-1]), f"└── {rows[-1]}"] if rows else []
 
-    The single source of the banner's text: :func:`show` writes these lines to
-    standard output and the ``output.txt`` logger writes the same ones into the
-    log, so the console and the file cannot drift apart.
-    """
-    out = [""] + [INDENT + row for row in WORDMARK] + [
-        "",
-        "-----------------------------------------------------------------",
-        f"    version:       {__version__}",
-        "    developed by:  Leandro Seixas Rocha",
-        "    website:       https://mandacaru.seixas.dev",
-        "    repository:    https://github.com/seixas-research/mandacaru",
-        "-----------------------------------------------------------------",
-        "",
-        "System:",
-        f"├── architecture: {platform.machine()}",
-        f"├── platform:     {platform.system()}",
-        f"├── user:         {_username()}",
-        f"├── hostname:     {gethostname()}",
-        f"├── cwd:          {os.getcwd()}",
-        f"└── PID:          {os.getpid()}",
-        "",
-        "Python:",
-        f"├── version:    {sys.version.splitlines()[0]}",
-        f"└── executable: {sys.executable}",
-        "",
-        "Dependencies:",
-    ]
-    deps = ["ase", "numpy", "matplotlib", "qiskit"]
-    for i, name in enumerate(deps):
-        version, directory = _dep(name)
-        branch = "└──" if i == len(deps) - 1 else "├──"
-        out.append(f"{branch} {name + ' version:':<20s} {version:<10s} "
-                   f"[{directory}]")
-    out.append("")
-    return out
+
+def _native_libraries() -> list[str]:
+    """Formatted ``Native Libraries:`` rows without importing heavy Python packages."""
+    try:
+        from .. import _native
+        backend, blas_path = _native.math_backend()
+        core_path, mpi = getattr(_native, "__file__", "") or "", "enabled" if _native.HAS_MPI else "disabled"
+    except Exception:
+        return [f"{'Rust core:':<20s} unavailable", f"{'BLAS / LAPACK:':<20s} n/a"]
+    loc = f" [{blas_path}]" if blas_path else ""
+    return [f"{'Rust core:':<20s} mandacaru._native [{core_path}]", f"{'BLAS / LAPACK:':<20s} {backend}{loc}", f"{'MPI:':<20s} {mpi}"]
+
+
+def lines() -> list[str]:
+    """The banner and environment block, as a list of lines (no line endings)."""
+    header = "\n".join(f"{INDENT}{row}" for row in WORDMARK)
+    out = f"""
+{header}
+
+-----------------------------------------------------------------
+    version:       {__version__}
+    developed by:  Leandro Seixas Rocha
+    website:       https://mandacaru.seixas.dev
+    repository:    https://github.com/seixas-research/mandacaru
+-----------------------------------------------------------------
+
+System:
+├── architecture: {platform.machine()}
+├── platform:     {platform.system()}
+├── user:         {_username()}
+├── hostname:     {gethostname()}
+├── cwd:          {os.getcwd()}
+└── PID:          {os.getpid()}
+
+Python:
+├── version:    {sys.version.splitlines()[0]}
+└── executable: {sys.executable}
+
+Dependencies:""".splitlines()
+    dep_rows = [f"{f'{n} version:':<20s} {v:<10s} [{p}]" for n in _DEPS for v, p in (_dep(n),)]
+    return [*out, *_tree(dep_rows), "", "Native Libraries:", *_tree(_native_libraries()), ""]
 
 
 def show() -> None:

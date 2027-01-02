@@ -1417,7 +1417,7 @@ impl<R: MolecularReal> Solid<R> {
                     levels = fresh;
                     for (k, (values, vectors)) in solved.into_iter().enumerate() {
                         if let Some(state) = captured.as_mut() {
-                            state.coefficients[k] = &x[k] * vectors;
+                            state.coefficients[k] = crate::scf::linalg::cx_mul(&x[k], &vectors);
                             state.eigenvalues[k] = values.to_vec();
                         }
                     }
@@ -1436,7 +1436,7 @@ impl<R: MolecularReal> Solid<R> {
             }
             let count = history.len();
             let mixing = if count > 1 && iteration >= 2 {
-                super::pulay_crystal_weights(&history, 2 * m2 * m2, &weights)
+                crate::scf::mixer::pulay_weighted_coefficients(&history, 2 * m2 * m2, &weights)
             } else {
                 None
             };

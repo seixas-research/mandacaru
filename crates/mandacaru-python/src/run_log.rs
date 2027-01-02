@@ -296,10 +296,21 @@ fn run_log_scf_setup<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let functional: Option<String> = get(snapshot, "functional")?;
     let method: String = require(snapshot, "method")?;
+    let is_spinor = snapshot
+        .get_item("spinor")?
+        .map(|v| v.is_truthy())
+        .transpose()?
+        .unwrap_or(false)
+        || method.eq_ignore_ascii_case("ghf");
     let given_guess: Option<String> = get(options, "initial_guess")?;
-    let resolved_guess = match given_guess.as_deref() {
-        Some(g) if !g.eq_ignore_ascii_case("auto") => Some(g.to_ascii_lowercase()),
-        _ => Some(default_initial_guess.to_ascii_lowercase()),
+    let resolved_guess = if is_spinor {
+        // Neither molecular GHF nor molecular spinor DFT uses the scalar SAP initial guess.
+        Some("hcore".to_string())
+    } else {
+        match given_guess.as_deref() {
+            Some(g) if !g.eq_ignore_ascii_case("auto") => Some(g.to_ascii_lowercase()),
+            _ => Some(default_initial_guess.to_ascii_lowercase()),
+        }
     };
     let overrides = run_log::ScfOverrides {
         max_iterations: get(options, "max_iterations")?,

@@ -72,20 +72,19 @@ kinetic operator. Once converged, the radial orbitals are interpolated onto the
 tabulated spline grid (\opt{points}, default 4000, automatically increased on
 heavy elements so $Z h \le 0.05$).
 
-\subsection{Logarithmic M4 radial and Lebedev angular integration grid}
+\subsection{Mura--Knowles radial and pruned Lebedev angular integration grid}
 
 Unlike Gaussian or plane-wave bases, \opt{NAO} integrals (overlap, kinetic,
 nuclear attraction, multipolar Hartree, exchange--correlation, and density
 fitting) are not evaluated on the uniform Cartesian \opt{grid\_spacing} mesh.
 Instead, space is partitioned smoothly among the atoms by cell weights
-$\sum_I w_I(\mathbf{r}) = 1$ (Becke--Stratmann, or Delley atomic-density
-weights), and each atom $I$ carries a spherical product grid combining a
-\textbf{Treutler--Ahlrichs M4 logarithmic radial quadrature} with a
-\textbf{Lebedev angular grid}:
+$\sum_I w_I(\mathbf{r}) = 1$, and each atom $I$ carries a spherical product
+grid combining a \textbf{Mura--Knowles Log-3 radial quadrature} with a
+\textbf{5-zone adaptively pruned Lebedev angular grid}:
 \[
   \int f(\mathbf{r})\,d\mathbf{r}
   \;\approx\;
-  \sum_{I} \sum_{k=1}^{n_r} \sum_{a=1}^{n_\Omega}
+  \sum_{I} \sum_{k=1}^{n_r} \sum_{a=1}^{n_\Omega(r_k)}
   w_I(\mathbf{r}_{I,k,a})\,w_k^{(r)}\,w_a^{(\Omega)}\,
   f(\mathbf{r}_{I,k,a}),
   \qquad
@@ -93,36 +92,51 @@ weights), and each atom $I$ carries a spherical product grid combining a
 \]
 
 \begin{description}
-  \item[Logarithmic M4 radial nodes] Gauss--Chebyshev nodes of the second kind,
-    $x_k = -\cos t_k$ with $t_k = \frac{k\pi}{n_r + 1}$ ($k = 1,\dots,n_r$),
-    are mapped logarithmically onto $(0,\infty)$:
+  \item[Mura--Knowles Log-3 radial quadrature (\opt{radial\_grid="mura-knowles"}, default)]
+    Uniform parameter nodes $x_k = k/(n_r + 1)$ ($k = 1,\dots,n_r$) are mapped
+    onto $(0,\infty)$ via
     \[
-      r(x) = \frac{\xi}{\ln 2}\,(1 + x)^{0.6}\ln\!\left(\frac{2}{1 - x}\right),
+      r(x) = -\alpha \ln\!\left(1 - x^3\right),
       \qquad
-      w_k^{(r)} = \frac{\pi}{n_r + 1}\,r_k^2\,\left.\frac{dr}{dt}\right|_{t_k}.
+      \alpha = 5.0\;\text{Bohr},
+      \qquad
+      w_k^{(r)} = \frac{1}{n_r + 1}\,r_k^2\,\left.\frac{dr}{dx}\right|_{x_k}.
     \]
-    The logarithmic map clusters shells tightly around the nuclear cusp while
-    keeping $t_k$ uniform so each atom's radial Poisson equations run in
-    $O(n_r)$ time.
-  \item[Lebedev angular grid] On each radial shell $r_k$, directions
-    $\{\hat{\mathbf{u}}_a\}$ and spherical weights $\{w_a^{(\Omega)}\}$ follow
-    an octahedrally symmetric Lebedev rule exact for spherical harmonics up to
-    degree $L$. On periodic crystals, outer shells ($r > 1$~Bohr) use a finer
-    Lebedev degree (or axial product rules for trigonal/hexagonal cells) to
-    integrate overlapping neighbor confinement walls accurately.
+    Cubic core packing ($r \sim \alpha x^3$ as $x \to 0$) resolves heavy
+    all-electron $1s$ cusps with $\sim 1.7\times$ lower radial Poisson error
+    than Treutler--Ahlrichs M4 at the same $n_r$, while logarithmic outer growth
+    avoids wasting shells beyond finite NAO cutoffs. Alternative mappings
+    \opt{"treutler-ahlrichs"} (M4) and \opt{"murray-handy-laming"} (Euler--Maclaurin)
+    are selectable via \opt{radial\_grid}.
+  \item[5-zone Lebedev angular pruning (\opt{angular\_pruning="auto"}, default)]
+    On each radial shell $r_k$, directions $\{\hat{\mathbf{u}}_a\}$ follow an
+    octahedrally symmetric Lebedev rule whose angular degree scales across five
+    Bragg--Slater radial zones ($r / R_{\mathrm{BS}}$): compact near the
+    spherical core, full valence degree in the bonding region, and pruned in
+    the asymptotic molecular tail. Alternatives are \opt{"treutler"},
+    \opt{"murray-handy-laming"}, \opt{"sg1"}, and \opt{"off"} (unpruned).
+  \item[Partition of unity (\opt{partition="ssf-radii"}, default)]
+    Stratmann--Scuseria--Frisch ($a = 0.64$) cell weights with Becke
+    Bragg--Slater atomic-radius shifting guarantee strict core exclusion around
+    heavy neighbors (essential for transition metals and $5d$/$4f$ solids) while
+    cutting heteronuclear multipole error $4\text{--}7\times$. Alternatives are
+    \opt{"ssf"} (unshifted), \opt{"delley-r2"} ($\rho_{\mathrm{free}}/r^2$,
+    very fast and accurate for light-element molecules and open covalent
+    crystals), and \opt{"delley"}.
 \end{description}
 
 The grid resolution is controlled by \opt{integration\_level} ($0$, $1$, or
-$2$), where $p$ denotes the element's row (period) in the periodic table:
+$2$), with radial shell counts $n_r$ chosen by element period (H/He, $2$nd row,
+$3$rd row, $4$th/$5$th row, $6$th/$7$th row):
 
 \begin{center}
 \begin{tabularx}{\textwidth}{@{}cl>{\raggedright\arraybackslash}Xc@{}}
 \toprule
-Level & Radial shells $n_r$ & Lebedev degree (points) & Hartree $l_{\max}$ \\
+Level & Radial shells $n_r$ (H / 2nd / 3rd / 4--5th / 6--7th) & Outer valence Lebedev deg (pts) & Hartree $l_{\max}$ \\
 \midrule
-\opt{0} & $30 + 8p$ & 23 (194) & 8 \\
-\opt{1} & $45 + 12p + 40\max(p-2,0)$ & mol.\ 29 (302); cryst.\ 29 / 59 (302 / 1202) & 10 \\
-\opt{2} & $70 + 18p + 45\max(p-2,0)$ & mol.\ 47 (770); cryst.\ 47 / 95 (770 / 3074) & 14 ($p \le 2$), 16 \\
+\opt{0} & $45$ / $55$ / $70$ / $85$ / $100$ & mol.\ 23 (194); cryst.\ 29 (302) & 8 \\
+\opt{1} & $60$ / $75$ / $95$ / $120$ / $150$ & mol.\ 29 (302); cryst.\ 47 (770, $Z\le 10$) / 41 (590, $Z>10$) & 10 \\
+\opt{2} & $85$ / $105$ / $130$ / $160$ / $200$ & mol.\ 47 (770); cryst.\ 59 (1202) & 14 ($p \le 2$), 16 \\
 \bottomrule
 \end{tabularx}
 \end{center}
@@ -256,7 +270,23 @@ Beyond \opt{tier} and \opt{size}, the \opt{NAO} dictionary accepts:
     \opt{"hydrogenic"} (default) or \opt{"perturbative"} (core-projected
     Sternheimer dipole response).
   \item[\opt{integration\_level}] Radial--Lebedev integration grid preset:
-    \opt{0} (coarse), \opt{1} (default), or \opt{2} (fine).
+    \opt{0} (coarse), \opt{1} (default), or \opt{2} (fine). With
+    \opt{multigrid\_scf="auto"} (default, configurable via \opt{scf\_options}
+    for molecules and \opt{periodic\_scf\_options} for crystals), levels
+    \opt{0} and \opt{1} run single-level SCF directly on the target grid, while
+    cold starts at level \opt{2} automatically use a two-level FAS defect-correction
+    V-cycle (\opt{"vcycle"}, $\mathrm{L2} \leftrightarrow \mathrm{L0}$). Pass
+    \opt{"off"}, \opt{"cascadic"}, or \opt{"vcycle"} explicitly to override on
+    either level \opt{1} or \opt{2}.
+  \item[\opt{radial\_grid}, \opt{radial\_points}] Radial quadrature mapping:
+    \opt{"mura-knowles"} (default), \opt{"treutler-ahlrichs"}, or
+    \opt{"murray-handy-laming"}, with optional explicit \opt{radial\_points}.
+  \item[\opt{angular\_pruning}, \opt{angular\_degree}] Angular pruning rule:
+    \opt{"auto"} (default 5-zone), \opt{"treutler"},
+    \opt{"murray-handy-laming"}, \opt{"sg1"}, or \opt{"off"}, with optional
+    explicit \opt{angular\_degree}.
+  \item[\opt{partition}] Atomic partition of unity: \opt{"ssf-radii"}
+    (default), \opt{"ssf"}, \opt{"delley-r2"}, or \opt{"delley"}.
   \item[\opt{diffuse}] Number of diffuse shells (\opt{0}, \opt{1}, or \opt{2})
     for anions and weakly bound states.
   \item[\opt{relativity}, \opt{spin\_orbit}] \opt{relativity="auto"} (default)

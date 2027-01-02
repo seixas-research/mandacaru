@@ -26,6 +26,7 @@ pub mod numerov;
 pub mod radial_grid;
 pub mod realtime;
 pub mod relativity;
+pub mod scf_policy;
 pub mod selection;
 pub mod spectrum;
 pub mod spherical;

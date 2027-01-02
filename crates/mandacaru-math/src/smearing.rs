@@ -364,3 +364,102 @@ fn root_near_middle<T: Erfc + Sum>(
     }
     best
 }
+
+/// Spin-filling mode for [`fill_bands`].
+#[derive(Clone, Copy, Debug)]
+pub enum SpinFilling {
+    /// Single spin channel (`degeneracy = 2`, total electrons `n_elec`).
+    Restricted(f64),
+    /// Two spin channels with fixed per-channel electron counts (`degeneracy = 1`).
+    FixedMoment([f64; 2]),
+    /// Two spin channels sharing one common Fermi level (`degeneracy = 1`, total `n_elec`).
+    FreeMoment(f64),
+    /// Single noncollinear spinor channel (`degeneracy = 1`, total `n_elec`).
+    Spinor(f64),
+}
+
+/// Result of [`fill_bands`]: band occupations, per-channel Fermi levels, and canonical `-T * S`
+/// entropy energy (so `F = E + entropy_energy` uniformly everywhere).
+#[derive(Clone, Debug)]
+pub struct FilledBands<T> {
+    pub occupations: Vec<Vec<T>>,
+    pub fermi_levels: Vec<T>,
+    /// Canonical entropic free-energy contribution `-T * S` (non-positive for Fermi-Dirac/Gaussian).
+    pub entropy_energy: T,
+}
+
+/// Unified smeared band filling and canonical `-T * S` entropy calculation across molecules,
+/// collinear crystals, spinor crystals, and PAW-NAO crystals, using [`fermi_gapped`] so gapped
+/// Methfessel-Paxton spectra never hit spurious roots.
+pub fn fill_bands<T: Erfc + Sum>(
+    eigenvalues: &[Vec<T>],
+    k_weights: &[T],
+    nk: usize,
+    filling: SpinFilling,
+    scheme: Smearing,
+    width: T,
+) -> Result<FilledBands<T>> {
+    let degeneracy = match filling {
+        SpinFilling::Restricted(_) => T::constant(2.0),
+        SpinFilling::FixedMoment(_) | SpinFilling::FreeMoment(_) | SpinFilling::Spinor(_) => T::ONE,
+    };
+    let (channels, populations, shared_mu): (usize, Vec<f64>, bool) = match filling {
+        SpinFilling::Restricted(n) => (1, vec![n], false),
+        SpinFilling::FixedMoment(p) => (2, vec![p[0], p[1]], false),
+        SpinFilling::FreeMoment(n) => (2, vec![n], true),
+        SpinFilling::Spinor(n) => (1, vec![n], false),
+    };
+    let blocks = channels * nk;
+    let mut occupations: Vec<Vec<T>> = Vec::with_capacity(blocks);
+    let mut fermi_levels: Vec<T> = vec![T::ZERO; channels];
+    let mut entropy_energy = T::ZERO;
+
+    if shared_mu {
+        let full_weights: Vec<T> = (0..blocks).map(|b| k_weights[b % nk]).collect();
+        let mu = fermi_gapped(
+            eigenvalues,
+            &full_weights,
+            T::constant(populations[0]),
+            scheme,
+            width,
+            degeneracy,
+        )?;
+        fermi_levels.fill(mu);
+        for (b, vals) in eigenvalues.iter().enumerate() {
+            let occ: Vec<T> = vals
+                .iter()
+                .map(|e| degeneracy * scheme.occupation((*e - mu) / width))
+                .collect();
+            let ent: T = vals.iter().map(|e| scheme.entropy((*e - mu) / width)).sum();
+            entropy_energy -= width * degeneracy * k_weights[b % nk] * ent;
+            occupations.push(occ);
+        }
+    } else {
+        for (c, &pop) in populations.iter().enumerate() {
+            let slice = &eigenvalues[c * nk..(c + 1) * nk];
+            let mu = fermi_gapped(
+                slice,
+                k_weights,
+                T::constant(pop),
+                scheme,
+                width,
+                degeneracy,
+            )?;
+            fermi_levels[c] = mu;
+            for (k, vals) in slice.iter().enumerate() {
+                let occ: Vec<T> = vals
+                    .iter()
+                    .map(|e| degeneracy * scheme.occupation((*e - mu) / width))
+                    .collect();
+                let ent: T = vals.iter().map(|e| scheme.entropy((*e - mu) / width)).sum();
+                entropy_energy -= width * degeneracy * k_weights[k] * ent;
+                occupations.push(occ);
+            }
+        }
+    }
+    Ok(FilledBands {
+        occupations,
+        fermi_levels,
+        entropy_energy,
+    })
+}

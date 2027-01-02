@@ -12,7 +12,7 @@ use std::sync::Arc;
 const MAX_STACK_L: usize = 4;
 const MAX_STACK_LM: usize = (MAX_STACK_L + 1) * (MAX_STACK_L + 1);
 
-/// Precomputed normalization constants for real spherical harmonics `l = 0..=3`.
+/// Precomputed normalization constants for real spherical harmonics `l = 0..=4`.
 const C00: f64 = 0.282_094_791_773_878_14; // sqrt(1 / (4 pi))
 const C1: f64 = 0.488_602_511_902_919_9; // sqrt(3 / (4 pi))
 const C2A: f64 = 1.092_548_430_592_079_2; // sqrt(15 / (4 pi))
@@ -23,6 +23,13 @@ const C31: f64 = 0.457_045_799_464_465_74; // sqrt(21 / (32 pi))
 const C32A: f64 = 2.890_611_442_640_554; // sqrt(105 / (4 pi))
 const C32H: f64 = 1.445_305_721_320_277; // sqrt(105 / (16 pi))
 const C33: f64 = 0.590_043_589_926_643_5; // sqrt(35 / (32 pi))
+const C40: f64 = 0.105_785_546_915_204_31; // sqrt(9 / (256 pi))
+const C41: f64 = 0.669_046_543_557_289_2; // sqrt(45 / (32 pi))
+const C42: f64 = 0.473_087_347_878_780_04; // sqrt(45 / (64 pi))
+const C42A: f64 = 0.946_174_695_757_560_1; // sqrt(45 / (16 pi))
+const C43: f64 = 1.770_130_769_779_930_4; // sqrt(315 / (32 pi))
+const C44: f64 = 0.625_835_735_449_176_1; // sqrt(315 / (256 pi))
+const C44A: f64 = 2.503_342_941_796_704_6; // sqrt(315 / (16 pi))
 
 #[derive(Clone)]
 enum ShellRadial {
@@ -52,7 +59,7 @@ pub struct AtomShells {
 
 fn orbital_radius(orbital: &Orbital) -> f64 {
     match &orbital.radial {
-        Radial::Numerical(t) => t.radius(),
+        Radial::Numerical(t) => t.support_radius(),
         Radial::Tabulated(t) => t.knots.as_slice().last().copied().unwrap_or(0.),
         Radial::Gaussian { .. } => f64::INFINITY,
     }
@@ -250,11 +257,80 @@ fn unit_solid_harmonics<R: Real>(
         return;
     }
 
-    // General recurrence for l >= 4 (exact match to mandacaru-basis gradient_at on the unit sphere).
+    // l = 4: m = -4..=+4 -> indices 16..=24 (closed-form real polynomials, avoiding Complex::powu
+    // for heavy-element g-polarization orbitals such as Au 5d/4f/g-pol).
+    let c40 = R::constant(C40);
+    let c41 = R::constant(C41);
+    let c42 = R::constant(C42);
+    let c42a = R::constant(C42A);
+    let c43 = R::constant(C43);
+    let c44 = R::constant(C44);
+    let c44a = R::constant(C44A);
+    let seven = R::constant(7.);
+    let twelve = R::constant(12.);
+    let fifteen = R::constant(15.);
+    let sixteen = R::constant(16.);
+    let thirty = R::constant(30.);
+    let thirty_five = R::constant(35.);
+    let xx_m_yy = xx - yy;
+    let t3xx_m_yy = three * xx - yy;
+    let xx_m_t3yy = xx - three * yy;
+    let s7zz_m1 = seven * zz - R::ONE;
+    let s7zz_m3 = seven * zz - three;
+    let xyz = xy * uz;
+    y_out[16] = c44a * xy * xx_m_yy;
+    y_out[17] = c43 * yz * t3xx_m_yy;
+    y_out[18] = c42a * xy * s7zz_m1;
+    y_out[19] = c41 * yz * s7zz_m3;
+    y_out[20] = c40 * (thirty_five * zz * zz - thirty * zz + three);
+    y_out[21] = c41 * xz * s7zz_m3;
+    y_out[22] = c42 * xx_m_yy * s7zz_m1;
+    y_out[23] = c43 * xz * xx_m_t3yy;
+    y_out[24] = c44 * (xx * xx - six * xx * yy + yy * yy);
+    if need_grad {
+        let s6xyz = six * xyz;
+        let t3_z_xx_yy = three * uz * xx_m_yy;
+        let f15zz_m3 = fifteen * zz - three;
+        let m5zz_p1 = R::ONE - five * zz;
+        g_out[16] = [c44a * uy * t3xx_m_yy, c44a * ux * xx_m_t3yy, z];
+        g_out[17] = [c43 * s6xyz, c43 * t3_z_xx_yy, c43 * uy * t3xx_m_yy];
+        g_out[18] = [
+            c42a * uy * (s7zz_m1 - two * xx),
+            c42a * ux * (s7zz_m1 - two * yy),
+            c42a * twelve * xyz,
+        ];
+        g_out[19] = [
+            -c41 * s6xyz,
+            c41 * uz * (s7zz_m3 - six * yy),
+            c41 * uy * f15zz_m3,
+        ];
+        g_out[20] = [
+            c40 * twelve * ux * m5zz_p1,
+            c40 * twelve * uy * m5zz_p1,
+            c40 * sixteen * uz * (five * zz - three),
+        ];
+        g_out[21] = [
+            c41 * uz * (s7zz_m3 - six * xx),
+            -c41 * s6xyz,
+            c41 * ux * f15zz_m3,
+        ];
+        g_out[22] = [
+            c42 * two * ux * (s7zz_m1 - xx_m_yy),
+            c42 * two * uy * (-s7zz_m1 - xx_m_yy),
+            c42 * twelve * uz * xx_m_yy,
+        ];
+        g_out[23] = [c43 * t3_z_xx_yy, -c43 * s6xyz, c43 * ux * xx_m_t3yy];
+        g_out[24] = [c44 * four * ux * xx_m_t3yy, -c44 * four * uy * t3xx_m_yy, z];
+    }
+    if max_l == 4 {
+        return;
+    }
+
+    // General recurrence for l >= 5 (exact match to mandacaru-basis gradient_at on the unit sphere).
     use num_complex::Complex;
     let c0z = Complex::new(z, z);
     let xy_c = Complex::new(ux, uy);
-    for l in 4..=max_l {
+    for l in 5..=max_l {
         for m in -(l as i32)..=(l as i32) {
             let idx = l * l + (m + l as i32) as usize;
             let order = m.unsigned_abs() as usize;
@@ -308,6 +384,142 @@ fn unit_solid_harmonics<R: Real>(
             y_out[idx] = pick(value);
             if need_grad {
                 g_out[idx] = [pick(grad[0]), pick(grad[1]), pick(grad[2])];
+            }
+        }
+    }
+}
+
+/// Computes unnormalized real solid harmonics `(S_{lm}(x,y,z), grad S_{lm}, hess S_{lm})` for
+/// `0 <= l <= max_l` and `-l <= m <= l` in ONE shared recurrence per `(point, atom_image)`,
+/// matching [`Orbital::derivatives_in`] to machine precision without per-orbital `Complex::powu`.
+fn solid_harmonics_hessian<R: Real>(
+    max_l: usize,
+    xs: [R; 3],
+    r2: R,
+    a0_out: &mut [R],
+    a1_out: &mut [[R; 3]],
+    a2_out: &mut [[[R; 3]; 3]],
+) {
+    use num_complex::Complex;
+    let [x, y, z] = xs;
+    let c0 = Complex::new(R::ZERO, R::ZERO);
+    let ci = Complex::new(R::ZERO, R::ONE);
+    let xy = Complex::new(x, y);
+    let two = R::constant(2.);
+    let four = R::constant(4.);
+    let sqrt2 = two.root();
+
+    let mut norm = R::ONE / R::constant(4. * PI).root();
+    let mut xy_pow = Complex::new(R::ONE, R::ZERO);
+    let mut xy_prev = c0;
+    let mut xy_prev2 = c0;
+
+    let store = |l: usize,
+                 order: usize,
+                 val: Complex<R>,
+                 gr: [Complex<R>; 3],
+                 hs: [[Complex<R>; 3]; 3],
+                 a0_out: &mut [R],
+                 a1_out: &mut [[R; 3]],
+                 a2_out: &mut [[[R; 3]; 3]]| {
+        let base = l * l;
+        if order == 0 {
+            let idx = base + l;
+            a0_out[idx] = val.re;
+            a1_out[idx] = [gr[0].re, gr[1].re, gr[2].re];
+            a2_out[idx] = std::array::from_fn(|i| std::array::from_fn(|j| hs[i][j].re));
+        } else {
+            let s = if order % 2 == 0 { sqrt2 } else { -sqrt2 };
+            let idx_p = base + l + order;
+            let idx_m = base + l - order;
+            a0_out[idx_p] = s * val.re;
+            a0_out[idx_m] = s * val.im;
+            for i in 0..3 {
+                a1_out[idx_p][i] = s * gr[i].re;
+                a1_out[idx_m][i] = s * gr[i].im;
+                for j in 0..3 {
+                    a2_out[idx_p][i][j] = s * hs[i][j].re;
+                    a2_out[idx_m][i][j] = s * hs[i][j].im;
+                }
+            }
+        }
+    };
+
+    for order in 0..=max_l {
+        if order > 0 {
+            norm *= -(R::constant((2 * order + 1) as f64) / R::constant((2 * order) as f64)).root();
+            xy_prev2 = xy_prev;
+            xy_prev = xy_pow;
+            xy_pow *= xy;
+        }
+        let mut value = xy_pow * norm;
+        let factor = if order > 0 {
+            xy_prev * (norm * R::constant(order as f64))
+        } else {
+            c0
+        };
+        let mut grad = [factor, factor * ci, c0];
+        let second = if order > 1 {
+            xy_prev2 * (norm * R::constant((order * (order - 1)) as f64))
+        } else {
+            c0
+        };
+        let mut hess = [[c0; 3]; 3];
+        hess[0][0] = second;
+        hess[0][1] = second * ci;
+        hess[1][0] = hess[0][1];
+        hess[1][1] = -second;
+        store(order, order, value, grad, hess, a0_out, a1_out, a2_out);
+
+        if max_l > order {
+            let mut previous = value;
+            let mut gp = grad;
+            let mut hp = hess;
+            let scale = R::constant((2 * order + 3) as f64).root();
+            value = previous * (scale * z);
+            grad =
+                std::array::from_fn(|i| (gp[i] * z + if i == 2 { previous } else { c0 }) * scale);
+            hess = std::array::from_fn(|i| {
+                std::array::from_fn(|j| {
+                    (hp[i][j] * z
+                        + if j == 2 { gp[i] } else { c0 }
+                        + if i == 2 { gp[j] } else { c0 })
+                        * scale
+                })
+            });
+            store(order + 1, order, value, grad, hess, a0_out, a1_out, a2_out);
+
+            let o = R::constant(order as f64);
+            for degree in order + 2..=max_l {
+                let d = R::constant(degree as f64);
+                let a = ((four * d * d - R::ONE) / (d * d - o * o)).root();
+                let b = (((d - R::ONE).powi(2) - o * o) / (four * (d - R::ONE).powi(2) - R::ONE))
+                    .root();
+                let next = (value * z - previous * (b * r2)) * a;
+                let next_grad: [Complex<R>; 3] = std::array::from_fn(|i| {
+                    ((if i == 2 { value } else { c0 }) + grad[i] * z
+                        - (previous * (two * xs[i]) + gp[i] * r2) * b)
+                        * a
+                });
+                let next_hess: [[Complex<R>; 3]; 3] = std::array::from_fn(|i| {
+                    std::array::from_fn(|j| {
+                        let product = hess[i][j] * z
+                            + if j == 2 { grad[i] } else { c0 }
+                            + if i == 2 { grad[j] } else { c0 };
+                        let lower = hp[i][j] * r2
+                            + gp[i] * (two * xs[j])
+                            + gp[j] * (two * xs[i])
+                            + if i == j { previous * two } else { c0 };
+                        (product - lower * b) * a
+                    })
+                });
+                previous = value;
+                gp = grad;
+                hp = hess;
+                value = next;
+                grad = next_grad;
+                hess = next_hess;
+                store(degree, order, value, grad, hess, a0_out, a1_out, a2_out);
             }
         }
     }
@@ -467,6 +679,150 @@ impl AtomShells {
                 for &(o, m) in &shell.members {
                     let idx = base + (m + l as i32) as usize;
                     emit(o, [rv * y_buf[idx], R::ZERO, R::ZERO, R::ZERO]);
+                }
+            }
+        }
+    }
+
+    /// Evaluates `(gradient, hessian)` for ONLY the specified active `shell_indices` of this atom
+    /// at shifted point `q` (`q - center` has squared distance `d2`), sharing ONE solid-harmonic
+    /// Hessian recurrence per `(point, atom_image)` and ONE radial spline lookup per shell across
+    /// all `2l + 1` magnetic quantum numbers.
+    #[inline]
+    pub fn evaluate_shells_hessian_into<R: Real>(
+        &self,
+        orbitals: &[Orbital],
+        shell_indices: &[usize],
+        q: [f64; 3],
+        d2: f64,
+        mut emit: impl FnMut(usize, [R; 3], [[R; 3]; 3]),
+    ) {
+        if shell_indices.is_empty() || d2 > self.max_radius * self.max_radius {
+            return;
+        }
+        let mut active_max_l = 0usize;
+        let mut any_active = false;
+        for &si in shell_indices {
+            let sh = &self.shells[si];
+            if d2 <= sh.radius_sq {
+                any_active = true;
+                if sh.l > active_max_l {
+                    active_max_l = sh.l;
+                }
+            }
+        }
+        if !any_active {
+            return;
+        }
+        let qr = [R::constant(q[0]), R::constant(q[1]), R::constant(q[2])];
+        let xs = [
+            qr[0] - R::constant(self.center[0]),
+            qr[1] - R::constant(self.center[1]),
+            qr[2] - R::constant(self.center[2]),
+        ];
+        let r2 = xs[0] * xs[0] + xs[1] * xs[1] + xs[2] * xs[2];
+        let r = r2.root();
+        let on_axis = r > crate::center_limit(qr);
+        let inv_r = if on_axis { R::ONE / r } else { R::ZERO };
+        let n_dir = [xs[0] * inv_r, xs[1] * inv_r, xs[2] * inv_r];
+
+        let n_harm = (active_max_l + 1) * (active_max_l + 1);
+        let mut a0_stack = [R::ZERO; 25];
+        let mut a1_stack = [[R::ZERO; 3]; 25];
+        let mut a2_stack = [[[R::ZERO; 3]; 3]; 25];
+        let mut a0_heap = Vec::new();
+        let mut a1_heap = Vec::new();
+        let mut a2_heap = Vec::new();
+        let (a0_buf, a1_buf, a2_buf) = if n_harm <= 25 {
+            (
+                &mut a0_stack[..n_harm],
+                &mut a1_stack[..n_harm],
+                &mut a2_stack[..n_harm],
+            )
+        } else {
+            a0_heap.resize(n_harm, R::ZERO);
+            a1_heap.resize(n_harm, [R::ZERO; 3]);
+            a2_heap.resize(n_harm, [[R::ZERO; 3]; 3]);
+            (&mut a0_heap[..], &mut a1_heap[..], &mut a2_heap[..])
+        };
+        solid_harmonics_hessian(active_max_l, xs, r2, a0_buf, a1_buf, a2_buf);
+
+        let safe = crate::at_least(r, R::constant(1e-15));
+        let inv_safe = R::ONE / safe;
+        let inv_safe2 = inv_safe * inv_safe;
+        let two = R::constant(2.);
+
+        for &si in shell_indices {
+            let shell = &self.shells[si];
+            if d2 > shell.radius_sq {
+                continue;
+            }
+            let l = shell.l;
+            let (f0, f1, f2) = match &shell.radial {
+                ShellRadial::Numerical(table) => {
+                    let (v, d, c) = table.value_slope_curvature_in(safe);
+                    let lf = R::constant(l as f64);
+                    let inv_p = if l == 0 {
+                        R::ONE
+                    } else {
+                        R::ONE / safe.powi(l as i32)
+                    };
+                    (
+                        v * inv_p,
+                        (d - lf * v * inv_safe) * inv_p,
+                        (c - two * lf * d * inv_safe + lf * (lf + R::ONE) * v * inv_safe2) * inv_p,
+                    )
+                }
+                ShellRadial::Tabulated(_) | ShellRadial::Other => {
+                    for &(o, _) in &shell.members {
+                        if let Some((gr, hs)) = orbitals[o].derivatives_in(qr) {
+                            emit(o, gr, hs);
+                        }
+                    }
+                    continue;
+                }
+            };
+            let base = l * l;
+            let f1_over_r = f1 * inv_r;
+            if on_axis {
+                let n0 = n_dir[0];
+                let n1 = n_dir[1];
+                let n2 = n_dir[2];
+                let f1_n = [f1 * n0, f1 * n1, f1 * n2];
+                let c_diag = [
+                    f2 * n0 * n0 + f1_over_r * (R::ONE - n0 * n0),
+                    f2 * n1 * n1 + f1_over_r * (R::ONE - n1 * n1),
+                    f2 * n2 * n2 + f1_over_r * (R::ONE - n2 * n2),
+                ];
+                let c_01 = (f2 - f1_over_r) * n0 * n1;
+                let c_02 = (f2 - f1_over_r) * n0 * n2;
+                let c_12 = (f2 - f1_over_r) * n1 * n2;
+                for &(o, m) in &shell.members {
+                    let idx = base + (m + l as i32) as usize;
+                    let a0 = a0_buf[idx];
+                    let a1 = a1_buf[idx];
+                    let a2 = a2_buf[idx];
+                    let grad = [
+                        f0 * a1[0] + f1_n[0] * a0,
+                        f0 * a1[1] + f1_n[1] * a0,
+                        f0 * a1[2] + f1_n[2] * a0,
+                    ];
+                    let h00 = f0 * a2[0][0] + c_diag[0] * a0 + two * f1_n[0] * a1[0];
+                    let h11 = f0 * a2[1][1] + c_diag[1] * a0 + two * f1_n[1] * a1[1];
+                    let h22 = f0 * a2[2][2] + c_diag[2] * a0 + two * f1_n[2] * a1[2];
+                    let h01 = f0 * a2[0][1] + c_01 * a0 + f1_n[0] * a1[1] + f1_n[1] * a1[0];
+                    let h02 = f0 * a2[0][2] + c_02 * a0 + f1_n[0] * a1[2] + f1_n[2] * a1[0];
+                    let h12 = f0 * a2[1][2] + c_12 * a0 + f1_n[1] * a1[2] + f1_n[2] * a1[1];
+                    emit(o, grad, [[h00, h01, h02], [h01, h11, h12], [h02, h12, h22]]);
+                }
+            } else {
+                for &(o, m) in &shell.members {
+                    let idx = base + (m + l as i32) as usize;
+                    let a1 = a1_buf[idx];
+                    let a2 = a2_buf[idx];
+                    let grad = [f0 * a1[0], f0 * a1[1], f0 * a1[2]];
+                    let hess = std::array::from_fn(|i| std::array::from_fn(|j| f0 * a2[i][j]));
+                    emit(o, grad, hess);
                 }
             }
         }
@@ -664,6 +1020,104 @@ mod tests {
                     );
                 }
             }
+            // Also verify `evaluate_shells_hessian_into` matches `Orbital::derivatives_in`
+            // across all `0 <= l <= 4` and all test points (including on-center!).
+            let all_shells: Vec<usize> = (0..grouped[0].shells.len()).collect();
+            let mut got_g = vec![[0.0_f64; 3]; orbitals.len()];
+            let mut got_h = vec![[[0.0_f64; 3]; 3]; orbitals.len()];
+            grouped[0].evaluate_shells_hessian_into(&orbitals, &all_shells, pt, d2, |o, gr, hs| {
+                got_g[o] = gr;
+                got_h[o] = hs;
+            });
+            for (o, orb) in orbitals.iter().enumerate() {
+                let (gr_ref, hs_ref) = orb.derivatives_in(pt).unwrap();
+                for i in 0..3 {
+                    assert!(
+                        (got_g[o][i] - gr_ref[i]).abs() < 1e-12,
+                        "hess-grad[{}] mismatch l={} m={} pt={:?}: {} vs {}",
+                        i,
+                        orb.l,
+                        orb.m,
+                        pt,
+                        got_g[o][i],
+                        gr_ref[i]
+                    );
+                    for j in 0..3 {
+                        let tol = 1e-11 * (1.0 + hs_ref[i][j].abs());
+                        assert!(
+                            (got_h[o][i][j] - hs_ref[i][j]).abs() < tol,
+                            "hess[{}][{}] mismatch l={} m={} pt={:?}: {} vs {}",
+                            i,
+                            j,
+                            orb.l,
+                            orb.m,
+                            pt,
+                            got_h[o][i][j],
+                            hs_ref[i][j]
+                        );
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn au_dzp_support_radii_shrink_core_shells() {
+        let ctx = mandacaru_math::Context::new(Some(4), 1 << 30).unwrap();
+        let geom = mandacaru_math::Geometry::new(
+            vec![79],
+            vec![[0.0; 3]],
+            [[20.0, 0.0, 0.0], [0.0, 20.0, 0.0], [0.0, 0.0, 20.0]],
+            [false; 3],
+            mandacaru_math::LengthUnit::Bohr,
+        )
+        .unwrap();
+        let spec = serde_json::json!({
+            "name": "NAO",
+            "n_zeta": 2,
+            "n_polarization": 1,
+            "diffuse": 0,
+            "onset": 5.669_178_25,
+            "width": 1.889_726_08,
+            "wall_radius": 7.558_904_33,
+            "scale": 1.0,
+            "linear_dependence_tol": 1e-4,
+            "tail_norm": 1e-4,
+            "points": 1600,
+            "r_max": 25.0,
+            "relativity": "auto",
+            "reference_functional": "pbe",
+            "energy_shift": 0.01,
+            "tier": "auto",
+        })
+        .to_string();
+        let basis = crate::Basis::build(&ctx, &geom, &spec).unwrap();
+        let grouped = group_by_atom(&basis.orbitals, 1, &[[0.0; 3]]);
+        let mut core_under_4 = 0usize;
+        let mut total_orbs = 0usize;
+        for (i, sh) in grouped[0].shells.iter().enumerate() {
+            let full_r = match &sh.radial {
+                ShellRadial::Numerical(t) => t.radius(),
+                _ => 0.0,
+            };
+            let sup_r = sh.radius_sq.sqrt();
+            total_orbs += sh.members.len();
+            eprintln!(
+                "Au shell {:2}: l={} n_orbs={:2} full_r={:6.2} B -> support_r={:6.2} B",
+                i,
+                sh.l,
+                sh.members.len(),
+                full_r,
+                sup_r
+            );
+            if sup_r < 4.0 {
+                core_under_4 += sh.members.len();
+            }
+        }
+        eprintln!("TOTAL Au DZP orbs={total_orbs}, core_under_4={core_under_4}");
+        assert!(
+            core_under_4 >= 20,
+            "expected >=20 Au core orbitals with support_r < 4 Bohr, got {core_under_4}"
+        );
     }
 }

@@ -76,6 +76,12 @@ fn bibliography_records() -> &'static str {
 fn search_citations(method: Option<&str>, schedule: Option<&str>) -> PyResult<Vec<&'static str>> {
     mandacaru_engine::bibliography::search_citations(method, schedule).map_err(error)
 }
+
+/// Active native BLAS / LAPACK backend description and resolved shared-library path.
+#[pyfunction]
+fn math_backend() -> (String, String) {
+    mandacaru_math::math_backend_info()
+}
 // Importing this module into a free-threaded interpreter re-enables the GIL.
 // NumPy input snapshots are taken while attached; only Rust-owned data is used
 // in detached work. Free-threaded support needs a separate NumPy alias audit.
@@ -183,6 +189,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(models::dispersion_total, m)?)?;
     m.add_function(wrap_pyfunction!(bibliography_records, m)?)?;
     m.add_function(wrap_pyfunction!(search_citations, m)?)?;
+    m.add_function(wrap_pyfunction!(math_backend, m)?)?;
     m.add_function(wrap_pyfunction!(quantum::validate_search, m)?)?;
     m.add_class::<excitations::PyExcitedStateTarget>()?;
     m.add_function(wrap_pyfunction!(excitations::line_spectrum, m)?)?;

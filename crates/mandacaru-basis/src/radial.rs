@@ -7,6 +7,7 @@ use nalgebra::ComplexField;
 pub struct Table {
     pub step: f64,
     end: f64,
+    support_end: f64,
     pub values: Buffer<f64>,
     second: Buffer<f64>,
     pub energy: f64,
@@ -91,9 +92,28 @@ impl Table {
                     + l as f64 * (l + 1) as f64 / (2. * r * r) * u)
                 * step;
         }
+        // Tight numerical support radius where |R(r)| and |R'(r)| fall permanently below 1e-12
+        // (density/overlap contribution < 1e-24). Critical for all-electron heavy atoms (e.g. Au
+        // 1s..4f core shells vanish at 0.3..3.8 Bohr even though the valence wall sits at ~10 Bohr).
+        const SUPPORT_TOL: f64 = 1e-12;
+        let mut last_nz = 0usize;
+        for i in (1..n).rev() {
+            let h_i = knot(i) - knot(i - 1);
+            let slope = (y[i] - y[i - 1]).abs() / h_i.max(1e-15);
+            if y[i].abs() > SUPPORT_TOL || slope > SUPPORT_TOL {
+                last_nz = (i + 1).min(n - 1);
+                break;
+            }
+        }
+        let support_end = if last_nz == 0 {
+            end
+        } else {
+            knot(last_nz).min(end)
+        };
         Ok(Self {
             step,
             end,
+            support_end,
             values,
             second,
             energy,
@@ -112,6 +132,11 @@ impl Table {
     }
     pub fn radius(&self) -> f64 {
         self.end
+    }
+    /// Tight numerical support radius (Bohr) beyond which `|R(r)|` and `|R'(r)|` stay below
+    /// `1e-12` (never exceeds [`Self::radius`]).
+    pub fn support_radius(&self) -> f64 {
+        self.support_end
     }
     /// [`Self::value_slope`] in the scalar `R`: the step, the radius and every table entry the
     /// formula reads are rounded once to `R`, and the arithmetic is `R`'s. For `R = f64` it is
@@ -155,6 +180,33 @@ impl Table {
             a * yi + b * yj + ((a * a * a - a) * mi + (b * b * b - b) * mj) * h * h / six,
             (yj - yi) / h
                 + ((-three * a * a + R::ONE) * mi + (three * b * b - R::ONE) * mj) * h / six,
+        )
+    }
+    /// Simultaneous `(value, slope, curvature)` at `r` in ONE spline interval lookup.
+    pub fn value_slope_curvature_in<R: mandacaru_math::Real>(&self, r: R) -> (R, R, R) {
+        if r >= R::constant(self.radius()) || !r.is_finite_value() || r < R::ZERO {
+            return (R::ZERO, R::ZERO, R::ZERO);
+        }
+        let step = R::constant(self.step);
+        let n = self.values.as_slice().len();
+        let i = ((r / step).floor().report() as usize).min(n - 2);
+        let h = if i == n - 2 {
+            R::constant(self.end) - R::constant(i as f64) * step
+        } else {
+            step
+        };
+        let b = (r - R::constant(i as f64) * step) / h;
+        let a = R::ONE - b;
+        let (y, m) = (self.values.as_slice(), self.second.as_slice());
+        let (yi, yj) = (R::constant(y[i]), R::constant(y[i + 1]));
+        let (mi, mj) = (R::constant(m[i]), R::constant(m[i + 1]));
+        let (three, six) = (R::constant(3.), R::constant(6.));
+        let hh_over_6 = h * h / six;
+        (
+            a * yi + b * yj + ((a * a * a - a) * mi + (b * b * b - b) * mj) * hh_over_6,
+            (yj - yi) / h
+                + ((-three * a * a + R::ONE) * mi + (three * b * b - R::ONE) * mj) * h / six,
+            a * mi + b * mj,
         )
     }
     pub fn value_slope(&self, r: f64) -> (f64, f64) {

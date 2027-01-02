@@ -16,9 +16,8 @@ from ase.build import bulk
 from mandacaru import Mandacaru
 
 si = bulk("Si", "diamond", a=5.43)
-si.calc = Mandacaru(method="dft", xc="lda",
-                    basis={"name": "NAO", "size": "SZ"},
-                    grid_spacing=0.3,
+si.calc = Mandacaru(method="dft", xc="pbe",
+                    basis={"name": "NAO", "tier": "standard"},
                     kpts={"size": (2, 2, 2), "gamma": True},
                     txt="si.log")
 energy = si.get_potential_energy()
@@ -42,12 +41,23 @@ Irreducible zone of the 2x2x2 Gamma-centered mesh: 3 of 8 points; 48 of 48 rotat
 
 \begin{description}
   \item[\opt{kpts}] Three integers, or \opt{\{"size": (n1, n2, n3), "gamma":
-    True\}}. The default is the Gamma point.
+    True\}}. The default is the Gamma point. On FCC, hexagonal, and
+    rhombohedral primitive cells, pass \opt{"gamma": True} so an even
+    Monkhorst--Pack shift does not break the crystal point group.
   \item[\opt{smearing}] A width in eV (Fermi--Dirac), or a method and width. The
     default is Fermi--Dirac at 0.1~eV.
   \item[\opt{symmetry}] \opt{True} (default) reduces the mesh with the space
     group; \opt{False} keeps no crystal operation; \opt{"time\_reversal"} only
     pairs $k$ with $-k$.
+  \item[SCF policy] Periodic \opt{NAO} shares the same SCF algorithms as
+    molecules (\opt{pulay-diis} with \opt{direct} diagonalization by default,
+    and \opt{multigrid\_scf="auto"} running single-level on \opt{L0}/\opt{L1}
+    and two-level FAS V-cycle $\mathrm{L2}\leftrightarrow\mathrm{L0}$ on cold
+    \opt{L2} starts), with crystal-tuned defaults: \opt{initial\_guess="sap"}
+    and \opt{preconditioner="resta"} ($q_0 = 0.68\;\text{Bohr}^{-1}$,
+    $\varepsilon_0 = 10.0$). Alternative eigensolvers (\opt{"davidson"},
+    \opt{"rmm-diis"}, or sparse \opt{"pexsi"} for large Gamma supercells) are
+    only activated when explicitly requested.
   \item[band paths] \opt{calc.band\_path("GXMG")} and
     \opt{calc.band\_structure(...)} follow high-symmetry paths.
 \end{description}

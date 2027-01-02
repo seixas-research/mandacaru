@@ -111,6 +111,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     }
 
     /// The gradient of `sum_G a_G cos(G.r) - b_G sin(G.r)` at every point of `points` (float64).
+    #[allow(dead_code)]
     pub(super) fn gradient_at_points(
         &self,
         coefficients: &[(R, R)],

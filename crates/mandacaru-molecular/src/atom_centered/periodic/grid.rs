@@ -591,24 +591,29 @@ fn rule_blocks_with_kind(
                     center[1] + rr * direction[1],
                     center[2] + rr * direction[2],
                 ];
-                let mut rmin = f64::INFINITY;
-                for (idx, &(_, j)) in own_cands.iter().enumerate() {
-                    let dist = if j == a { rr } else { distance(p, images[j]) };
-                    r_own[idx] = dist;
-                    rmin = rmin.min(dist);
-                }
+                // Early-exit `own` check BEFORE computing distances to all `own_cands` (which can
+                // number thousands on outer dead shells): check the nearest candidates first and
+                // drop the point immediately as soon as any neighbor drives `own == 0.0`.
                 let mut own = 1.;
+                let mut rmin = rr;
+                let mut killed = false;
                 for (idx, &(dij, c)) in own_cands.iter().enumerate() {
-                    if c == a || r_own[idx] >= reach * rr || dij <= 1e-300 {
+                    let dist = if c == a { rr } else { distance(p, images[c]) };
+                    r_own[idx] = dist;
+                    if dist < rmin {
+                        rmin = dist;
+                    }
+                    if c == a || dist >= reach * rr || dij <= 1e-300 {
                         continue;
                     }
                     let a_oc = becke_shift(z_own, image_numbers[c], part_kind);
-                    own *= shifted_step((rr - r_own[idx]) / dij, a_oc);
+                    own *= shifted_step((rr - dist) / dij, a_oc);
                     if own == 0. {
+                        killed = true;
                         break;
                     }
                 }
-                if own == 0. {
+                if killed {
                     continue;
                 }
                 active.clear();

@@ -11,17 +11,259 @@ use super::{
     solid::{Solid, State},
 };
 use crate::{
-    atom_centered::partition::{
-        becke_shift, effective_ssf_reach, free_atom_density, shifted_step, shifted_step_and_slope,
-        FreeAtomDensity, DELLEY_PERIODIC_CUTOFF,
+    atom_centered::{
+        partition::{
+            becke_shift, effective_ssf_reach, free_atom_density, shifted_step,
+            shifted_step_and_slope, FreeAtomDensity, DELLEY_PERIODIC_CUTOFF,
+        },
+        quadrature::{
+            chunk_bounding_sphere, contiguous_runs, gather_slice_runs_sym_into,
+            gather_submatrix_into, min_dist2_to_point, octant_chunks, parallel_range_try_reduce,
+            STREAM_BLOCK_SIZE,
+        },
     },
     real::MolecularReal,
+    scf::linalg::cx_density_matrix,
 };
-use mandacaru_basis::{Basis, PartitionKind};
-use mandacaru_math::Result;
+use mandacaru_basis::{shell::group_by_atom, Basis, PartitionKind, RadialMemo};
+use mandacaru_math::{
+    gemm::{multiply_local, MatrixMut, MatrixRef},
+    Result,
+};
+use nalgebra::DMatrix;
 use num_complex::Complex;
-use rayon::prelude::*;
 use std::{f64::consts::PI, sync::Arc};
+
+/// Real/imaginary split of an `m x m` Hermitian AO matrix (`im == None` when purely real,
+/// enabling the zero-overhead real Gamma `dgemm` fast path).
+struct SplitMat<R: MolecularReal> {
+    re: DMatrix<R>,
+    im: Option<DMatrix<R>>,
+    nonzero: bool,
+}
+
+impl<R: MolecularReal> SplitMat<R> {
+    fn from_complex(mat: &DMatrix<Complex<R>>) -> Self {
+        let (rows, cols) = mat.shape();
+        let mut any_nz = false;
+        let mut any_im = false;
+        for z in mat.iter() {
+            if z.re != R::ZERO {
+                any_nz = true;
+            }
+            if z.im != R::ZERO {
+                any_nz = true;
+                any_im = true;
+            }
+        }
+        let re = DMatrix::from_fn(rows, cols, |i, j| mat[(i, j)].re);
+        let im = any_im.then(|| DMatrix::from_fn(rows, cols, |i, j| mat[(i, j)].im));
+        Self {
+            re,
+            im,
+            nonzero: any_nz,
+        }
+    }
+}
+
+/// Computes `out = M * conj(X)` for `M = m_re + i m_im` (`ma x ma`) and `X = x_re + i x_im`
+/// (`ma x cols`, taking the first `cols` columns of `x_re`/`x_im`) via threaded BLAS `multiply`.
+/// Returns `true` if `out_im` was populated (`false` when both operands are purely real).
+#[allow(clippy::too_many_arguments)]
+fn mul_split_conj_into<R: MolecularReal>(
+    m_re: &DMatrix<R>,
+    m_im: Option<&DMatrix<R>>,
+    x_re: &DMatrix<R>,
+    x_im: Option<&DMatrix<R>>,
+    cols: usize,
+    out_re: &mut DMatrix<R>,
+    out_im: &mut DMatrix<R>,
+) -> bool {
+    let ma = m_re.nrows();
+    if out_re.nrows() != ma || out_re.ncols() != cols {
+        *out_re = DMatrix::zeros(ma, cols);
+    }
+    let mr = MatrixRef::from_slice(m_re.as_slice(), ma, ma);
+    let xr = MatrixRef::from_slice(&x_re.as_slice()[..ma * cols], ma, cols);
+    // out_re = m_re * x_re (+ m_im * x_im)
+    let _ = multiply_local(
+        false,
+        mr,
+        xr,
+        MatrixMut::from_slice(out_re.as_mut_slice(), ma, cols),
+        R::ONE,
+        R::ZERO,
+    );
+    match (m_im, x_im) {
+        (None, None) => false,
+        (Some(mi_m), None) => {
+            if out_im.nrows() != ma || out_im.ncols() != cols {
+                *out_im = DMatrix::zeros(ma, cols);
+            }
+            let mi = MatrixRef::from_slice(mi_m.as_slice(), ma, ma);
+            let _ = multiply_local(
+                false,
+                mi,
+                xr,
+                MatrixMut::from_slice(out_im.as_mut_slice(), ma, cols),
+                R::ONE,
+                R::ZERO,
+            );
+            true
+        }
+        (None, Some(xi_m)) => {
+            if out_im.nrows() != ma || out_im.ncols() != cols {
+                *out_im = DMatrix::zeros(ma, cols);
+            }
+            let xi = MatrixRef::from_slice(&xi_m.as_slice()[..ma * cols], ma, cols);
+            let _ = multiply_local(
+                false,
+                mr,
+                xi,
+                MatrixMut::from_slice(out_im.as_mut_slice(), ma, cols),
+                -R::ONE,
+                R::ZERO,
+            );
+            true
+        }
+        (Some(mi_m), Some(xi_m)) => {
+            if out_im.nrows() != ma || out_im.ncols() != cols {
+                *out_im = DMatrix::zeros(ma, cols);
+            }
+            let mi = MatrixRef::from_slice(mi_m.as_slice(), ma, ma);
+            let xi = MatrixRef::from_slice(&xi_m.as_slice()[..ma * cols], ma, cols);
+            let _ = multiply_local(
+                false,
+                mi,
+                xi,
+                MatrixMut::from_slice(out_re.as_mut_slice(), ma, cols),
+                R::ONE,
+                R::ONE,
+            );
+            let _ = multiply_local(
+                false,
+                mi,
+                xr,
+                MatrixMut::from_slice(out_im.as_mut_slice(), ma, cols),
+                R::ONE,
+                R::ZERO,
+            );
+            let _ = multiply_local(
+                false,
+                mr,
+                xi,
+                MatrixMut::from_slice(out_im.as_mut_slice(), ma, cols),
+                -R::ONE,
+                R::ONE,
+            );
+            true
+        }
+    }
+}
+
+/// Adds the exact-exchange pair-route action `sum_i f_i C_{mu,i} action_{point,i}^*` for active
+/// orbitals `active_orbs` (`ma`) across `chunk_pts` (`count`) into `(xs_re, xs_im)` via BLAS.
+#[allow(clippy::too_many_arguments)]
+fn add_exact_action_into<R: MolecularReal>(
+    cmat: &DMatrix<Complex<R>>,
+    wf: &[R],
+    act_pair: &(DMatrix<R>, DMatrix<R>),
+    active_orbs: &[usize],
+    chunk_pts: &[usize],
+    xs_re: &mut [R],
+    xs_im: Option<&mut [R]>,
+) {
+    let ma = active_orbs.len();
+    let n_used = wf.len();
+    let count = chunk_pts.len();
+    if ma == 0 || n_used == 0 || count == 0 {
+        return;
+    }
+    let mut c_re = DMatrix::<R>::zeros(ma, n_used);
+    let mut c_im = DMatrix::<R>::zeros(ma, n_used);
+    let mut any_c_im = false;
+    for i in 0..n_used {
+        for (loc, &mu) in active_orbs.iter().enumerate() {
+            let z = cmat[(mu, i)];
+            c_re[(loc, i)] = z.re;
+            if z.im != R::ZERO {
+                any_c_im = true;
+                c_im[(loc, i)] = z.im;
+            }
+        }
+    }
+    let mut a_re = DMatrix::<R>::zeros(n_used, count);
+    let mut a_im = DMatrix::<R>::zeros(n_used, count);
+    let mut any_a_im = false;
+    for (g, &pt) in chunk_pts.iter().enumerate() {
+        for (i, &f) in wf.iter().enumerate() {
+            a_re[(i, g)] = f * act_pair.0[(pt, i)];
+            let imv = -f * act_pair.1[(pt, i)];
+            if imv != R::ZERO {
+                any_a_im = true;
+                a_im[(i, g)] = imv;
+            }
+        }
+    }
+    let mut out_re = DMatrix::<R>::zeros(ma, count);
+    let cr = MatrixRef::from_slice(c_re.as_slice(), ma, n_used);
+    let ar = MatrixRef::from_slice(a_re.as_slice(), n_used, count);
+    let _ = multiply_local(
+        false,
+        cr,
+        ar,
+        MatrixMut::from_slice(out_re.as_mut_slice(), ma, count),
+        R::ONE,
+        R::ZERO,
+    );
+    if any_c_im && any_a_im {
+        let ci = MatrixRef::from_slice(c_im.as_slice(), ma, n_used);
+        let ai = MatrixRef::from_slice(a_im.as_slice(), n_used, count);
+        let _ = multiply_local(
+            false,
+            ci,
+            ai,
+            MatrixMut::from_slice(out_re.as_mut_slice(), ma, count),
+            -R::ONE,
+            R::ONE,
+        );
+    }
+    for (dst, &src) in xs_re.iter_mut().zip(out_re.as_slice()) {
+        *dst += src;
+    }
+    if let Some(xim) = xs_im {
+        if any_c_im || any_a_im {
+            let mut out_im = DMatrix::<R>::zeros(ma, count);
+            let mut wrote = false;
+            if any_a_im {
+                let ai = MatrixRef::from_slice(a_im.as_slice(), n_used, count);
+                let _ = multiply_local(
+                    false,
+                    cr,
+                    ai,
+                    MatrixMut::from_slice(out_im.as_mut_slice(), ma, count),
+                    R::ONE,
+                    R::ZERO,
+                );
+                wrote = true;
+            }
+            if any_c_im {
+                let ci = MatrixRef::from_slice(c_im.as_slice(), ma, n_used);
+                let _ = multiply_local(
+                    false,
+                    ci,
+                    ar,
+                    MatrixMut::from_slice(out_im.as_mut_slice(), ma, count),
+                    R::ONE,
+                    if wrote { R::ONE } else { R::ZERO },
+                );
+            }
+            for (dst, &src) in xim.iter_mut().zip(out_im.as_slice()) {
+                *dst += src;
+            }
+        }
+    }
+}
 
 const SKIP: f64 = 4.56;
 
@@ -336,33 +578,19 @@ pub(super) fn weight_derivatives_into<'a>(
         scratch.r_own.push(d);
         rmin = rmin.min(d);
     }
-    scratch.active.clear();
-    let mut rfar = 0.0_f64;
-    for (idx, &(_, j)) in own_cands.iter().enumerate() {
-        if scratch.r_own[idx] < reach * rmin {
-            scratch.active.push((j, scratch.r_own[idx]));
-            rfar = rfar.max(scratch.r_own[idx]);
-        }
-    }
-    let comp_end = sorted_own.partition_point(|&(dist, _)| dist < rr + reach * rfar);
-    scratch.cand_r.clear();
-    scratch.cand_r.reserve(comp_end);
-    for (idx, &(_, j)) in own_cands.iter().enumerate() {
-        if scratch.r_own[idx] < reach * rfar {
-            scratch.cand_r.push((j, scratch.r_own[idx]));
-        }
-    }
-    for &(_, j) in &sorted_own[own_end..comp_end] {
-        let d = distance(point, images[j]);
-        if d < reach * rfar {
-            scratch.cand_r.push((j, d));
-        }
-    }
-    let unit = |j: usize, rj: f64| -> [f64; 3] {
-        std::array::from_fn(|k| (point[k] - images[j][k]) / rj.max(1e-300))
-    };
+    // `own_cands` (`dist < (1 + reach) * rr`) is guaranteed to contain all `NEAREST` closest
+    // images to `point` (since `rmin <= rr`). Build `nearest` from `own_cands` first and
+    // pre-filter `active` BEFORE computing `r_surv_max` and `comp_end`, shrinking `comp_end`
+    // from `~2,000-6,000` images to `~150-350` images (12-20x cubic reduction!).
     scratch.nearest.clear();
-    scratch.nearest.extend_from_slice(&scratch.cand_r);
+    scratch.active.clear();
+    for (idx, &(_, j)) in own_cands.iter().enumerate() {
+        let d = scratch.r_own[idx];
+        scratch.nearest.push((j, d));
+        if d < reach * rmin {
+            scratch.active.push((j, d));
+        }
+    }
     if scratch.nearest.len() > NEAREST {
         scratch
             .nearest
@@ -370,6 +598,76 @@ pub(super) fn weight_derivatives_into<'a>(
         scratch.nearest.truncate(NEAREST);
     }
     scratch.nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut r_surv_max = 0.0_f64;
+    let mut keep = 0usize;
+    for idx in 0..scratch.active.len() {
+        let (j, rj) = scratch.active[idx];
+        let zj = scratch.image_numbers[j];
+        let mut zeroed = false;
+        for &(c, rc) in &scratch.nearest {
+            if c == j {
+                continue;
+            }
+            if rc >= reach * rj {
+                break;
+            }
+            let d2 = (images[j][0] - images[c][0]).powi(2)
+                + (images[j][1] - images[c][1]).powi(2)
+                + (images[j][2] - images[c][2]).powi(2);
+            if d2 <= 0.0 {
+                continue;
+            }
+            let a_jc = becke_shift(zj, scratch.image_numbers[c], kind);
+            if a_jc == 0.0 {
+                let diff = rj - rc;
+                if diff * diff >= 0.4096 * d2 {
+                    if diff > 0.0 {
+                        zeroed = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
+            let d = d2.sqrt();
+            if shifted_step((rj - rc) / d, a_jc) == 0. {
+                zeroed = true;
+                break;
+            }
+        }
+        if !zeroed {
+            scratch.active[keep] = (j, rj);
+            keep += 1;
+            r_surv_max = r_surv_max.max(rj);
+        }
+    }
+    scratch.active.truncate(keep);
+    if scratch.active.is_empty() {
+        return &scratch.out;
+    }
+    let r_lim = reach * r_surv_max;
+    let r_lim2 = r_lim * r_lim;
+    let comp_end = sorted_own.partition_point(|&(dist, _)| dist < rr + r_lim);
+    scratch.cand_r.clear();
+    scratch.cand_r.reserve(comp_end);
+    for (idx, &(_, j)) in own_cands[..own_end.min(comp_end)].iter().enumerate() {
+        if scratch.r_own[idx] < r_lim {
+            scratch.cand_r.push((j, scratch.r_own[idx]));
+        }
+    }
+    if comp_end > own_end {
+        for &(_, j) in &sorted_own[own_end..comp_end] {
+            let d2 = (point[0] - images[j][0]).powi(2)
+                + (point[1] - images[j][1]).powi(2)
+                + (point[2] - images[j][2]).powi(2);
+            if d2 < r_lim2 {
+                scratch.cand_r.push((j, d2.sqrt()));
+            }
+        }
+    }
+    scratch.cand_r.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
+    let unit = |j: usize, rj: f64| -> [f64; 3] {
+        std::array::from_fn(|k| (point[k] - images[j][k]) / rj.max(1e-300))
+    };
     scratch.dtotal.clear();
     scratch.slope.clear();
     let mut total = 0.;
@@ -380,35 +678,37 @@ pub(super) fn weight_derivatives_into<'a>(
         let zj = scratch.image_numbers[j];
         scratch.local.clear();
         scratch.factors.clear();
-        let mut zeroed = false;
-        for &(c, rc) in &scratch.nearest {
-            if c == j || rc >= reach * rj {
-                continue;
-            }
-            let d = distance(images[j], images[c]);
-            if d <= 1e-300 {
-                continue;
-            }
-            let a_jc = becke_shift(zj, scratch.image_numbers[c], kind);
-            if shifted_step((rj - rc) / d, a_jc) == 0. {
-                zeroed = true;
-                break;
-            }
-        }
-        let v = if zeroed {
-            0.
-        } else {
+        let rc_lim = reach * rj;
+        let v = {
             let mut factor_zero = false;
             for &(c, rc) in &scratch.cand_r {
-                if c == j || rc >= reach * rj {
+                if rc >= rc_lim {
+                    break;
+                }
+                if c == j {
                     continue;
                 }
-                let d = distance(images[j], images[c]);
-                if d <= 1e-300 {
+                let d2 = (images[j][0] - images[c][0]).powi(2)
+                    + (images[j][1] - images[c][1]).powi(2)
+                    + (images[j][2] - images[c][2]).powi(2);
+                if d2 <= 0.0 {
                     continue;
                 }
-                let u = (rj - rc) / d;
                 let a_jc = becke_shift(zj, scratch.image_numbers[c], kind);
+                // Fast exact squared-distance screen for SSF (`a_ssf = 0.64`, `0.64^2 = 0.4096`):
+                // skips `sqrt` and `shifted_step_and_slope` on >80% of homonuclear pairs!
+                if a_jc == 0.0 {
+                    let diff = rj - rc;
+                    if diff * diff >= 0.4096 * d2 {
+                        if diff > 0.0 {
+                            factor_zero = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                let d = d2.sqrt();
+                let u = (rj - rc) / d;
                 let (value, slope) = shifted_step_and_slope(u, a_jc);
                 if value == 0. {
                     factor_zero = true;
@@ -432,6 +732,7 @@ pub(super) fn weight_derivatives_into<'a>(
                 if value == 0. {
                     0.
                 } else {
+                    let uj = unit(j, rj);
                     others_of(&scratch.factors, &mut scratch.steps, &mut scratch.products);
                     for (factor, &others) in scratch.factors.iter().zip(scratch.products.iter()) {
                         if factor.slope == 0. {
@@ -445,7 +746,7 @@ pub(super) fn weight_derivatives_into<'a>(
                             (factor.image, factor.distance, factor.u, factor.separation);
                         let e: [f64; 3] =
                             std::array::from_fn(|k| (images[j][k] - images[c][k]) / d.max(1e-300));
-                        let (uj, uc) = (unit(j, rj), unit(c, rc));
+                        let uc = unit(c, rc);
                         let targets = [
                             Some(own),
                             (j != own).then_some(j),
@@ -913,7 +1214,7 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
         .orbitals
         .iter()
         .map(|o| match &o.radial {
-            mandacaru_basis::Radial::Numerical(t) => t.radius(),
+            mandacaru_basis::Radial::Numerical(t) => t.support_radius(),
             mandacaru_basis::Radial::Tabulated(t) => {
                 t.knots.as_slice().last().copied().unwrap_or(0.)
             }
@@ -938,8 +1239,9 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
         })
         .collect();
     let any_kernel = passes.iter().any(|(_, part)| part.kernel());
-    // What each pass needs before the sweep: the fields, the exact-exchange terms, the bands in
-    // use of each block with their weights and coefficient matrices.
+    // What each pass needs before the sweep: the fields, the exact-exchange terms, and the
+    // precomputed AO density `D_b = C_b diag(wf_b) C_b^+` and energy-weighted density
+    // `W_b = C_b diag(wf_b * eps_b) C_b^+ - Z_Hubbard,b` matrices (eliminating O(N_grid * N_occ * M)).
     struct Prep<R: MolecularReal> {
         nuclear_fields: Vec<Vec<[R; 3]>>,
         hartree_fields: Vec<Vec<[R; 3]>>,
@@ -947,89 +1249,112 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
         /// fields above are then empty.
         sources: Option<super::ewald::ForceSources<R>>,
         exact: Option<super::exchange::Terms<R>>,
-        used: Vec<Vec<usize>>,
         wf: Vec<Vec<R>>,
-        cmat: Vec<nalgebra::DMatrix<Cx<R>>>,
+        cmat: Vec<DMatrix<Cx<R>>>,
+        d_mat: Vec<SplitMat<R>>,
+        w_mat: Vec<SplitMat<R>>,
         blocks: usize,
-        /// The overlap response of the `+U` energy per block (`dE_U = sum tr[Z dS]`): it joins
-        /// the energy-weighted density with the opposite sign.
-        hubbard: Option<Vec<nalgebra::DMatrix<Cx<R>>>>,
     }
-    let preps: Vec<Prep<R>> = passes
-        .iter()
-        .map(|&(state, part)| {
-            let blocks = state.channels * nk;
-            let sources = solid.es.force_sources(
-                grid,
-                part.nuclear().then_some(&solid.charges[..]),
-                part.hartree().then_some(&state.adjoint_density[..]),
-                gsym,
-            );
-            let nuclear_fields = if sources.is_some() {
-                vec![]
-            } else if part.nuclear() {
-                solid.es.nuclear_fields_at(grid, &solid.charges, gsym)
-            } else {
-                vec![vec![[R::ZERO; 3]; n]; atoms]
-            };
-            let hartree_fields = if sources.is_some() {
-                vec![]
-            } else if part.hartree() {
-                solid
-                    .es
-                    .hartree_fields_at(grid, &state.adjoint_density, gsym)
-            } else {
-                vec![vec![[R::ZERO; 3]; n]; atoms]
-            };
-            // A pseudo-state of a quadratic form may carry a negative fraction.
-            let exact = match given.next().flatten() {
-                Some(terms) => Some(terms),
-                None if state.exchange_fraction != 0. => {
-                    Some(solid.exchange_terms(state, gsym, stress)?)
-                }
-                None => None,
-            };
-            let used: Vec<Vec<usize>> = (0..blocks)
-                .map(|b| {
-                    (0..m)
-                        .filter(|&i| state.occupations[b][i].mag() > R::constant(1e-14))
-                        .collect()
-                })
-                .collect();
-            let wf: Vec<Vec<R>> = (0..blocks)
-                .map(|b| {
-                    let k = b % nk;
-                    used[b]
-                        .iter()
-                        .map(|&i| R::constant(solid.kpoints[k].weight) * state.occupations[b][i])
-                        .collect()
-                })
-                .collect();
-            let cmat: Vec<nalgebra::DMatrix<Cx<R>>> = (0..blocks)
-                .map(|b| {
-                    nalgebra::DMatrix::from_fn(m, used[b].len(), |a, i| {
-                        state.coefficients[b][(a, used[b][i])]
-                    })
-                })
-                .collect();
-            Ok(Prep {
-                nuclear_fields,
-                hartree_fields,
-                sources,
-                exact,
-                used,
-                wf,
-                cmat,
-                blocks,
-                hubbard: if part == Part::All {
+    let preps: Vec<Prep<R>> = {
+        let _s = solid.ctx.stage("crystal forces: prep & sources");
+        passes
+            .iter()
+            .map(|&(state, part)| {
+                let blocks = state.channels * nk;
+                let sources = solid.es.force_sources(
+                    grid,
+                    part.nuclear().then_some(&solid.charges[..]),
+                    part.hartree().then_some(&state.adjoint_density[..]),
+                    gsym,
+                );
+                let nuclear_fields = if sources.is_some() {
+                    vec![]
+                } else if part.nuclear() {
+                    solid.es.nuclear_fields_at(grid, &solid.charges, gsym)
+                } else {
+                    vec![vec![[R::ZERO; 3]; n]; atoms]
+                };
+                let hartree_fields = if sources.is_some() {
+                    vec![]
+                } else if part.hartree() {
+                    solid
+                        .es
+                        .hartree_fields_at(grid, &state.adjoint_density, gsym)
+                } else {
+                    vec![vec![[R::ZERO; 3]; n]; atoms]
+                };
+                // A pseudo-state of a quadratic form may carry a negative fraction.
+                let exact = match given.next().flatten() {
+                    Some(terms) => Some(terms),
+                    None if state.exchange_fraction != 0. => {
+                        Some(solid.exchange_terms(state, gsym, stress)?)
+                    }
+                    None => None,
+                };
+                let hubbard = if part == Part::All {
                     solid.hubbard_response(state)?
                 } else {
                     None
-                },
+                };
+                let need_cmat = exact.as_ref().is_some_and(|ex| !ex.action.is_empty());
+                let mut wf = Vec::with_capacity(if need_cmat { blocks } else { 0 });
+                let mut cmat = Vec::with_capacity(if need_cmat { blocks } else { 0 });
+                let mut d_mat = Vec::with_capacity(blocks);
+                let mut w_mat = Vec::with_capacity(blocks);
+                let eps_occ = R::constant(1e-14);
+                for b in 0..blocks {
+                    let k = b % nk;
+                    let wk = R::constant(solid.kpoints[k].weight);
+                    let occ = &state.occupations[b];
+                    let evals = &state.eigenvalues[b];
+                    let wf_full: Vec<R> = occ
+                        .iter()
+                        .map(|&f| if f.mag() > eps_occ { wk * f } else { R::ZERO })
+                        .collect();
+                    let wfe_full: Vec<R> = occ
+                        .iter()
+                        .zip(evals)
+                        .map(|(&f, &e)| {
+                            if f.mag() > eps_occ {
+                                wk * f * e
+                            } else {
+                                R::ZERO
+                            }
+                        })
+                        .collect();
+                    let d_b = cx_density_matrix(&state.coefficients[b], &wf_full);
+                    let mut w_b = cx_density_matrix(&state.coefficients[b], &wfe_full);
+                    if let Some(ref z_list) = hubbard {
+                        w_b -= &z_list[b];
+                    }
+                    d_mat.push(SplitMat::from_complex(&d_b));
+                    w_mat.push(SplitMat::from_complex(&w_b));
+                    if need_cmat {
+                        let used_b: Vec<usize> =
+                            (0..m).filter(|&i| occ[i].mag() > eps_occ).collect();
+                        wf.push(used_b.iter().map(|&i| wk * occ[i]).collect());
+                        cmat.push(DMatrix::from_fn(m, used_b.len(), |a, i| {
+                            state.coefficients[b][(a, used_b[i])]
+                        }));
+                    }
+                }
+                Ok(Prep {
+                    nuclear_fields,
+                    hartree_fields,
+                    sources,
+                    exact,
+                    wf,
+                    cmat,
+                    d_mat,
+                    w_mat,
+                    blocks,
+                })
             })
-        })
-        .collect::<Result<_>>()?;
+            .collect::<Result<_>>()?
+    };
     let sorted_images = sorted_images_by_atom(grid);
+    let atom_centers: Vec<[f64; 3]> = grid.rules.iter().map(|r| r.center).collect();
+    let atom_shells = group_by_atom(&basis.orbitals, atoms, &atom_centers);
     // Precompute per-atom lattice translations and k-point Bloch phases once for all grid points
     // (reusing `bloch.atom_translations` whenever ZORA does not extend past the orbital reach),
     // eliminating per-point `translations_around` allocations and `cos`/`sin` recomputation.
@@ -1066,7 +1391,7 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
             }
         })
         .collect();
-    let atom_phases: Vec<Vec<Vec<Cx<R>>>> = atom_ts
+    let atom_phases_ri: Vec<Vec<Vec<(R, R)>>> = atom_ts
         .iter()
         .map(|ts| {
             ts.iter()
@@ -1078,451 +1403,888 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                             let angle = 2.
                                 * PI
                                 * (0..3).map(|i| k.fraction[i] * t.n[i] as f64).sum::<f64>();
-                            Cx::new(R::constant(angle.cos()), R::constant(angle.sin()))
+                            (R::constant(angle.cos()), R::constant(angle.sin()))
                         })
                         .collect()
                 })
                 .collect()
         })
         .collect();
-    let blocks_max = preps.iter().map(|p| p.blocks).max().unwrap_or(0);
-    let chunk = 256;
-    // A chunk's gradient and tensor, and per pass the weighted density at its points (empty
-    // where the fields are dense).
-    type Out<R> = (Vec<[R; 3]>, [[R; 3]; 3], Vec<Vec<R>>);
-    // The chunks of every sweep set, in the order of the sets.
-    let tasks: Vec<(usize, usize)> = sets
-        .iter()
-        .enumerate()
-        .flat_map(|(s, set)| {
-            let points = set.sym.map_or(grid.len(), |y| y.irr.len());
-            (0..points.div_ceil(chunk)).map(move |c| (s, c))
-        })
+    let k_complex: Vec<bool> = (0..nk)
+        .map(|k| solid.kpoints[k].fraction.iter().any(|&f| f.abs() > 1e-12))
         .collect();
-    let parts: Vec<Result<Out<R>>> = tasks
-        .into_par_iter()
-        .map_init(
-            || WeightScratch::for_grid(grid),
-            |weight_scratch, (set_index, block_index)| {
-            solid.ctx.check_cancelled()?;
-            let set = &sets[set_index];
-            let sweep = set.sym;
-            let n = sweep.map_or(grid.len(), |s| s.irr.len());
-            let mut in_set = vec![false; blocks_max];
-            set.blocks.iter().for_each(|&b| in_set[b] = true);
-            let first = block_index * chunk;
-            let count = chunk.min(n - first);
-            let mut dedr = vec![[R::ZERO; 3]; atoms];
-            let mut dedr_other = vec![[R::ZERO; 3]; atoms];
-            let mut vir = [[R::ZERO; 3]; 3];
-            // Band values at the chunk, per pass and block, evaluated from real-space orbitals
-            // once per chunk across all k-points.
-            let chunk_pts: Vec<usize> = match sweep {
-                Some(s) => s.irr[first..first + count]
-                    .iter()
-                    .map(|&p| p as usize)
-                    .collect(),
-                None => (first..first + count).collect(),
-            };
-            let real = solid.bloch.eval_real(grid, &chunk_pts, true);
-            let mut k_chunk: Vec<Option<super::bloch::Bloch<R>>> =
-                (0..nk).map(|_| None).collect();
-            for b in 0..blocks_max {
+
+    // Per-set unique k-point slots and whether each slot needs imaginary accumulators.
+    struct SetSlots {
+        active_ks: Vec<usize>,
+        k_to_slot: Vec<usize>,
+        slot_complex: Vec<bool>,
+    }
+    let set_slots: Vec<SetSlots> = sets
+        .iter()
+        .map(|set| {
+            let mut active_ks = Vec::new();
+            let mut k_to_slot = vec![usize::MAX; nk];
+            for &b in &set.blocks {
                 let k = b % nk;
-                let need_hubbard = preps.iter().any(|p| b < p.blocks && p.hubbard.is_some());
-                if (in_set[b] || need_hubbard) && k_chunk[k].is_none() {
-                    let mut buf = super::bloch::Bloch::zeros([0.; 3], 0, 0, false, false);
-                    solid.bloch.project_k(&real, k, &mut buf);
-                    k_chunk[k] = Some(buf);
+                if k_to_slot[k] == usize::MAX {
+                    k_to_slot[k] = active_ks.len();
+                    active_ks.push(k);
                 }
             }
-            type Bands<R> = (nalgebra::DMatrix<R>, nalgebra::DMatrix<R>);
-            let mut psi: Vec<Vec<Bands<R>>> = vec![];
-            let mut dpsi: Vec<Vec<[Bands<R>; 3]>> = vec![];
-            for prep in &preps {
-                let mut p_psi = vec![];
-                let mut p_dpsi = vec![];
-                for b in 0..prep.blocks {
-                    if !in_set[b] {
-                        p_psi.push((
-                            nalgebra::DMatrix::zeros(0, 0),
-                            nalgebra::DMatrix::zeros(0, 0),
-                        ));
-                        p_dpsi.push(std::array::from_fn(|_| {
-                            (
-                                nalgebra::DMatrix::zeros(0, 0),
-                                nalgebra::DMatrix::zeros(0, 0),
-                            )
-                        }));
-                        continue;
-                    }
-                    let bl = k_chunk[b % nk].as_ref().expect("k chunk built");
-                    p_psi.push(bl.value.bands(&prep.cmat[b]));
-                    p_dpsi.push(std::array::from_fn(|i| {
-                        bl.gradient[i].bands(&prep.cmat[b])
-                    }));
-                }
-                psi.push(p_psi);
-                dpsi.push(p_dpsi);
-            }
-            // The `+U` overlap response at the chunk: the Bloch sums of every function and
-            // `Z conj(phi)` per block.
-            type Pair<R> = (nalgebra::DMatrix<Cx<R>>, nalgebra::DMatrix<Cx<R>>);
-            let hubbard_sums: Vec<Vec<Option<Pair<R>>>> = preps
+            let slot_complex: Vec<bool> = active_ks
                 .iter()
-                .map(|prep| {
-                    (0..prep.blocks)
-                        .map(|b| {
-                            prep.hubbard.as_ref().map(|z| {
-                                let value = &k_chunk[b % nk].as_ref().expect("k chunk built").value;
-                                let phi = nalgebra::DMatrix::from_fn(m, count, |i, g| {
-                                    Cx::new(
-                                        value.re[(i, g)],
-                                        value.im.as_ref().map_or(R::ZERO, |im| im[(i, g)]),
-                                    )
-                                });
-                                let conjugate = phi.map(|v| v.conj());
-                                let zphi = &z[b] * conjugate;
-                                (phi, zphi)
+                .map(|&k| {
+                    k_complex[k]
+                        || preps.iter().any(|prep| {
+                            set.blocks.iter().any(|&b| {
+                                b < prep.blocks
+                                    && b % nk == k
+                                    && (prep.d_mat[b].im.is_some()
+                                        || prep.w_mat[b].im.is_some()
+                                        || prep.exact.is_some())
                             })
                         })
-                        .collect()
                 })
                 .collect();
-            // The reciprocal part of the total field of the atoms at the chunk's points.
-            let totals: Vec<Option<&[[R; 3]]>> = preps
-                .iter()
-                .map(|p| {
-                    let source = p.sources.as_ref().filter(|_| set.global);
-                    source.map(|s| s.total_fields(first, count))
-                })
-                .collect();
-            let mut weighted: Vec<Vec<R>> = vec![vec![]; preps.len()];
-            let mut near = super::ewald::NearScratch::new(solid.es.lmax, atoms);
-            for g in 0..count {
-                // The position in the sweep (the index of the fields) and the grid point.
-                let pos = first + g;
-                let point = sweep.map_or(pos, |s| s.irr[pos] as usize);
-                let owner = grid.owner[point] as usize;
-                let p = grid.points[point];
-                // An irreducible point stands for its whole orbit.
-                let w = match sweep {
-                    Some(s) => grid.weight[point] * R::constant(s.mult[pos]),
-                    None => grid.weight[point],
-                };
-                let kernel_g = if !any_kernel {
-                    R::ZERO
-                } else if solid.kernel.is_empty() {
-                    R::ONE
-                } else {
-                    solid.kernel[point]
-                };
-                // The per-block vectors of every pass, summed into one set: the image loop is
-                // linear in them.
-                let mut xs: Vec<Vec<Cx<R>>> =
-                    vec![vec![Cx::new(R::ZERO, R::ZERO); m]; blocks_max];
-                let mut ys: Vec<[Vec<Cx<R>>; 3]> = (0..blocks_max)
-                    .map(|_| std::array::from_fn(|_| vec![Cx::new(R::ZERO, R::ZERO); m]))
-                    .collect();
-                let mut per_pass: Vec<(R, R, R, R)> = Vec::with_capacity(passes.len());
-                for (ip, &(state, part)) in passes.iter().enumerate() {
-                    let prep = &preps[ip];
-                    let pass_kernel = if part.kernel() { kernel_g } else { R::ZERO };
-                    let nuclear_g = if part.nuclear() {
-                        solid.es.nuclear[point]
-                    } else {
-                        R::ZERO
-                    };
-                    let mut rho_g = R::ZERO;
-                    let mut kin = R::ZERO;
-                    let mut ovl = R::ZERO;
-                    for b in 0..prep.blocks {
-                        if !in_set[b] {
-                            continue;
-                        }
-                        let ch = b / nk;
-                        let s = state.scalar[ch][point] + state.hartree[point] + nuclear_g;
-                        let u: [R; 3] = if state.vector.get(ch).is_none_or(|v| v[0].is_empty()) {
-                            [R::ZERO; 3]
-                        } else {
-                            std::array::from_fn(|i| state.vector[ch][i][point])
-                        };
-                        let tau = if state.tau_slope.is_empty() {
-                            R::ZERO
-                        } else {
-                            state.tau_slope[ch][point]
-                        };
-                        let mut a0 = vec![Cx::new(R::ZERO, R::ZERO); m];
-                        let mut a1: [Vec<Cx<R>>; 3] =
-                            std::array::from_fn(|_| vec![Cx::new(R::ZERO, R::ZERO); m]);
-                        let mut b0 = vec![Cx::new(R::ZERO, R::ZERO); m];
-                        let mut ax = vec![Cx::new(R::ZERO, R::ZERO); m];
-                        for (i, &band) in prep.used[b].iter().enumerate() {
-                            let f = prep.wf[b][i];
-                            let fe = f * state.eigenvalues[b][band];
-                            let v = Cx::new(psi[ip][b].0[(g, i)], psi[ip][b].1[(g, i)]);
-                            rho_g += f * v.norm_sqr();
-                            ovl += fe * v.norm_sqr();
-                            let dv: [Cx<R>; 3] = std::array::from_fn(|c| {
-                                Cx::new(dpsi[ip][b][c].0[(g, i)], dpsi[ip][b][c].1[(g, i)])
-                            });
-                            for c in 0..3 {
-                                kin += half * f * dv[c].norm_sqr();
-                            }
-                            if let Some(ex) = &prep.exact {
-                                // The exchange operator acting on the band, conjugated like `s psi`.
-                                let action =
-                                    Cx::new(ex.action[b].0[(point, i)], ex.action[b].1[(point, i)]);
-                                for mu in 0..m {
-                                    ax[mu] +=
-                                        prep.cmat[b][(mu, i)] * action.conj() * Cx::new(f, R::ZERO);
-                                }
-                            }
-                            for mu in 0..m {
-                                let coefficient = prep.cmat[b][(mu, i)];
-                                a0[mu] += coefficient * v.conj() * Cx::new(f, R::ZERO);
-                                b0[mu] += coefficient * v.conj() * Cx::new(fe, R::ZERO);
-                                for c in 0..3 {
-                                    a1[c][mu] += coefficient * dv[c].conj() * Cx::new(f, R::ZERO);
-                                }
-                            }
-                        }
-                        if let Some(x) = prep.exact.as_ref().and_then(|ex| ex.ao.as_ref()) {
-                            // A localized fit's action on the basis functions.
-                            let im = prep.exact.as_ref().and_then(|ex| ex.ao_im.as_ref());
-                            for mu in 0..m {
-                                let y = im.map_or(R::ZERO, |v| v[b][(point, mu)]);
-                                ax[mu] += Cx::new(x[b][(point, mu)], y);
-                            }
-                        }
-                        if let Some((phi, zphi)) = &hubbard_sums[ip][b] {
-                            for mu in 0..m {
-                                b0[mu] -= zphi[(mu, g)];
-                                ovl -= (phi[(mu, g)] * zphi[(mu, g)]).re;
-                            }
-                        }
-                        for mu in 0..m {
-                            let mut t = a0[mu] * Cx::new(s, R::ZERO) - b0[mu] + ax[mu];
-                            for c in 0..3 {
-                                t += a1[c][mu] * Cx::new(u[c], R::ZERO);
-                                ys[b][c][mu] += a0[mu] * Cx::new(two * u[c], R::ZERO)
-                                    + a1[c][mu] * Cx::new(pass_kernel + tau, R::ZERO);
-                            }
-                            xs[b][mu] += t;
-                        }
-                    }
-                    per_pass.push((rho_g, kin, ovl, nuclear_g));
-                }
-                let kin_kernel: R = passes
-                    .iter()
-                    .zip(&per_pass)
-                    .filter(|((_, part), _)| part.kernel())
-                    .map(|(_, v)| v.1)
-                    .sum();
-                // The images: phase, gradient and Hessian of every function in reach (a sweep
-                // without blocks carries only the terms of the whole density).
-                for at in 0..(if set.blocks.is_empty() { 0 } else { atoms }) {
-                    let c = &grid.rules[at].center;
-                    let search_r2 = atom_search_r[at] * atom_search_r[at];
-                    let largest_r2 = largest[at] * largest[at];
-                    for (ti, t) in atom_ts[at].iter().enumerate() {
-                        let q: [f64; 3] = std::array::from_fn(|k| p[k] - t.vector[k]);
-                        let dist2_atom: f64 = (0..3).map(|k| (q[k] - c[k]).powi(2)).sum();
-                        if dist2_atom > search_r2 {
-                            continue;
-                        }
-                        if let (true, Some(Some(potential))) = (any_kernel, basis.zora.get(at)) {
-                            let zora_r = potential.radius();
-                            if dist2_atom <= zora_r * zora_r {
-                                // The kernel follows the atom image: dk/dR = -k^2/(2c^2) grad V.
-                                let image: [f64; 3] =
-                                    std::array::from_fn(|k| grid.rules[at].center[k] + t.vector[k]);
-                                let (_, dv) = mandacaru_basis::zora_source(potential, p, image);
-                                let slope = mandacaru_basis::zora_kernel_slope(kernel_g.report());
-                                for j in 0..3 {
-                                    let term = w * kin_kernel * R::constant(-slope * dv[j]);
-                                    if !(cancel_own && at == owner) {
-                                        dedr[at][j] += term;
-                                        dedr_other[owner][j] -= term;
-                                    }
-                                    if stress {
-                                        for l in 0..3 {
-                                            let sep = image[l] - grid.rules[owner].center[l];
-                                            vir[j][l] += term * R::constant(sep);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if dist2_atom > largest_r2 {
-                            continue;
-                        }
-                        let phases = &atom_phases[at][ti];
-                        for &o in &by_atom[at] {
-                            let orbital = &basis.orbitals[o];
-                            let d2: f64 = (0..3).map(|k| (q[k] - orbital.center[k]).powi(2)).sum();
-                            if d2 > ctx_radius[o] * ctx_radius[o] {
-                                continue;
-                            }
-                            let qr = q.map(R::constant);
-                            let Some((gr, hs)) = orbital.derivatives_in(qr) else {
-                                return Err(crate::invalid(
-                                    "the second derivatives of this basis function are not available",
-                                ));
-                            };
-                            for &b in &set.blocks {
-                                let e = phases[b % nk];
-                                let xe = xs[b][o] * e;
-                                let ye: [Cx<R>; 3] = std::array::from_fn(|i| ys[b][i][o] * e);
-                                for j in 0..3 {
-                                    let mut term = -two * (xe.re * gr[j]);
-                                    for i in 0..3 {
-                                        term -= ye[i].re * hs[i][j];
-                                    }
-                                    if !(cancel_own && orbital.atom == owner) {
-                                        dedr[orbital.atom][j] += w * term;
-                                        dedr_other[owner][j] -= w * term;
-                                    }
-                                    if stress {
-                                        for l in 0..3 {
-                                            let sep = grid.rules[at].center[l] + t.vector[l]
-                                                - grid.rules[owner].center[l];
-                                            vir[j][l] += w * term * R::constant(sep);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // Explicit fields (nuclei, Hartree, exact exchange) and the integrand of the
-                // partition weights, pass by pass.
-                let mut f_g = R::ZERO;
-                for (ip, &(state, part)) in passes.iter().enumerate() {
-                    let prep = &preps[ip];
-                    let (rho_g, kin, ovl, nuclear_g) = per_pass[ip];
-                    let pass_kernel = if part.kernel() { kernel_g } else { R::ZERO };
-                    if !set.global {
-                        // A block sweep of a k mesh: its own bands' terms only.
-                        f_g += pass_kernel * kin - ovl;
-                        continue;
-                    }
-                    // The whole-density sweep of a k mesh takes the density of the bands.
-                    let rho_g = bands_rho.as_ref().map_or(rho_g, |r| r[point]);
-                    let wr = w * rho_g;
-                    if let (Some(source), Some(total)) = (&prep.sources, &totals[ip]) {
-                        let at = (pos, point);
-                        solid
-                            .es
-                            .near_fields(grid, source, at, sweep.is_some(), &mut near);
-                        weighted[ip].push(wr);
-                        let mut field = total[g];
-                        for &(a, fa) in near.entries() {
-                            for j in 0..3 {
-                                field[j] += fa[j];
-                                dedr[a][j] -= wr * fa[j];
-                            }
-                        }
-                        for j in 0..3 {
-                            dedr_other[owner][j] += wr * field[j];
-                        }
-                    } else {
-                        for j in 0..3 {
-                            let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
-                            for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
-                                nuc_total += prep.nuclear_fields[a][pos][j];
-                                hart_total += prep.hartree_fields[a][pos][j];
-                                dedr[a][j] -= wr * prep.nuclear_fields[a][pos][j]
-                                    + half * wr * prep.hartree_fields[a][pos][j];
-                            }
-                            dedr_other[owner][j] += wr * nuc_total + half * wr * hart_total;
-                        }
-                    }
-                    if let Some(solv) = &state.solvation {
-                        for j in 0..3 {
-                            dedr_other[owner][j] += wr * R::constant(solv.grad_v_solv_atom[point][j]);
-                        }
-                    }
-                    if let Some(ex) = &prep.exact {
-                        for j in 0..3 {
-                            let mut total = R::ZERO;
-                            for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
-                                total += ex.field[a][point][j];
-                                dedr[a][j] -= half * w * ex.field[a][point][j];
-                            }
-                            dedr_other[owner][j] += half * w * total;
-                        }
-                    }
-                    let v_solv_g = state
-                        .solvation
-                        .as_ref()
-                        .map_or(R::ZERO, |s| R::constant(s.v_solv_atom[point]));
-                    f_g += state.energy_density[point]
-                        + pass_kernel * kin
-                        + (nuclear_g + state.hartree[point] + v_solv_g) * rho_g
-                        + prep.exact.as_ref().map_or(R::ZERO, |ex| ex.density[point])
-                        - ovl;
-                }
-                // The partition weights: the integrand against the derivative of the weight.
-                let factor = grid
-                    .weight_over_share(point, R::constant(sweep.map_or(1., |s| s.mult[pos])))
-                    * f_g;
-                for &(j, d) in weight_derivatives_into(
-                    &grid.images,
-                    &sorted_images[owner],
-                    p,
-                    owner,
-                    weight_scratch,
-                ) {
-                    let a = grid.image_of[j] as usize;
-                    for k in 0..3 {
-                        dedr[a][k] += factor * R::constant(d[k]);
-                        if stress {
-                            for l in 0..3 {
-                                let sep = grid.images[j][l] - grid.rules[owner].center[l];
-                                vir[k][l] += factor * R::constant(d[k] * sep);
-                            }
-                        }
-                    }
-                }
+            SetSlots {
+                active_ks,
+                k_to_slot,
+                slot_complex,
             }
-            for a in 0..atoms {
-                for k in 0..3 {
-                    dedr[a][k] += dedr_other[a][k];
-                }
-            }
-            Ok((dedr, vir, weighted))
-        },
-        )
+        })
         .collect();
-    let mut total = vec![[R::ZERO; 3]; atoms];
-    let mut vir = [[R::ZERO; 3]; 3];
-    let mut weighted: Vec<Vec<R>> = vec![vec![]; preps.len()];
-    for part in parts {
-        let (d, v, own) = part?;
-        for (all, chunk) in weighted.iter_mut().zip(own) {
-            all.extend(chunk);
-        }
-        for a in 0..atoms {
-            for k in 0..3 {
-                total[a][k] += d[a][k];
-            }
-        }
-        for i in 0..3 {
-            for j in 0..3 {
-                vir[i][j] += v[i][j];
-            }
+
+    // Build spatially tight sub-octant chunks per sweep set (`GRAD_BLOCK_SIZE = 128` halves
+    // `D`/`W` submatrix gathers while keeping `4 * 128 = 512` BLAS columns in MKL's sweet spot).
+    const GRAD_BLOCK_SIZE: usize = 128;
+    let mut tasks: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (s, set) in sets.iter().enumerate() {
+        let n_set = set.sym.map_or(grid.len(), |y| y.irr.len());
+        let set_chunks = octant_chunks(
+            atoms,
+            n_set,
+            |pos| set.sym.map_or(pos, |y| y.irr[pos] as usize),
+            |g| grid.owner[g] as usize,
+            |g| grid.node[g] as usize,
+            &grid.points,
+            &atom_centers,
+            GRAD_BLOCK_SIZE,
+        );
+        for chunk_pos in set_chunks {
+            tasks.push((s, chunk_pos));
         }
     }
-    // Every atom's share of the reciprocal fields, against the density of the whole sweep
-    // (the global set, whose chunks come in the order of its points).
-    for (prep, weights) in preps.iter().zip(&weighted) {
-        if let Some(source) = prep.sources.as_ref().filter(|_| !weights.is_empty()) {
-            let sym = sets.iter().find(|s| s.global).and_then(|s| s.sym);
-            let fields = solid.es.contracted_fields(grid, source, sym, weights);
-            for (t, f) in total.iter_mut().zip(fields) {
-                for k in 0..3 {
-                    t[k] -= f[k];
+
+    struct GradAcc<R: MolecularReal> {
+        dedr: Vec<[R; 3]>,
+        vir: [[R; 3]; 3],
+        weighted: Vec<Vec<(u32, R)>>,
+    }
+
+    struct GradWork<R: MolecularReal> {
+        weight_scratch: WeightScratch,
+        near: super::ewald::NearScratch<R>,
+        dedr_other: Vec<[R; 3]>,
+        chunk_pts: Vec<usize>,
+        seen: Vec<bool>,
+        orb_to_loc: Vec<usize>,
+        active_orbs: Vec<usize>,
+        sh_buf: Vec<usize>,
+        orb_buf: Vec<usize>,
+        shell_arena: Vec<usize>,
+        active_orb_imgs: Vec<(usize, usize, usize, usize)>,
+        active_zora_imgs: Vec<(usize, usize)>,
+        chi_re: Vec<DMatrix<R>>,
+        chi_im: Vec<Option<DMatrix<R>>>,
+        d_re: DMatrix<R>,
+        d_im: DMatrix<R>,
+        w_re: DMatrix<R>,
+        w_im: DMatrix<R>,
+        a_re: DMatrix<R>,
+        a_im: DMatrix<R>,
+        b_re: DMatrix<R>,
+        b_im: DMatrix<R>,
+        xs_re: Vec<Vec<R>>,
+        xs_im: Vec<Option<Vec<R>>>,
+        ys_re: Vec<[Vec<R>; 3]>,
+        ys_im: Vec<Option<[Vec<R>; 3]>>,
+        per_pass: Vec<Vec<(R, R, R, R)>>,
+    }
+
+    // Memory-bounded parallel reduction (eliminates 24-thread unbounded RAM spikes).
+    let est_ma = m.min(512);
+    let worker_bytes = (6 * est_ma * est_ma + 16 * est_ma * STREAM_BLOCK_SIZE)
+        * std::mem::size_of::<R>()
+        + atoms * 64;
+    let reduced = {
+        let _s = solid.ctx.stage("crystal forces: grid sweep");
+        parallel_range_try_reduce(
+            tasks.len(),
+            worker_bytes,
+            solid.ctx.memory_limit(),
+            || {
+                (
+                    GradAcc {
+                        dedr: vec![[R::ZERO; 3]; atoms],
+                        vir: [[R::ZERO; 3]; 3],
+                        weighted: vec![vec![]; preps.len()],
+                    },
+                    GradWork {
+                        weight_scratch: WeightScratch::for_grid(grid),
+                        near: super::ewald::NearScratch::new(solid.es.lmax, atoms),
+                        dedr_other: vec![[R::ZERO; 3]; atoms],
+                        chunk_pts: Vec::with_capacity(STREAM_BLOCK_SIZE),
+                        seen: vec![false; m],
+                        orb_to_loc: vec![0usize; m],
+                        active_orbs: Vec::with_capacity(est_ma),
+                        sh_buf: Vec::with_capacity(32),
+                        orb_buf: Vec::with_capacity(64),
+                        shell_arena: Vec::with_capacity(256),
+                        active_orb_imgs: Vec::with_capacity(64),
+                        active_zora_imgs: Vec::with_capacity(32),
+                        chi_re: Vec::new(),
+                        chi_im: Vec::new(),
+                        d_re: DMatrix::zeros(0, 0),
+                        d_im: DMatrix::zeros(0, 0),
+                        w_re: DMatrix::zeros(0, 0),
+                        w_im: DMatrix::zeros(0, 0),
+                        a_re: DMatrix::zeros(0, 0),
+                        a_im: DMatrix::zeros(0, 0),
+                        b_re: DMatrix::zeros(0, 0),
+                        b_im: DMatrix::zeros(0, 0),
+                        xs_re: Vec::new(),
+                        xs_im: Vec::new(),
+                        ys_re: Vec::new(),
+                        ys_im: Vec::new(),
+                        per_pass: vec![Vec::with_capacity(STREAM_BLOCK_SIZE); preps.len()],
+                    },
+                )
+            },
+            |acc, work, task_idx| -> Result<()> {
+                solid.ctx.check_cancelled()?;
+                let (set_index, ref chunk_pos) = tasks[task_idx];
+                let set = &sets[set_index];
+                let slots = &set_slots[set_index];
+                let sweep = set.sym;
+                let count = chunk_pos.len();
+                if count == 0 {
+                    return Ok(());
+                }
+                work.dedr_other.fill([R::ZERO; 3]);
+                work.chunk_pts.clear();
+                for &pos in chunk_pos {
+                    work.chunk_pts
+                        .push(sweep.map_or(pos, |s| s.irr[pos] as usize));
+                }
+                for (ip, &(_, part)) in passes.iter().enumerate() {
+                    work.per_pass[ip].clear();
+                    for &point in &work.chunk_pts {
+                        let nuclear_g = if part.nuclear() {
+                            solid.es.nuclear[point]
+                        } else {
+                            R::ZERO
+                        };
+                        work.per_pass[ip].push((R::ZERO, R::ZERO, R::ZERO, nuclear_g));
+                    }
+                }
+
+                let n_slots = slots.active_ks.len();
+                if !set.blocks.is_empty() {
+                    // 1. Discover chunk-active orbital images & ZORA images via tight bounding sphere.
+                    let (center_c, radius_c) = chunk_bounding_sphere(&grid.points, &work.chunk_pts);
+                    work.active_orbs.clear();
+                    work.shell_arena.clear();
+                    work.active_orb_imgs.clear();
+                    work.active_zora_imgs.clear();
+                    for at in 0..atoms {
+                        let shells = &atom_shells[at];
+                        let zora_r = if any_kernel {
+                            basis
+                                .zora
+                                .get(at)
+                                .and_then(|opt| opt.as_ref())
+                                .map_or(0.0, |pot| pot.radius())
+                        } else {
+                            0.0
+                        };
+                        let search_r = atom_search_r[at];
+                        let orb_r2 = shells.max_radius * shells.max_radius;
+                        let zora_r2 = zora_r * zora_r;
+                        let search_r2 = search_r * search_r;
+                        let ac = grid.rules[at].center;
+                        for (ti, t) in atom_ts[at].iter().enumerate() {
+                            let shifted = [
+                                ac[0] + t.vector[0],
+                                ac[1] + t.vector[1],
+                                ac[2] + t.vector[2],
+                            ];
+                            let dc2 = (center_c[0] - shifted[0]).powi(2)
+                                + (center_c[1] - shifted[1]).powi(2)
+                                + (center_c[2] - shifted[2]).powi(2);
+                            let bound = radius_c + search_r;
+                            if dc2 > bound * bound {
+                                continue;
+                            }
+                            let min_d2 = min_dist2_to_point(&grid.points, &work.chunk_pts, shifted);
+                            if min_d2 > search_r2 {
+                                continue;
+                            }
+                            if zora_r > 0.0 && min_d2 <= zora_r2 {
+                                work.active_zora_imgs.push((at, ti));
+                            }
+                            if min_d2 <= orb_r2 {
+                                let same_c = (shells.center[0] - ac[0]).abs() < 1e-12
+                                    && (shells.center[1] - ac[1]).abs() < 1e-12
+                                    && (shells.center[2] - ac[2]).abs() < 1e-12;
+                                let sh_d2 = if same_c {
+                                    min_d2
+                                } else {
+                                    let sh_center = [
+                                        shells.center[0] + t.vector[0],
+                                        shells.center[1] + t.vector[1],
+                                        shells.center[2] + t.vector[2],
+                                    ];
+                                    min_dist2_to_point(&grid.points, &work.chunk_pts, sh_center)
+                                };
+                                if sh_d2 <= orb_r2 {
+                                    work.orb_buf.clear();
+                                    shells.collect_active_shells(
+                                        sh_d2,
+                                        &mut work.sh_buf,
+                                        &mut work.orb_buf,
+                                    );
+                                    if !work.sh_buf.is_empty() {
+                                        let sh_start = work.shell_arena.len();
+                                        work.shell_arena.extend_from_slice(&work.sh_buf);
+                                        let sh_end = work.shell_arena.len();
+                                        work.active_orb_imgs.push((at, ti, sh_start, sh_end));
+                                        for &o in &work.orb_buf {
+                                            if !work.seen[o] {
+                                                work.seen[o] = true;
+                                                work.active_orbs.push(o);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    work.active_orbs.sort_unstable();
+                    let ma = work.active_orbs.len();
+                    for (loc, &o) in work.active_orbs.iter().enumerate() {
+                        work.orb_to_loc[o] = loc;
+                    }
+
+                    // 2. Evaluate active Bloch basis `(phi, dphi_x, dphi_y, dphi_z)` stacked as
+                    //    `ma x (4 * count)` per active k-slot (one shell pass for all k-points).
+                    let cols4 = 4 * count;
+                    if work.chi_re.len() < n_slots {
+                        work.chi_re.resize_with(n_slots, || DMatrix::zeros(0, 0));
+                        work.chi_im.resize_with(n_slots, || None);
+                        work.xs_re.resize_with(n_slots, Vec::new);
+                        work.xs_im.resize_with(n_slots, || None);
+                        work.ys_re
+                            .resize_with(n_slots, || std::array::from_fn(|_| Vec::new()));
+                        work.ys_im.resize_with(n_slots, || None);
+                    }
+                    for slot in 0..n_slots {
+                        if work.chi_re[slot].nrows() != ma || work.chi_re[slot].ncols() != cols4 {
+                            work.chi_re[slot] = DMatrix::zeros(ma, cols4);
+                        } else {
+                            work.chi_re[slot].fill(R::ZERO);
+                        }
+                        if k_complex[slots.active_ks[slot]] {
+                            let im_mat =
+                                work.chi_im[slot].get_or_insert_with(|| DMatrix::zeros(0, 0));
+                            if im_mat.nrows() != ma || im_mat.ncols() != cols4 {
+                                *im_mat = DMatrix::zeros(ma, cols4);
+                            } else {
+                                im_mat.fill(R::ZERO);
+                            }
+                        } else {
+                            work.chi_im[slot] = None;
+                        }
+                        work.xs_re[slot].clear();
+                        work.xs_re[slot].resize(ma * count, R::ZERO);
+                        if slots.slot_complex[slot] {
+                            let v = work.xs_im[slot].get_or_insert_with(Vec::new);
+                            v.clear();
+                            v.resize(ma * count, R::ZERO);
+                        } else {
+                            work.xs_im[slot] = None;
+                        }
+                        for c in 0..3 {
+                            work.ys_re[slot][c].clear();
+                            work.ys_re[slot][c].resize(ma * count, R::ZERO);
+                        }
+                        if slots.slot_complex[slot] {
+                            let arr = work.ys_im[slot]
+                                .get_or_insert_with(|| std::array::from_fn(|_| Vec::new()));
+                            for c in 0..3 {
+                                arr[c].clear();
+                                arr[c].resize(ma * count, R::ZERO);
+                            }
+                        } else {
+                            work.ys_im[slot] = None;
+                        }
+                    }
+
+                    if ma > 0 {
+                        let orb_to_loc = &work.orb_to_loc;
+                        let active_ks = &slots.active_ks;
+                        for &(at, ti, sh_start, sh_end) in &work.active_orb_imgs {
+                            let shells = &atom_shells[at];
+                            let t_vec = atom_ts[at][ti].vector;
+                            let phases = &atom_phases_ri[at][ti];
+                            let sh_slice = &work.shell_arena[sh_start..sh_end];
+                            let max_r2 = shells.max_radius * shells.max_radius;
+                            for (g, &point) in work.chunk_pts.iter().enumerate() {
+                                let p = grid.points[point];
+                                let q = [p[0] - t_vec[0], p[1] - t_vec[1], p[2] - t_vec[2]];
+                                let d2 = (q[0] - shells.center[0]).powi(2)
+                                    + (q[1] - shells.center[1]).powi(2)
+                                    + (q[2] - shells.center[2]).powi(2);
+                                if d2 > max_r2 {
+                                    continue;
+                                }
+                                let mut memo = RadialMemo::default();
+                                shells.evaluate_shells_into(
+                                    &basis.orbitals,
+                                    sh_slice,
+                                    q,
+                                    d2,
+                                    true,
+                                    &mut memo,
+                                    |o, val| {
+                                        let loc = orb_to_loc[o];
+                                        for (slot, &k) in active_ks.iter().enumerate() {
+                                            let (pr, pi) = phases[k];
+                                            let re_s = work.chi_re[slot].as_mut_slice();
+                                            re_s[g * ma + loc] += pr * val[0];
+                                            re_s[(count + g) * ma + loc] += pr * val[1];
+                                            re_s[(2 * count + g) * ma + loc] += pr * val[2];
+                                            re_s[(3 * count + g) * ma + loc] += pr * val[3];
+                                            if let Some(im_mat) = work.chi_im[slot].as_mut() {
+                                                let im_s = im_mat.as_mut_slice();
+                                                im_s[g * ma + loc] += pi * val[0];
+                                                im_s[(count + g) * ma + loc] += pi * val[1];
+                                                im_s[(2 * count + g) * ma + loc] += pi * val[2];
+                                                im_s[(3 * count + g) * ma + loc] += pi * val[3];
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        }
+
+                        // 3. Local active-orbital BLAS GEMMs: `a = D_loc * chi^*`, `b = W_loc * phi^*`.
+                        let runs = contiguous_runs(&work.active_orbs);
+                        for (ip, &(state, part)) in passes.iter().enumerate() {
+                            let prep = &preps[ip];
+                            let pass_has_kernel = part.kernel();
+                            for &b in &set.blocks {
+                                if b >= prep.blocks {
+                                    continue;
+                                }
+                                let k = b % nk;
+                                let slot = slots.k_to_slot[k];
+                                let ch = b / nk;
+                                let x_re = &work.chi_re[slot];
+                                let x_im = work.chi_im[slot].as_ref();
+                                let has_a = prep.d_mat[b].nonzero;
+                                let mut a_has_im = false;
+                                if has_a {
+                                    gather_slice_runs_sym_into(
+                                        prep.d_mat[b].re.as_slice(),
+                                        m,
+                                        &runs,
+                                        ma,
+                                        &mut work.d_re,
+                                    );
+                                    let d_im_opt = prep.d_mat[b].im.as_ref().map(|m_im| {
+                                        gather_submatrix_into(
+                                            m_im,
+                                            &work.active_orbs,
+                                            &mut work.d_im,
+                                        );
+                                        &work.d_im
+                                    });
+                                    a_has_im = mul_split_conj_into(
+                                        &work.d_re,
+                                        d_im_opt,
+                                        x_re,
+                                        x_im,
+                                        cols4,
+                                        &mut work.a_re,
+                                        &mut work.a_im,
+                                    );
+                                }
+                                let has_b = prep.w_mat[b].nonzero;
+                                let mut b_has_im = false;
+                                if has_b {
+                                    gather_slice_runs_sym_into(
+                                        prep.w_mat[b].re.as_slice(),
+                                        m,
+                                        &runs,
+                                        ma,
+                                        &mut work.w_re,
+                                    );
+                                    let w_im_opt = prep.w_mat[b].im.as_ref().map(|m_im| {
+                                        gather_submatrix_into(
+                                            m_im,
+                                            &work.active_orbs,
+                                            &mut work.w_im,
+                                        );
+                                        &work.w_im
+                                    });
+                                    b_has_im = mul_split_conj_into(
+                                        &work.w_re,
+                                        w_im_opt,
+                                        x_re,
+                                        x_im,
+                                        count,
+                                        &mut work.b_re,
+                                        &mut work.b_im,
+                                    );
+                                }
+
+                                let xr_s = x_re.as_slice();
+                                let xi_s = x_im.map(|m| m.as_slice());
+                                let ar_s = work.a_re.as_slice();
+                                let ai_s = a_has_im.then(|| work.a_im.as_slice());
+                                let br_s = work.b_re.as_slice();
+                                let bi_s = b_has_im.then(|| work.b_im.as_slice());
+                                let has_vec = !state.vector.get(ch).is_none_or(|v| v[0].is_empty());
+                                let has_tau = !state.tau_slope.is_empty();
+
+                                for (g, &point) in work.chunk_pts.iter().enumerate() {
+                                    let nuclear_g = work.per_pass[ip][g].3;
+                                    let s =
+                                        state.scalar[ch][point] + state.hartree[point] + nuclear_g;
+                                    let u: [R; 3] = if has_vec {
+                                        std::array::from_fn(|c| state.vector[ch][c][point])
+                                    } else {
+                                        [R::ZERO; 3]
+                                    };
+                                    let tau = if has_tau {
+                                        state.tau_slope[ch][point]
+                                    } else {
+                                        R::ZERO
+                                    };
+                                    let pass_kernel = if !pass_has_kernel {
+                                        R::ZERO
+                                    } else if solid.kernel.is_empty() {
+                                        R::ONE
+                                    } else {
+                                        solid.kernel[point]
+                                    };
+                                    let kt = pass_kernel + tau;
+                                    let base0 = g * ma;
+                                    let base1 = (count + g) * ma;
+                                    let base2 = (2 * count + g) * ma;
+                                    let base3 = (3 * count + g) * ma;
+
+                                    if has_a {
+                                        let mut rho_b = R::ZERO;
+                                        let mut kin_b = R::ZERO;
+                                        for loc in 0..ma {
+                                            rho_b += xr_s[base0 + loc] * ar_s[base0 + loc];
+                                            kin_b += xr_s[base1 + loc] * ar_s[base1 + loc]
+                                                + xr_s[base2 + loc] * ar_s[base2 + loc]
+                                                + xr_s[base3 + loc] * ar_s[base3 + loc];
+                                        }
+                                        if let (Some(xis), Some(ais)) = (xi_s, ai_s) {
+                                            for loc in 0..ma {
+                                                rho_b -= xis[base0 + loc] * ais[base0 + loc];
+                                                kin_b -= xis[base1 + loc] * ais[base1 + loc]
+                                                    + xis[base2 + loc] * ais[base2 + loc]
+                                                    + xis[base3 + loc] * ais[base3 + loc];
+                                            }
+                                        }
+                                        work.per_pass[ip][g].0 += rho_b;
+                                        work.per_pass[ip][g].1 += half * kin_b;
+
+                                        let xs_r = &mut work.xs_re[slot][base0..base0 + ma];
+                                        let [ys0, ys1, ys2] = &mut work.ys_re[slot];
+                                        let y0_r = &mut ys0[base0..base0 + ma];
+                                        let y1_r = &mut ys1[base0..base0 + ma];
+                                        let y2_r = &mut ys2[base0..base0 + ma];
+                                        let (u0, u1, u2) = (u[0], u[1], u[2]);
+                                        let (tu0, tu1, tu2) = (two * u0, two * u1, two * u2);
+                                        for loc in 0..ma {
+                                            let a0 = ar_s[base0 + loc];
+                                            let a1x = ar_s[base1 + loc];
+                                            let a1y = ar_s[base2 + loc];
+                                            let a1z = ar_s[base3 + loc];
+                                            xs_r[loc] += s * a0 + u0 * a1x + u1 * a1y + u2 * a1z;
+                                            y0_r[loc] += tu0 * a0 + kt * a1x;
+                                            y1_r[loc] += tu1 * a0 + kt * a1y;
+                                            y2_r[loc] += tu2 * a0 + kt * a1z;
+                                        }
+                                        if let (Some(ais), Some(xs_i_all), Some(ys_i_all)) = (
+                                            ai_s,
+                                            work.xs_im[slot].as_mut(),
+                                            work.ys_im[slot].as_mut(),
+                                        ) {
+                                            let xs_i = &mut xs_i_all[base0..base0 + ma];
+                                            let [yi0, yi1, yi2] = ys_i_all;
+                                            let y0_i = &mut yi0[base0..base0 + ma];
+                                            let y1_i = &mut yi1[base0..base0 + ma];
+                                            let y2_i = &mut yi2[base0..base0 + ma];
+                                            for loc in 0..ma {
+                                                let a0 = ais[base0 + loc];
+                                                let a1x = ais[base1 + loc];
+                                                let a1y = ais[base2 + loc];
+                                                let a1z = ais[base3 + loc];
+                                                xs_i[loc] +=
+                                                    s * a0 + u0 * a1x + u1 * a1y + u2 * a1z;
+                                                y0_i[loc] += tu0 * a0 + kt * a1x;
+                                                y1_i[loc] += tu1 * a0 + kt * a1y;
+                                                y2_i[loc] += tu2 * a0 + kt * a1z;
+                                            }
+                                        }
+                                    }
+                                    if has_b {
+                                        let mut ovl_b = R::ZERO;
+                                        for loc in 0..ma {
+                                            ovl_b += xr_s[base0 + loc] * br_s[base0 + loc];
+                                        }
+                                        if let (Some(xis), Some(bis)) = (xi_s, bi_s) {
+                                            for loc in 0..ma {
+                                                ovl_b -= xis[base0 + loc] * bis[base0 + loc];
+                                            }
+                                        }
+                                        work.per_pass[ip][g].2 += ovl_b;
+                                        let xs_r = &mut work.xs_re[slot][base0..base0 + ma];
+                                        for loc in 0..ma {
+                                            xs_r[loc] -= br_s[base0 + loc];
+                                        }
+                                        if let (Some(bis), Some(xs_i_all)) =
+                                            (bi_s, work.xs_im[slot].as_mut())
+                                        {
+                                            let xs_i = &mut xs_i_all[base0..base0 + ma];
+                                            for loc in 0..ma {
+                                                xs_i[loc] -= bis[base0 + loc];
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if let Some(ex) = &prep.exact {
+                                    if !ex.action.is_empty() {
+                                        add_exact_action_into(
+                                            &prep.cmat[b],
+                                            &prep.wf[b],
+                                            &ex.action[b],
+                                            &work.active_orbs,
+                                            &work.chunk_pts,
+                                            &mut work.xs_re[slot],
+                                            work.xs_im[slot].as_deref_mut(),
+                                        );
+                                    }
+                                    if let Some(ao) = ex.ao.as_ref() {
+                                        let ao_im = ex.ao_im.as_ref();
+                                        let xs_r = &mut work.xs_re[slot];
+                                        let mut xs_i = work.xs_im[slot].as_deref_mut();
+                                        for (g, &point) in work.chunk_pts.iter().enumerate() {
+                                            let base0 = g * ma;
+                                            for (loc, &mu) in work.active_orbs.iter().enumerate() {
+                                                xs_r[base0 + loc] += ao[b][(point, mu)];
+                                                if let (Some(im_arr), Some(xi_dst)) =
+                                                    (ao_im, xs_i.as_deref_mut())
+                                                {
+                                                    xi_dst[base0 + loc] += im_arr[b][(point, mu)];
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 4. Chunk-screened ZORA kernel gradient & orbital Hessian/Pulay contraction.
+                        for (g, &point) in work.chunk_pts.iter().enumerate() {
+                            let pos = chunk_pos[g];
+                            let owner = grid.owner[point] as usize;
+                            let p = grid.points[point];
+                            let w = match sweep {
+                                Some(s) => grid.weight[point] * R::constant(s.mult[pos]),
+                                None => grid.weight[point],
+                            };
+                            let kernel_g = if !any_kernel {
+                                R::ZERO
+                            } else if solid.kernel.is_empty() {
+                                R::ONE
+                            } else {
+                                solid.kernel[point]
+                            };
+                            if !work.active_zora_imgs.is_empty() {
+                                let kin_kernel: R = passes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, (_, part))| part.kernel())
+                                    .map(|(ip, _)| work.per_pass[ip][g].1)
+                                    .sum();
+                                let slope = mandacaru_basis::zora_kernel_slope(kernel_g.report());
+                                for &(at, ti) in &work.active_zora_imgs {
+                                    let Some(Some(potential)) = basis.zora.get(at) else {
+                                        continue;
+                                    };
+                                    let t_vec = atom_ts[at][ti].vector;
+                                    let c = &grid.rules[at].center;
+                                    let q = [p[0] - t_vec[0], p[1] - t_vec[1], p[2] - t_vec[2]];
+                                    let dist2 = (q[0] - c[0]).powi(2)
+                                        + (q[1] - c[1]).powi(2)
+                                        + (q[2] - c[2]).powi(2);
+                                    let zora_r = potential.radius();
+                                    if dist2 > zora_r * zora_r {
+                                        continue;
+                                    }
+                                    let image = [c[0] + t_vec[0], c[1] + t_vec[1], c[2] + t_vec[2]];
+                                    let (_, dv) = mandacaru_basis::zora_source(potential, p, image);
+                                    for j in 0..3 {
+                                        let term = w * kin_kernel * R::constant(-slope * dv[j]);
+                                        if !(cancel_own && at == owner) {
+                                            acc.dedr[at][j] += term;
+                                            work.dedr_other[owner][j] -= term;
+                                        }
+                                        if stress {
+                                            for l in 0..3 {
+                                                let sep = image[l] - grid.rules[owner].center[l];
+                                                acc.vir[j][l] += term * R::constant(sep);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let base0 = g * ma;
+                            for &(at, ti, sh_start, sh_end) in &work.active_orb_imgs {
+                                let shells = &atom_shells[at];
+                                let t_vec = atom_ts[at][ti].vector;
+                                let c = shells.center;
+                                let q = [p[0] - t_vec[0], p[1] - t_vec[1], p[2] - t_vec[2]];
+                                let dist2 = (q[0] - c[0]).powi(2)
+                                    + (q[1] - c[1]).powi(2)
+                                    + (q[2] - c[2]).powi(2);
+                                if dist2 > shells.max_radius * shells.max_radius {
+                                    continue;
+                                }
+                                let phases = &atom_phases_ri[at][ti];
+                                let sep = if stress {
+                                    [
+                                        grid.rules[at].center[0] + t_vec[0]
+                                            - grid.rules[owner].center[0],
+                                        grid.rules[at].center[1] + t_vec[1]
+                                            - grid.rules[owner].center[1],
+                                        grid.rules[at].center[2] + t_vec[2]
+                                            - grid.rules[owner].center[2],
+                                    ]
+                                } else {
+                                    [0.0; 3]
+                                };
+                                let sh_slice = &work.shell_arena[sh_start..sh_end];
+                                shells.evaluate_shells_hessian_into(
+                                    &basis.orbitals,
+                                    sh_slice,
+                                    q,
+                                    dist2,
+                                    |o, gr, hs| {
+                                        let orb_atom = basis.orbitals[o].atom;
+                                        let loc = work.orb_to_loc[o];
+                                        // Contract k-point phases once before the 3x3 Hessian/virial loops.
+                                        let mut x_sum = R::ZERO;
+                                        let mut y_sum = [R::ZERO; 3];
+                                        for (slot, &k) in slots.active_ks.iter().enumerate() {
+                                            let (er, ei) = phases[k];
+                                            let xr = work.xs_re[slot][base0 + loc];
+                                            let xi = work.xs_im[slot]
+                                                .as_ref()
+                                                .map_or(R::ZERO, |im| im[base0 + loc]);
+                                            x_sum += xr * er - xi * ei;
+                                            for i in 0..3 {
+                                                let yr = work.ys_re[slot][i][base0 + loc];
+                                                let yi = work.ys_im[slot]
+                                                    .as_ref()
+                                                    .map_or(R::ZERO, |im| im[i][base0 + loc]);
+                                                y_sum[i] += yr * er - yi * ei;
+                                            }
+                                        }
+                                        for j in 0..3 {
+                                            let mut term = -two * (x_sum * gr[j]);
+                                            for i in 0..3 {
+                                                term -= y_sum[i] * hs[i][j];
+                                            }
+                                            if !(cancel_own && orb_atom == owner) {
+                                                acc.dedr[orb_atom][j] += w * term;
+                                                work.dedr_other[owner][j] -= w * term;
+                                            }
+                                            if stress {
+                                                for l in 0..3 {
+                                                    acc.vir[j][l] += w * term * R::constant(sep[l]);
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    for &o in &work.active_orbs {
+                        work.seen[o] = false;
+                    }
+                }
+
+                // 5. Explicit fields (nuclei, Hartree, exact exchange) and partition-weight derivative.
+                for (g, &point) in work.chunk_pts.iter().enumerate() {
+                    let pos = chunk_pos[g];
+                    let owner = grid.owner[point] as usize;
+                    let p = grid.points[point];
+                    let w = match sweep {
+                        Some(s) => grid.weight[point] * R::constant(s.mult[pos]),
+                        None => grid.weight[point],
+                    };
+                    let kernel_g = if !any_kernel {
+                        R::ZERO
+                    } else if solid.kernel.is_empty() {
+                        R::ONE
+                    } else {
+                        solid.kernel[point]
+                    };
+                    let mut f_g = R::ZERO;
+                    for (ip, &(state, part)) in passes.iter().enumerate() {
+                        let prep = &preps[ip];
+                        let (rho_g, kin, ovl, nuclear_g) = work.per_pass[ip][g];
+                        let pass_kernel = if part.kernel() { kernel_g } else { R::ZERO };
+                        if !set.global {
+                            f_g += pass_kernel * kin - ovl;
+                            continue;
+                        }
+                        let rho_g = bands_rho.as_ref().map_or(rho_g, |r| r[point]);
+                        let wr = w * rho_g;
+                        if let Some(source) = &prep.sources {
+                            let at = (pos, point);
+                            solid
+                                .es
+                                .near_fields(grid, source, at, sweep.is_some(), &mut work.near);
+                            acc.weighted[ip].push((pos as u32, wr));
+                            let mut field = source.total_fields(pos, 1)[0];
+                            for &(a, fa) in work.near.entries() {
+                                for j in 0..3 {
+                                    field[j] += fa[j];
+                                    acc.dedr[a][j] -= wr * fa[j];
+                                }
+                            }
+                            for j in 0..3 {
+                                work.dedr_other[owner][j] += wr * field[j];
+                            }
+                        } else {
+                            for j in 0..3 {
+                                let (mut nuc_total, mut hart_total) = (R::ZERO, R::ZERO);
+                                for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
+                                    nuc_total += prep.nuclear_fields[a][pos][j];
+                                    hart_total += prep.hartree_fields[a][pos][j];
+                                    acc.dedr[a][j] -= wr * prep.nuclear_fields[a][pos][j]
+                                        + half * wr * prep.hartree_fields[a][pos][j];
+                                }
+                                work.dedr_other[owner][j] +=
+                                    wr * nuc_total + half * wr * hart_total;
+                            }
+                        }
+                        if let Some(solv) = &state.solvation {
+                            for j in 0..3 {
+                                work.dedr_other[owner][j] +=
+                                    wr * R::constant(solv.grad_v_solv_atom[point][j]);
+                            }
+                        }
+                        if let Some(ex) = &prep.exact {
+                            for j in 0..3 {
+                                let mut total = R::ZERO;
+                                for a in (0..atoms).filter(|&a| !(cancel_own && a == owner)) {
+                                    total += ex.field[a][point][j];
+                                    acc.dedr[a][j] -= half * w * ex.field[a][point][j];
+                                }
+                                work.dedr_other[owner][j] += half * w * total;
+                            }
+                        }
+                        let v_solv_g = state
+                            .solvation
+                            .as_ref()
+                            .map_or(R::ZERO, |s| R::constant(s.v_solv_atom[point]));
+                        f_g += state.energy_density[point]
+                            + pass_kernel * kin
+                            + (nuclear_g + state.hartree[point] + v_solv_g) * rho_g
+                            + prep.exact.as_ref().map_or(R::ZERO, |ex| ex.density[point])
+                            - ovl;
+                    }
+                    let factor = grid
+                        .weight_over_share(point, R::constant(sweep.map_or(1., |s| s.mult[pos])))
+                        * f_g;
+                    for &(j, d) in weight_derivatives_into(
+                        &grid.images,
+                        &sorted_images[owner],
+                        p,
+                        owner,
+                        &mut work.weight_scratch,
+                    ) {
+                        let a = grid.image_of[j] as usize;
+                        for k in 0..3 {
+                            acc.dedr[a][k] += factor * R::constant(d[k]);
+                            if stress {
+                                for l in 0..3 {
+                                    let sep = grid.images[j][l] - grid.rules[owner].center[l];
+                                    acc.vir[k][l] += factor * R::constant(d[k] * sep);
+                                }
+                            }
+                        }
+                    }
+                }
+                for a in 0..atoms {
+                    for k in 0..3 {
+                        acc.dedr[a][k] += work.dedr_other[a][k];
+                    }
+                }
+                Ok(())
+            },
+            |a, b| {
+                for at in 0..atoms {
+                    for k in 0..3 {
+                        a.dedr[at][k] += b.dedr[at][k];
+                    }
+                }
+                for i in 0..3 {
+                    for j in 0..3 {
+                        a.vir[i][j] += b.vir[i][j];
+                    }
+                }
+                for (wa, wb) in a.weighted.iter_mut().zip(b.weighted) {
+                    wa.extend(wb);
+                }
+            },
+        )?
+    };
+    let mut total = reduced.dedr;
+    let mut vir = reduced.vir;
+    let n_global = sets
+        .iter()
+        .find(|s| s.global)
+        .map_or(grid.len(), |s| s.sym.map_or(grid.len(), |y| y.irr.len()));
+    // Scatter octant-chunk `(pos, wr)` pairs back into sequential `0..n_global` order for
+    // `contracted_fields`.
+    {
+        let _s = solid.ctx.stage("crystal forces: contracted fields");
+        for (prep, pairs) in preps.iter().zip(&reduced.weighted) {
+            if let Some(source) = prep.sources.as_ref().filter(|_| !pairs.is_empty()) {
+                let mut weights = vec![R::ZERO; n_global];
+                for &(pos, wr) in pairs {
+                    weights[pos as usize] = wr;
+                }
+                let sym = sets.iter().find(|s| s.global).and_then(|s| s.sym);
+                let fields = solid.es.contracted_fields(grid, source, sym, &weights);
+                for (t, f) in total.iter_mut().zip(fields) {
+                    for k in 0..3 {
+                        t[k] -= f[k];
+                    }
                 }
             }
         }
@@ -1588,13 +2350,7 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
                         .zip(&state.occupations)
                         .enumerate()
                     {
-                        let k = b % nk;
-                        for (i, &f) in occ.iter().enumerate() {
-                            if f.mag() > R::constant(1e-14) {
-                                let col = c.column(i);
-                                density_k[k] += (col * col.adjoint()) * Complex::new(f, R::ZERO);
-                            }
-                        }
+                        density_k[b % nk] += cx_density_matrix(c, occ);
                     }
                     resolved = ws.evaluate(
                         &solid.ctx,

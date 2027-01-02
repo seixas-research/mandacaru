@@ -159,6 +159,8 @@ pub struct PawCrystal {
     pub(crate) xc_spheres: Vec<Option<CrystalXcSphere>>,
     /// Lowdin orthogonalizer `X(k) = S(k)^(-1/2)` per k-point.
     pub(crate) lowdin: Vec<DMatrix<Complex64>>,
+    /// Full PAW overlap matrix `S(k) = S_smooth(k) + sum_a P_a(k) Q_a P_a(k)^+` per k-point.
+    pub(crate) paw_overlap: Vec<DMatrix<Complex64>>,
     pub(crate) kinetic: Vec<DMatrix<Complex64>>,
     pub(crate) v_sr_k: Vec<DMatrix<Complex64>>,
     /// `projections[k][atom]` is `m x p_a` complex matrix `<chi_k | p_a>`.
@@ -167,6 +169,7 @@ pub struct PawCrystal {
     pub(crate) elec: PawElectrostatics,
     pub(crate) functional: String,
     pub(crate) n_electrons: f64,
+    pub(crate) integration_level: u8,
 }
 
 /// Converged state of a periodic `PAW-NAO` calculation, holding everything needed for analytic
@@ -552,109 +555,6 @@ fn build_smooth_overlap_kinetic(
     (s_all, t_all)
 }
 
-/// Pulay DIIS mixer for a vector of complex Hermitian Fock matrices, extrapolating the paired
-/// input density `rho_in` with the exact same DIIS weights so `delta_rho = rho_out - rho_in`
-/// stays synchronized with `F_out - F_in`.
-struct FockDiis {
-    max_history: usize,
-    focks: Vec<Vec<DMatrix<Complex64>>>,
-    residuals: Vec<Vec<DMatrix<Complex64>>>,
-    rhos: Vec<Vec<f64>>,
-}
-
-impl FockDiis {
-    fn new(max_history: usize) -> Self {
-        Self {
-            max_history: max_history.max(2),
-            focks: Vec::new(),
-            residuals: Vec::new(),
-            rhos: Vec::new(),
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.focks.len()
-    }
-
-    fn clear(&mut self) {
-        self.focks.clear();
-        self.residuals.clear();
-        self.rhos.clear();
-    }
-
-    fn push(
-        &mut self,
-        fock: Vec<DMatrix<Complex64>>,
-        residual: Vec<DMatrix<Complex64>>,
-        rho: Vec<f64>,
-    ) {
-        if self.focks.len() >= self.max_history {
-            self.focks.remove(0);
-            self.residuals.remove(0);
-            self.rhos.remove(0);
-        }
-        self.focks.push(fock);
-        self.residuals.push(residual);
-        self.rhos.push(rho);
-    }
-
-    fn extrapolate(&self) -> Option<(Vec<DMatrix<Complex64>>, Vec<f64>)> {
-        let h = self.residuals.len();
-        if h < 2 {
-            return None;
-        }
-        let mut b = DMatrix::<f64>::zeros(h + 1, h + 1);
-        for i in 0..h {
-            for j in i..h {
-                let mut dot = 0.0_f64;
-                for (ri, rj) in self.residuals[i].iter().zip(&self.residuals[j]) {
-                    for (a, b_el) in ri.iter().zip(rj.iter()) {
-                        dot += a.re * b_el.re + a.im * b_el.im;
-                    }
-                }
-                b[(i, j)] = dot;
-                b[(j, i)] = dot;
-            }
-            b[(i, h)] = -1.0;
-            b[(h, i)] = -1.0;
-        }
-        let max_diag = (0..h).map(|i| b[(i, i)].abs()).fold(0.0_f64, f64::max);
-        if max_diag <= 1e-30 {
-            return None;
-        }
-        // Small Tikhonov regularization for ill-conditioned history.
-        let reg = 1e-13 * max_diag;
-        for i in 0..h {
-            b[(i, i)] += reg;
-        }
-        let mut rhs = DVector::<f64>::zeros(h + 1);
-        rhs[h] = -1.0;
-        let sol = b.lu().solve(&rhs)?;
-        if sol.iter().any(|x| !x.is_finite()) {
-            return None;
-        }
-        let blocks = self.focks[0].len();
-        let m = self.focks[0][0].nrows();
-        let n = self.rhos[0].len();
-        let mut out: Vec<DMatrix<Complex64>> = (0..blocks).map(|_| DMatrix::zeros(m, m)).collect();
-        let mut rho_out = vec![0.0_f64; n];
-        for idx in 0..h {
-            let w = sol[idx];
-            let c = Complex64::new(w, 0.0);
-            for bl in 0..blocks {
-                out[bl] += &self.focks[idx][bl] * c;
-            }
-            for (dst, &src) in rho_out.iter_mut().zip(&self.rhos[idx]) {
-                *dst += w * src;
-            }
-        }
-        for bl in 0..blocks {
-            out[bl] = hermitian(&out[bl]);
-        }
-        Some((out, rho_out))
-    }
-}
-
 impl PawCrystal {
     /// Build a periodic `PAW-NAO` crystal from `problem` (float64 only).
     pub fn build(ctx: &Context, problem: &PawCrystalProblem) -> Result<Self> {
@@ -829,6 +729,7 @@ impl PawCrystal {
             exact_hartree,
             xc_spheres,
             lowdin,
+            paw_overlap,
             kinetic,
             v_sr_k,
             projections,
@@ -836,6 +737,7 @@ impl PawCrystal {
             elec,
             functional: options.functional.clone(),
             n_electrons,
+            integration_level: problem.integration_level,
         })
     }
 
@@ -1166,26 +1068,108 @@ impl PawCrystal {
 
         let mut fock_in = self.initial_fock(&init_rho, &init_mag, channels, rel_xc)?;
         let mut rho_in = init_rho;
-        let mut best_res = f64::INFINITY;
 
-        let mix_beta = options
-            .mixing
-            .unwrap_or(if polarized || options.smearing > 0.0 {
-                0.4
-            } else {
-                0.6
-            });
-        let history_depth = options.history.unwrap_or(8);
-        let mut diis = FockDiis::new(history_depth);
-        let precond = options.preconditioner.as_deref().unwrap_or(
-            if options.kerker_q0.is_some() || options.smearing > 0.0 {
-                "kerker"
-            } else {
-                "resta"
-            },
+        let policy_input = mandacaru_models::scf_policy::CrystalScfPolicyInput {
+            algorithm: options.algorithm.as_deref(),
+            eigensolver: options.eigensolver.as_deref(),
+            initial_guess: options.initial_guess.as_deref(),
+            preconditioner: options.preconditioner.as_deref(),
+            kerker_q0: options.kerker_q0,
+            resta_eps0: options.resta_eps0,
+            mixing: options.mixing,
+            spin_mixing: options.spin_mixing,
+            history: options.history,
+            level_shift: options.level_shift,
+        };
+        let policy = mandacaru_models::scf_policy::ResolvedCrystalScfPolicy::resolve(
+            &policy_input,
+            true,
+            false,
+            false,
+            false,
+            polarized,
+        )?;
+        let compute_device = match self.ctx.device() {
+            Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
+            None => self.ctx.device_report(),
+        };
+        let mesh = options.mesh;
+        self.ctx.report(|| {
+            let mut p = mandacaru_math::progress::Progress::new("setup")
+                .text("section", "BASIS")
+                .text("name", "PAW-NAO")
+                .count("integration_level", usize::from(self.integration_level))
+                .text("radial_grid", self.basis.grid_options.radial_grid.as_str())
+                .text(
+                    "angular_pruning",
+                    self.basis.grid_options.angular_pruning.as_str(),
+                )
+                .text("partition", self.basis.grid_options.partition.as_str());
+            if let Some(rp) = self.basis.grid_options.radial_points {
+                p = p.count("radial_points", rp);
+            }
+            if let Some(d) = self.basis.grid_options.angular_degree {
+                p = p.count("angular_degree", d);
+            }
+            p.count("m_orbitals", m)
+                .count("n_points", n)
+                .text("precision", "float64")
+                .text(
+                    "integration_grid",
+                    "atom-centered (grid_spacing ignored for integration)",
+                )
+        });
+        self.ctx.report(|| {
+            let mut block = mandacaru_math::progress::Progress::new("setup")
+                .text("section", "SCF SETUP")
+                .text("functional", &options.functional)
+                .text("scf_eigensolver", policy.eigensolver.as_str())
+                .text("scf_mixer", policy.algorithm.log_label())
+                .text("scf_initial_guess", "superposed-density")
+                .text("scf_preconditioner", policy.preconditioner.describe());
+            if let Some(beta) = policy.reported_mixing {
+                block = block.text("scf_mixing", format!("{beta:.3}"));
+            }
+            if let Some(sbeta) = policy.reported_spin_mixing {
+                block = block.text("scf_spin_mixing", format!("{sbeta:.3}"));
+            }
+            if let Some(shift) = policy.level_shift {
+                block = block.text("scf_level_shift_Ha", format!("{shift:.3}"));
+            }
+            block
+                .text("mesh", format!("({}, {}, {})", mesh[0], mesh[1], mesh[2]))
+                .count("nk_full", nk)
+                .count("nk_ibz", nk)
+                .count("symmetry_operations", 1)
+                .count("n_points", n)
+                .count("m_orbitals", m)
+                .text("compute_device", &compute_device)
+        });
+        let precond_spec = policy.preconditioner;
+        let tf_fallback_qmax = policy.kerker_q0_pos.unwrap_or(1.5);
+        let block_k_weights: Vec<f64> = (0..blocks).map(|b| k_weights[b % nk]).collect();
+        let mut mixer = crate::scf::mixer::FockBlockMixer::<f64>::new(
+            policy.algorithm,
+            policy.history,
+            policy.beta_charge,
+            policy.beta_spin,
+            block_k_weights,
+            m,
+            nk,
+            channels,
         );
-        let kerker_q0 = options.kerker_q0.unwrap_or(0.68);
-        let resta_eps0 = options.resta_eps0.unwrap_or(10.0);
+        let mut prev_orthonormal_d: Vec<DMatrix<Complex64>> = vec![];
+        let mut prev_orth_vecs: Vec<Option<DMatrix<Complex64>>> = vec![None; blocks];
+        let n_occ_max = (self.n_electrons / degeneracy).ceil() as usize;
+        let iter_nbands = {
+            let extra = if options.smearing > 0.0 {
+                (n_occ_max / 4).clamp(6, 24)
+            } else {
+                4
+            };
+            (n_occ_max + extra).clamp(1, m)
+        };
+        let function_atom: Vec<usize> = self.basis.orbitals.iter().map(|o| o.atom).collect();
 
         let mut prev_energy: Option<f64> = None;
         let mut scf_rows = Vec::new();
@@ -1201,15 +1185,34 @@ impl PawCrystal {
             self.ctx.check_cancelled()?;
             iterations = iter + 1;
 
-            // 1. Diagonalize generalized eigenproblem at every (ch, k).
+            // 1. Diagonalize generalized eigenproblem at every (ch, k) via shared BLAS eigensolver.
+            let tol_lo = (options.tolerance * 0.1).clamp(1e-12, 1e-4);
+            let iter_tol = mixer
+                .prev_res_norm
+                .map_or(1e-4, |r| (r * 0.05).clamp(tol_lo, 1e-4));
             let mut coefficients = Vec::with_capacity(blocks);
             let mut eigenvalues = Vec::with_capacity(blocks);
             for b in 0..blocks {
                 let k = b % nk;
                 let x = &self.lowdin[k];
-                let f_orth = hermitian(&(x.adjoint() * &fock_in[b] * x));
-                let (vals, vecs) = eigen(f_orth)?;
-                let c = x * vecs;
+                let f_orth = crate::scf::linalg::cx_congruence_hermitian(x, &fock_in[b]);
+                let (vals, vecs, sub) = crate::scf::eigen::solve_orthonormal_block(
+                    &self.ctx,
+                    &f_orth,
+                    policy.eigensolver,
+                    policy.level_shift,
+                    prev_orthonormal_d.get(b),
+                    prev_orth_vecs[b].as_ref(),
+                    iter_nbands,
+                    n_occ_max,
+                    iter_tol,
+                    iter,
+                    mixer.prev_res_norm,
+                )?;
+                if sub.is_some() {
+                    prev_orth_vecs[b] = sub;
+                }
+                let c = crate::scf::linalg::cx_mul(x, &vecs);
                 coefficients.push(c);
                 eigenvalues.push(vals);
             }
@@ -1488,18 +1491,15 @@ impl PawCrystal {
 
             // 8. Build output Fock matrices F_out[b] and (fused in one grid pass) charge-channel
             //    preconditioner shift `damp_mat` on the exact density residual `rho - rho_in`.
-            let delta_rho: Vec<f64> = rho.iter().zip(&rho_in).map(|(a, b)| a - b).collect();
-            let damp_v: Option<Vec<f64>> =
-                match precond {
-                    "kerker" => Some(
-                        self.es
-                            .kerker_damping_potential(&self.grid, &delta_rho, kerker_q0, None),
-                    ),
-                    "resta" => Some(self.es.resta_damping_potential(
-                        &self.grid, &delta_rho, kerker_q0, resta_eps0, None,
-                    )),
-                    _ => None,
-                };
+            let damp_v: Option<Vec<f64>> = self.es.damping_potential(
+                &self.grid,
+                precond_spec,
+                &rho,
+                &rho_in,
+                None,
+                None,
+                tf_fallback_qmax,
+            );
             let v_grid_eff: Vec<Vec<f64>> = (0..channels)
                 .map(|ch| {
                     (0..n)
@@ -1533,16 +1533,29 @@ impl PawCrystal {
             }
 
             // 9. Residual & convergence check (commutator/Fock residual).
+            if policy.level_shift.is_some() {
+                prev_orthonormal_d.clear();
+            }
             let mut res_sq = 0.0_f64;
             let mut res_count = 0usize;
-            let mut f_diff = Vec::with_capacity(blocks);
+            let mut err_vec = Vec::with_capacity(blocks * 2 * m * m);
             for b in 0..blocks {
+                if policy.level_shift.is_some() {
+                    let k = b % nk;
+                    let d_b =
+                        crate::scf::linalg::cx_density_matrix(&coefficients[b], &occupations[b]);
+                    let sd =
+                        crate::scf::linalg::cx_congruence_hermitian(&self.paw_overlap[k], &d_b);
+                    let d_orth = crate::scf::linalg::cx_congruence_hermitian(&self.lowdin[k], &sd)
+                        .map(|z| z * Complex64::new(1.0 / degeneracy, 0.0));
+                    prev_orthonormal_d.push(d_orth);
+                }
                 let d = &fock_out[b] - &fock_in[b];
                 for z in d.iter() {
                     res_sq += z.norm_sqr();
                 }
                 res_count += d.len();
-                f_diff.push(d);
+                err_vec.extend(crate::scf::mixer::flatten_cx(&d));
             }
             let residual = (res_sq / res_count.max(1) as f64).sqrt();
             let delta = prev_energy.map(|e| total_energy - e);
@@ -1554,6 +1567,18 @@ impl PawCrystal {
                 delta,
                 residual,
                 moment: polarized.then_some(magmom),
+            });
+            self.ctx.report(|| {
+                let row = mandacaru_math::progress::Progress::new("crystal_scf")
+                    .count("iteration", iterations)
+                    .energy("energy", total_energy)
+                    .energy_if("delta", delta)
+                    .number("residual", residual);
+                if polarized {
+                    row.number("moment", magmom)
+                } else {
+                    row
+                }
             });
 
             let energy_ok = delta.is_some_and(|d| d.abs() < options.tolerance);
@@ -1591,36 +1616,41 @@ impl PawCrystal {
             }
             prev_energy = Some(total_energy);
 
-            // 10. Preconditioned Pulay/DIIS update of Fock matrices + synchronized `rho_in`.
-            if residual > 4.0 * best_res && diis.len() > 2 {
-                diis.clear();
-            }
-            best_res = best_res.min(residual);
-
-            let mut fock_step = Vec::with_capacity(blocks);
-            for b in 0..blocks {
-                let k = b % nk;
-                let mut step_dir = f_diff[b].clone();
-                if let Some(dm) = &damp_mat {
-                    step_dir -= &dm[k];
+            // 10. Shared preconditioned Pulay/DIIS, linear, or adaptive-damped Fock + `rho_in` update.
+            mixer.observe_residual(residual);
+            let mut target_next = fock_out;
+            if let Some(ref dm) = damp_mat {
+                for b in 0..blocks {
+                    target_next[b] -= &dm[b % nk];
                 }
-                fock_step.push(hermitian(
-                    &(&fock_in[b] + &step_dir * Complex64::new(mix_beta, 0.0)),
-                ));
             }
-            let rho_step: Vec<f64> = rho_in
-                .iter()
-                .zip(&rho)
-                .map(|(&ri, &ro)| ri + mix_beta * (ro - ri))
-                .collect();
-            diis.push(fock_step.clone(), f_diff, rho_step.clone());
-            (fock_in, rho_in) = match diis.extrapolate() {
-                Some(ext) if iter >= 1 => ext,
-                _ => (fock_step, rho_step),
-            };
+            let both_channels_active = polarized && n_up > 1e-10 && n_dn > 1e-10;
+            let (next_fock, next_rho) = mixer.update(
+                &fock_in,
+                target_next,
+                err_vec,
+                both_channels_active,
+                true,
+                iter >= 1,
+                Some(&rho_in),
+                Some(&rho),
+            );
+            fock_in = next_fock;
+            if let Some(nr) = next_rho {
+                rho_in = nr;
+            }
         }
 
         let state = last_state.ok_or_else(|| invalid("SCF ran zero iterations"))?;
+        let (mulliken_charges, mulliken_spin) = crate::scf::diagnostics::mulliken_from_orbitals(
+            &self.paw_overlap,
+            &state.coefficients,
+            &state.occupations,
+            &k_weights,
+            channels,
+            &function_atom,
+            &self.elec.charges,
+        );
         // Shift reported band energies and Fermi level by the 3D Gaussian-ion reference
         // `2 pi sigma^2 sum(Z) / V` so eigenvalues match PAW-LCAO conventions (keeping
         // `state.eigenvalues` unshifted for analytic derivatives).
@@ -1658,8 +1688,8 @@ impl PawCrystal {
             hubbard: vec![],
             grid_electrons: last_grid_ne,
             atomic_charges: vec![],
-            mulliken_charges: vec![],
-            mulliken_spin: vec![],
+            mulliken_charges,
+            mulliken_spin,
             magnetic_moment: last_magmom,
             fermi: last_energies.6 + reference,
             iterations,

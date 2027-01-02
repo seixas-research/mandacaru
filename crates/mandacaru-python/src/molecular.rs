@@ -2043,13 +2043,12 @@ impl PyMeanField {
         };
         let context = self.held.context().clone();
         let mut spin_blocked = false;
-        let mut spin_orbit = false;
         let (model, alternatives, diagnostics) = with_held!(&self.held, (R, integrals, state) => {
             let mut problem = py
                 .detach(crate::cancel::pooled(&integrals.context, || integrals.embedded_problem(state, &spec, &options)))
                 .map_err(error)?;
             if let Some(truncation) = two_body_truncation {
-                spin_orbit = problem.model.embedded.as_deref().is_some_and(|data| data.spinor.is_some());
+                let spin_orbit = problem.model.embedded.as_deref().is_some_and(|data| data.spinor.is_some());
                 spin_blocked = problem.model.spinor && !spin_orbit;
                 if !problem.model.spinor || spin_orbit {
                     let models = std::iter::once(&mut problem.model).chain(&mut problem.alternatives);

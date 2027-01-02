@@ -24,6 +24,10 @@ class TestBanner:
         assert "System:" in out
         assert "Dependencies:" in out
         assert "ase version:" in out
+        assert "scipy version:" in out
+        assert "Native Libraries:" in out
+        assert "Rust core:" in out
+        assert "BLAS / LAPACK:" in out
 
     def test_uses_write_not_builtin_print(self):
         # The module must not shadow print with ase.parallel.parprint anymore.
@@ -41,7 +45,7 @@ class TestDependencyProbe:
     def test_a_missing_package_reads_as_not_available(self):
         assert banner._dep("mandacaru_no_such_package") == ("n/a", "")
 
-    @pytest.mark.parametrize("name", ["ase", "numpy", "matplotlib", "qiskit"])
+    @pytest.mark.parametrize("name", ["ase", "numpy", "scipy", "matplotlib", "qiskit"])
     def test_the_probe_reports_what_importing_the_package_reports(self, name):
         module = importlib.import_module(name)
         assert banner._dep(name) == (str(module.__version__), os.path.dirname(module.__file__))

@@ -704,8 +704,11 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         } else {
             let n = grid.len();
             let n_threads = rayon::current_num_threads().max(1);
-            let chunk = (n / (2 * n_threads)).clamp(512, 8192);
-            let parts: Vec<Vec<Vec<R>>> = (0..n.div_ceil(chunk))
+            // Cap block count at `n_threads` so peak temporary RAM stays `O(n_threads)` instead
+            // of spawning hundreds of `3.74 MiB` copies on large supercells.
+            let n_blocks = n_threads.min(n).max(1);
+            let chunk = n.div_ceil(n_blocks);
+            let parts: Vec<Vec<Vec<R>>> = (0..n_blocks)
                 .into_par_iter()
                 .map(|blk| {
                     let mut acc: Vec<Vec<R>> = grid
@@ -882,28 +885,25 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// charge-density residual `delta_rho = rho_out - rho_in`:
     ///
     /// `delta_V_damp(G) = [q0^2 / (|G|^2 + q0^2)] * delta_V_H^model(G)` for `G != 0`
-    ///
-    /// Subtracting `delta_V_damp(r)` from the Fock residual damps every long-wavelength Hartree
-    /// mode `(4 pi / G^2) delta_rho(G)` into the exact Kerker-screened form
-    /// `(4 pi / (G^2 + q0^2)) delta_rho(G)`, suppressing metallic and elongated-cell charge
-    /// sloshing while preserving the exact `G = 0` average and leaving magnetization untouched.
-    pub(crate) fn kerker_damping_potential(
+    /// Shared reciprocal-space scalar-filter helper for isotropic damping preconditioners
+    /// (Kerker and Resta): transforms `delta_rho` to multipolar reciprocal-space potential modes
+    /// `delta_V_H^model(G)`, scales each `G` by `filter(G^2)`, and evaluates back on the grid.
+    fn filtered_damping_potential(
         &self,
         grid: &PeriodicGrid<R>,
         delta_rho: &[R],
-        q0: f64,
         sym: Option<&Symmetric>,
+        filter: impl Fn(f64) -> f64,
     ) -> Vec<R> {
         let n = grid.len();
-        if !(q0.is_finite() && q0 > 0.0) || self.gvectors.is_empty() {
+        if self.gvectors.is_empty() {
             return vec![R::ZERO; n];
         }
         let moments = self.model_moments(grid, delta_rho, sym);
         let mut dv_g = self.model_density(&moments);
-        let q0_sq = q0 * q0;
         for (coeff, (_, g)) in dv_g.iter_mut().zip(&self.gvectors) {
             let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
-            let factor = R::constant(q0_sq / (g2 + q0_sq));
+            let factor = R::constant(filter(g2));
             coeff.0 *= factor;
             coeff.1 *= factor;
         }
@@ -922,14 +922,24 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         self.at_points_planned(&dv_g, &pts, self.plan_for_all())
     }
 
+    /// Evaluates the reciprocal-space Kerker damping potential
+    /// `delta_V_damp(G) = (q0^2 / (G^2 + q0^2)) delta_V_H^model(G)` on the periodic grid.
+    pub(crate) fn kerker_damping_potential(
+        &self,
+        grid: &PeriodicGrid<R>,
+        delta_rho: &[R],
+        q0: f64,
+        sym: Option<&Symmetric>,
+    ) -> Vec<R> {
+        if !(q0.is_finite() && q0 > 0.0) {
+            return vec![R::ZERO; grid.len()];
+        }
+        let q0_sq = q0 * q0;
+        self.filtered_damping_potential(grid, delta_rho, sym, |g2| q0_sq / (g2 + q0_sq))
+    }
+
     /// Evaluates the reciprocal-space Resta dielectric damping potential (Resta 1977;
-    /// Herbst & Levitt 2021) for semiconductors, insulators, and gapped systems:
-    ///
-    /// `eps_Resta(q) = (q^2 + q0^2 * sinc(q * R_s)) / (q^2 + q0^2 / eps0)`
-    ///
-    /// where `R_s` solves `sinh(q0 * R_s) / (q0 * R_s) = eps0`. Subtracting
-    /// `(1 - clamp(1 / eps_Resta(q), 1/eps0, 1)) * delta_V_H^model(G)` scales long-wavelength
-    /// modes by `1 / eps0` instead of killing them to zero like metallic Kerker.
+    /// Herbst & Levitt 2021) for semiconductors, insulators, and gapped systems.
     pub(crate) fn resta_damping_potential(
         &self,
         grid: &PeriodicGrid<R>,
@@ -938,19 +948,13 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         eps0: f64,
         sym: Option<&Symmetric>,
     ) -> Vec<R> {
-        let n = grid.len();
-        if !(q0.is_finite() && q0 > 0.0 && eps0.is_finite() && eps0 > 1.0)
-            || self.gvectors.is_empty()
-        {
-            return vec![R::ZERO; n];
+        if !(q0.is_finite() && q0 > 0.0 && eps0.is_finite() && eps0 > 1.0) {
+            return vec![R::ZERO; grid.len()];
         }
         let rs = resta_screening_radius(q0, eps0);
-        let moments = self.model_moments(grid, delta_rho, sym);
-        let mut dv_g = self.model_density(&moments);
         let q0_sq = q0 * q0;
         let inv_eps0 = 1.0 / eps0;
-        for (coeff, (_, g)) in dv_g.iter_mut().zip(&self.gvectors) {
-            let g2 = g[0] * g[0] + g[1] * g[1] + g[2] * g[2];
+        self.filtered_damping_potential(grid, delta_rho, sym, |g2| {
             let q = g2.sqrt();
             let x = q * rs;
             let sinc = if x < 1e-8 {
@@ -964,23 +968,52 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             } else {
                 inv_eps0
             };
-            let damp = R::constant(1.0 - k_q);
-            coeff.0 *= damp;
-            coeff.1 *= damp;
+            1.0 - k_q
+        })
+    }
+
+    /// Single unified dispatch for all charge-channel SCF preconditioners (`Kerker`, `Resta`,
+    /// `ThomasFermi`, `HerbstLevitt`) shared across collinear NAO, spinor NAO, and PAW-NAO.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn damping_potential(
+        &self,
+        grid: &PeriodicGrid<R>,
+        spec: mandacaru_models::scf_policy::PreconditionerSpec,
+        rho: &[R],
+        old_rho: &[R],
+        ldos: Option<&[R]>,
+        sym: Option<&Symmetric>,
+        tf_fallback_qmax: f64,
+    ) -> Option<Vec<R>> {
+        use mandacaru_models::scf_policy::PreconditionerSpec;
+        if matches!(spec, PreconditionerSpec::None) {
+            return None;
         }
-        if let Some(s) = sym {
-            let pts: Vec<usize> = s.irr.iter().map(|&p| p as usize).collect();
-            let irr_vals = self.at_points_planned(&dv_g, &pts, self.plan_for_irr_slice(&s.irr));
-            let mut out = vec![R::ZERO; n];
-            for perm in &s.perm {
-                for (i, &p) in s.irr.iter().enumerate() {
-                    out[perm[p as usize] as usize] = irr_vals[i];
-                }
+        let delta_rho: Vec<R> = rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
+        let dv = match spec {
+            PreconditionerSpec::None => unreachable!(),
+            PreconditionerSpec::Kerker { q0 } => {
+                self.kerker_damping_potential(grid, &delta_rho, q0, sym)
             }
-            return out;
-        }
-        let pts: Vec<usize> = (0..n).collect();
-        self.at_points_planned(&dv_g, &pts, self.plan_for_all())
+            PreconditionerSpec::Resta { q0, eps0 } => {
+                self.resta_damping_potential(grid, &delta_rho, q0, eps0, sym)
+            }
+            PreconditionerSpec::ThomasFermi { q_max } => {
+                self.thomas_fermi_damping_potential(grid, rho, &delta_rho, q_max, sym)
+            }
+            PreconditionerSpec::HerbstLevitt { eps_r } => match ldos {
+                Some(ldos_grid) => self
+                    .herbst_levitt_damping_potential(grid, rho, ldos_grid, &delta_rho, eps_r, sym),
+                None => self.thomas_fermi_damping_potential(
+                    grid,
+                    rho,
+                    &delta_rho,
+                    tf_fallback_qmax,
+                    sym,
+                ),
+            },
+        };
+        Some(dv)
     }
 
     /// Evaluates the inhomogeneous Thomas-Fermi (inhomogeneous Kerker) damping potential on the
@@ -2317,6 +2350,31 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
         let chunk = 128;
         let n = near.len();
         let long = self.long_of(grid, rho);
+        // Precompute Hermite interval slopes once per atom (eliminates ~300M divisions/iter) and
+        // transpose `potential[a]` to harmonic-innermost `[k * nlm + lm]` for contiguous SIMD loads.
+        let cached_nodes: Vec<crate::atom_centered::hartree::Nodes<R>> = nodes
+            .iter()
+            .map(|r| crate::atom_centered::hartree::Nodes::from_radii(r.clone()))
+            .collect();
+        let radii_f64: Vec<Vec<f64>> = nodes
+            .iter()
+            .map(|r| r.iter().map(|v| v.report()).collect())
+            .collect();
+        let pot_by_node: Vec<Vec<R>> = potential
+            .iter()
+            .enumerate()
+            .map(|(a, pot)| {
+                let nr = grid.rules[a].radial.len();
+                let mut by_node = vec![R::ZERO; nr * nlm];
+                for lm in 0..nlm {
+                    let row = &pot[lm * nr..(lm + 1) * nr];
+                    for k in 0..nr {
+                        by_node[k * nlm + lm] = row[k];
+                    }
+                }
+                by_node
+            })
+            .collect();
         let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
             .into_par_iter()
             .map(|block| {
@@ -2333,30 +2391,57 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         if d > r_tail[a] {
                             continue;
                         }
-                        let rule = &grid.rules[a];
-                        let nr = rule.radial.len();
+                        let nr = grid.rules[a].radial.len();
                         let u = if d > 0. {
                             delta.map(|v| R::constant(v / d))
                         } else {
                             [R::ZERO, R::ZERO, R::ONE]
                         };
                         harmonics(lmax, u, &mut y);
-                        let site = place_in(&nodes[a], R::constant(d));
-                        for lm in 0..nlm {
-                            let l = lm.isqrt() as i32;
-                            let row = &potential[a][lm * nr..(lm + 1) * nr];
-                            let value = match site {
-                                Place::Inside(ratio) => row[0] * ratio.powi(l),
-                                Place::Outside(ratio) => row[nr - 1] * ratio.powi(l + 1),
-                                Place::Between(first, c) => {
-                                    let mut s = R::ZERO;
-                                    for j in 0..6 {
-                                        s += c[j] * row[first + j];
-                                    }
-                                    s
+                        let pnode = &pot_by_node[a];
+                        match cached_nodes[a].place(&radii_f64[a], d) {
+                            Place::Between(first, c) => {
+                                let r0 = &pnode[first * nlm..(first + 1) * nlm];
+                                let r1 = &pnode[(first + 1) * nlm..(first + 2) * nlm];
+                                let r2 = &pnode[(first + 2) * nlm..(first + 3) * nlm];
+                                let r3 = &pnode[(first + 3) * nlm..(first + 4) * nlm];
+                                let r4 = &pnode[(first + 4) * nlm..(first + 5) * nlm];
+                                let r5 = &pnode[(first + 5) * nlm..(first + 6) * nlm];
+                                let (c0, c1, c2, c3, c4, c5) = (c[0], c[1], c[2], c[3], c[4], c[5]);
+                                for lm in 0..nlm {
+                                    let val = c0 * r0[lm]
+                                        + c1 * r1[lm]
+                                        + c2 * r2[lm]
+                                        + c3 * r3[lm]
+                                        + c4 * r4[lm]
+                                        + c5 * r5[lm];
+                                    total += y[lm] * val;
                                 }
-                            };
-                            total += y[lm] * value;
+                            }
+                            Place::Inside(ratio) => {
+                                let r0 = &pnode[0..nlm];
+                                let mut pow = R::ONE;
+                                for l in 0..=lmax {
+                                    let lo = l * l;
+                                    let hi = (l + 1) * (l + 1);
+                                    for lm in lo..hi {
+                                        total += y[lm] * r0[lm] * pow;
+                                    }
+                                    pow *= ratio;
+                                }
+                            }
+                            Place::Outside(ratio) => {
+                                let rlast = &pnode[(nr - 1) * nlm..nr * nlm];
+                                let mut pow = ratio;
+                                for l in 0..=lmax {
+                                    let lo = l * l;
+                                    let hi = (l + 1) * (l + 1);
+                                    for lm in lo..hi {
+                                        total += y[lm] * rlast[lm] * pow;
+                                    }
+                                    pow *= ratio;
+                                }
+                            }
                         }
                     }
                     out[i - start] = total;
@@ -3011,11 +3096,21 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                 }
             };
         let count_points = near.len();
-        let nodes: Vec<Vec<R>> = grid.rules.iter().map(|r| r.radial.r.clone()).collect();
+        let cached_nodes: Vec<crate::atom_centered::hartree::Nodes<R>> = grid
+            .rules
+            .iter()
+            .map(|r| crate::atom_centered::hartree::Nodes::from_radii(r.radial.r.clone()))
+            .collect();
+        let radii_f64: Vec<Vec<f64>> = grid
+            .rules
+            .iter()
+            .map(|r| r.radial.r.iter().map(|v| v.report()).collect())
+            .collect();
         let ng = self.gvectors.len();
-        // E^T y and the transposed reciprocal sum, by balanced blocks of points in fixed order.
+        // E^T y and the transposed reciprocal sum: cap block count at `n_threads` so peak RAM
+        // stays `O(n_threads * atoms * nlm * nr)` (~90 MiB on 27-atom Au instead of 6.47 GiB!)
+        // and accumulate in harmonic-innermost `[k * nlm + lm]` layout for contiguous SIMD stores.
         let n_threads = rayon::current_num_threads().max(1);
-        let chunk = (count_points / (4 * n_threads)).clamp(64, 512);
         type Part<R> = (Vec<Vec<R>>, Vec<(R, R)>);
         // The float32 route sums the reciprocal part with the blocks; float64 transforms it after.
         let single = std::mem::size_of::<R>() == 4;
@@ -3024,18 +3119,23 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             Some(pts) => self.images_irr(grid, pts),
             None => self.images(grid),
         };
-        let blocks = if cached.is_some() {
+        let blocks = if cached.is_some() || count_points == 0 {
             0
         } else {
-            count_points.div_ceil(chunk)
+            n_threads.min(count_points).max(1)
+        };
+        let chunk = if blocks > 0 {
+            count_points.div_ceil(blocks)
+        } else {
+            1
         };
         let parts: Vec<Part<R>> = (0..blocks)
             .into_par_iter()
             .map(|block| {
-                let mut t: Vec<Vec<R>> = grid
+                let mut t_node: Vec<Vec<R>> = grid
                     .rules
                     .iter()
-                    .map(|r| vec![R::ZERO; nlm * r.radial.len()])
+                    .map(|r| vec![R::ZERO; r.radial.len() * nlm])
                     .collect();
                 let (mut re, mut im) = (vec![R::ZERO; ng_block], vec![R::ZERO; ng_block]);
                 let mut phases = self.vectors.phases::<1>();
@@ -3051,8 +3151,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     }
                     for &(a, delta) in &near[i] {
                         let a = a as usize;
-                        let rule = &grid.rules[a];
-                        let nr = rule.radial.len();
+                        let nr = grid.rules[a].radial.len();
                         let d = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2])
                             .sqrt();
                         let u = if d > 0. {
@@ -3061,24 +3160,39 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                             [R::ZERO, R::ZERO, R::ONE]
                         };
                         harmonics(lmax, u, &mut yl);
-                        match place_in(&nodes[a], R::constant(d)) {
+                        let ta = &mut t_node[a];
+                        match cached_nodes[a].place(&radii_f64[a], d) {
+                            Place::Between(first, c) => {
+                                for j in 0..6 {
+                                    let wc = weight * c[j];
+                                    let dst = &mut ta[(first + j) * nlm..(first + j + 1) * nlm];
+                                    for lm in 0..nlm {
+                                        dst[lm] += wc * yl[lm];
+                                    }
+                                }
+                            }
                             Place::Inside(ratio) => {
-                                for lm in 0..nlm {
-                                    let l = lm.isqrt() as i32;
-                                    t[a][lm * nr] += weight * yl[lm] * ratio.powi(l);
+                                let dst = &mut ta[0..nlm];
+                                let mut pow = weight;
+                                for l in 0..=lmax {
+                                    let lo = l * l;
+                                    let hi = (l + 1) * (l + 1);
+                                    for lm in lo..hi {
+                                        dst[lm] += pow * yl[lm];
+                                    }
+                                    pow *= ratio;
                                 }
                             }
                             Place::Outside(ratio) => {
-                                for lm in 0..nlm {
-                                    let l = lm.isqrt() as i32;
-                                    t[a][lm * nr + nr - 1] += weight * yl[lm] * ratio.powi(l + 1);
-                                }
-                            }
-                            Place::Between(first, c) => {
-                                for lm in 0..nlm {
-                                    for j in 0..6 {
-                                        t[a][lm * nr + first + j] += weight * yl[lm] * c[j];
+                                let dst = &mut ta[(nr - 1) * nlm..nr * nlm];
+                                let mut pow = weight * ratio;
+                                for l in 0..=lmax {
+                                    let lo = l * l;
+                                    let hi = (l + 1) * (l + 1);
+                                    for lm in lo..hi {
+                                        dst[lm] += pow * yl[lm];
                                     }
+                                    pow *= ratio;
                                 }
                             }
                         }
@@ -3088,6 +3202,22 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                         planewave::project(&self.vectors, &phases, weight, &mut re, &mut im);
                     }
                 }
+                // Transpose worker accumulator once from `[k * nlm + lm]` to `[lm * nr + k]`.
+                let t: Vec<Vec<R>> = t_node
+                    .into_iter()
+                    .enumerate()
+                    .map(|(a, src)| {
+                        let nr = grid.rules[a].radial.len();
+                        let mut out = vec![R::ZERO; nlm * nr];
+                        for k in 0..nr {
+                            let row = &src[k * nlm..(k + 1) * nlm];
+                            for lm in 0..nlm {
+                                out[lm * nr + k] = row[lm];
+                            }
+                        }
+                        out
+                    })
+                    .collect();
                 (t, re.into_iter().zip(im).collect())
             })
             .collect();

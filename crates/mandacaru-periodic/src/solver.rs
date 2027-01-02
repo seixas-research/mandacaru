@@ -1198,7 +1198,7 @@ pub fn smeared_occupations_in<R: PeriodicReal>(
         .electrons_override
         .map(R::constant)
         .unwrap_or(c.electrons);
-    let mu = spectrum::fermi(
+    let mu = spectrum::fermi_gapped(
         eigenvalues,
         &weights,
         target_electrons,

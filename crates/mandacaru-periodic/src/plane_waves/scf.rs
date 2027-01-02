@@ -701,8 +701,26 @@ impl<R: PeriodicReal> Mixer<R> {
                 *to = Complex::new(from.re, R::ZERO);
             }
         }
-        let beta = R::constant(options.mixing);
-        let spin_beta = R::constant(options.spin_mixing.unwrap_or(options.mixing));
+        // Adaptive damping for `ScfAlgorithm::Damped`: scale the linear step down when the
+        // residual norm exceeds the previous iteration's (stored in `self.gram`).
+        let damp_scale = if options.algorithm == ScfAlgorithm::Damped {
+            let norm_sq = running_sum(
+                r.iter()
+                    .enumerate()
+                    .map(|(k, v)| v.norm_sqr() * self.weight(k, dv)),
+            );
+            let prev = self.gram.last().and_then(|row| row.last().copied());
+            self.gram.clear();
+            self.gram.push(vec![norm_sq]);
+            match prev {
+                Some(p) if p > R::ZERO && norm_sq > p => 0.5,
+                _ => 1.0,
+            }
+        } else {
+            1.0
+        };
+        let beta = R::constant(options.mixing * damp_scale);
+        let spin_beta = R::constant(options.spin_mixing.unwrap_or(options.mixing) * damp_scale);
         for (k, (xv, rv)) in x.iter_mut().zip(&r).enumerate() {
             // The magnetization (the second grid block) mixes with its own factor, without Kerker.
             *xv += rv.scale(if k >= n && k < self.spin_end {
@@ -1312,14 +1330,11 @@ where
         let change = (energy - previous).mag();
         previous = energy;
         ctx.report(|| {
-            let mut p = mandacaru_math::progress::Progress::new("scf")
-                .count("iter", iteration)
+            mandacaru_math::progress::Progress::new("scf")
+                .count("iteration", iteration)
                 .energy("energy", energy.report())
-                .number("residual", residual.report());
-            if let Some(d) = delta {
-                p = p.energy("dE", d);
-            }
-            p
+                .energy_if("delta", delta)
+                .number("residual", residual.report())
         });
         let converged = iteration > 1
             && (sphere.is_none() || sphere_live)

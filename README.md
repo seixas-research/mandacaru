@@ -36,6 +36,11 @@ adapters.
 - Python 3.14 or later.
 - A Rust toolchain, Rust 1.85 or later, with `cargo` on the `PATH`. The install
   compiles the native extension.
+- Native BLAS/LAPACK acceleration is discovered automatically at runtime with
+  zero extra setup: Intel MKL (`libmkl_rt`), system OpenBLAS, SciPy's bundled
+  OpenBLAS wheel on Linux, Apple Accelerate on macOS, or Mandacaru's built-in
+  pure-Rust fallback (override with `MANDACARU_BLAS_LIB`). The active library
+  is printed in the startup banner.
 - The PAW-LCAO datasets, for calculations with a PAW-LCAO basis (below).
 
 ### Install from source
@@ -131,17 +136,25 @@ atoms.calc.close()
 ```
 
 A geometry with a periodic axis (`pbc=True`) runs the crystal solver with
-`kpts`, smearing, band structures and densities of states, analytic forces and
-stress, DFT+U through `hubbard_u`, Gygi–Baldereschi exact-exchange divergence
-treatment for periodic hybrids (`exxdiv_treatment="gygi-baldereschi"`), and
-preconditioned SCF (`"resta"`, `"kerker"`, `"thomas-fermi"`, `"herbst-levitt"`)
-with direct, Davidson, RMM-DIIS, or sparse PEXSI solvers. `NAO` supports
-all-electron analytic forces and crystal stress directly on its atom-centered
-grid (with multipolar Hartree acceleration, pre-optimized H–Rn tiers `"fast"` / `"standard"` / `"accurate"`, `energy_shift` confinement,
+`kpts` (use `kpts={"size": (n1, n2, n3), "gamma": True}` on FCC, hexagonal, and
+rhombohedral primitive cells to preserve full point-group symmetry), smearing,
+band structures and densities of states, analytic forces and stress, DFT+U
+through `hubbard_u`, Gygi–Baldereschi exact-exchange divergence treatment for
+periodic hybrids (`exxdiv_treatment="gygi-baldereschi"`), and preconditioned
+SCF (`"resta"`, `"kerker"`, `"thomas-fermi"`, `"herbst-levitt"`) with direct
+(default), Davidson, RMM-DIIS, or explicit sparse PEXSI (`eigensolver="pexsi"`)
+solvers. `NAO` supports all-electron analytic forces and crystal stress directly
+on its atom-centered grid (**Mura–Knowles Log-3** radial quadrature, 5-zone
+adaptive **Lebedev** angular pruning, and **`ssf-radii`** or **`delley-r2`**
+partition of unity, configurable via `radial_grid`, `angular_pruning`, and
+`partition`), with multipolar Hartree acceleration, pre-optimized H–Rn tiers
+`"fast"` / `"standard"` / `"accurate"`, `energy_shift` confinement,
 `zeta_mode="split_valence"`, `polarization_mode="perturbative"`, and
-`relativity="scalar"` ZORA); `PAW-LCAO` (with `grid_spacing=`) and
-`basis={"name": "planewave", "cutoff_energy": 500.0}` solve molecules and
-crystals using the `mandacaru-paw` datasets.
+`relativity="auto"` (scalar-relativistic ZORA for $Z \ge 37$); `PAW-LCAO` (with
+`grid_spacing=`) and `basis={"name": "planewave", "cutoff_energy": 500.0}`
+solve molecules and crystals using the `mandacaru-paw` datasets. Both molecules
+and crystals share a unified SCF engine and a unified structured run-log format
+(`output.txt`).
 
 The `mandacaru` command runs one calculation and prints the result as JSON:
 

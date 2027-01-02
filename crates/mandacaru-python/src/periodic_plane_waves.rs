@@ -12,9 +12,12 @@ use pyo3::{exceptions::PyValueError, prelude::*, types::PyDict};
 /// (float32 arrays for a float32 solve); the scalars are Python floats, which are 64 bits.
 fn result_dict<'py, R: Level>(
     py: Python<'py>,
+    ctx: &mandacaru_math::Context,
     result: &PlaneWaveResult<R>,
     setup: &mandacaru_periodic::setup::PeriodicSetup,
+    options: &mandacaru_periodic::Options,
     cutoff: f64,
+    atomic_units: bool,
     per_spin_refusal: Option<String>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
@@ -61,6 +64,51 @@ fn result_dict<'py, R: Level>(
         .flat_map(|&(energy, residual)| [energy, residual])
         .collect::<Vec<R>>();
     out.set_item("history", array(py, &[result.history.len(), 2], history)?)?;
+    // Standardized `scf_iterations` rows and resolved `scf_setup` dict matching NAO/PAW-NAO.
+    let unit = if atomic_units { "Ha" } else { "eV" };
+    let scf_rows = pyo3::types::PyList::empty(py);
+    let mut prev_e: Option<f64> = None;
+    for (idx, &(energy_r, residual_r)) in result.history.iter().enumerate() {
+        let e_ha: f64 = energy_r.into();
+        let res: f64 = residual_r.into();
+        let de_ha = prev_e.map(|p| e_ha - p);
+        prev_e = Some(e_ha);
+        let item = PyDict::new(py);
+        item.set_item("iter", idx + 1)?;
+        item.set_item(
+            "energy",
+            mandacaru_engine::run_log::from_hartree(e_ha, unit).map_err(error)?,
+        )?;
+        item.set_item(
+            "dE",
+            de_ha
+                .map(|d| mandacaru_engine::run_log::from_hartree(d, unit))
+                .transpose()
+                .map_err(error)?,
+        )?;
+        item.set_item("residual", res)?;
+        scf_rows.append(item)?;
+    }
+    out.set_item("scf_iterations", scf_rows)?;
+    let scf_setup = PyDict::new(py);
+    scf_setup.set_item("functional", &setup.functional)?;
+    scf_setup.set_item("scf_eigensolver", options.eigensolver.name())?;
+    scf_setup.set_item("scf_mixer", options.algorithm.name())?;
+    scf_setup.set_item("scf_mixing", format!("{:.3}", options.mixing))?;
+    if let Some(sb) = options.spin_mixing {
+        scf_setup.set_item("scf_spin_mixing", format!("{sb:.3}"))?;
+    }
+    scf_setup.set_item("scf_history", options.history)?;
+    scf_setup.set_item("kpoints", result.plane_waves.len())?;
+    scf_setup.set_item("spin_polarized", result.spins == 2)?;
+    scf_setup.set_item(
+        "compute_device",
+        match ctx.device() {
+            Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
+            None => ctx.device_report(),
+        },
+    )?;
+    out.set_item("scf_setup", scf_setup)?;
     out.set_item(
         "weights",
         array(
@@ -112,7 +160,7 @@ fn result_dict<'py, R: Level>(
 /// the number of levels per k-point (`None`: the occupied ones and a margin). The precision of the
 /// solve is the request's.
 #[pyfunction]
-#[pyo3(signature = (context, request_json, dataset_paths, cutoff_hartree, *, bands = None, fit_grid = false, max_iterations = 60, tolerance = 1e-7, density_tolerance = 1e-5, smearing = "fermi-dirac", width_ha = 0.003674932217565499, mixing = 0.25, history = 7, algorithm = "diis", spin_mixing = None, switch_tolerance = 1e-2, forces = false, stress = false, eigensolver = "davidson", path_kpoints = None, density = false, orbital = None, save_state = None, load_state = None, isolated = false, exxdiv_treatment = "none"))]
+#[pyo3(signature = (context, request_json, dataset_paths, cutoff_hartree, *, bands = None, fit_grid = false, max_iterations = 60, tolerance = 1e-7, density_tolerance = 1e-5, smearing = "fermi-dirac", width_ha = 0.003674932217565499, mixing = 0.25, history = 7, algorithm = "diis", spin_mixing = None, switch_tolerance = 1e-2, forces = false, stress = false, eigensolver = "davidson", path_kpoints = None, density = false, orbital = None, save_state = None, load_state = None, isolated = false, exxdiv_treatment = "none", atomic_units = true))]
 #[allow(clippy::too_many_arguments)]
 fn plane_wave_ground_state<'py>(
     context: PyRef<'_, PyContext>,
@@ -142,6 +190,7 @@ fn plane_wave_ground_state<'py>(
     load_state: Option<String>,
     isolated: bool,
     exxdiv_treatment: &str,
+    atomic_units: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let ctx = &context.inner;
     let mut value: serde_json::Value =
@@ -246,9 +295,12 @@ fn plane_wave_ground_state<'py>(
             })?;
             let out = result_dict(
                 py,
+                ctx,
                 &found.result,
                 &setup,
+                &options,
                 cutoff_hartree,
+                atomic_units,
                 found.per_spin_refusal.clone(),
             )?;
             set_extras(py, &out, found)?;
@@ -260,9 +312,12 @@ fn plane_wave_ground_state<'py>(
             })?;
             let out = result_dict(
                 py,
+                ctx,
                 &found.result,
                 &setup,
+                &options,
                 cutoff_hartree,
+                atomic_units,
                 found.per_spin_refusal.clone(),
             )?;
             set_extras(py, &out, found)?;

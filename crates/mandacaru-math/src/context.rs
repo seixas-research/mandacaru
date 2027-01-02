@@ -804,10 +804,11 @@ impl Context {
             self.workers.record_peak(workers);
         }
         let id = self.id();
+        let executor = (workers > 1).then(|| self.executor.clone() as Arc<dyn Executor>);
         pool.install(|| {
             let _scope = enter_scope(id, workers, false);
             let _driver = crate::stages::DriverMark::enter(id);
-            f()
+            mandacaru_kernels::runtime::with_policy(workers, executor, f)
         })
     }
     /// Temporarily suspends live progress reporting on this context while running `f` (for

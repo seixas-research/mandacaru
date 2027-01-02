@@ -8,18 +8,19 @@ use super::super::{
     grid::Symmetric,
     nonlocal,
 };
-use super::{hermitian, Flip, Matrix, Options, Preconditioner, Solid};
+use super::{hermitian, Flip, Matrix, Options, Solid};
 use crate::atom_centered::gradient::xc_fields;
 use crate::atom_centered::quadrature::{parallel_range_reduce, parallel_range_try_reduce};
 use crate::real::MolecularReal;
 use mandacaru_math::{projection::long_sum, Result};
+use mandacaru_models::scf_policy::PreconditionerSpec;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
 
 /// Optional SCF charge-channel preconditioner fused into the Fock chunk sweep so basis functions
 /// are loaded/evaluated ONCE per iteration instead of twice.
 pub(super) struct PrecondRequest<'a, R: MolecularReal> {
-    pub kind: Preconditioner,
+    pub kind: PreconditionerSpec,
     pub old_rho: &'a [R],
     pub kerker_q0: Option<f64>,
     pub eigenvalues: &'a [Vec<R>],
@@ -31,6 +32,9 @@ pub(super) struct PrecondRequest<'a, R: MolecularReal> {
 pub(crate) struct Pass<R: MolecularReal> {
     pub next: Vec<Matrix<R>>,
     pub kerker_shift: Option<Vec<Matrix<R>>>,
+    /// Grid-weighted RMS (Ha) of any preconditioner potential folded directly into `next`
+    /// (`0.0` when unpreconditioned or when `kerker_shift` is returned separately).
+    pub precond_dv_rms: f64,
     pub rho: Vec<R>,
     pub v_h: Vec<R>,
     pub scalar: Vec<Vec<R>>,
@@ -133,56 +137,28 @@ impl<R: MolecularReal> Solid<R> {
         flip: Option<&Flip<R>>,
     ) -> Option<Vec<R>> {
         let damp_sym = self.sym.as_ref().filter(|_| flip.is_none());
-        match pre.kind {
-            Preconditioner::None => None,
-            Preconditioner::Kerker(q0) => {
-                let delta_rho: Vec<R> = rho.iter().zip(pre.old_rho).map(|(a, b)| *a - *b).collect();
-                Some(
-                    self.es
-                        .kerker_damping_potential(&self.grid, &delta_rho, q0, damp_sym),
-                )
-            }
-            Preconditioner::Resta { q0, eps0 } => {
-                let delta_rho: Vec<R> = rho.iter().zip(pre.old_rho).map(|(a, b)| *a - *b).collect();
-                Some(
-                    self.es
-                        .resta_damping_potential(&self.grid, &delta_rho, q0, eps0, damp_sym),
-                )
-            }
-            Preconditioner::ThomasFermi(q_max) => {
-                let delta_rho: Vec<R> = rho.iter().zip(pre.old_rho).map(|(a, b)| *a - *b).collect();
-                Some(
-                    self.es.thomas_fermi_damping_potential(
-                        &self.grid, rho, &delta_rho, q_max, damp_sym,
-                    ),
-                )
-            }
-            Preconditioner::HerbstLevitt { eps_r } => {
-                let delta_rho: Vec<R> = rho.iter().zip(pre.old_rho).map(|(a, b)| *a - *b).collect();
-                if pre.is_pexsi {
-                    Some(self.es.thomas_fermi_damping_potential(
-                        &self.grid,
-                        rho,
-                        &delta_rho,
-                        pre.kerker_q0.unwrap_or(1.5),
-                        damp_sym,
-                    ))
-                } else {
-                    let ldos = self.ldos_grid(
-                        coefficients,
-                        pre.eigenvalues,
-                        pre.mus,
-                        options.scheme,
-                        options.smearing,
-                        degeneracy,
-                        channels,
-                    );
-                    Some(self.es.herbst_levitt_damping_potential(
-                        &self.grid, rho, &ldos, &delta_rho, eps_r, damp_sym,
-                    ))
-                }
-            }
-        }
+        let ldos = if matches!(pre.kind, PreconditionerSpec::HerbstLevitt { .. }) && !pre.is_pexsi {
+            Some(self.ldos_grid(
+                coefficients,
+                pre.eigenvalues,
+                pre.mus,
+                options.scheme,
+                options.smearing,
+                degeneracy,
+                channels,
+            ))
+        } else {
+            None
+        };
+        self.es.damping_potential(
+            &self.grid,
+            pre.kind,
+            rho,
+            pre.old_rho,
+            ldos.as_deref(),
+            damp_sym,
+            pre.kerker_q0.unwrap_or(1.5),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -774,21 +750,24 @@ impl<R: MolecularReal> Solid<R> {
                 })
             })
             .collect();
-        // The energy of the density just diagonalized.
+        // The energy of the density just diagonalized: Tr[D * T] and Tr[D * V_nuc] via BLAS
+        // `cx_density_matrix` (`O(m^2)` trace instead of `O(n_occ * m^2)` scalar matvecs).
         let (mut e_kin, mut e_en) = (R::ZERO, R::ZERO);
         for b in 0..summed {
             let k = nk_of(b);
             let wk = R::constant(self.kpoints[k].weight);
-            for (i, f) in occupations[b].iter().enumerate() {
-                if f.mag() <= R::constant(1e-14) {
-                    continue;
-                }
-                let c = coefficients[b].column(i);
-                let t = (c.adjoint() * &self.kinetic[k] * c)[(0, 0)].re;
-                let v = (c.adjoint() * &self.nuclear[k] * c)[(0, 0)].re;
-                e_kin += wk * *f * t;
-                e_en += wk * *f * v;
+            let d_mat = crate::scf::linalg::cx_density_matrix(&coefficients[b], &occupations[b]);
+            let t_mat = &self.kinetic[k];
+            let v_mat = &self.nuclear[k];
+            let mut tr_t = R::ZERO;
+            let mut tr_v = R::ZERO;
+            for ((d_el, t_el), v_el) in d_mat.iter().zip(t_mat.iter()).zip(v_mat.iter()) {
+                // Both `D` and `T`/`V` are Hermitian, so Re(Tr(D * H)) = sum_{i,j} Re(D_ij^* H_ij).
+                tr_t += d_el.re * t_el.re + d_el.im * t_el.im;
+                tr_v += d_el.re * v_el.re + d_el.im * v_el.im;
             }
+            e_kin += wk * tr_t;
+            e_en += wk * tr_v;
         }
         // The kinetic and nuclear energies of the two channels are equal in a flip-symmetric state.
         if flip.is_some() {
@@ -822,6 +801,8 @@ impl<R: MolecularReal> Solid<R> {
             )
         });
         let mut kerker_shift: Option<Vec<Matrix<R>>> = None;
+        let mut precond_dv_rms = 0.0_f64;
+        let mut precond_folded = false;
 
         let plain_fock_blks: Vec<(usize, usize, usize)> = (0..summed)
             .filter(|&blk| kgroups[nk_of(blk)].is_none())
@@ -834,28 +815,40 @@ impl<R: MolecularReal> Solid<R> {
         if !plain_fock_blks.is_empty() {
             let _s = self.ctx.stage("crystal scf: fock");
             if let Some((_, rs)) = rs_wedge {
-                let shift_irr: Option<Vec<R>> = dv_damp_grid
-                    .as_ref()
-                    .map(|dv| (0..np).map(|g| dv[pts[g]] * share[g]).collect());
+                // Fold `-dv_damp` directly into `v_eff` so preconditioned SCF executes ONE Fock
+                // DGEMM per spin channel instead of TWO (eliminates the entire `shift_irr` pass).
+                // `dv_damp -> 0` linearly as `rho -> rho_in`, so the fixed point is identical;
+                // `precond_dv_rms` lets `solve_state_inner` verify/polish with an unshifted pass.
+                let v_eff_folded: Option<Vec<Vec<R>>> = dv_damp_grid.as_ref().map(|dv| {
+                    let mut sum_w = 0.0_f64;
+                    let mut sum_w_dv2 = 0.0_f64;
+                    for g in 0..np {
+                        let wg = share[g].report();
+                        let dvg = dv[pts[g]].report();
+                        sum_w += wg;
+                        sum_w_dv2 += wg * dvg * dvg;
+                    }
+                    if sum_w > 0.0 {
+                        precond_dv_rms = (sum_w_dv2 / sum_w).sqrt();
+                    }
+                    precond_folded = true;
+                    (0..channels)
+                        .map(|ch| {
+                            (0..np)
+                                .map(|g| v_eff[ch][g] - dv[pts[g]] * share[g])
+                                .collect()
+                        })
+                        .collect()
+                });
+                let v_src: &[Vec<R>] = v_eff_folded.as_deref().unwrap_or(&v_eff);
                 let mut by_channel: Vec<Vec<Matrix<R>>> = Vec::with_capacity(channels);
                 for ch in 0..channels {
                     let tw = meta.then(|| tau_w[ch].as_slice());
-                    if ch == 0 {
-                        let (fk, sk) = rs.fock_matrices_and_shift_from_wedge(
-                            &v_eff[ch],
-                            field[ch].as_ref(),
-                            tw,
-                            shift_irr.as_deref(),
-                        );
-                        kerker_shift = sk;
-                        by_channel.push(fk);
-                    } else {
-                        by_channel.push(rs.fock_matrices_from_wedge(
-                            &v_eff[ch],
-                            field[ch].as_ref(),
-                            tw,
-                        ));
-                    }
+                    by_channel.push(rs.fock_matrices_from_wedge(
+                        &v_src[ch],
+                        field[ch].as_ref(),
+                        tw,
+                    ));
                 }
                 for (pos, &(_, k, ch)) in plain_fock_blks.iter().enumerate() {
                     plain_acc[pos] = by_channel[ch][k].clone();
@@ -948,7 +941,7 @@ impl<R: MolecularReal> Solid<R> {
                 plain_acc = reduced;
             }
         }
-        if kerker_shift.is_none() {
+        if !precond_folded && kerker_shift.is_none() {
             if let Some(ref dv) = dv_damp_grid {
                 let _s = self.ctx.stage("crystal scf: preconditioner");
                 kerker_shift = Some(self.potential_matrices(dv));
@@ -1074,6 +1067,7 @@ impl<R: MolecularReal> Solid<R> {
         Ok(Pass {
             next,
             kerker_shift,
+            precond_dv_rms,
             rho,
             v_h,
             scalar,
@@ -1725,30 +1719,39 @@ impl<R: MolecularReal> Solid<R> {
             self.compute_precond_potential(pre, options, &rho, &[], (channels, 1.0), None)
         });
         let mut kerker_shift: Option<Vec<Matrix<R>>> = None;
+        let mut precond_dv_rms = 0.0_f64;
+        let mut precond_folded = false;
 
         let mut next: Vec<Matrix<R>> = {
             let _s = self.ctx.stage("crystal scf: fock");
             if let Some(rs) = rs_active {
-                let shift_irr: Option<Vec<R>> = dv_damp_grid
-                    .as_ref()
-                    .map(|dv| (0..np).map(|g| dv[pts[g]] * share[g]).collect());
+                let v_eff_folded: Option<Vec<Vec<R>>> = dv_damp_grid.as_ref().map(|dv| {
+                    let mut sum_w = 0.0_f64;
+                    let mut sum_w_dv2 = 0.0_f64;
+                    for g in 0..np {
+                        let wg = share[g].report();
+                        let dvg = dv[pts[g]].report();
+                        sum_w += wg;
+                        sum_w_dv2 += wg * dvg * dvg;
+                    }
+                    if sum_w > 0.0 {
+                        precond_dv_rms = (sum_w_dv2 / sum_w).sqrt();
+                    }
+                    precond_folded = true;
+                    (0..channels)
+                        .map(|ch| {
+                            (0..np)
+                                .map(|g| v_eff[ch][g] - dv[pts[g]] * share[g])
+                                .collect()
+                        })
+                        .collect()
+                });
+                let v_src: &[Vec<R>] = v_eff_folded.as_deref().unwrap_or(&v_eff);
                 let mut out_ch = Vec::with_capacity(channels);
                 for ch in 0..channels {
                     let tw = meta.then(|| tau_w[ch].as_slice());
-                    if ch == 0 {
-                        let (mut fk, sk) = rs.fock_matrices_and_shift_from_wedge(
-                            &v_eff[ch],
-                            field[ch].as_ref(),
-                            tw,
-                            shift_irr.as_deref(),
-                        );
-                        kerker_shift = sk;
-                        out_ch.push(fk.remove(0));
-                    } else {
-                        let mut fk =
-                            rs.fock_matrices_from_wedge(&v_eff[ch], field[ch].as_ref(), tw);
-                        out_ch.push(fk.remove(0));
-                    }
+                    let mut fk = rs.fock_matrices_from_wedge(&v_src[ch], field[ch].as_ref(), tw);
+                    out_ch.push(fk.remove(0));
                 }
                 out_ch
             } else {
@@ -1806,7 +1809,7 @@ impl<R: MolecularReal> Solid<R> {
                 )?
             }
         };
-        if kerker_shift.is_none() {
+        if !precond_folded && kerker_shift.is_none() {
             if let Some(ref dv) = dv_damp_grid {
                 let _s = self.ctx.stage("crystal scf: preconditioner");
                 kerker_shift = Some(self.potential_matrices(dv));
@@ -1826,6 +1829,7 @@ impl<R: MolecularReal> Solid<R> {
         Ok(Pass {
             next,
             kerker_shift,
+            precond_dv_rms,
             rho,
             v_h,
             scalar,

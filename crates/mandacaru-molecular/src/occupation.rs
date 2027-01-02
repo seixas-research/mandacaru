@@ -13,7 +13,7 @@
 //! is the zero-temperature estimate (its error is second order in the width, as `E` is
 //! stationary in the occupations at the zero-width point), while `F` is first order.
 use mandacaru_math::Result;
-use mandacaru_math::{smearing::fermi, smearing::Erfc, smearing::Smearing};
+use mandacaru_math::{smearing::fermi_gapped, smearing::Erfc, smearing::Smearing};
 use nalgebra::{Complex, DMatrix};
 use std::iter::Sum;
 
@@ -97,7 +97,7 @@ pub(crate) fn occupations_entropy_shells<R: Erfc + Sum>(
     let (floor, rounding) = (R::constant(1e-12), R::EPS * count);
     let tolerance = if rounding > floor { rounding } else { floor };
     if (f.iter().copied().sum::<R>() - count).mag() > tolerance {
-        mu = fermi(&[levels.to_vec()], &[one], count, method, width, one)?;
+        mu = fermi_gapped(&[levels.to_vec()], &[one], count, method, width, one)?;
         f = fill(mu);
     }
     let deficit = count - f.iter().copied().sum::<R>();

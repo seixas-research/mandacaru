@@ -158,7 +158,7 @@ impl<R: Real> Nodes<R> {
     }
 
     /// [`place`] on these nodes.
-    fn place(&self, radii: &[f64], d: f64) -> Place<R> {
+    pub(super) fn place(&self, radii: &[f64], d: f64) -> Place<R> {
         match self.locate(radii, d) {
             Ok(k) => {
                 let (lo, w, _) = hermite_with(&self.r, k, R::constant(d), false, &self.ends[k]);

@@ -1232,16 +1232,48 @@ pub fn zora_kernel_sym<R: GridReal>(
     if basis.zora.is_empty() {
         return vec![];
     }
+    // Precompute all periodic lattice images within `potential.radius()` of any grid point ONCE
+    // per atom instead of calling `translations_around` `N_grid * N_atoms` times.
+    let mut max_g_r = 0.0_f64;
+    for p in &grid.points {
+        let d = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if d > max_g_r {
+            max_g_r = d;
+        }
+    }
+    let atom_imgs: Vec<(usize, f64, Vec<[f64; 3]>)> = basis
+        .zora
+        .iter()
+        .enumerate()
+        .filter_map(|(at, pot)| {
+            let pot = pot.as_ref()?;
+            let center = grid.rules[at].center;
+            let c_norm =
+                (center[0] * center[0] + center[1] * center[1] + center[2] * center[2]).sqrt();
+            let r_search = pot.radius() + max_g_r + c_norm + 1e-6;
+            let centers: Vec<[f64; 3]> = grid
+                .cell
+                .translations_around([0.0; 3], r_search)
+                .into_iter()
+                .map(|t| std::array::from_fn(|k| center[k] + t.vector[k]))
+                .collect();
+            Some((at, pot.radius() * pot.radius(), centers))
+        })
+        .collect();
     let eval_at = |g: usize| -> f64 {
         let p = grid.points[g];
         let mut v = 0.;
-        for (at, potential) in basis.zora.iter().enumerate() {
-            let Some(potential) = potential else { continue };
-            let center = grid.rules[at].center;
-            let delta: [f64; 3] = std::array::from_fn(|k| p[k] - center[k]);
-            for t in grid.cell.translations_around(delta, potential.radius()) {
-                let c: [f64; 3] = std::array::from_fn(|k| center[k] + t.vector[k]);
-                v += mandacaru_basis::zora_source(potential, p, c).0;
+        for (at, r2_max, centers) in &atom_imgs {
+            let Some(potential) = basis.zora[*at].as_ref() else {
+                continue;
+            };
+            for &c in centers {
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                let dz = p[2] - c[2];
+                if dx * dx + dy * dy + dz * dz < *r2_max {
+                    v += mandacaru_basis::zora_source(potential, p, c).0;
+                }
             }
         }
         mandacaru_basis::zora_kernel(v)

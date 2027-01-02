@@ -161,7 +161,7 @@ def solve(driver, geometry):
             fit_grid=not driver._plane_waves["grid_given"], **{name: True for name in ("forces", "stress") if driver._plane_waves.get(name)},
             **{key: driver._periodic_options[key] for key in SCF_KEYS if key in driver._periodic_options},
             **driver._plane_waves.get("wanted", {}), isolated=isolated, exxdiv_treatment=driver._periodic_options.get("exxdiv_treatment", "none"), save_state=None if driver._save_state is None else str(driver._save_state),
-            load_state=None if driver._load_state is None else str(driver._load_state),
+            load_state=None if driver._load_state is None else str(driver._load_state), atomic_units=driver._atomic_units,
         )
     raw = dict(
         converged=solved["converged"], extrapolated_energy=solved["extrapolated_energy_hartree"],
@@ -202,27 +202,3 @@ def basis_report(driver, geometry, result):
     fields["precision"] = driver._precision
     rows = [_dataset_row(s, species[s]) for s in dict.fromkeys(symbols)]
     return fields, {"datasets": [("element", "Z", "valence_e", "l_max", "r_cut_bohr", "file", "sha256"), *rows]}
-
-
-def write_log(targets, driver, result, geometry, *, live_emitted=frozenset(), header_written=False, scf_clock_times=()):
-    """The blocks of a plane-wave run in ``targets``: ``[SYSTEM]``, ``[BASIS]``, ``[SCF SETUP]``, ``[SCF ITERATIONS]`` and ``[SCF SUMMARY]``."""
-    from ..utils.logging import Logger
-    from .reporting import write_system
-
-    solved = result._raw["plane_wave_basis"]
-    with Logger(targets, n_qubits=None, append=True if header_written else None, banner=not header_written, advance_step=not header_written) as log:
-        if not header_written:
-            write_system(log, geometry)
-        log.write_basis(*basis_report(driver, geometry, result))
-        log.write_block("SCF SETUP", {
-            "functional": driver.xc,
-            "kpoints": len(solved["plane_waves"]),
-            "spin_polarized": bool(driver._unrestricted),
-            "compute_device": driver.context.compute_device(),
-        })
-        if "SCF ITERATIONS" not in live_emitted and solved.get("scf_iterations"):
-            log.write_scf_iterations(solved["scf_iterations"], result.energy_unit, clock_times=scf_clock_times)
-        log.write_block("SCF SUMMARY", {
-            "converged": result.success, "iterations": solved["iterations"],
-            f"energy_{result.energy_unit}": result.optimal_energy,
-        }, framed=True)

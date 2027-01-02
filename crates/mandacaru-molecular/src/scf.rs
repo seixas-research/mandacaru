@@ -1125,7 +1125,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
 }
 mod checkpoint;
 mod convert;
+pub(crate) mod diagnostics;
 mod driver;
+pub(crate) mod eigen;
+pub(crate) mod linalg;
+pub(crate) mod mixer;
 mod stability;
 mod symmetrize;
 use stability::{

@@ -482,7 +482,7 @@ impl<R: GridReal + crate::real::MolecularReal> Engine<R> {
             })
             .collect();
         let kinetic: Vec<Option<&[R]>> = (0..4)
-            .map(|c| meta.then_some(fields.tau[c].as_slice()))
+            .map(|c| meta.then(|| fields.tau[c].as_slice()))
             .collect();
         let (raw, _) = self.accumulate_weighted_matrices(
             Some(&wedge.rep),
@@ -683,7 +683,7 @@ impl<R: GridReal> Engine<R> {
             })
             .collect();
         let kc: Vec<Option<&[R]>> = (0..d.len())
-            .map(|s| meta.then_some(slope[s].as_slice()))
+            .map(|s| meta.then(|| slope[s].as_slice()))
             .collect();
         let (raw, _) =
             self.accumulate_weighted_matrices(Some(&wedge.rep), &wedge.share, &sc, &vc, &kc, &[]);
@@ -763,7 +763,7 @@ impl<R: GridReal> Engine<R> {
             })
             .collect();
         let kc: Vec<Option<&[R]>> = (0..d.len())
-            .map(|s| meta.then_some(slope[s].as_slice()))
+            .map(|s| meta.then(|| slope[s].as_slice()))
             .collect();
         let (raw, _) =
             self.accumulate_weighted_matrices(Some(&wedge.rep), &wedge.share, &sc, &vc, &kc, &[]);

@@ -1556,6 +1556,115 @@ fn nao_crystal<'py>(
     if let Some(note) = output.multigrid {
         out.set_item("multigrid_scf", note.line())?;
     }
+    // Resolved [BASIS] and [SCF SETUP] metadata directly from Rust's canonical policy so Python
+    // never re-derives defaults or hardcoded hybrid lists.
+    {
+        let spec_val = serde_json::from_str::<serde_json::Value>(spec_json).unwrap_or_default();
+        let n_zeta = spec_val["n_zeta"].as_u64().unwrap_or(2) as usize;
+        let n_pol = spec_val["n_polarization"].as_u64().unwrap_or(1) as usize;
+        let size_label = mandacaru_basis::nao::zeta_size_label(n_zeta, n_pol);
+        let grid_opts = mandacaru_basis::GridOptions::parse(&spec_val).unwrap_or_default();
+        let bmeta = PyDict::new(py);
+        bmeta.set_item("name", "NAO")?;
+        bmeta.set_item("size", size_label)?;
+        bmeta.set_item(
+            "integration_level",
+            spec_val["integration_level"].as_u64().unwrap_or(1),
+        )?;
+        bmeta.set_item("radial_grid", grid_opts.radial_grid.as_str())?;
+        bmeta.set_item("angular_pruning", grid_opts.angular_pruning.as_str())?;
+        bmeta.set_item("partition", grid_opts.partition.as_str())?;
+        if let Some(rp) = grid_opts.radial_points {
+            bmeta.set_item("radial_points", rp)?;
+        }
+        if let Some(ad) = grid_opts.angular_degree {
+            bmeta.set_item("angular_degree", ad)?;
+        }
+        bmeta.set_item("m_orbitals", output.orbitals)?;
+        bmeta.set_item("n_points", output.grid_points)?;
+        bmeta.set_item("precision", precision)?;
+        bmeta.set_item(
+            "integration_grid",
+            "atom-centered (grid_spacing ignored for integration)",
+        )?;
+        out.set_item("basis_meta", bmeta)?;
+
+        let has_exact = problem.options.functional.eq_ignore_ascii_case("hf")
+            || mandacaru_models::functional(&problem.options.functional)
+                .map(|f| f.screened_exchange.is_some())
+                .unwrap_or(false);
+        let is_f64 = precision != "float32";
+        let spin_pol = problem.options.moment.is_some() || problem.options.free_moment;
+        let warm_started = !problem.options.guess.is_empty();
+        let scf_setup = PyDict::new(py);
+        scf_setup.set_item("functional", &problem.options.functional)?;
+        if spinor {
+            scf_setup.set_item("scf_eigensolver", "direct")?;
+            scf_setup.set_item("scf_mixer", "pulay-diis")?;
+            scf_setup.set_item(
+                "scf_initial_guess",
+                if warm_started { "warm-start" } else { "hcore" },
+            )?;
+            scf_setup.set_item("scf_preconditioner", "none")?;
+        } else {
+            let pol_in = mandacaru_models::scf_policy::CrystalScfPolicyInput {
+                algorithm: problem.options.algorithm.as_deref(),
+                eigensolver: problem.options.eigensolver.as_deref(),
+                initial_guess: problem.options.initial_guess.as_deref(),
+                preconditioner: problem.options.preconditioner.as_deref(),
+                kerker_q0: problem.options.kerker_q0,
+                resta_eps0: problem.options.resta_eps0,
+                mixing: problem.options.mixing,
+                spin_mixing: problem.options.spin_mixing,
+                history: problem.options.history,
+                level_shift: problem.options.level_shift,
+            };
+            if let Ok(p) = mandacaru_models::scf_policy::ResolvedCrystalScfPolicy::resolve(
+                &pol_in,
+                is_f64,
+                has_exact,
+                is_f64,
+                warm_started,
+                spin_pol,
+            ) {
+                scf_setup.set_item("scf_eigensolver", p.eigensolver.as_str())?;
+                scf_setup.set_item("scf_mixer", p.algorithm.log_label())?;
+                scf_setup.set_item("scf_initial_guess", p.initial_guess_label())?;
+                scf_setup.set_item("scf_preconditioner", p.preconditioner.describe())?;
+                if let Some(b) = p.reported_mixing {
+                    scf_setup.set_item("scf_mixing", format!("{b:.3}"))?;
+                }
+                if let Some(sb) = p.reported_spin_mixing {
+                    scf_setup.set_item("scf_spin_mixing", format!("{sb:.3}"))?;
+                }
+                if let Some(sh) = p.level_shift {
+                    scf_setup.set_item("scf_level_shift_Ha", format!("{sh:.3}"))?;
+                }
+            }
+        }
+        let m_arr = problem.options.mesh;
+        scf_setup.set_item(
+            "mesh",
+            format!("({}, {}, {})", m_arr[0], m_arr[1], m_arr[2]),
+        )?;
+        scf_setup.set_item("nk_full", output.kpoints.len())?;
+        scf_setup.set_item("nk_ibz", output.irreducible_kpoints.len())?;
+        scf_setup.set_item("symmetry_operations", output.symmetry_operations)?;
+        scf_setup.set_item("n_points", output.grid_points)?;
+        scf_setup.set_item("m_orbitals", output.orbitals)?;
+        scf_setup.set_item(
+            "bloch_memory_mib",
+            format!("{:.3}", output.bloch_memory_mib),
+        )?;
+        scf_setup.set_item(
+            "compute_device",
+            match ctx.device() {
+                Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
+                None => ctx.device_report(),
+            },
+        )?;
+        out.set_item("scf_setup", scf_setup)?;
+    }
     out.set_item("kinetic_hartree", output.kinetic)?;
     out.set_item("electron_nuclear_hartree", output.electron_nuclear)?;
     out.set_item("hartree_hartree", output.hartree)?;
@@ -2621,7 +2730,7 @@ fn paw_nao_crystal_refusals(
 
 /// The SCF of a periodic `PAW-NAO` crystal on the atom-centered grid (float64 only).
 #[pyfunction]
-#[pyo3(signature = (context, numbers, positions, cell, dataset_paths, atoms_species, recipes_json, integration_level, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, free_moment = false, atomic_units = true, pbc = [true; 3], mixing = None, history = None, kerker_q0 = None, preconditioner = None, resta_eps0 = None))]
+#[pyo3(signature = (context, numbers, positions, cell, dataset_paths, atoms_species, recipes_json, integration_level, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, free_moment = false, atomic_units = true, pbc = [true; 3], mixing = None, spin_mixing = None, history = None, algorithm = None, kerker_q0 = None, eigensolver = None, level_shift = None, initial_guess = None, preconditioner = None, resta_eps0 = None))]
 #[allow(clippy::too_many_arguments)]
 fn paw_nao_crystal<'py>(
     context: PyRef<'_, PyContext>,
@@ -2652,8 +2761,13 @@ fn paw_nao_crystal<'py>(
     atomic_units: bool,
     pbc: [bool; 3],
     mixing: Option<f64>,
+    spin_mixing: Option<f64>,
     history: Option<usize>,
+    algorithm: Option<String>,
     kerker_q0: Option<f64>,
+    eigensolver: Option<String>,
+    level_shift: Option<f64>,
+    initial_guess: Option<String>,
     preconditioner: Option<String>,
     resta_eps0: Option<f64>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -2713,8 +2827,13 @@ fn paw_nao_crystal<'py>(
         starts: moments.unwrap_or_default(),
         free_moment,
         mixing,
+        spin_mixing,
         history,
+        algorithm,
         kerker_q0,
+        eigensolver,
+        level_shift,
+        initial_guess,
         preconditioner,
         resta_eps0,
         ..Options::default()
@@ -2781,6 +2900,71 @@ fn paw_nao_crystal<'py>(
         scf_rows.append(item)?;
     }
     out.set_item("scf_iterations", scf_rows)?;
+    // Resolved [BASIS] and [SCF SETUP] metadata from Rust's canonical policy.
+    {
+        let bmeta = PyDict::new(py);
+        bmeta.set_item("name", "PAW-NAO")?;
+        bmeta.set_item("integration_level", usize::from(integration_level))?;
+        bmeta.set_item("m_orbitals", output.orbitals)?;
+        bmeta.set_item("n_points", output.grid_points)?;
+        bmeta.set_item("precision", precision)?;
+        bmeta.set_item(
+            "integration_grid",
+            "atom-centered (grid_spacing ignored for integration)",
+        )?;
+        out.set_item("basis_meta", bmeta)?;
+
+        let pol_in = mandacaru_models::scf_policy::CrystalScfPolicyInput {
+            algorithm: options.algorithm.as_deref(),
+            eigensolver: options.eigensolver.as_deref(),
+            initial_guess: options.initial_guess.as_deref(),
+            preconditioner: options.preconditioner.as_deref(),
+            kerker_q0: options.kerker_q0,
+            resta_eps0: options.resta_eps0,
+            mixing: options.mixing,
+            spin_mixing: options.spin_mixing,
+            history: options.history,
+            level_shift: options.level_shift,
+        };
+        let scf_setup = PyDict::new(py);
+        scf_setup.set_item("functional", &options.functional)?;
+        if let Ok(p) = mandacaru_models::scf_policy::ResolvedCrystalScfPolicy::resolve(
+            &pol_in,
+            true,
+            false,
+            false,
+            false,
+            spins == 2,
+        ) {
+            scf_setup.set_item("scf_eigensolver", p.eigensolver.as_str())?;
+            scf_setup.set_item("scf_mixer", p.algorithm.log_label())?;
+            scf_setup.set_item("scf_initial_guess", "superposed-density")?;
+            scf_setup.set_item("scf_preconditioner", p.preconditioner.describe())?;
+            if let Some(b) = p.reported_mixing {
+                scf_setup.set_item("scf_mixing", format!("{b:.3}"))?;
+            }
+            if let Some(sb) = p.reported_spin_mixing {
+                scf_setup.set_item("scf_spin_mixing", format!("{sb:.3}"))?;
+            }
+            if let Some(sh) = p.level_shift {
+                scf_setup.set_item("scf_level_shift_Ha", format!("{sh:.3}"))?;
+            }
+        }
+        scf_setup.set_item("mesh", format!("({}, {}, {})", mesh[0], mesh[1], mesh[2]))?;
+        scf_setup.set_item("nk_full", output.kpoints.len())?;
+        scf_setup.set_item("nk_ibz", output.irreducible_kpoints.len())?;
+        scf_setup.set_item("symmetry_operations", output.symmetry_operations)?;
+        scf_setup.set_item("n_points", output.grid_points)?;
+        scf_setup.set_item("m_orbitals", output.orbitals)?;
+        scf_setup.set_item(
+            "compute_device",
+            match ctx.device() {
+                Some(dev) => format!("GPU ({}, {})", dev.name(), dev.backend()),
+                None => ctx.device_report(),
+            },
+        )?;
+        out.set_item("scf_setup", scf_setup)?;
+    }
     out.set_item("kinetic_hartree", output.kinetic)?;
     out.set_item("electron_nuclear_hartree", output.electron_nuclear)?;
     out.set_item("hartree_hartree", output.hartree)?;
@@ -2791,9 +2975,9 @@ fn paw_nao_crystal<'py>(
     out.set_item("exact_exchange_hartree", 0.0_f64)?;
     out.set_item("hubbard_energy_hartree", 0.0_f64)?;
     out.set_item("grid_electrons", output.grid_electrons)?;
-    out.set_item("atomic_charges", Vec::<f64>::new())?;
-    out.set_item("mulliken_charges", Vec::<f64>::new())?;
-    out.set_item("mulliken_spin", Vec::<f64>::new())?;
+    out.set_item("atomic_charges", output.atomic_charges)?;
+    out.set_item("mulliken_charges", output.mulliken_charges)?;
+    out.set_item("mulliken_spin", output.mulliken_spin)?;
     out.set_item("fermi_hartree", output.fermi)?;
     out.set_item("eigenvalues_hartree", output.eigenvalues)?;
     out.set_item(

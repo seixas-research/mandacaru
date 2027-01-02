@@ -35,6 +35,22 @@ pub const DEFAULT_ENERGY_SHIFT_EV: f64 = 0.01;
 /// Minimum atomic number at which `relativity = "auto"` activates scalar-relativistic
 /// atomic ZORA (fifth row of the periodic table and heavier: Rb and above).
 pub const AUTO_RELATIVITY_MIN_Z: u8 = 37;
+
+/// Single-source-of-truth human-readable basis size label for `(n_zeta, n_polarization)`
+/// (e.g. `(1, 0) -> "SZ"`, `(2, 1) -> "DZP"`, `(3, 2) -> "TZ2P"`).
+pub fn zeta_size_label(n_zeta: usize, n_polarization: usize) -> String {
+    let zeta = match n_zeta {
+        1 => "SZ",
+        2 => "DZ",
+        3 => "TZ",
+        _ => "QZ",
+    };
+    match n_polarization {
+        0 => zeta.to_string(),
+        1 => format!("{zeta}P"),
+        n => format!("{zeta}{n}P"),
+    }
+}
 const MIN_ENERGY_SHIFT_EV: f64 = 1e-3;
 const SHIFT_RADIUS_TOL_BOHR: f64 = 1e-4;
 struct Function {

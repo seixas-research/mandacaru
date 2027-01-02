@@ -185,15 +185,11 @@ def write_performance(driver, result, wall_time_s, *, solver_ran):
 def _write_scf(log, driver, result, *, skip_iterations=False, scf_clock_times=()):
     """``[SCF SETUP]`` and ``[SCF ITERATIONS]`` from the native SCF's saved history."""
     snapshot = driver.native_reference.snapshot() if result._problem is not None else result._raw
-    setup = dict(_native.run_log_scf_setup(snapshot, driver._scf_options, "sap" if ((driver._basis_spec or {}).get("name") == "NAO" and driver._precision == "float64") else "hcore"))
-    setup.update({"compute_device": driver.context.compute_device()} | getattr(driver.native_reference, "raised_thresholds", {}))
+    guess = "sap" if ((driver._basis_spec or {}).get("name") == "NAO" and driver._precision == "float64") else "hcore"
+    setup = dict(_native.run_log_scf_setup(snapshot, driver._scf_options, guess)) | {"compute_device": driver.context.compute_device()} | getattr(driver.native_reference, "raised_thresholds", {})
     log.write_block("SCF SETUP", setup)
     if not skip_iterations:
-        log.write_scf_iterations(
-            _native.run_log_scf_rows(snapshot, result.energy_unit),
-            result.energy_unit,
-            clock_times=scf_clock_times,
-        )
+        log.write_scf_iterations(_native.run_log_scf_rows(snapshot, result.energy_unit), result.energy_unit, clock_times=scf_clock_times)
 
 
 def _write_active_space(log, driver, result):
@@ -324,7 +320,7 @@ def write_quantum_preface(driver, reference, geometry):
                 spin_orbit=bool(driver._has_spin_orbit_dataset(geometry)), context=driver.context))
         if geometry is not None and driver.native_reference is not None:
             snapshot = driver.native_reference.snapshot()
-            log.write_block("SCF SETUP", {**_native.run_log_scf_setup(snapshot, driver._scf_options, "sap" if ((driver._basis_spec or {}).get("name") == "NAO" and driver._precision == "float64") else "hcore"), **getattr(driver.native_reference, "raised_thresholds", {})})
+            log.write_block("SCF SETUP", {**_native.run_log_scf_setup(snapshot, driver._scf_options, "sap" if ((driver._basis_spec or {}).get("name") == "NAO" and driver._precision == "float64") else "hcore"), "compute_device": driver.context.compute_device(), **getattr(driver.native_reference, "raised_thresholds", {})})
             log.write_scf_iterations(_native.run_log_scf_rows(snapshot, unit), unit)
         _write_unframed(log, driver)
         if driver._active_spec is not None and reference is not None:
@@ -368,58 +364,49 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
     targets = _targets(driver)
     if not targets:
         return
-    if driver._plane_waves is not None or isinstance(result, nao_crystal.NaoCrystalResult):
-        return (plane_waves if driver._plane_waves is not None else nao_crystal).write_log(
-            targets, driver, result, geometry, live_emitted=live_emitted,
-            header_written=header_written, scf_clock_times=scf_clock_times,
-        )
-    quantum = result._problem is not None
-    # A crystal has no register.
+    is_pw, is_nao_crys, quantum, crystal = driver._plane_waves is not None, isinstance(result, nao_crystal.NaoCrystalResult), result._problem is not None, getattr(result, "_crystal", None)
     with Logger(targets, n_qubits=driver.n_qubits if quantum else None, append=True if header_written else None, banner=not header_written, advance_step=not header_written) as log:
-        if not header_written and geometry is not None:
-            write_system(log, geometry)
+        if not header_written and geometry is not None: write_system(log, geometry)
         if not preface_written:
             if "BASIS" not in live_emitted:
-                log.write_basis(*basis_report(driver, geometry))
-            crystal = getattr(result, "_crystal", None)
-            log.write_electrons(_native.run_log_electrons(
-                result._problem, result._raw, result.periodic if crystal is not None else None,
-                driver.integrals if geometry is not None else None, model=result._model, unit=result.energy_unit,
-                grid_spacing=driver._grid_spacing, kinetic=driver._kinetic, loaded_two_body=driver._loaded_two_body,
-                two_body=(driver._two_body_representation, driver._two_body_truncation_ev) if driver._two_body_requested
-                else None, kpts=driver._kpts_spec["size"], charge=driver._charge, taper=driver._taper, mapping=driver._mapping))
-            if geometry is not None:
-                log.write_block("SYMMETRY", _native.symmetry_log_fields(
-                    geometry.native(), result._raw, result._problem, crystal, method=result.method,
-                    moments=geometry.magnetic_moments, moment_vectors=geometry.moment_vectors,
-                    unrestricted=bool(driver._unrestricted),
-                    spin_orbit=bool(result._raw.get("spinor") or driver._has_spin_orbit_dataset(geometry)), context=driver.context))
-            if geometry is not None and driver.native_reference is not None:
+                log.write_basis(dict(result._raw["basis_meta"])) if is_nao_crys else log.write_basis(*(plane_waves.basis_report(driver, geometry, result) if is_pw else basis_report(driver, geometry)))
+            if not is_pw and not is_nao_crys:
+                log.write_electrons(_native.run_log_electrons(
+                    result._problem, result._raw, result.periodic if crystal is not None else None, driver.integrals if geometry is not None else None,
+                    model=result._model, unit=result.energy_unit, grid_spacing=driver._grid_spacing, kinetic=driver._kinetic, loaded_two_body=driver._loaded_two_body,
+                    two_body=(driver._two_body_representation, driver._two_body_truncation_ev) if driver._two_body_requested else None,
+                    kpts=driver._kpts_spec["size"], charge=driver._charge, taper=driver._taper, mapping=driver._mapping))
+                if geometry is not None:
+                    log.write_block("SYMMETRY", _native.symmetry_log_fields(
+                        geometry.native(), result._raw, result._problem, crystal, method=result.method, moments=geometry.magnetic_moments, moment_vectors=geometry.moment_vectors,
+                        unrestricted=bool(driver._unrestricted), spin_orbit=bool(result._raw.get("spinor") or driver._has_spin_orbit_dataset(geometry)), context=driver.context))
+            if is_pw or is_nao_crys:
+                src = result._raw["plane_wave_basis"] if is_pw else result._raw
+                if "SCF SETUP" not in live_emitted: log.write_block("SCF SETUP", dict(src["scf_setup"]))
+                if "SCF ITERATIONS" not in live_emitted and src.get("scf_iterations"):
+                    log.write_scf_iterations(src["scf_iterations"], result.energy_unit, energy_name="free_energy", clock_times=scf_clock_times)
+            elif geometry is not None and driver.native_reference is not None:
                 _write_scf(log, driver, result, skip_iterations="SCF ITERATIONS" in live_emitted, scf_clock_times=scf_clock_times)
             elif crystal is not None:
-                log.write_block("SCF SETUP", _native.run_log_crystal_scf_setup(result.periodic))
+                if "SCF SETUP" not in live_emitted: log.write_block("SCF SETUP", _native.run_log_crystal_scf_setup(result.periodic))
                 if "SCF ITERATIONS" not in live_emitted:
-                    log.write_scf_iterations(_native.run_log_crystal_scf_rows(result.periodic, result.energy_unit),
-                                             result.energy_unit, energy_name="free_energy", clock_times=scf_clock_times)
+                    log.write_scf_iterations(_native.run_log_crystal_scf_rows(result.periodic, result.energy_unit), result.energy_unit, energy_name="free_energy", clock_times=scf_clock_times)
             _write_unframed(log, driver)
-            if driver._active_spec is not None and result._reference is not None:
-                _write_active_space(log, driver, result)
-            if quantum and driver._embedded is not None:
-                log.write_tabled("EMBEDDING", *_native.run_log_embedding(driver._embedded, result.energy_unit))
+            if driver._active_spec is not None and result._reference is not None: _write_active_space(log, driver, result)
+            if quantum and driver._embedded is not None: log.write_tabled("EMBEDDING", *_native.run_log_embedding(driver._embedded, result.energy_unit))
         if quantum:
             _write_variational(log, driver, result, log_expressivity, live_emitted=live_emitted, preface_written=preface_written)
         else:
-            dh = result.double_hybrid
             u = result.energy_unit
-            dh_fields = ({} if dh is None else {
-                f"hybrid_scf_energy_{u}": dh["hybrid_scf_energy"],
-                f"mp2_correlation_{u}": dh["mp2_correlation"],
-                f"mp2_os_correlation_{u}": dh["mp2_os_correlation"],
-                f"mp2_ss_correlation_{u}": dh["mp2_ss_correlation"],
-                "mp2_scale": dh["mp2_scale"],
-                f"mp2_scaled_energy_{u}": dh["mp2_scaled_energy"],
-            })
-            log.write_block("SCF SUMMARY", {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_exact_exchange(driver.native_reference, u), **_native.run_log_hubbard(result._raw, u), **_native.run_log_sic(driver.native_reference, u), **_native.run_log_dispersion(result.dispersion, u)}, framed=True)
+            if is_pw:
+                summary = {"converged": result.success, "iterations": result._raw["plane_wave_basis"]["iterations"], f"energy_{u}": result.optimal_energy}
+            elif is_nao_crys:
+                summary = {"converged": result.success, "iterations": result._raw["n_iterations"], f"energy_{u}": result.optimal_energy, **({"multigrid_scf": result._raw["multigrid_scf"]} if result._raw.get("multigrid_scf") else {}), **_native.run_log_hubbard(result._raw, u), **_native.run_log_dispersion(result.dispersion, u)}
+            else:
+                dh = result.double_hybrid
+                dh_fields = {} if dh is None else {f"{k}_{u}" if k != "mp2_scale" else k: dh[k] for k in ("hybrid_scf_energy", "mp2_correlation", "mp2_os_correlation", "mp2_ss_correlation", "mp2_scale", "mp2_scaled_energy")}
+                summary = {"converged": result.success, "occupation": getattr(driver.native_reference, "occupation", None), **dh_fields, f"energy_{u}": result.optimal_energy, **result._raw.get("excited_state", {}), **_native.run_log_exact_exchange(driver.native_reference, u), **_native.run_log_hubbard(result._raw, u), **_native.run_log_sic(driver.native_reference, u), **_native.run_log_dispersion(result.dispersion, u)}
+            log.write_block("SCF SUMMARY", summary, framed=True)
             write_solvation(log, result)
             ef_opts = getattr(driver, "_electric_field_options", None) or {}
             ef_info = getattr(result.periodic, "electric_field_info", None) if crystal is not None else None
@@ -428,22 +415,12 @@ def write_calculation(driver, result, geometry, *, log_expressivity=False, live_
                 ef_fields = {"field_V_per_A": f"[{ef_vec[0]:.4f}, {ef_vec[1]:.4f}, {ef_vec[2]:.4f}]", "dipole_correction": bool(ef_opts.get("dipole_correction", False))}
                 if ef_info is not None:
                     dip = ef_info["dipole"]
-                    ef_fields["dipole_e_bohr"] = f"[{dip[0]:.6f}, {dip[1]:.6f}, {dip[2]:.6f}]"
-                    ef_fields["e_ext_ha"] = f"{ef_info['e_ext']:.8f}"
-                    ef_fields["e_dipole_ha"] = f"{ef_info['e_dipole']:.8f}"
+                    ef_fields.update({"dipole_e_bohr": f"[{dip[0]:.6f}, {dip[1]:.6f}, {dip[2]:.6f}]", "e_ext_ha": f"{ef_info['e_ext']:.8f}", "e_dipole_ha": f"{ef_info['e_dipole']:.8f}"})
                 log._emit("")
                 log.write_block("EXTERNAL ELECTRIC FIELD", ef_fields)
-            pc_map = driver.results.get("partial_charges")
-            if pc_map and geometry is not None:
+            if (pc_map := driver.results.get("partial_charges")) and geometry is not None:
                 from ase.data import chemical_symbols
-
                 syms = [chemical_symbols[z] for z in geometry.numbers]
-                pc_fields = {}
-                for m_name, pc in pc_map.items():
-                    pc_fields[f"{m_name}_net_charge_e"] = f"{pc['net_charge']:+.6f}"
-                    for i, sym in enumerate(syms):
-                        mag = pc.get("magnetic_moments")
-                        mag_str = f" m={mag[i]:+.4f}" if mag is not None else ""
-                        pc_fields[f"{m_name}_{i}_{sym}"] = f"q={pc['charges'][i]:+.6f}{mag_str}"
+                pc_fields = {k: v for m_name, pc in pc_map.items() for k, v in [(f"{m_name}_net_charge_e", f"{pc['net_charge']:+.6f}"), *((f"{m_name}_{i}_{s}", f"q={pc['charges'][i]:+.6f}" + (f" m={pc['magnetic_moments'][i]:+.4f}" if pc.get("magnetic_moments") is not None else "")) for i, s in enumerate(syms))]}
                 log._emit("")
                 log.write_block("ATOMIC PARTIAL CHARGES", pc_fields)

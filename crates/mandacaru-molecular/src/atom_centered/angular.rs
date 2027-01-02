@@ -250,7 +250,14 @@ pub fn shell_degree(
                         if level_degree <= 23 {
                             29
                         } else if level_degree <= 29 {
-                            47
+                            // Heavy periodic elements (Z > 10, e.g. Au) converge to <0.7 meV/at
+                            // angular error and 0.80 meV/at egg-box at Lebedev-41 (590 pts); keep
+                            // 47 (770 pts) for short-bond light covalent SSF crystals (Z <= 10).
+                            if z > 10 {
+                                41
+                            } else {
+                                47
+                            }
                         } else {
                             59
                         }
