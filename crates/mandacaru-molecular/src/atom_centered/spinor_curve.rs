@@ -4,11 +4,11 @@
 //! their first derivative ([`SpinorXcKernel::first_fields`]) and the `t^2` coefficient
 //! ([`SpinorXcKernel::second_fields`]); the fields of `D + t change` to second order are
 //! `ground + t first + t^2 second`.
-use super::engine::{column_scaled, Engine};
+use super::engine::Engine;
 use super::kernel::{fields_at, SpinorXcKernel};
 use super::spinor::XcFields;
 use crate::invalid;
-use mandacaru_math::{gemm::real_product, Result};
+use mandacaru_math::Result;
 use mandacaru_models::{grid_xc::GridReal, noncollinear_gga::Partials};
 use nalgebra::DMatrix;
 
@@ -124,26 +124,22 @@ impl<R: GridReal> SpinorXcKernel<R> {
         engine: &Engine<R>,
         fields: &XcFields<R>,
     ) -> Vec<DMatrix<R>> {
-        let weighted = |f: &[R]| -> Vec<R> {
-            f.iter()
-                .zip(&engine.grid.weight)
-                .map(|(v, w)| *v * *w)
-                .collect()
-        };
-        (0..4)
+        let sc: Vec<Option<&[R]>> = (0..4)
+            .map(|c| Some(fields.potential[c].as_slice()))
+            .collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..4)
             .map(|c| {
-                let mut v = engine.matrix_of(&fields.potential[c]);
-                if self.gradient {
-                    for i in 0..3 {
-                        let part = real_product(
-                            &column_scaled(&engine.phi, &weighted(&fields.flux[c][i])),
-                            &engine.dphi[i].transpose(),
-                        );
-                        v += &part + part.transpose();
-                    }
-                }
-                v
+                self.gradient.then(|| {
+                    [
+                        fields.flux[c][0].as_slice(),
+                        fields.flux[c][1].as_slice(),
+                        fields.flux[c][2].as_slice(),
+                    ]
+                })
             })
-            .collect()
+            .collect();
+        engine
+            .accumulate_weighted_matrices(None, &engine.grid.weight, &sc, &vc, &[], &[])
+            .0
     }
 }

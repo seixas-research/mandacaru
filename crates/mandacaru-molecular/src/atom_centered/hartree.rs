@@ -375,12 +375,15 @@ fn solve_radial<R: Real>(
                     let l = lm.isqrt();
                     for k in 0..nr {
                         let mut sum = R::ZERO;
-                        let base = atom.first + k * na;
-                        for a in 0..na {
-                            sum += weights[a]
-                                * grid.cell[base + a]
-                                * rho[b * n + base + a]
-                                * ylm[a * nlm + lm];
+                        let sh = atom.shells[k].clone();
+                        if !sh.is_empty()
+                            && l <= sphere.degree_of_dir(grid.direction[sh.start] as usize)
+                        {
+                            for p in sh {
+                                let d = grid.direction[p] as usize;
+                                sum +=
+                                    weights[d] * grid.cell[p] * rho[b * n + p] * ylm[d * nlm + lm];
+                            }
                         }
                         component[k] = sum;
                     }
@@ -416,6 +419,156 @@ pub fn potentials<R: Real>(
 }
 
 /// [`potentials`] for the short-range interaction `erfc(w r) / r` when `screened` is given.
+/// Exact asymptotic exterior multipole table for an atom's radial potentials: beyond
+/// `r_asymp` (node `k_asymp`), `v_{lm}(r) = v_{lm}(r_k) * (r_k / r)^{l+1}` to `< 1e-13`, so
+/// both potential and field evaluations skip cubic-spline interpolation and truncate spherical
+/// harmonics dynamically at `l_eff(d)`.
+struct AsympTable {
+    radius: Vec<Option<(f64, usize)>>,
+    bound: Vec<Vec<f64>>,
+}
+
+fn build_asymp_table<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    potential: &[Vec<R>],
+    nb: usize,
+    screened: Option<&Screened<R>>,
+) -> AsympTable {
+    let nlm = count(lmax);
+    let mut radius = Vec::with_capacity(grid.atoms.len());
+    let mut bound = Vec::with_capacity(grid.atoms.len());
+    for (ia, atom) in grid.atoms.iter().enumerate() {
+        let nr = atom.radial.len();
+        let radii = &atom.radial.r;
+        let r_last = radii[nr - 1];
+        let mut l_bound = vec![0.0_f64; lmax + 1];
+        if screened.is_none() && nr > 4 {
+            let rows = nlm * nr;
+            let mut k_asymp = 1usize;
+            for b in 0..nb {
+                let v = &potential[ia][b * rows..(b + 1) * rows];
+                let last_row = &v[(nr - 1) * nlm..nr * nlm];
+                for lm in 0..nlm {
+                    let l = lm.isqrt();
+                    let v_last = last_row[lm].report();
+                    let mut k_first = nr - 1;
+                    while k_first > k_asymp {
+                        let rk = radii[k_first - 1];
+                        let v_exact = v_last * (r_last / rk).powi(l as i32 + 1);
+                        let v_num = v[(k_first - 1) * nlm + lm].report();
+                        if !v_exact.is_finite()
+                            || (v_num - v_exact).abs() > 1e-13 * v_num.abs().max(1e-15)
+                        {
+                            break;
+                        }
+                        k_first -= 1;
+                    }
+                    if k_first > k_asymp {
+                        k_asymp = k_first;
+                    }
+                }
+            }
+            let k_safe = (k_asymp + 1).min(nr - 1);
+            let r_safe = radii[k_safe];
+            for b in 0..nb {
+                let v = &potential[ia][b * rows..(b + 1) * rows];
+                let row = &v[k_safe * nlm..(k_safe + 1) * nlm];
+                for lm in 0..nlm {
+                    let l = lm.isqrt();
+                    l_bound[l] = l_bound[l].max(row[lm].report().abs());
+                }
+            }
+            radius.push(Some((r_safe, k_safe)));
+        } else {
+            radius.push(None);
+        }
+        bound.push(l_bound);
+    }
+    AsympTable { radius, bound }
+}
+
+/// Evaluate atom `ia`'s contribution to `nb` potentials at grid point `g`, using exact exterior
+/// multipole decay with dynamic `l_eff(d)` when `d >= r_asymp` (skipping splines and high-`l`
+/// harmonics to `< 1e-13` error).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn add_atom_potentials<R: Real>(
+    grid: &Grid<R>,
+    lmax: usize,
+    nlm: usize,
+    ia: usize,
+    g: usize,
+    idx: usize,
+    nb: usize,
+    blen: usize,
+    local_i: usize,
+    radial_v: &[R],
+    map: Option<&PointMap<R>>,
+    asymp: &AsympTable,
+    harmonic: &mut [R],
+    value: &mut [R],
+    result: &mut [R],
+) {
+    let atom = &grid.atoms[ia];
+    let nr = atom.radial.len();
+    let rows = nr * nlm;
+    if map.is_none() {
+        if let Some((r_asymp, k_asymp)) = asymp.radius[ia] {
+            let delta: [f64; 3] = std::array::from_fn(|k| grid.points[g][k] - atom.center[k]);
+            let d2 = delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2];
+            if d2 >= r_asymp * r_asymp {
+                let d = d2.sqrt();
+                let u = delta.map(|c| R::constant(c / d));
+                let ratio_f64 = atom.radial.r[k_asymp] / d;
+                let bounds = &asymp.bound[ia];
+                let mut l_eff = 0usize;
+                let mut r_pow = ratio_f64;
+                for (l, &vl) in bounds.iter().enumerate() {
+                    if vl * r_pow > 1e-14 {
+                        l_eff = l;
+                    }
+                    r_pow *= ratio_f64;
+                }
+                harmonics(l_eff, u, harmonic);
+                let ratio = R::constant(ratio_f64);
+                let mut pows = [R::ONE; 20];
+                let mut cur = ratio;
+                for p in pows.iter_mut().take(l_eff + 1) {
+                    *p = cur;
+                    cur *= ratio;
+                }
+                let base_row = k_asymp * nlm;
+                for b in 0..nb {
+                    let v = &radial_v[b * rows + base_row..b * rows + base_row + nlm];
+                    let mut sum = R::ZERO;
+                    for l in 0..=l_eff {
+                        let p_l = pows[l];
+                        let mut shell_sum = R::ZERO;
+                        for lm in (l * l)..((l + 1) * (l + 1)) {
+                            shell_sum += harmonic[lm] * v[lm];
+                        }
+                        sum += p_l * shell_sum;
+                    }
+                    result[b * blen + local_i] += sum;
+                }
+                return;
+            }
+        }
+    }
+    let (site, y) = match map {
+        Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, harmonic)),
+        None => {
+            let (site, _) = locate(grid, ia, g, lmax, &grid.nodes[ia], harmonic);
+            (site, &*harmonic)
+        }
+    };
+    for b in 0..nb {
+        values_at(&radial_v[b * rows..(b + 1) * rows], nlm, &site, value);
+        result[b * blen + local_i] += contract(y, value);
+    }
+}
+
 pub fn potentials_with<R: Real>(
     grid: &Grid<R>,
     lmax: usize,
@@ -431,31 +584,36 @@ pub fn potentials_with<R: Real>(
     let nlm = count(lmax);
     let radial_potential = solve_radial(grid, lmax, rho, nb, screened);
     let map = point_map(grid, lmax);
+    let asymp = build_asymp_table(grid, lmax, &radial_potential, nb, screened);
     let chunk = 128;
     let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
         .into_par_iter()
         .map(|block| {
             let start = block * chunk;
             let end = (start + chunk).min(n);
-            let mut result = vec![R::ZERO; nb * (end - start)];
+            let blen = end - start;
+            let mut result = vec![R::ZERO; nb * blen];
             let mut harmonic = vec![R::ZERO; nlm];
             let mut value = vec![R::ZERO; nlm];
             for g in start..end {
-                for (ia, atom) in grid.atoms.iter().enumerate() {
-                    let (site, y) = match map {
-                        Some(map) => (map.site(ia, g), map.harmonics(ia, g, &mut harmonic)),
-                        None => {
-                            let (site, _) =
-                                locate(grid, ia, g, lmax, &grid.nodes[ia], &mut harmonic);
-                            (site, harmonic.as_slice())
-                        }
-                    };
-                    let nr = atom.radial.len();
-                    let v = &radial_potential[ia];
-                    for b in 0..nb {
-                        values_at(&v[b * nr * nlm..(b + 1) * nr * nlm], nlm, &site, &mut value);
-                        result[b * (end - start) + (g - start)] += contract(y, &value);
-                    }
+                for ia in 0..grid.atoms.len() {
+                    add_atom_potentials(
+                        grid,
+                        lmax,
+                        nlm,
+                        ia,
+                        g,
+                        g,
+                        nb,
+                        blen,
+                        g - start,
+                        &radial_potential[ia],
+                        map,
+                        &asymp,
+                        &mut harmonic,
+                        &mut value,
+                        &mut result,
+                    );
                 }
             }
             result
@@ -524,10 +682,14 @@ impl<R: Real> AtomFields<R> {
     /// Builds [`AtomFields`] and simultaneously evaluates the Hartree potential `v_h` of `rho`
     /// from the same single `solve_radial` call (used by analytic forces to avoid solving the
     /// radial Poisson equations twice).
-    pub(super) fn new_with_potential(
+    /// Builds [`AtomFields`] and simultaneously evaluates the Hartree potential `v_h` of `rho`
+    /// from the same single `solve_radial` call, evaluating `v_h` only at `subset` when provided
+    /// (writing zeros elsewhere, since wedge force sweeps only read `subset`).
+    pub(super) fn new_with_potential_at(
         grid: &Grid<R>,
         lmax: usize,
         rho: &[R],
+        subset: Option<&[usize]>,
         screened: Option<&Screened<R>>,
     ) -> Result<(Self, Vec<R>)> {
         let n = grid.len();
@@ -536,40 +698,72 @@ impl<R: Real> AtomFields<R> {
         }
         let radial_potential = solve_radial(grid, lmax, rho, 1, screened);
         let nlm = count(lmax);
-        let map = point_map(grid, lmax);
+        let asymp = build_asymp_table(grid, lmax, &radial_potential, 1, screened);
+        let map = match subset {
+            Some(pts) => wedge_point_map(grid, lmax, pts),
+            None => point_map(grid, lmax),
+        };
+        let np = subset.map_or(n, <[usize]>::len);
         let chunk = 128;
-        let blocks: Vec<Vec<R>> = (0..n.div_ceil(chunk))
+        let blocks: Vec<Vec<R>> = (0..np.div_ceil(chunk))
             .into_par_iter()
             .map(|block| {
                 let start = block * chunk;
-                let end = (start + chunk).min(n);
-                let mut result = vec![R::ZERO; end - start];
+                let end = (start + chunk).min(np);
+                let blen = end - start;
+                let mut result = vec![R::ZERO; blen];
                 let mut harmonic = vec![R::ZERO; nlm];
                 let mut value = vec![R::ZERO; nlm];
-                for g in start..end {
-                    for (ia, _atom) in grid.atoms.iter().enumerate() {
-                        let (site, y) = match map {
-                            Some(map) => (map.site(ia, g), map.harmonics(ia, g, &mut harmonic)),
-                            None => {
-                                let (site, _) =
-                                    locate(grid, ia, g, lmax, &grid.nodes[ia], &mut harmonic);
-                                (site, harmonic.as_slice())
-                            }
-                        };
-                        values_at(&radial_potential[ia], nlm, &site, &mut value);
-                        result[g - start] += contract(y, &value);
+                for local_i in 0..blen {
+                    let idx = start + local_i;
+                    let g = subset.map_or(idx, |pts| pts[idx]);
+                    for ia in 0..grid.atoms.len() {
+                        add_atom_potentials(
+                            grid,
+                            lmax,
+                            nlm,
+                            ia,
+                            g,
+                            idx,
+                            1,
+                            blen,
+                            local_i,
+                            &radial_potential[ia],
+                            map,
+                            &asymp,
+                            &mut harmonic,
+                            &mut value,
+                            &mut result,
+                        );
                     }
                 }
                 result
             })
             .collect();
         let mut pot = vec![R::ZERO; n];
-        for (block, result) in blocks.iter().enumerate() {
-            let start = block * chunk;
-            let len = (start + chunk).min(n) - start;
-            pot[start..start + len].copy_from_slice(&result[..len]);
+        match subset {
+            None => {
+                for (block, result) in blocks.iter().enumerate() {
+                    let start = block * chunk;
+                    let len = (start + chunk).min(n) - start;
+                    pot[start..start + len].copy_from_slice(&result[..len]);
+                }
+            }
+            Some(pts) => {
+                for (block, result) in blocks.iter().enumerate() {
+                    let start = block * chunk;
+                    for (local_i, &v) in result.iter().enumerate() {
+                        pot[pts[start + local_i]] = v;
+                    }
+                }
+            }
         }
-        let fields = Self::from_radial(grid, lmax, radial_potential, 1, screened);
+        let fields = Self {
+            potential: radial_potential,
+            asymp_radius: asymp.radius,
+            asymp_bound: asymp.bound,
+            lmax,
+        };
         Ok((fields, pot))
     }
 
@@ -595,51 +789,11 @@ impl<R: Real> AtomFields<R> {
         nb: usize,
         screened: Option<&Screened<R>>,
     ) -> Self {
-        let nlm = count(lmax);
-        let mut asymp_radius = Vec::with_capacity(grid.atoms.len());
-        let mut asymp_bound = Vec::with_capacity(grid.atoms.len());
-        for (ia, atom) in grid.atoms.iter().enumerate() {
-            let nr = atom.radial.len();
-            let radii = &atom.radial.r;
-            let r_last = radii[nr - 1];
-            let mut l_bound = vec![0.0_f64; lmax + 1];
-            if screened.is_none() && nr > 4 {
-                let rows = nlm * nr;
-                let mut k_asymp = 1usize;
-                for b in 0..nb {
-                    let v = &potential[ia][b * rows..(b + 1) * rows];
-                    let last_row = &v[(nr - 1) * nlm..nr * nlm];
-                    for lm in 0..nlm {
-                        let l = lm.isqrt();
-                        let q_lm = last_row[lm].report() * r_last.powi(l as i32 + 1);
-                        l_bound[l] = l_bound[l].max(q_lm.abs());
-                        let tol = 1e-13 * q_lm.abs().max(1e-15);
-                        let mut k_first = nr - 1;
-                        while k_first > k_asymp {
-                            let rk = radii[k_first - 1];
-                            let v_exact = q_lm / rk.powi(l as i32 + 1);
-                            let v_num = v[(k_first - 1) * nlm + lm].report();
-                            if (v_num - v_exact).abs() > tol * (1.0 + v_exact.abs()) {
-                                break;
-                            }
-                            k_first -= 1;
-                        }
-                        if k_first > k_asymp {
-                            k_asymp = k_first;
-                        }
-                    }
-                }
-                let k_safe = (k_asymp + 1).min(nr - 1);
-                asymp_radius.push(Some((radii[k_safe], k_safe)));
-            } else {
-                asymp_radius.push(None);
-            }
-            asymp_bound.push(l_bound);
-        }
+        let asymp = build_asymp_table(grid, lmax, &potential, nb, screened);
         Self {
             potential,
-            asymp_radius,
-            asymp_bound,
+            asymp_radius: asymp.radius,
+            asymp_bound: asymp.bound,
             lmax,
         }
     }
@@ -697,18 +851,19 @@ impl<R: Real> AtomFields<R> {
             if d >= r_asymp {
                 // Exact exterior multipole power law `v_{lm}(d) = v_{lm}(r_k) * (r_k / d)^{l+1}`
                 // truncated dynamically at `l_eff` where `(l+1) * |Q_l| / d^{l+2} < 1e-13`.
+                let ratio_f64 = atom.radial.r[k_asymp] / d_safe;
                 let bounds = &self.asymp_bound[ia];
                 let mut l_eff = 0usize;
-                let mut d_pow = d_safe * d_safe;
-                for (l, &ql) in bounds.iter().enumerate() {
-                    if (l + 1) as f64 * ql > 1e-13 * d_pow {
+                let mut r_pow = ratio_f64;
+                for (l, &vl) in bounds.iter().enumerate() {
+                    if (l + 1) as f64 * vl * r_pow > 1e-13 * d_safe {
                         l_eff = l;
                     }
-                    d_pow *= d_safe;
+                    r_pow *= ratio_f64;
                 }
                 let nlm_eff = count(l_eff);
                 crate::atom_centered::angular::harmonics_with_gradient(l_eff, u, y, dy);
-                let ratio = R::constant(atom.radial.r[k_asymp] / d_safe);
+                let ratio = R::constant(ratio_f64);
                 let mut pows = [R::ONE; 20];
                 let mut cur = ratio;
                 for p in pows.iter_mut().take(l_eff + 1) {
@@ -995,6 +1150,7 @@ pub fn potentials_subset_with<R: Real>(
     let nlm = count(lmax);
     let radial_potential = solve_radial(grid, lmax, rho, nb, screened);
     let map = wedge_point_map(grid, lmax, subset);
+    let asymp = build_asymp_table(grid, lmax, &radial_potential, nb, screened);
     let ns = subset.len();
     let chunk = 128;
     let blocks: Vec<Vec<R>> = (0..ns.div_ceil(chunk))
@@ -1008,20 +1164,24 @@ pub fn potentials_subset_with<R: Real>(
             let mut value = vec![R::ZERO; nlm];
             for (i, &g) in subset[start..end].iter().enumerate() {
                 let idx = start + i;
-                for (ia, atom) in grid.atoms.iter().enumerate() {
-                    let nr = atom.radial.len();
-                    let (site, y) = match map {
-                        Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, &mut y_buf)),
-                        None => {
-                            let (site, _) = locate(grid, ia, g, lmax, &grid.nodes[ia], &mut y_buf);
-                            (site, y_buf.as_slice())
-                        }
-                    };
-                    let v = &radial_potential[ia];
-                    for b in 0..nb {
-                        values_at(&v[b * nr * nlm..(b + 1) * nr * nlm], nlm, &site, &mut value);
-                        result[b * blen + i] += contract(y, &value);
-                    }
+                for ia in 0..grid.atoms.len() {
+                    add_atom_potentials(
+                        grid,
+                        lmax,
+                        nlm,
+                        ia,
+                        g,
+                        idx,
+                        nb,
+                        blen,
+                        i,
+                        &radial_potential[ia],
+                        map,
+                        &asymp,
+                        &mut y_buf,
+                        &mut value,
+                        &mut result,
+                    );
                 }
             }
             result
@@ -1112,11 +1272,10 @@ impl<R: Real> PointMap<R> {
     }
 }
 
-/// RAM cap (bytes) for keeping a molecular [`PointMap`] resident in RAM before spilling to disk.
+/// RAM cap (bytes) for keeping a molecular [`PointMap`] resident in RAM. Above this cap
+/// `PointMap` is skipped so callers recompute spherical harmonics in registers (`locate()`)
+/// rather than issuing millions of small random `pread` syscalls to a disk spill file.
 const MAP_RAM_CAP: usize = 64 << 20;
-
-/// Disk cap (bytes) for spilling a large molecular [`PointMap`] to an RAII temporary scratch file.
-const MAP_DISK_CAP: usize = 2usize << 30;
 
 fn build_point_map<R: Real>(
     grid: &Grid<R>,
@@ -1128,7 +1287,7 @@ fn build_point_map<R: Real>(
     let n_atoms = grid.atoms.len();
     let total_floats = n_atoms.checked_mul(n_pts)?.checked_mul(nlm)?;
     let harm_bytes = total_floats.checked_mul(std::mem::size_of::<R>())?;
-    if harm_bytes > MAP_DISK_CAP {
+    if harm_bytes > MAP_RAM_CAP {
         return None;
     }
     let mut writer =
@@ -1169,8 +1328,8 @@ fn build_point_map<R: Real>(
     })
 }
 
-/// The [`PointMap`] of `grid` up to degree `lmax`, formed on first use and kept with the grid
-/// (spilling automatically to an RAII temporary scratch file when larger than [`MAP_RAM_CAP`]).
+/// The [`PointMap`] of `grid` up to degree `lmax`, formed on first use and kept in RAM when
+/// smaller than [`MAP_RAM_CAP`] (larger grids compute harmonics on the fly in registers).
 fn point_map<R: Real>(grid: &Grid<R>, lmax: usize) -> Option<&PointMap<R>> {
     let nlm = count(lmax);
     let harm_bytes = grid
@@ -1178,7 +1337,7 @@ fn point_map<R: Real>(grid: &Grid<R>, lmax: usize) -> Option<&PointMap<R>> {
         .saturating_mul(grid.atoms.len())
         .saturating_mul(nlm)
         .saturating_mul(std::mem::size_of::<R>());
-    if harm_bytes > MAP_DISK_CAP {
+    if harm_bytes > MAP_RAM_CAP {
         return None;
     }
     if let Some((held, map)) = grid.point_map.get() {
@@ -1204,7 +1363,7 @@ fn wedge_point_map<'a, R: Real>(
         .saturating_mul(grid.atoms.len())
         .saturating_mul(nlm)
         .saturating_mul(std::mem::size_of::<R>());
-    if harm_bytes > MAP_DISK_CAP {
+    if harm_bytes > MAP_RAM_CAP {
         return None;
     }
     if let Some((held_lmax, held_len, map)) = grid.wedge_point_map.get() {
@@ -1238,7 +1397,7 @@ fn unit_responses<R: Real>(grid: &Grid<R>, lmax: usize) -> Option<&Vec<Vec<R>>> 
     let (held, table) = grid.responses.get_or_init(|| {
         let table = grid
             .atoms
-            .iter()
+            .par_iter()
             .map(|atom| {
                 let nr = atom.radial.len();
                 let r: Vec<R> = atom.radial.r.iter().map(|&v| R::constant(v)).collect();
@@ -1320,6 +1479,7 @@ pub(crate) fn adjoint_batch<R: Real>(
             &owned_ylm
         }
     };
+    let weight_cutoff = R::constant(1e-16);
     let list: Vec<(usize, usize, R)> = match sweep {
         Some(s) => s
             .points
@@ -1327,82 +1487,153 @@ pub(crate) fn adjoint_batch<R: Real>(
             .copied()
             .zip(s.weight.iter().copied())
             .enumerate()
+            .filter(|&(_, (g, w))| (0..nb).any(|b| (w * rho[b * n + g]).mag() > weight_cutoff))
             .map(|(idx, (g, w))| (idx, g, w))
             .collect(),
-        None => (0..n).map(|g| (g, g, grid.weight[g])).collect(),
+        None => (0..n)
+            .filter(|&g| {
+                let w = grid.weight[g];
+                (0..nb).any(|b| (w * rho[b * n + g]).mag() > weight_cutoff)
+            })
+            .map(|g| (g, g, grid.weight[g]))
+            .collect(),
     };
-    let mut moments: Vec<Vec<Vec<R>>> = (0..nb).map(|_| Vec::new()).collect();
     let map = match sweep {
         Some(s) => wedge_point_map(grid, lmax, s.points),
         None => point_map(grid, lmax),
     };
-    for (ia, atom) in grid.atoms.iter().enumerate() {
-        let nr = atom.radial.len();
-        let held = &grid.nodes[ia];
-        // E^T (W rho): the weighted densities spread over the nodes of this atom.
-        let spread: Vec<Vec<R>> = list
-            .par_chunks(2048)
-            .map(|block| {
-                let mut t = vec![R::ZERO; nb * nlm * nr];
-                let mut harmonic = vec![R::ZERO; nlm];
-                let mut weighted = vec![R::ZERO; nlm];
-                for &(idx, g, point_weight) in block {
-                    if (0..nb).all(|b| point_weight * rho[b * n + g] == R::ZERO) {
-                        continue;
-                    }
-                    let (site, y) = match map {
-                        Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, &mut harmonic)),
-                        None => {
-                            let (site, _) = locate(grid, ia, g, lmax, held, &mut harmonic);
-                            (site, harmonic.as_slice())
-                        }
-                    };
-                    for (b, t) in t.chunks_exact_mut(nlm * nr).enumerate() {
-                        let g_weight = point_weight * rho[b * n + g];
-                        if g_weight == R::ZERO {
-                            continue;
-                        }
-                        match site {
-                            Place::Inside(ratio) => {
-                                for lm in 0..nlm {
-                                    let l = lm.isqrt() as i32;
-                                    t[lm] += g_weight * y[lm] * ratio.powi(l);
-                                }
-                            }
-                            Place::Outside(ratio) => {
-                                for lm in 0..nlm {
-                                    let l = lm.isqrt() as i32;
-                                    t[(nr - 1) * nlm + lm] += g_weight * y[lm] * ratio.powi(l + 1);
-                                }
-                            }
-                            Place::Between(first, c) => {
-                                for (w, &y) in weighted.iter_mut().zip(y) {
-                                    *w = g_weight * y;
-                                }
-                                for (j, &c) in c.iter().enumerate() {
-                                    let row = &mut t[(first + j) * nlm..(first + j + 1) * nlm];
-                                    for (t, &w) in row.iter_mut().zip(&weighted) {
-                                        *t += w * c;
-                                    }
-                                }
-                            }
-                        }
-                    }
+    let spread_block = |ia: usize,
+                        nr: usize,
+                        held: &Nodes<R>,
+                        block: &[(usize, usize, R)],
+                        t: &mut [R],
+                        harmonic: &mut [R],
+                        weighted: &mut [R]| {
+        for &(idx, g, point_weight) in block {
+            let (site, y) = match map {
+                Some(map) => (map.site(ia, idx), map.harmonics(ia, idx, harmonic)),
+                None => {
+                    let (site, _) = locate(grid, ia, g, lmax, held, harmonic);
+                    (site, &*harmonic)
                 }
-                t
-            })
-            .collect();
-        for (b, moments) in moments.iter_mut().enumerate() {
-            let mut t = vec![R::ZERO; nlm * nr];
-            for part in &spread {
-                let part = &part[b * nlm * nr..(b + 1) * nlm * nr];
-                for k in 0..nr {
-                    for lm in 0..nlm {
-                        t[lm * nr + k] += part[k * nlm + lm];
+            };
+            for (b, tb) in t.chunks_exact_mut(nlm * nr).enumerate() {
+                let g_weight = point_weight * rho[b * n + g];
+                if g_weight.mag() <= weight_cutoff {
+                    continue;
+                }
+                match site {
+                    Place::Inside(ratio) => {
+                        for lm in 0..nlm {
+                            let l = lm.isqrt() as i32;
+                            tb[lm] += g_weight * y[lm] * ratio.powi(l);
+                        }
+                    }
+                    Place::Outside(ratio) => {
+                        let mut p = ratio;
+                        for l in 0..=lmax {
+                            if p.mag() < R::constant(1e-16) {
+                                break;
+                            }
+                            let start = l * l;
+                            let end = (l + 1) * (l + 1);
+                            let scale = g_weight * p;
+                            for lm in start..end {
+                                tb[(nr - 1) * nlm + lm] += scale * y[lm];
+                            }
+                            p *= ratio;
+                        }
+                    }
+                    Place::Between(first, c) => {
+                        for (w, &yv) in weighted.iter_mut().zip(y) {
+                            *w = g_weight * yv;
+                        }
+                        for (j, &cj) in c.iter().enumerate() {
+                            let row = &mut tb[(first + j) * nlm..(first + j + 1) * nlm];
+                            for (dst, &w) in row.iter_mut().zip(weighted.iter()) {
+                                *dst += w * cj;
+                            }
+                        }
                     }
                 }
             }
-            moments.push(t);
+        }
+    };
+    let per_atom: Vec<Vec<Vec<R>>> = if grid.atoms.len() >= 8 {
+        // Parallelize across atoms directly: each thread keeps one L2-resident `nb * nlm * nr`
+        // table (~66 KiB) with zero inter-thread reductions or barriers.
+        grid.atoms
+            .par_iter()
+            .enumerate()
+            .map(|(ia, atom)| {
+                let nr = atom.radial.len();
+                let held = &grid.nodes[ia];
+                let mut t = vec![R::ZERO; nb * nlm * nr];
+                let mut harmonic = vec![R::ZERO; nlm];
+                let mut weighted = vec![R::ZERO; nlm];
+                spread_block(ia, nr, held, &list, &mut t, &mut harmonic, &mut weighted);
+                (0..nb)
+                    .map(|b| {
+                        let mut out = vec![R::ZERO; nlm * nr];
+                        let part = &t[b * nlm * nr..(b + 1) * nlm * nr];
+                        for k in 0..nr {
+                            for lm in 0..nlm {
+                                out[lm * nr + k] = part[k * nlm + lm];
+                            }
+                        }
+                        out
+                    })
+                    .collect()
+            })
+            .collect()
+    } else {
+        grid.atoms
+            .iter()
+            .enumerate()
+            .map(|(ia, atom)| {
+                let nr = atom.radial.len();
+                let held = &grid.nodes[ia];
+                let spread: Vec<R> = list
+                    .par_chunks(2048)
+                    .fold(
+                        || vec![R::ZERO; nb * nlm * nr],
+                        |mut t, block| {
+                            let mut harmonic = vec![R::ZERO; nlm];
+                            let mut weighted = vec![R::ZERO; nlm];
+                            spread_block(ia, nr, held, block, &mut t, &mut harmonic, &mut weighted);
+                            t
+                        },
+                    )
+                    .reduce(
+                        || vec![R::ZERO; nb * nlm * nr],
+                        |mut a, b| {
+                            for (x, y) in a.iter_mut().zip(b) {
+                                *x += y;
+                            }
+                            a
+                        },
+                    );
+                (0..nb)
+                    .map(|b| {
+                        let mut out = vec![R::ZERO; nlm * nr];
+                        let part = &spread[b * nlm * nr..(b + 1) * nlm * nr];
+                        for k in 0..nr {
+                            for lm in 0..nlm {
+                                out[lm * nr + k] = part[k * nlm + lm];
+                            }
+                        }
+                        out
+                    })
+                    .collect()
+            })
+            .collect()
+    };
+    let mut moments: Vec<Vec<Vec<R>>> = (0..nb)
+        .map(|_| Vec::with_capacity(grid.atoms.len()))
+        .collect();
+    for atom_b in per_atom {
+        for (b, t) in atom_b.into_iter().enumerate() {
+            moments[b].push(t);
         }
     }
     let mut out = Vec::with_capacity(nb * n);
@@ -1427,60 +1658,77 @@ fn adjoint_tail<R: Real>(
 ) -> Vec<R> {
     let n = grid.len();
     let nlm = count(lmax);
-    let na = grid.sphere.weight.len();
     let mut out = vec![R::ZERO; n];
     let saved = if screened.is_none() {
         unit_responses(grid, lmax)
     } else {
         None
     };
-    for (ia, atom) in grid.atoms.iter().enumerate() {
-        let nr = atom.radial.len();
-        let r: Vec<R> = atom.radial.r.iter().map(|&v| R::constant(v)).collect();
-        let t = &moments[ia];
-        // R^T: the transpose of each degree's radial solve, by its unit responses.
-        let mut transposed = vec![R::ZERO; nlm * nr];
-        let mut unit = vec![R::ZERO; nr];
-        let mut solved = vec![R::ZERO; nr];
-        for l in 0..=lmax {
-            for k in 0..nr {
-                // The unit response does not depend on the density: the Coulomb kernel's are
-                // formed once per grid (the same arithmetic, so the same bits).
-                let response: &[R] = match saved {
-                    Some(saved) => &saved[ia][(l * nr + k) * nr..(l * nr + k + 1) * nr],
-                    None => {
-                        unit[k] = R::ONE;
-                        radial_poisson(&atom.radial, &r, l, &unit, &mut solved);
-                        if let Some(kernel) = screened {
-                            let matrix = &kernel.matrices[ia][l];
-                            for j in 0..nr {
-                                solved[j] -= matrix[j * nr + k];
+    let atom_slices: Vec<(usize, Vec<R>)> = grid
+        .atoms
+        .par_iter()
+        .enumerate()
+        .map(|(ia, atom)| {
+            let nr = atom.radial.len();
+            let r: Vec<R> = atom.radial.r.iter().map(|&v| R::constant(v)).collect();
+            let t = &moments[ia];
+            // R^T: the transpose of each degree's radial solve, by its unit responses.
+            let mut transposed = vec![R::ZERO; nlm * nr];
+            let mut unit = vec![R::ZERO; nr];
+            let mut solved = vec![R::ZERO; nr];
+            for l in 0..=lmax {
+                for k in 0..nr {
+                    // The unit response does not depend on the density: the Coulomb kernel's are
+                    // formed once per grid (the same arithmetic, so the same bits).
+                    let response: &[R] = match saved {
+                        Some(saved) => &saved[ia][(l * nr + k) * nr..(l * nr + k + 1) * nr],
+                        None => {
+                            unit[k] = R::ONE;
+                            radial_poisson(&atom.radial, &r, l, &unit, &mut solved);
+                            if let Some(kernel) = screened {
+                                let matrix = &kernel.matrices[ia][l];
+                                for j in 0..nr {
+                                    solved[j] -= matrix[j * nr + k];
+                                }
                             }
+                            unit[k] = R::ZERO;
+                            &solved
                         }
-                        unit[k] = R::ZERO;
-                        &solved
+                    };
+                    for m in 0..2 * l + 1 {
+                        let lm = l * l + m;
+                        let mut sum = R::ZERO;
+                        for j in 0..nr {
+                            sum += response[j] * t[lm * nr + j];
+                        }
+                        transposed[lm * nr + k] = sum;
                     }
-                };
-                for m in 0..2 * l + 1 {
-                    let lm = l * l + m;
+                }
+            }
+            // S^T and the division by the weight.
+            let mut local = vec![R::ZERO; atom.count];
+            for k in 0..nr {
+                let inv_rw = R::ONE / R::constant(atom.radial.weight[k]);
+                let sh = atom.shells[k].clone();
+                if sh.is_empty() {
+                    continue;
+                }
+                let nlm_eff =
+                    count(lmax.min(grid.sphere.degree_of_dir(grid.direction[sh.start] as usize)));
+                for p in sh {
+                    let d = grid.direction[p] as usize;
                     let mut sum = R::ZERO;
-                    for j in 0..nr {
-                        sum += response[j] * t[lm * nr + j];
+                    for lm in 0..nlm_eff {
+                        sum += ylm[d * nlm + lm] * transposed[lm * nr + k];
                     }
-                    transposed[lm * nr + k] = sum;
+                    local[p - atom.first] = sum * inv_rw;
                 }
             }
-        }
-        // S^T and the division by the weight.
-        for k in 0..nr {
-            for a in 0..na {
-                let mut sum = R::ZERO;
-                for lm in 0..nlm {
-                    sum += ylm[a * nlm + lm] * transposed[lm * nr + k];
-                }
-                out[atom.first + k * na + a] = sum / R::constant(atom.radial.weight[k]);
-            }
-        }
+            (atom.first, local)
+        })
+        .collect();
+    for (first, local) in atom_slices {
+        out[first..first + local.len()].copy_from_slice(&local);
     }
     out
 }

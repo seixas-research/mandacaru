@@ -768,6 +768,266 @@ pub fn integration_level(spec: &Value) -> Result<u8> {
             .ok_or_else(|| invalid("NAO integration_level must be 0, 1 or 2")),
     }
 }
+
+/// Radial quadrature mapping for atom-centered NAO integration grids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RadialGridKind {
+    /// Mura–Knowles Log-3 (`r = -alpha * ln(1 - x^3)`): default for all-electron NAO.
+    #[default]
+    MuraKnowles,
+    /// Treutler–Ahlrichs M4 + Gauss–Chebyshev of the second kind.
+    TreutlerAhlrichs,
+    /// Euler–Maclaurin + Murray–Handy–Laming (`r = R * (q / (1 - q))^2`).
+    EulerMaclaurin,
+    /// Delley / FHI-aims Log-2 (`r = -r_out * ln(1 - s^2)`).
+    DelleyLog2,
+}
+
+/// Angular grid pruning policy for atom-centered NAO integration grids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum AngularPruningKind {
+    /// Unified 5-zone Bragg–Slater pruning (core + molecular vacuum tail, crystal-aware outer band).
+    #[default]
+    Auto,
+    /// Classic 5-zone Bragg–Slater core + outer-tail pruning (Murray–Handy–Laming).
+    MurrayHandyLaming,
+    /// Treutler–Ahlrichs 3-zone core pruning (no outer-tail pruning).
+    TreutlerAhlrichs,
+    /// Gill–Johnson–Pople SG-1 fixed 5-zone rule (`6/38/86/194/86`).
+    Sg1,
+    /// Unpruned single-order (molecular) or 2-zone (crystal) Lebedev spheres.
+    None,
+}
+
+/// Partition-of-unity weight algorithm for atom-centered NAO integration grids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PartitionKind {
+    /// Stratmann–Scuseria–Frisch (`a = 0.64`) with Becke Bragg–Slater heteronuclear radii shift.
+    #[default]
+    SsfRadii,
+    /// Unweighted Stratmann–Scuseria–Frisch (`a = 0.64`).
+    Ssf,
+    /// Delley / FHI-aims `rho_free(r) / r^2` atomic density partitioning (smooth cutoff in crystals).
+    DelleyR2,
+    /// Classic Delley `rho_free(r)` atomic density partitioning.
+    Delley,
+}
+
+impl RadialGridKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MuraKnowles => "mura-knowles",
+            Self::TreutlerAhlrichs => "treutler-ahlrichs",
+            Self::EulerMaclaurin => "euler-maclaurin",
+            Self::DelleyLog2 => "delley-log2",
+        }
+    }
+}
+
+impl AngularPruningKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::MurrayHandyLaming => "murray-handy-laming",
+            Self::TreutlerAhlrichs => "treutler-ahlrichs",
+            Self::Sg1 => "sg1",
+            Self::None => "none",
+        }
+    }
+}
+
+impl PartitionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SsfRadii => "ssf-radii",
+            Self::Ssf => "ssf",
+            Self::DelleyR2 => "delley-r2",
+            Self::Delley => "delley",
+        }
+    }
+}
+
+/// Resolved numerical integration grid options for an `NAO` calculation.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GridOptions {
+    pub radial_grid: RadialGridKind,
+    /// Global explicit radial shell count override (`None` uses the `integration_level` preset).
+    pub radial_points: Option<usize>,
+    /// Per-element explicit radial shell count overrides keyed by atomic number `Z`.
+    pub radial_points_by_z: BTreeMap<u8, usize>,
+    pub angular_pruning: AngularPruningKind,
+    /// Optional explicit maximum Lebedev degree override (`None` uses the `integration_level` preset).
+    pub angular_degree: Option<usize>,
+    pub partition: PartitionKind,
+}
+
+impl GridOptions {
+    /// Radial shell count override for atomic number `z`, if explicitly configured.
+    pub fn radial_points_for(&self, z: u8) -> Option<usize> {
+        self.radial_points_by_z
+            .get(&z)
+            .copied()
+            .or(self.radial_points)
+    }
+
+    /// Parse grid options from a JSON `NAO` basis specification.
+    pub fn parse(spec: &Value) -> Result<Self> {
+        let mut opts = Self::default();
+        if let Some(v) = spec.get("radial_grid").filter(|v| !v.is_null()) {
+            let s = v
+                .as_str()
+                .ok_or_else(|| invalid("NAO radial_grid must be a string"))?
+                .trim()
+                .to_ascii_lowercase();
+            opts.radial_grid = match s.as_str() {
+                "auto" | "mura-knowles" | "mura_knowles" | "mk" => RadialGridKind::MuraKnowles,
+                "treutler-ahlrichs" | "treutler_ahlrichs" | "ta" | "m4" => {
+                    RadialGridKind::TreutlerAhlrichs
+                }
+                "euler-maclaurin" | "euler_maclaurin" | "mhl" | "murray-handy-laming" => {
+                    RadialGridKind::EulerMaclaurin
+                }
+                "delley-log2" | "delley_log2" | "log2" => RadialGridKind::DelleyLog2,
+                _ => {
+                    return Err(invalid(format!(
+                        "unknown NAO radial_grid {s:?}; expected 'mura-knowles', 'treutler-ahlrichs', 'euler-maclaurin' or 'delley-log2'"
+                    )))
+                }
+            };
+        }
+        if let Some(v) = spec.get("radial_points").filter(|v| !v.is_null()) {
+            if let Some(n) = v.as_u64() {
+                let n = usize::try_from(n).unwrap_or(0);
+                if n < 8 {
+                    return Err(invalid("NAO radial_points must be an integer >= 8"));
+                }
+                opts.radial_points = Some(n);
+            } else if let Some(map) = v.as_object() {
+                for (k, val) in map {
+                    let n = val
+                        .as_u64()
+                        .and_then(|u| usize::try_from(u).ok())
+                        .filter(|&u| u >= 8)
+                        .ok_or_else(|| {
+                            invalid(format!("NAO radial_points[{k:?}] must be an integer >= 8"))
+                        })?;
+                    if k == "*" {
+                        opts.radial_points = Some(n);
+                    } else if let Some(z) = parse_element_key(k) {
+                        opts.radial_points_by_z.insert(z, n);
+                    } else {
+                        return Err(invalid(format!(
+                            "unknown element key {k:?} in NAO radial_points"
+                        )));
+                    }
+                }
+            } else {
+                return Err(invalid(
+                    "NAO radial_points must be null, an integer >= 8, or a per-element dict",
+                ));
+            }
+        }
+        if let Some(v) = spec.get("angular_pruning").filter(|v| !v.is_null()) {
+            let s = v
+                .as_str()
+                .ok_or_else(|| invalid("NAO angular_pruning must be a string"))?
+                .trim()
+                .to_ascii_lowercase();
+            opts.angular_pruning = match s.as_str() {
+                "auto" | "unified" => AngularPruningKind::Auto,
+                "murray-handy-laming" | "murray_handy_laming" | "mhl" => {
+                    AngularPruningKind::MurrayHandyLaming
+                }
+                "treutler-ahlrichs" | "treutler_ahlrichs" | "ta" => {
+                    AngularPruningKind::TreutlerAhlrichs
+                }
+                "sg1" | "sg-1" => AngularPruningKind::Sg1,
+                "none" | "unpruned" | "off" => AngularPruningKind::None,
+                _ => {
+                    return Err(invalid(format!(
+                        "unknown NAO angular_pruning {s:?}; expected 'auto', 'murray-handy-laming', 'treutler-ahlrichs', 'sg1' or 'none'"
+                    )))
+                }
+            };
+        }
+        if let Some(v) = spec.get("angular_degree").filter(|v| !v.is_null()) {
+            let d = v
+                .as_u64()
+                .and_then(|u| usize::try_from(u).ok())
+                .filter(|&u| (3..=95).contains(&u))
+                .ok_or_else(|| invalid("NAO angular_degree must be an integer between 3 and 95"))?;
+            opts.angular_degree = Some(d);
+        }
+        if let Some(v) = spec.get("partition").filter(|v| !v.is_null()) {
+            let s = v
+                .as_str()
+                .ok_or_else(|| invalid("NAO partition must be a string"))?
+                .trim()
+                .to_ascii_lowercase();
+            opts.partition = match s.as_str() {
+                "auto" | "ssf-radii" | "ssf_radii" => PartitionKind::SsfRadii,
+                "ssf" | "stratmann" => PartitionKind::Ssf,
+                "delley-r2" | "delley_r2" | "rho-r2" | "rho_r2" => PartitionKind::DelleyR2,
+                "delley" => PartitionKind::Delley,
+                _ => {
+                    return Err(invalid(format!(
+                        "unknown NAO partition {s:?}; expected 'ssf-radii', 'ssf', 'delley-r2' or 'delley'"
+                    )))
+                }
+            };
+        }
+        Ok(opts)
+    }
+}
+
+fn parse_element_key(key: &str) -> Option<u8> {
+    let trimmed = key.trim();
+    if let Ok(z) = trimmed.parse::<u8>() {
+        return (1..=118).contains(&z).then_some(z);
+    }
+    const SYMBOLS: [&str; 118] = [
+        "H", "He", "Li", "Be", "B", "C", "N", "O", "F", "Ne", "Na", "Mg", "Al", "Si", "P", "S",
+        "Cl", "Ar", "K", "Ca", "Sc", "Ti", "V", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn", "Ga",
+        "Ge", "As", "Se", "Br", "Kr", "Rb", "Sr", "Y", "Zr", "Nb", "Mo", "Tc", "Ru", "Rh", "Pd",
+        "Ag", "Cd", "In", "Sn", "Sb", "Te", "I", "Xe", "Cs", "Ba", "La", "Ce", "Pr", "Nd", "Pm",
+        "Sm", "Eu", "Gd", "Tb", "Dy", "Ho", "Er", "Tm", "Yb", "Lu", "Hf", "Ta", "W", "Re", "Os",
+        "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "At", "Rn", "Fr", "Ra", "Ac", "Th", "Pa",
+        "U", "Np", "Pu", "Am", "Cm", "Bk", "Cf", "Es", "Fm", "Md", "No", "Lr", "Rf", "Db", "Sg",
+        "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts", "Og",
+    ];
+    SYMBOLS
+        .iter()
+        .position(|s| s.eq_ignore_ascii_case(trimmed))
+        .map(|i| (i + 1) as u8)
+}
+
+/// Bragg–Slater empirical atomic radii in Bohr (Slater 1964 / Treutler–Ahlrichs 1995 / Becke 1988).
+/// Used for heteronuclear SSF radius adjustments, Euler–Maclaurin radial scaling, and Bragg–Slater
+/// angular pruning zones across the periodic table (`Z = 1..=118`).
+pub fn bragg_slater_bohr(z: u8) -> f64 {
+    // Values in Angstrom (Slater 1964; noble gases & transactinides follow covalent/extrapolated
+    // radii per Becke 1988 / Treutler-Ahlrichs 1995), converted to Bohr.
+    const ANG: [f64; 118] = [
+        // 1-10: H..Ne
+        0.35, 0.35, 1.45, 1.05, 0.85, 0.70, 0.65, 0.60, 0.50, 0.45, // 11-18: Na..Ar
+        1.80, 1.50, 1.25, 1.10, 1.00, 1.00, 1.00, 0.95, // 19-36: K..Kr
+        2.20, 1.80, 1.60, 1.40, 1.35, 1.40, 1.40, 1.40, 1.35, 1.35, 1.35, 1.35, 1.30, 1.25, 1.15,
+        1.15, 1.15, 1.10, // 37-54: Rb..Xe
+        2.35, 2.00, 1.80, 1.55, 1.45, 1.45, 1.35, 1.30, 1.35, 1.40, 1.60, 1.55, 1.55, 1.45, 1.45,
+        1.40, 1.40, 1.30, // 55-86: Cs..Rn
+        2.60, 2.15, 1.95, 1.85, 1.85, 1.85, 1.85, 1.85, 1.85, 1.80, 1.75, 1.75, 1.75, 1.75, 1.75,
+        1.75, 1.75, 1.55, 1.45, 1.35, 1.35, 1.30, 1.35, 1.35, 1.35, 1.50, 1.90, 1.80, 1.60, 1.90,
+        1.45, 1.45, // 87-118: Fr..Og
+        2.60, 2.15, 1.95, 1.80, 1.80, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75, 1.75,
+        1.75, 1.75, 1.55, 1.45, 1.35, 1.35, 1.30, 1.35, 1.35, 1.35, 1.50, 1.90, 1.80, 1.60, 1.90,
+        1.45, 1.45,
+    ];
+    let ang = ANG
+        .get(usize::from(z).saturating_sub(1))
+        .copied()
+        .unwrap_or(1.50);
+    ang * 1.889_726_124_625_770_2
+}
 pub fn build(ctx: &Context, z: u8, spec: &Value) -> Result<Vec<(usize, Arc<Table>)>> {
     Ok(build_species(ctx, z, spec)?.0)
 }
@@ -2079,7 +2339,24 @@ pub fn build_species(
         })
         .collect();
     let sap = AtomPotential::new(h, z as f64, &sap_values, end);
-    let zora = (relativity != Treatment::None).then(|| sap.clone());
+    // Keep the atomic ZORA potential localized inside a smooth muffin-tin sphere around its own
+    // nucleus so neighboring atoms' free-atom tails cannot shift `V(R_A)` on heavy core orbitals
+    // (where unscaled ZORA `T_core / (2 c^2) * Delta V` causes large spurious gauge attraction
+    // upon bond/lattice compression). Inside `0.6 * zora_end` (covering the entire relativistic
+    // region where `|V| / 2c^2` is non-negligible), `V_zora` is identical to the free-atom
+    // potential; outside `zora_end`, `k(V) = 1` smoothly with exact C^2 derivatives.
+    let zora = (relativity != Treatment::None).then(|| {
+        let zora_end = end.min((0.85 * bragg_slater_bohr(z)).clamp(1.2, 2.2));
+        let zora_start = 0.6 * zora_end;
+        let zora_keep = r.partition_point(|&rv| rv < zora_end).max(2);
+        let zora_values: Vec<f64> = (0..zora_keep)
+            .map(|i| {
+                let radius = (i + 1) as f64 * h;
+                radius * effective_vec[i] * fade(radius, zora_start, zora_end)
+            })
+            .collect();
+        AtomPotential::new(h, z as f64, &zora_values, zora_end)
+    });
     Ok((tables, zora, sap))
 }
 

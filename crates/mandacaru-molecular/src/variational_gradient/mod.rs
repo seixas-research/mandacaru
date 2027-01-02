@@ -310,16 +310,23 @@ pub(super) fn boys_response<R: MolecularReal>(
     let engine = integrals.atomic.as_deref();
     for start in (0..g_pts).step_by(4096) {
         let size = (g_pts - start).min(4096);
-        let mut chi = DMatrix::<R>::zeros(size, m);
-        for k in 0..size {
-            let pt = integrals.quadrature_point(start + k);
-            for mu in 0..m {
-                chi[(k, mu)] = match engine {
-                    Some(e) => e.phi[(mu, start + k)],
-                    None => R::constant(integrals.basis.orbitals[mu].evaluate(pt)),
-                };
+        let (chi, dphi_chunk) = match engine {
+            Some(e) => {
+                let pts: Vec<usize> = (start..start + size).collect();
+                let (phi, dphi) = e.eval_dense_chunk(&pts, true);
+                (phi.transpose(), dphi)
             }
-        }
+            None => {
+                let mut chi = DMatrix::<R>::zeros(size, m);
+                for k in 0..size {
+                    let pt = integrals.quadrature_point(start + k);
+                    for mu in 0..m {
+                        chi[(k, mu)] = R::constant(integrals.basis.orbitals[mu].evaluate(pt));
+                    }
+                }
+                (chi, None)
+            }
+        };
         let r_chi_b: [DMatrix<R>; 3] = std::array::from_fn(|axis| {
             let mut weighted = DMatrix::<R>::zeros(size, m);
             for k in 0..size {
@@ -335,8 +342,8 @@ pub(super) fn boys_response<R: MolecularReal>(
             let pt = integrals.quadrature_point(start + k);
             for mu in 0..m {
                 let atom = integrals.basis.orbitals[mu].atom;
-                let grad: [R; 3] = match engine {
-                    Some(e) => std::array::from_fn(|a| e.dphi[a][(mu, start + k)]),
+                let grad: [R; 3] = match dphi_chunk.as_ref() {
+                    Some(dphi) => std::array::from_fn(|a| dphi[a][(mu, k)]),
                     None => integrals.basis.orbitals[mu].gradient(pt).map(R::constant),
                 };
                 let mut weight_r = R::ZERO;

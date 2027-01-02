@@ -23,11 +23,14 @@ use mandacaru_models::grid_xc::{chunked_sum, RunningSum};
 /// Two orbitals whose labels (orbital energies, or natural occupations) differ by less than this
 /// are one exactly degenerate cluster, inside which the SCF fixes no frame.
 pub const DEGENERACY_TOLERANCE: f64 = 1e-8;
-use mandacaru_math::{linalg::real_eigen, storage::Precision, storage::SampleBlocks};
+use mandacaru_math::{
+    gemm::real_product, linalg::real_eigen, storage::Precision, storage::SampleBlocks,
+};
 use mandacaru_math::{product, Result};
 use mandacaru_models::spin::SpinRep;
 use nalgebra::{ComplexField, DMatrix, DVector, Matrix3};
 use num_complex::Complex;
+use rayon::prelude::*;
 
 /// [`DEGENERACY_TOLERANCE`] in the scalar of the calculation, or the label difference its
 /// eigensolver resolves ([`MolecularReal::FRAME_NOISE`]) when that is larger.
@@ -363,23 +366,53 @@ pub(super) fn moment_gradient<R: MolecularReal>(
     let mut out = match integrals.atomic.as_deref() {
         Some(engine) => {
             // `d tr(D W) / dR_A = -2 sum_{a in A, b} D_ab int (grad chi_a) chi_b w`, the
-            // operator fixed.
-            let weighted: Vec<R> = field
-                .iter()
-                .zip(&engine.grid.weight)
-                .map(|(f, w)| R::constant(*f) * *w)
-                .collect();
-            let c = d * crate::atom_centered::engine::column_scaled(&engine.phi, &weighted);
-            let mut out = vec![R::ZERO; 3 * integrals.geometry.numbers().len()];
-            for (a, orbital) in integrals.basis.orbitals.iter().enumerate() {
-                for axis in 0..3 {
-                    let value: R = (0..points)
-                        .map(|g| engine.dphi[axis][(a, g)] * c[(a, g)])
-                        .sum();
-                    out[3 * orbital.atom + axis] -= R::constant(2.) * value;
-                }
-            }
-            out
+            // operator fixed (streamed in small chunks with zero dense cache).
+            let n_atoms = integrals.geometry.numbers().len();
+            let chunk_size = crate::atom_centered::engine::STREAM_CHUNK;
+            let atom_of: Vec<usize> = integrals.basis.orbitals.iter().map(|o| o.atom).collect();
+            (0..points.div_ceil(chunk_size))
+                .into_par_iter()
+                .map(|block| {
+                    let start = block * chunk_size;
+                    let end = (start + chunk_size).min(points);
+                    let pts: Vec<usize> = (start..end).collect();
+                    let ch = engine.eval_active_chunk(&pts, true);
+                    let mut local = vec![R::ZERO; 3 * n_atoms];
+                    let ma = ch.active.len();
+                    if ma == 0 {
+                        return local;
+                    }
+                    let dphi = ch.dphi.as_ref().expect("gradients requested");
+                    let d_sub = DMatrix::from_fn(ma, ma, |i, j| d[(ch.active[i], ch.active[j])]);
+                    let mut w_phi = ch.phi;
+                    for (j, &g) in pts.iter().enumerate() {
+                        let wf = R::constant(field[g]) * engine.grid.weight[g];
+                        for r in 0..ma {
+                            w_phi[(r, j)] *= wf;
+                        }
+                    }
+                    let c = real_product(&d_sub, &w_phi);
+                    for (r, &orb_idx) in ch.active.iter().enumerate() {
+                        let atom = atom_of[orb_idx];
+                        for axis in 0..3 {
+                            let mut acc = R::ZERO;
+                            for j in 0..pts.len() {
+                                acc += dphi[axis][(r, j)] * c[(r, j)];
+                            }
+                            local[3 * atom + axis] -= R::constant(2.) * acc;
+                        }
+                    }
+                    local
+                })
+                .reduce(
+                    || vec![R::ZERO; 3 * n_atoms],
+                    |mut a, b| {
+                        for (x, y) in a.iter_mut().zip(b) {
+                            *x += y;
+                        }
+                        a
+                    },
+                )
         }
         None => integrals.grid_operator_gradient(d, &field)?,
     };
@@ -1042,14 +1075,12 @@ pub fn frame_moments<'a, R: MolecularReal>(
         }
     }
     let center = center.map(R::narrow);
+    // Cached orthonormal-frame operators and linear functionals for atom-centered grids: built
+    // once in a single parallel streaming pass and reused across all degenerate clusters instead
+    // of re-sweeping the full 3D grid once per cluster.
+    let mut cached_ops: Option<[DMatrix<R>; 4]> = None;
+    let mut cached_funcs: Option<([DVector<R>; 3], [R; 3])> = None;
     move |orbitals, with_operators| {
-        // A supercell has no position operator: the lattice-periodic operators of its frame.
-        let periodic = if integrals.is_supercell() {
-            Some(crate::periodic::frame::CellFrame::new(integrals)?)
-        } else {
-            None
-        };
-        let ctx = &integrals.context;
         let m = integrals.m();
         let k = orbitals.ncols();
         if orbitals.nrows() != m {
@@ -1057,6 +1088,191 @@ pub fn frame_moments<'a, R: MolecularReal>(
                 "cluster orbitals must be columns over the molecular basis",
             ));
         }
+        if let Some(engine) = integrals.atomic.as_deref() {
+            if !integrals.is_supercell() {
+                let need_ops = with_operators && cached_ops.is_none();
+                let need_funcs = cached_funcs.is_none();
+                if need_ops || need_funcs {
+                    let points = engine.grid.len();
+                    let chunk_size = crate::atom_centered::engine::STREAM_CHUNK;
+                    let half = R::constant(0.5);
+                    let n_blocks = points.div_ceil(chunk_size);
+                    let n_workers = rayon::current_num_threads().clamp(1, n_blocks.max(1));
+                    let per_worker = n_blocks.div_ceil(n_workers);
+                    let (ops_ao, funcs_ao, norm2) = (0..n_workers)
+                        .into_par_iter()
+                        .map(|worker| {
+                            let b_start = worker * per_worker;
+                            let b_end = (b_start + per_worker).min(n_blocks);
+                            let mut local_ops = need_ops.then(|| {
+                                std::array::from_fn::<_, 4, _>(|_| DMatrix::<R>::zeros(m, m))
+                            });
+                            let mut local_funcs = need_funcs.then(|| {
+                                std::array::from_fn::<_, 3, _>(|_| DVector::<R>::zeros(m))
+                            });
+                            let mut local_norm2 = [R::ZERO; 3];
+                            let mut scaled = DMatrix::<R>::zeros(0, 0);
+                            for block in b_start..b_end {
+                                let start = block * chunk_size;
+                                let end = (start + chunk_size).min(points);
+                                let pts: Vec<usize> = (start..end).collect();
+                                let count = pts.len();
+                                let ch = engine.eval_active_chunk(&pts, false);
+                                let ma = ch.active.len();
+                                let mut op_w = need_ops.then(|| {
+                                    std::array::from_fn::<_, 4, _>(|_| vec![R::ZERO; count])
+                                });
+                                let mut fn_w = need_funcs.then(|| {
+                                    std::array::from_fn::<_, 3, _>(|_| vec![R::ZERO; count])
+                                });
+                                for (i, &g) in pts.iter().enumerate() {
+                                    let p = engine.grid.points[g];
+                                    let mut u = [
+                                        R::narrow(p[0]) - center[0],
+                                        R::narrow(p[1]) - center[1],
+                                        R::narrow(p[2]) - center[2],
+                                    ];
+                                    if rotated {
+                                        let v = axes.transpose() * nalgebra::Vector3::from(u);
+                                        u = [v[0], v[1], v[2]];
+                                    }
+                                    let w = engine.grid.weight[g];
+                                    if let Some(ow) = op_w.as_mut() {
+                                        let o = operators(u);
+                                        for a in 0..4 {
+                                            ow[a][i] = o[a] * w;
+                                        }
+                                    }
+                                    if let Some(fw) = fn_w.as_mut() {
+                                        let f = functionals(u);
+                                        for a in 0..3 {
+                                            fw[a][i] = f[a] * w;
+                                            local_norm2[a] += f[a] * f[a] * w;
+                                        }
+                                    }
+                                }
+                                if ma > 0 {
+                                    if let (Some(l_ops), Some(ow)) =
+                                        (local_ops.as_mut(), op_w.as_ref())
+                                    {
+                                        let phi_t = ch.phi.transpose();
+                                        if scaled.nrows() != ma || scaled.ncols() != count {
+                                            scaled = DMatrix::<R>::zeros(ma, count);
+                                        }
+                                        for a in 0..4 {
+                                            for j in 0..count {
+                                                let wj = ow[a][j];
+                                                for r in 0..ma {
+                                                    scaled[(r, j)] = ch.phi[(r, j)] * wj;
+                                                }
+                                            }
+                                            let prod = real_product(&scaled, &phi_t);
+                                            for (ri, &row) in ch.active.iter().enumerate() {
+                                                for (ci, &col) in ch.active.iter().enumerate() {
+                                                    l_ops[a][(row, col)] += prod[(ri, ci)];
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let (Some(l_fn), Some(fw)) =
+                                        (local_funcs.as_mut(), fn_w.as_ref())
+                                    {
+                                        for a in 0..3 {
+                                            for (ri, &row) in ch.active.iter().enumerate() {
+                                                let mut acc = R::ZERO;
+                                                for j in 0..count {
+                                                    acc += ch.phi[(ri, j)] * fw[a][j];
+                                                }
+                                                l_fn[a][row] += acc;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (local_ops, local_funcs, local_norm2)
+                        })
+                        .reduce(
+                            || {
+                                (
+                                    need_ops.then(|| {
+                                        std::array::from_fn::<_, 4, _>(|_| {
+                                            DMatrix::<R>::zeros(m, m)
+                                        })
+                                    }),
+                                    need_funcs.then(|| {
+                                        std::array::from_fn::<_, 3, _>(|_| DVector::<R>::zeros(m))
+                                    }),
+                                    [R::ZERO; 3],
+                                )
+                            },
+                            |(mut o1, mut f1, mut n1), (o2, f2, n2)| {
+                                if let (Some(a), Some(b)) = (o1.as_mut(), o2.as_ref()) {
+                                    for i in 0..4 {
+                                        a[i] += &b[i];
+                                    }
+                                }
+                                if let (Some(a), Some(b)) = (f1.as_mut(), f2.as_ref()) {
+                                    for i in 0..3 {
+                                        a[i] += &b[i];
+                                    }
+                                }
+                                for i in 0..3 {
+                                    n1[i] += n2[i];
+                                }
+                                (o1, f1, n1)
+                            },
+                        );
+                    let lowdin_t = integrals.lowdin.transpose();
+                    if let Some(ops) = ops_ao {
+                        cached_ops = Some(std::array::from_fn(|a| {
+                            let q =
+                                real_product(&lowdin_t, &real_product(&ops[a], &integrals.lowdin));
+                            (&q + q.transpose()) * half
+                        }));
+                    }
+                    if let Some(funcs) = funcs_ao {
+                        let f_orth: [DVector<R>; 3] =
+                            std::array::from_fn(|a| &lowdin_t * &funcs[a]);
+                        let norms: [R; 3] = std::array::from_fn(|a| norm2[a].root());
+                        cached_funcs = Some((f_orth, norms));
+                    }
+                }
+                let half = R::constant(0.5);
+                let ops_out = if with_operators {
+                    let w_orth = cached_ops.as_ref().expect("operators cached");
+                    w_orth
+                        .iter()
+                        .map(|w| {
+                            let q = real_product(&orbitals.transpose(), &real_product(w, orbitals));
+                            (&q + q.transpose()) * half
+                        })
+                        .collect()
+                } else {
+                    vec![]
+                };
+                let (f_orth, norms) = cached_funcs.as_ref().expect("functionals cached");
+                let funcs_out = f_orth
+                    .iter()
+                    .zip(norms.iter())
+                    .map(|(f, &n)| (orbitals.transpose() * f, n))
+                    .collect();
+                return Ok(Moments {
+                    operators: ops_out,
+                    functionals: funcs_out,
+                    resolution: match integrals.samples.precision() {
+                        Precision::Float64 => R::constant(1e-6),
+                        Precision::Float32 => R::constant(1e-3),
+                    },
+                });
+            }
+        }
+        // A supercell has no position operator: the lattice-periodic operators of its frame.
+        let periodic = if integrals.is_supercell() {
+            Some(crate::periodic::frame::CellFrame::new(integrals)?)
+        } else {
+            None
+        };
+        let ctx = &integrals.context;
         let points = integrals.quadrature_points();
         let dv = integrals.quadrature_measure();
         // The rows as the calculation's scalar where they are stored so; float32 rows under a

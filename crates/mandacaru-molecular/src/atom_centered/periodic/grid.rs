@@ -9,10 +9,20 @@
 //! orbit are its images, so the point set is exactly invariant under the group.
 use super::lattice::Cell;
 use super::symmetry::{Operation, SpaceGroup};
-use crate::atom_centered::{angular::Sphere, grid::Level, partition::step, radial::Radial};
+use crate::atom_centered::{
+    angular::{shell_degree, Sphere},
+    grid::Level,
+    partition::{
+        becke_shift, effective_ssf_reach, free_atom_density, shifted_step, FreeAtomDensity,
+        DELLEY_PERIODIC_CUTOFF,
+    },
+    radial::Radial,
+};
 use crate::invalid;
+use mandacaru_basis::PartitionKind;
 use mandacaru_math::{Real, Result};
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// The distance ratio beyond which an atom cannot lower another's cell function: for `r_c >=
 /// 4.56 r_j` the argument of the step is below its smoothing limit.
@@ -38,6 +48,12 @@ pub struct PeriodicGrid<R = f64> {
     pub images: Vec<[f64; 3]>,
     /// The cell atom each image is a copy of.
     pub image_of: Vec<u32>,
+    /// Atomic number of each image in `images`.
+    pub image_numbers: Vec<u8>,
+    /// Partition-of-unity scheme used to construct this grid.
+    pub partition: PartitionKind,
+    /// Smooth radial cutoff (Bohr) for periodic Delley / Delley-r2 partitions.
+    pub delley_cutoff: f64,
     pub points: Vec<[f64; 3]>,
     /// Radial weight times angular weight times cell function.
     pub weight: Vec<R>,
@@ -248,13 +264,14 @@ fn image_translations(
     centers: &[[f64; 3]],
     span: f64,
     r_max: f64,
+    reach: f64,
 ) -> Vec<super::lattice::Translation> {
     let h = if cell.is_isolated() {
         r_max
     } else {
         covering_radius(cell, centers)
     };
-    let iso_reach = r_max + SKIP * h.min(r_max) + span;
+    let iso_reach = r_max + reach * h.min(r_max) + span;
     let lengths: [f64; 3] = std::array::from_fn(|i| dot3(cell.a[i], cell.a[i]).sqrt());
     let mut order = [0usize, 1, 2];
     order.sort_by(|&i, &j| lengths[i].total_cmp(&lengths[j]));
@@ -320,10 +337,11 @@ fn image_translations(
 /// The atoms at `centers` and every translated copy of them within reach of the cell's atoms (the
 /// competitors of the cell functions), with the cell atom of each, for radial rules reaching as
 /// far as `radials`. Geometry, float64.
-pub(super) fn image_positions(
+pub(super) fn image_positions_with_reach(
     cell: &Cell,
     centers: &[[f64; 3]],
     radials: &[Radial],
+    reach: f64,
 ) -> (Vec<[f64; 3]>, Vec<u32>) {
     let r_max = radials
         .iter()
@@ -335,7 +353,7 @@ pub(super) fn image_positions(
             span = span.max(distance(*a, *b));
         }
     }
-    let translations = image_translations(cell, centers, span, r_max);
+    let translations = image_translations(cell, centers, span, r_max, reach);
     let mut images: Vec<[f64; 3]> = centers.to_vec();
     let mut image_of: Vec<u32> = (0..centers.len() as u32).collect();
     // images[a] for a < centers.len() are the atoms of the cell itself; the translated copies
@@ -350,6 +368,15 @@ pub(super) fn image_positions(
         }
     }
     (images, image_of)
+}
+
+#[allow(dead_code)]
+pub(super) fn image_positions(
+    cell: &Cell,
+    centers: &[[f64; 3]],
+    radials: &[Radial],
+) -> (Vec<[f64; 3]>, Vec<u32>) {
+    image_positions_with_reach(cell, centers, radials, SKIP)
 }
 
 /// An upper bound of the largest distance of a point of the crystal to its nearest atom: the
@@ -403,19 +430,39 @@ pub(super) fn rule_blocks(
     images: &[[f64; 3]],
     a: usize,
 ) -> Vec<Vec<(usize, f64, f64)>> {
-    rule_blocks_masked(center, radial, sphere, images, a, None)
+    let dummy_z = vec![1u8; images.len()];
+    rule_blocks_with_kind(
+        center,
+        radial,
+        sphere,
+        images,
+        &dummy_z,
+        &[],
+        a,
+        None,
+        None,
+        PartitionKind::Ssf,
+        SKIP,
+        DELLEY_PERIODIC_CUTOFF,
+    )
 }
 
-/// [`rule_blocks`] restricted to directions where `mask[d]` is `true` (when `Some`), so an atom
-/// with a site symmetry stabilizer evaluates Stratmann partition weights only on the canonical
-/// representative of each angular orbit before replicating across the orbit.
-fn rule_blocks_masked(
+/// [`rule_blocks`] generalized to any [`PartitionKind`], multi-zone pruned [`Sphere`], and
+/// optional site-symmetry canonical-direction mask.
+#[allow(clippy::too_many_arguments)]
+fn rule_blocks_with_kind(
     center: [f64; 3],
     radial: &Radial,
     sphere: &Sphere,
     images: &[[f64; 3]],
+    image_numbers: &[u8],
+    densities_by_z: &[Option<Arc<FreeAtomDensity>>],
     a: usize,
+    level_and_z: Option<(&Level, u8)>,
     mask: Option<&[bool]>,
+    part_kind: PartitionKind,
+    reach: f64,
+    delley_cutoff: f64,
 ) -> Vec<Vec<(usize, f64, f64)>> {
     let mut sorted: Vec<(f64, usize)> = images
         .iter()
@@ -427,25 +474,112 @@ fn rule_blocks_masked(
         .iter()
         .find(|&&(_, j)| j != a)
         .map_or(f64::INFINITY, |&(d, _)| d);
+    let shell_range = |rr: f64| -> std::ops::Range<usize> {
+        match level_and_z {
+            Some((lvl, z)) => {
+                let deg = shell_degree(
+                    lvl.angular_pruning,
+                    lvl.degree,
+                    lvl.explicit_degree,
+                    rr,
+                    z,
+                    true,
+                    part_kind,
+                );
+                sphere.block_for_degree(deg)
+            }
+            None => sphere.shell(rr),
+        }
+    };
+
+    if matches!(part_kind, PartitionKind::Delley | PartitionKind::DelleyR2) {
+        let power = if part_kind == PartitionKind::DelleyR2 {
+            2
+        } else {
+            0
+        };
+        let z_own = image_numbers[a];
+        let own_dens = densities_by_z[usize::from(z_own)]
+            .as_ref()
+            .expect("Delley free-atom density");
+        return (0..radial.len())
+            .into_par_iter()
+            .map(|k| {
+                let rr = radial.r[k];
+                if rr >= delley_cutoff {
+                    return Vec::new();
+                }
+                let (own_g, _) = own_dens.weight_and_slope(rr, power, Some(delley_cutoff));
+                if own_g <= 0.0 {
+                    return Vec::new();
+                }
+                let end = sorted.partition_point(|&(dist, _)| dist < rr + delley_cutoff);
+                let cands = &sorted[..end];
+                let mut out = Vec::new();
+                for d in shell_range(rr) {
+                    if let Some(m) = mask {
+                        if !m[d] {
+                            continue;
+                        }
+                    }
+                    let u = &sphere.direction[d];
+                    let p = [
+                        center[0] + rr * u[0],
+                        center[1] + rr * u[1],
+                        center[2] + rr * u[2],
+                    ];
+                    let mut total = own_g;
+                    let mut hit_other = false;
+                    for &(_, idx) in cands {
+                        if idx == a {
+                            continue;
+                        }
+                        let rj = distance(p, images[idx]);
+                        if rj >= delley_cutoff {
+                            continue;
+                        }
+                        if power > 0 && rj < 1e-10 {
+                            hit_other = true;
+                            break;
+                        }
+                        let zj = image_numbers[idx];
+                        let dens = densities_by_z[usize::from(zj)]
+                            .as_ref()
+                            .expect("Delley free-atom density");
+                        let (gj, _) = dens.weight_and_slope(rj, power, Some(delley_cutoff));
+                        total += gj;
+                    }
+                    if !hit_other && total > 0.0 {
+                        let share = own_g / total;
+                        if share > 1e-15 {
+                            out.push((d, share, own_g));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+    }
+
+    let z_own = image_numbers[a];
     (0..radial.len())
         .into_par_iter()
         .map(|k| {
             let rr = radial.r[k];
             // Core shells well inside the nearest neighbor have cell function 1 everywhere.
-            if d_nearest >= (1. + SKIP) * rr {
-                return sphere
-                    .shell(rr)
+            if d_nearest >= (1. + reach) * rr {
+                return shell_range(rr)
                     .filter(|&d| mask.is_none_or(|m| m[d]))
                     .map(|d| (d, 1., 1.))
                     .collect();
             }
-            let own_end = sorted.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
+            let own_end = sorted.partition_point(|&(dist, _)| dist < (1. + reach) * rr);
             let own_cands = &sorted[..own_end];
             let mut out = vec![];
             let mut r_own = vec![0.; own_cands.len()];
             let mut r_extra = vec![];
             let mut active = vec![];
-            for d in sphere.shell(rr) {
+            for d in shell_range(rr) {
                 if let Some(m) = mask {
                     if !m[d] {
                         continue;
@@ -463,14 +597,13 @@ fn rule_blocks_masked(
                     r_own[idx] = dist;
                     rmin = rmin.min(dist);
                 }
-                // Cell function of owning atom `a` using only candidates within `(1 + SKIP) * rr`.
-                // `own_cands[idx].0` is already `distance(center, images[c]) = distance(images[a], images[c])`.
                 let mut own = 1.;
                 for (idx, &(dij, c)) in own_cands.iter().enumerate() {
-                    if c == a || r_own[idx] >= SKIP * rr || dij <= 1e-300 {
+                    if c == a || r_own[idx] >= reach * rr || dij <= 1e-300 {
                         continue;
                     }
-                    own *= step((rr - r_own[idx]) / dij);
+                    let a_oc = becke_shift(z_own, image_numbers[c], part_kind);
+                    own *= shifted_step((rr - r_own[idx]) / dij, a_oc);
                     if own == 0. {
                         break;
                     }
@@ -478,11 +611,10 @@ fn rule_blocks_masked(
                 if own == 0. {
                     continue;
                 }
-                // Every image `j` with `r[j] < SKIP * rmin` lies in `own_cands` since `rmin <= rr`.
                 active.clear();
                 let mut rfar = rr;
                 for (idx, &(_, j)) in own_cands.iter().enumerate() {
-                    if r_own[idx] < SKIP * rmin {
+                    if r_own[idx] < reach * rmin {
                         active.push((j, r_own[idx]));
                         rfar = rfar.max(r_own[idx]);
                     }
@@ -491,7 +623,7 @@ fn rule_blocks_masked(
                     out.push((d, 1., own));
                     continue;
                 }
-                let comp_end = sorted.partition_point(|&(dist, _)| dist < rr + SKIP * rfar);
+                let comp_end = sorted.partition_point(|&(dist, _)| dist < rr + reach * rfar);
                 r_extra.clear();
                 if comp_end > own_end {
                     r_extra.reserve(comp_end - own_end);
@@ -504,8 +636,9 @@ fn rule_blocks_masked(
                     if j == a {
                         continue;
                     }
+                    let zj = image_numbers[j];
                     let mut val = 1.;
-                    let limit = SKIP * rj;
+                    let limit = reach * rj;
                     for (idx, &(_, c)) in own_cands.iter().enumerate() {
                         if c == j || r_own[idx] >= limit {
                             continue;
@@ -514,7 +647,8 @@ fn rule_blocks_masked(
                         if dij <= 1e-300 {
                             continue;
                         }
-                        val *= step((rj - r_own[idx]) / dij);
+                        let a_jc = becke_shift(zj, image_numbers[c], part_kind);
+                        val *= shifted_step((rj - r_own[idx]) / dij, a_jc);
                         if val == 0. {
                             break;
                         }
@@ -528,7 +662,8 @@ fn rule_blocks_masked(
                             if dij <= 1e-300 {
                                 continue;
                             }
-                            val *= step((rj - r_extra[idx]) / dij);
+                            let a_jc = becke_shift(zj, image_numbers[c], part_kind);
+                            val *= shifted_step((rj - r_extra[idx]) / dij, a_jc);
                             if val == 0. {
                                 break;
                             }
@@ -547,6 +682,28 @@ fn rule_blocks_masked(
 
 type Maps<'a> = Option<(&'a SpaceGroup, &'a [Vec<u32>])>;
 
+fn collect_periodic_degrees(numbers: &[u8], levels: &[Level]) -> Result<Vec<usize>> {
+    let part_kind = levels
+        .first()
+        .map_or(PartitionKind::SsfRadii, |l| l.partition);
+    let mut degrees = Vec::new();
+    for (&z, level) in numbers.iter().zip(levels) {
+        let radial = Radial::with_rule(level.radial_grid, level.radial, level.scale)?;
+        for &r in &radial.r {
+            degrees.push(shell_degree(
+                level.angular_pruning,
+                level.degree,
+                level.explicit_degree,
+                r,
+                z,
+                true,
+                part_kind,
+            ));
+        }
+    }
+    Ok(degrees)
+}
+
 impl<R: Real> PeriodicGrid<R> {
     pub fn new(
         cell: &Cell,
@@ -554,8 +711,8 @@ impl<R: Real> PeriodicGrid<R> {
         centers: &[[f64; 3]],
         levels: &[Level],
     ) -> Result<Self> {
-        let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let sphere = Sphere::periodic(degree)?;
+        let degrees = collect_periodic_degrees(numbers, levels)?;
+        let sphere = Sphere::from_degrees(&degrees)?;
         Self::build(cell, numbers, centers, levels, sphere, None)
     }
 
@@ -563,9 +720,8 @@ impl<R: Real> PeriodicGrid<R> {
     /// legacy grid and no tables when the group is the identity alone. `same(i, j)` says whether
     /// two atoms are equivalent (species, charge, basis, grid level, spin start); the group keeps
     /// the k list invariant and maps the angular rule onto itself. For trigonal and hexagonal
-    /// crystals whose 3-fold or 6-fold operations are rejected by the rule of
-    /// [`Sphere::periodic`], a `D_6h`-invariant Gauss-Legendre times azimuthal rule
-    /// ([`Sphere::periodic_hexagonal`]) is chosen instead.
+    /// crystals whose 3-fold or 6-fold operations are rejected by the Lebedev rules, a
+    /// `D_6h`-invariant Gauss-Legendre times azimuthal rule is chosen instead.
     pub fn symmetric(
         cell: &Cell,
         numbers: &[u8],
@@ -576,8 +732,8 @@ impl<R: Real> PeriodicGrid<R> {
         kpoints: &[super::lattice::KPoint],
         tolerance: f64,
     ) -> Result<(Self, Option<(Symmetric, SpaceGroup)>)> {
-        let degree = levels.iter().map(|l| l.degree).max().unwrap_or(0);
-        let lebedev = Sphere::periodic(degree)?;
+        let degrees = collect_periodic_degrees(numbers, levels)?;
+        let lebedev = Sphere::from_degrees(&degrees)?;
         // Detect the full crystal group first to decide whether a hexagonal angular rule is needed.
         let full = SpaceGroup::detect(cell, centers, same, kpoints, tolerance, admit);
         let leb_count = full
@@ -586,14 +742,12 @@ impl<R: Real> PeriodicGrid<R> {
             .filter(|o| direction_map(&lebedev, &o.rotation).is_some())
             .count();
         let sphere = if leb_count < full.len() {
-            // A k mesh can drop every 3-fold operation and keep ones that only the product rule
-            // maps onto itself: the axis is then that of the crystal's own group.
             let frame = hexagonal_frame(&full.ops).or_else(|| {
                 let crystal = SpaceGroup::detect(cell, centers, same, &[], tolerance, admit);
                 hexagonal_frame(&crystal.ops)
             });
             if let Some(frame) = frame {
-                let hex = Sphere::periodic_hexagonal(degree, frame);
+                let hex = Sphere::hexagonal_from_degrees(&degrees, frame);
                 let hex_count = full
                     .ops
                     .iter()
@@ -638,6 +792,7 @@ impl<R: Real> PeriodicGrid<R> {
                     direction: sphere.direction.clone(),
                     weight: sphere.weight.clone(),
                     blocks: sphere.blocks.clone(),
+                    block_degrees: sphere.block_degrees.clone(),
                 },
                 Some((&group, &maps)),
             )?;
@@ -721,12 +876,34 @@ impl<R: Real> PeriodicGrid<R> {
         if numbers.len() != centers.len() || numbers.len() != levels.len() || numbers.is_empty() {
             return Err(invalid("a grid needs one level per atom"));
         }
+        let part_kind = levels[0].partition;
+        let reach = effective_ssf_reach(numbers, part_kind);
         let na = sphere.weight.len();
         let radials: Vec<Radial> = levels
             .iter()
-            .map(|level| Radial::new(level.radial, level.scale))
+            .map(|level| Radial::with_rule(level.radial_grid, level.radial, level.scale))
             .collect::<Result<_>>()?;
-        let (images, image_of) = image_positions(cell, centers, &radials);
+        let delley_cutoff = if cell.is_isolated() {
+            DELLEY_PERIODIC_CUTOFF.max(
+                radials
+                    .iter()
+                    .filter_map(|r| r.r.last().copied())
+                    .fold(0.0, f64::max)
+                    + 1.0,
+            )
+        } else {
+            DELLEY_PERIODIC_CUTOFF.max(1.35 * covering_radius(cell, centers))
+        };
+        let (images, image_of) = image_positions_with_reach(cell, centers, &radials, reach);
+        let image_numbers: Vec<u8> = image_of.iter().map(|&a| numbers[a as usize]).collect();
+        let mut densities_by_z: Vec<Option<Arc<FreeAtomDensity>>> = vec![None; 128];
+        if matches!(part_kind, PartitionKind::Delley | PartitionKind::DelleyR2) {
+            for &z in numbers {
+                if densities_by_z[usize::from(z)].is_none() {
+                    densities_by_z[usize::from(z)] = Some(free_atom_density(z));
+                }
+            }
+        }
         let mut rules = vec![];
         let mut points = vec![];
         let mut weight = vec![];
@@ -756,20 +933,23 @@ impl<R: Real> PeriodicGrid<R> {
                         None => vec![],
                     };
                     if stabilizer.len() > 1 {
-                        // Compute Stratmann partition weights only on the canonical representative
-                        // of each site-symmetry angular orbit, then replicate across the orbit
-                        // (bit-identical to evaluating every direction and overwriting).
                         let canonical_of: Vec<usize> = (0..na)
                             .map(|d| stabilizer.iter().map(|m| m[d] as usize).min().unwrap_or(d))
                             .collect();
                         let keep_dir: Vec<bool> = (0..na).map(|d| canonical_of[d] == d).collect();
-                        let blocks = rule_blocks_masked(
+                        let blocks = rule_blocks_with_kind(
                             center,
                             &radial,
                             &sphere,
                             &images,
+                            &image_numbers,
+                            &densities_by_z,
                             a,
+                            Some((level, numbers[a])),
                             Some(&keep_dir),
+                            part_kind,
+                            reach,
+                            delley_cutoff,
                         );
                         let mut value = vec![f64::NAN; radial.len() * na];
                         for (k, b) in blocks.iter().enumerate() {
@@ -785,7 +965,20 @@ impl<R: Real> PeriodicGrid<R> {
                             })
                             .collect()
                     } else {
-                        let blocks = rule_blocks_masked(center, &radial, &sphere, &images, a, None);
+                        let blocks = rule_blocks_with_kind(
+                            center,
+                            &radial,
+                            &sphere,
+                            &images,
+                            &image_numbers,
+                            &densities_by_z,
+                            a,
+                            Some((level, numbers[a])),
+                            None,
+                            part_kind,
+                            reach,
+                            delley_cutoff,
+                        );
                         blocks
                             .iter()
                             .enumerate()
@@ -825,6 +1018,9 @@ impl<R: Real> PeriodicGrid<R> {
             sphere: sphere.cast(),
             images,
             image_of,
+            image_numbers,
+            partition: part_kind,
+            delley_cutoff,
             points,
             weight,
             share,

@@ -928,14 +928,14 @@ pub fn mbd_nl_aim_parameters<R: MolecularReal>(
     let d_re = analysis.density.map(|z| z.re);
     if let (Some(engine), None) = (integrals.atomic.as_ref(), grid) {
         let d_ao = atomic_density(integrals, &d_re);
-        let rho: Vec<f64> = engine.density(&d_ao).iter().map(|v| v.report()).collect();
+        let (rho_v, grho_v, _, _) =
+            engine.eval_density_fields(None, std::slice::from_ref(&d_ao), true, false, &[]);
+        let rho: Vec<f64> = rho_v[0].iter().map(|v| v.report()).collect();
         let n = rho.len();
-        let weighted = &d_ao * &engine.phi;
-        // grad rho = 2 sum_ab D_ab phi_b grad phi_a (the engine's own orbital gradients).
         let mut slopes = vec![0.0; 3 * n];
-        for (axis, dphi) in engine.dphi.iter().enumerate() {
+        for axis in 0..3 {
             for g in 0..n {
-                slopes[axis * n + g] = 2.0 * weighted.column(g).dot(&dphi.column(g)).report();
+                slopes[axis * n + g] = grho_v[0][axis][g].report();
             }
         }
         let weights: Vec<f64> = engine.grid.weight.iter().map(|w| w.report()).collect();

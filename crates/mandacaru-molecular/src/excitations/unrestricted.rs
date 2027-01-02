@@ -696,7 +696,13 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
             ));
         }
         let mut out = DMatrix::zeros(self.dimension(), block.ncols());
-        if self.exchange == R::ZERO && self.hubbard.is_none() && self.current.is_none() {
+        let has_engine_meta = self.integrals.corrections.is_some()
+            && self.engine.as_ref().is_some_and(|e| e.is_meta());
+        if self.exchange == R::ZERO
+            && self.hubbard.is_none()
+            && self.current.is_none()
+            && !has_engine_meta
+        {
             return Ok(out);
         }
         for c in 0..block.ncols() {
@@ -740,6 +746,21 @@ impl<'a, R: MolecularReal> Unrestricted<'a, R> {
                             &weights.as_slice()[s * n..(s + 1) * n],
                             R::constant(self.integrals.grid.index.dv()),
                         )?;
+                    }
+                }
+            }
+            if has_engine_meta {
+                if let Some(engine) = &self.engine {
+                    for (s, channel) in self.channels.iter().enumerate() {
+                        if let Some(part) = engine.current_channel(
+                            self.integrals,
+                            s,
+                            &channel.orbitals,
+                            channel.o,
+                            &y[s],
+                        )? {
+                            k[s] += part;
+                        }
                     }
                 }
             }

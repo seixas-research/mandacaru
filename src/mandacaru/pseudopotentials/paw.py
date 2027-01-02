@@ -317,12 +317,16 @@ def get_paw(symbol: str, paw_dataset=None, xc: str = DEFAULT_XC) -> PAWDataset:
 #: (:data:`~.confinement.CONFINEMENT_DEFAULT_OPTIONS`); the polarization shell
 #: then defaults to the quasi-Gaussian.
 PAW_DEFAULT_OPTIONS = {"filter_cutoff": "default", **CONFINEMENT_DEFAULT_OPTIONS}
+#: PAW-NAO evaluates the smooth basis on atom-centered grids that move with the atoms: no Fourier
+#: filter (it exists for the uniform grid) and the accuracy knob is ``integration_level``.
+PAW_NAO_DEFAULT_OPTIONS = {**PAW_DEFAULT_OPTIONS, "filter_cutoff": False, "integration_level": 2}
 
 #: What a PAW-LCAO basis dict may say beyond the family-independent
 #: options: which projector set is sampled, the confinement options every
 #: pseudopotential family shares (:data:`~.confinement.CONFINEMENT_OPTIONS`)
 #: and the diffuse shells (:mod:`.diffuse`; off unless written).
 PAW_EXTRA_OPTIONS = ("projector_basis",) + CONFINEMENT_OPTIONS + ("diffuse", "ghosts")
+FAMILY_NAO = "paw-nao"
 
 
 def _register_family():
@@ -331,6 +335,11 @@ def _register_family():
 
     if FAMILY in PSEUDO_FAMILIES:
         return PSEUDO_FAMILIES[FAMILY]
+    register_family(FamilySpec(
+        name=FAMILY_NAO, description="projector augmented wave on the atom-centered grids of the NAO basis (float64)",
+        generate=lambda symbol, **options: generate_paw(symbol, **options), get=get_paw, norm_conserving=False,
+        options=COMMON_OPTIONS + PAW_EXTRA_OPTIONS + ("integration_level",), default_options=dict(PAW_NAO_DEFAULT_OPTIONS),
+    ))
     return register_family(FamilySpec(
         name=FAMILY, description="projector augmented wave (Bloechl 1994), frozen core, multipole compensation",
         generate=lambda symbol, **options: generate_paw(symbol, **options), get=get_paw, norm_conserving=False,

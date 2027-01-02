@@ -167,6 +167,12 @@ use pyo3::{
 enum Kept {
     F64(Held<f64>),
     F32(Held<f32>),
+    Paw(
+        Arc<(
+            mandacaru_molecular::atom_centered::periodic::paw::PawCrystal,
+            mandacaru_molecular::atom_centered::periodic::paw::PawCrystalState,
+        )>,
+    ),
 }
 
 /// Cached RI-V RPA screening shared between `get_gw()` and subsequent `get_excitations(kernel='bse')`
@@ -175,6 +181,19 @@ enum CachedScreening {
     None,
     F64(std::sync::Arc<mandacaru_molecular::atom_centered::periodic::gw::RiScreening<f64>>),
     F32(std::sync::Arc<mandacaru_molecular::atom_centered::periodic::gw::RiScreening<f32>>),
+}
+
+/// Lightweight warm-start guess (only the converged Fock matrix blocks, with no `Solid`,
+/// integration grid, electrostatics, or real-space tables retained across geometry steps).
+#[pyclass(name = "CrystalGuess", module = "mandacaru._native", frozen)]
+pub struct PyCrystalGuess {
+    fock: mandacaru_molecular::atom_centered::periodic::solid::StateBlocks,
+}
+
+#[derive(FromPyObject)]
+enum CrystalGuessInput<'py> {
+    Guess(PyRef<'py, PyCrystalGuess>),
+    State(PyRef<'py, PyCrystalState>),
 }
 
 /// The state of an energy-only crystal solve, kept so its forces, stress, LDOS/STM, G0W0, BSE,
@@ -196,11 +215,21 @@ type ExcitedRoot = (bool, bool, usize);
 
 #[pymethods]
 impl PyCrystalState {
+    /// Returns a lightweight [`PyCrystalGuess`] holding only the converged Fock blocks so
+    /// geometry relaxations can warm-start the next step without retaining the full `Solid`.
+    fn warm_start(&self) -> PyCrystalGuess {
+        PyCrystalGuess {
+            fock: self.fock.clone(),
+        }
+    }
+
     /// The forces (Hartree/Bohr, `forces_hartree_bohr`) and, when `stress` is asked, the stress
     /// (Hartree/Bohr^3, `stress_hartree_bohr3`) of the kept state.
     #[pyo3(signature = (*, stress = false))]
     fn derivatives<'py>(&self, py: Python<'py>, stress: bool) -> PyResult<Bound<'py, PyDict>> {
-        self.problem.require_analytic_derivatives().map_err(error)?;
+        if !matches!(self.kept, Kept::Paw(_)) {
+            self.problem.require_analytic_derivatives().map_err(error)?;
+        }
         if let Some(root) = self.excited {
             let out = PyDict::new(py);
             let narrow = matches!(self.kept, Kept::F32(_));
@@ -218,6 +247,15 @@ impl PyCrystalState {
         let mut d = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => held.derivatives(stress),
             Kept::F32(held) => held.derivatives(stress),
+            Kept::Paw(held) => {
+                let (forces, s) = held.0.derivatives(&held.1, stress)?;
+                Ok(
+                    mandacaru_molecular::atom_centered::periodic::driver::Derivatives {
+                        forces,
+                        stress: s.unwrap_or([[0.0; 3]; 3]),
+                    },
+                )
+            }
         })?;
         if self.project_translation && !d.forces.is_empty() {
             let n = d.forces.len() as f64;
@@ -261,6 +299,9 @@ impl PyCrystalState {
         let res = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => periodic_ldos_grid(held, fermi_ha, &window, shape),
             Kept::F32(held) => periodic_ldos_grid(held, fermi_ha, &window, shape),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "LDOS is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         super::properties_ext::ldos_dict(py, &res)
     }
@@ -316,6 +357,9 @@ impl PyCrystalState {
         let res = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => simulate_stm_periodic(held, fermi_ha, &req),
             Kept::F32(held) => simulate_stm_periodic(held, fermi_ha, &req),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "STM is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         super::properties_ext::stm_dict(py, &res)
     }
@@ -344,6 +388,9 @@ impl PyCrystalState {
                     match &self.kept {
                         Kept::F64(held) => held.volumetric_shape(spacing),
                         Kept::F32(held) => held.volumetric_shape(spacing),
+                        Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                            "volumetric fields are not implemented for PAW-NAO crystals yet".into(),
+                        )),
                     }
                     .map_err(error)?,
                 )
@@ -352,6 +399,9 @@ impl PyCrystalState {
         let field = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => held.volumetric_field(quantity, shape, charge),
             Kept::F32(held) => held.volumetric_field(quantity, shape, charge),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "volumetric fields are not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         let grid =
             mandacaru_math::SpatialGrid::new(field.shape, field.origin_bohr, field.step_bohr, true)
@@ -442,6 +492,9 @@ impl PyCrystalState {
                     CachedScreening::F32(scr);
                 Ok(res)
             }
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "G0W0 is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
 
         let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
@@ -567,6 +620,9 @@ impl PyCrystalState {
         let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => gw_band_structure(held, &gw_stub, &k_points_frac),
             Kept::F32(held) => gw_band_structure(held, &gw_stub, &k_points_frac),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "GW band structure is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
         let dict = PyDict::new(py);
@@ -672,6 +728,9 @@ impl PyCrystalState {
         let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => gw_dos(held, &gw_stub, &energies_ha, width_ha),
             Kept::F32(held) => gw_dos(held, &gw_stub, &energies_ha, width_ha),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "GW DOS is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         let user = |values: &[f64], q| to_user(values, q, atomic_units, 1).map_err(error);
         let n = out.energies_ha.len();
@@ -805,6 +864,9 @@ impl PyCrystalState {
                 }
                 Ok(res)
             }
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "BSE is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         let response = &sol.response;
         let shown = response.roots.len().min(num_states.max(1));
@@ -1069,6 +1131,9 @@ impl PyCrystalState {
         let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => run_shg(held, &req, kpts),
             Kept::F32(held) => run_shg(held, &req, kpts),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "SHG is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
 
         let n = out.frequencies.len();
@@ -1206,6 +1271,9 @@ impl PyCrystalState {
         let out = crate::cancel::detach_cancellable(py, &self.ctx, || match &self.kept {
             Kept::F64(held) => periodic_xas(&self.ctx, &self.problem, held, &req, kpts),
             Kept::F32(held) => periodic_xas(&self.ctx, &self.problem, held, &req, kpts),
+            Kept::Paw(_) => Err(mandacaru_math::Error::Unsupported(
+                "XAS is not implemented for PAW-NAO crystals yet".into(),
+            )),
         })?;
         let functional = self.problem.options.functional.clone();
         crate::real_time::xas_result_to_pydict(
@@ -1258,7 +1326,7 @@ fn nao_crystal<'py>(
     ghf: bool,
     save_state: Option<std::path::PathBuf>,
     load_state: Option<std::path::PathBuf>,
-    guess_state: Option<PyRef<'_, PyCrystalState>>,
+    guess_state: Option<CrystalGuessInput<'_>>,
     solvent_json: Option<&str>,
     multigrid_scf: &str,
     atomic_units: bool,
@@ -1330,7 +1398,10 @@ fn nao_crystal<'py>(
     problem.options.load_state = load_state;
     if problem.options.load_state.is_none() {
         if let Some(guess) = guess_state {
-            problem.options.guess = guess.fock.clone();
+            problem.options.guess = match guess {
+                CrystalGuessInput::Guess(g) => g.fock.clone(),
+                CrystalGuessInput::State(s) => s.fock.clone(),
+            };
         }
     }
     let excited = excited_state
@@ -2480,14 +2551,322 @@ fn nao_gradient_request<'py>(
     Ok(out)
 }
 
+/// Refuse calculator options that periodic `PAW-NAO` does not build yet, by name.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn paw_nao_crystal_refusals(
+    precision: &str,
+    method: &str,
+    smearing: &str,
+    spin_orbit: bool,
+    has_moment_vectors: bool,
+    has_solvent: bool,
+    has_electric_field: bool,
+    has_hubbard: bool,
+    has_excited_state: bool,
+    has_embedding: bool,
+    has_state_io: bool,
+) -> PyResult<()> {
+    let prec = mandacaru_math::storage::Precision::parse(precision)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    mandacaru_molecular::atom_centered::periodic::paw::check_precision(prec)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    if method != "dft" {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            "periodic PAW-NAO currently supports method='dft' only, not {method:?}"
+        )));
+    }
+    if !matches!(smearing, "fermi-dirac" | "gaussian" | "methfessel-paxton") {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(format!(
+            "periodic PAW-NAO fills with smearing 'fermi-dirac', 'gaussian' or 'methfessel-paxton', not {smearing:?}"
+        )));
+    }
+    if spin_orbit || has_moment_vectors {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "noncollinear/spin-orbit periodic PAW-NAO is not implemented yet",
+        ));
+    }
+    if has_solvent {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "implicit solvation for periodic PAW-NAO is not implemented yet",
+        ));
+    }
+    if has_electric_field {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "external electric field for periodic PAW-NAO is not implemented yet",
+        ));
+    }
+    if has_hubbard {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "DFT+U for periodic PAW-NAO is not implemented yet",
+        ));
+    }
+    if has_excited_state {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "excited-state forces for periodic PAW-NAO are not implemented yet",
+        ));
+    }
+    if has_embedding {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "projection-based embedding for periodic PAW-NAO is not implemented yet",
+        ));
+    }
+    if has_state_io {
+        return Err(pyo3::exceptions::PyNotImplementedError::new_err(
+            "save_state/load_state for periodic PAW-NAO is not implemented yet",
+        ));
+    }
+    Ok(())
+}
+
+/// The SCF of a periodic `PAW-NAO` crystal on the atom-centered grid (float64 only).
+#[pyfunction]
+#[pyo3(signature = (context, numbers, positions, cell, dataset_paths, atoms_species, recipes_json, integration_level, *, functional = "lda", mesh = [1, 1, 1], smearing_ha = None, smearing = "fermi-dirac", tolerance = 1e-8, max_iterations = 60, charge = 0.0, moments = None, forces = false, stress = false, prepare_derivatives = false, precision = "float64", unrestricted = false, gamma = true, project_translation = false, free_moment = false, atomic_units = true, pbc = [true; 3], mixing = None, history = None, kerker_q0 = None, preconditioner = None, resta_eps0 = None))]
+#[allow(clippy::too_many_arguments)]
+fn paw_nao_crystal<'py>(
+    context: PyRef<'_, PyContext>,
+    py: Python<'py>,
+    numbers: Vec<u8>,
+    positions: Vec<[f64; 3]>,
+    cell: [[f64; 3]; 3],
+    dataset_paths: Vec<String>,
+    atoms_species: Vec<usize>,
+    recipes_json: Vec<String>,
+    integration_level: u8,
+    functional: &str,
+    mesh: [usize; 3],
+    smearing_ha: Option<f64>,
+    smearing: &str,
+    tolerance: f64,
+    max_iterations: usize,
+    charge: f64,
+    moments: Option<Vec<f64>>,
+    forces: bool,
+    stress: bool,
+    prepare_derivatives: bool,
+    precision: &str,
+    unrestricted: bool,
+    gamma: bool,
+    project_translation: bool,
+    free_moment: bool,
+    atomic_units: bool,
+    pbc: [bool; 3],
+    mixing: Option<f64>,
+    history: Option<usize>,
+    kerker_q0: Option<f64>,
+    preconditioner: Option<String>,
+    resta_eps0: Option<f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use mandacaru_molecular::atom_centered::periodic::paw::{
+        check_precision, PawCrystal, PawCrystalProblem,
+    };
+    use mandacaru_paw::{basis_recipe::Recipe, record::PawDataset};
+    let _ = prepare_derivatives;
+    let prec = mandacaru_math::storage::Precision::parse(precision)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    check_precision(prec).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let ctx = &context.inner;
+    let datasets: Vec<Arc<PawDataset>> = dataset_paths
+        .iter()
+        .map(|p| PawDataset::read(ctx, std::path::Path::new(p)).map(Arc::new))
+        .collect::<mandacaru_math::Result<_>>()
+        .map_err(error)?;
+    let recipes: Vec<Recipe> = recipes_json
+        .iter()
+        .map(|text| {
+            let v: serde_json::Value =
+                serde_json::from_str(text).map_err(|e| PyValueError::new_err(e.to_string()))?;
+            Recipe::from_json(&v, None).map_err(error)
+        })
+        .collect::<PyResult<_>>()?;
+    let (spins, moment) = match &moments {
+        _ if free_moment => (2, 0.),
+        Some(m) if m.iter().any(|v| *v != 0.) => (2, m.iter().sum()),
+        _ => (if unrestricted || free_moment { 2 } else { 1 }, 0.),
+    };
+    let smearing_width = match smearing_ha {
+        Some(width) if width < 0. => {
+            return Err(PyValueError::new_err(format!(
+                "the smearing width must not be negative, got {width}"
+            )))
+        }
+        Some(width) => width,
+        None => 0.003_674_932_217_565_499,
+    };
+    let scheme = mandacaru_math::smearing::Smearing::parse(smearing)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let options = Options {
+        functional: functional.to_string(),
+        mesh,
+        shifted: mesh.map(|n| !gamma && n % 2 == 0),
+        isolated: pbc.map(|p| !p),
+        smearing: smearing_width,
+        scheme,
+        tolerance,
+        max_iterations,
+        charge,
+        moment: match &moments {
+            _ if free_moment => None,
+            Some(m) if m.iter().any(|v| *v != 0.) => Some(m.iter().sum()),
+            _ => unrestricted.then_some(0.),
+        },
+        starts: moments.unwrap_or_default(),
+        free_moment,
+        mixing,
+        history,
+        kerker_q0,
+        preconditioner,
+        resta_eps0,
+        ..Options::default()
+    };
+    let problem = PawCrystalProblem {
+        numbers: numbers.clone(),
+        positions: positions.clone(),
+        cell,
+        datasets,
+        atoms_species,
+        recipes,
+        integration_level,
+        options: options.clone(),
+    };
+    let need_derivs = forces || stress;
+    let (output, crystal, state, derivs) = crate::cancel::detach_cancellable(py, ctx, || {
+        let crystal = PawCrystal::build(ctx, &problem)?;
+        let (output, state) = crystal.solve(&options)?;
+        let derivs = if need_derivs {
+            Some(crystal.derivatives(&state, stress)?)
+        } else {
+            None
+        };
+        Ok((output, crystal, state, derivs))
+    })?;
+
+    let out = PyDict::new(py);
+    out.set_item("energy_hartree", output.energy)?;
+    out.set_item(
+        "magnetic_moment",
+        if free_moment {
+            output.magnetic_moment
+        } else {
+            moment
+        },
+    )?;
+    out.set_item("spins", spins)?;
+    out.set_item("converged", output.converged)?;
+    out.set_item("n_iterations", output.iterations)?;
+    out.set_item("n_points", output.grid_points)?;
+    out.set_item("m_orbitals", output.orbitals)?;
+    out.set_item("symmetry_operations", output.symmetry_operations)?;
+    out.set_item("bloch_memory_mib", output.bloch_memory_mib)?;
+    let unit = if atomic_units { "Ha" } else { "eV" };
+    let scf_rows = pyo3::types::PyList::empty(py);
+    for row in &output.scf_iterations {
+        let item = PyDict::new(py);
+        item.set_item("iter", row.iteration)?;
+        item.set_item(
+            "energy",
+            mandacaru_engine::run_log::from_hartree(row.energy, unit).map_err(error)?,
+        )?;
+        item.set_item(
+            "dE",
+            row.delta
+                .map(|d| mandacaru_engine::run_log::from_hartree(d, unit))
+                .transpose()
+                .map_err(error)?,
+        )?;
+        item.set_item("residual", row.residual)?;
+        if let Some(m) = row.moment {
+            item.set_item("moment", m)?;
+        }
+        scf_rows.append(item)?;
+    }
+    out.set_item("scf_iterations", scf_rows)?;
+    out.set_item("kinetic_hartree", output.kinetic)?;
+    out.set_item("electron_nuclear_hartree", output.electron_nuclear)?;
+    out.set_item("hartree_hartree", output.hartree)?;
+    out.set_item("exchange_correlation_hartree", output.exchange_correlation)?;
+    out.set_item("nuclear_repulsion_hartree", output.nuclear_repulsion)?;
+    out.set_item("entropy_term_hartree", output.entropy_term)?;
+    out.set_item("second_order_hartree", 0.0_f64)?;
+    out.set_item("exact_exchange_hartree", 0.0_f64)?;
+    out.set_item("hubbard_energy_hartree", 0.0_f64)?;
+    out.set_item("grid_electrons", output.grid_electrons)?;
+    out.set_item("atomic_charges", Vec::<f64>::new())?;
+    out.set_item("mulliken_charges", Vec::<f64>::new())?;
+    out.set_item("mulliken_spin", Vec::<f64>::new())?;
+    out.set_item("fermi_hartree", output.fermi)?;
+    out.set_item("eigenvalues_hartree", output.eigenvalues)?;
+    out.set_item(
+        "kpoints_fractional",
+        output.kpoints.iter().map(|k| k.0).collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "weights",
+        output.kpoints.iter().map(|k| k.1).collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "ibz_kpoints_fractional",
+        output
+            .irreducible_kpoints
+            .iter()
+            .map(|k| k.0)
+            .collect::<Vec<_>>(),
+    )?;
+    out.set_item(
+        "ibz_weights",
+        output
+            .irreducible_kpoints
+            .iter()
+            .map(|k| k.1)
+            .collect::<Vec<_>>(),
+    )?;
+    let dummy_problem = Problem {
+        ghosts: vec![],
+        numbers,
+        positions,
+        cell,
+        spec: String::new(),
+        options,
+    };
+    let held_state = PyCrystalState {
+        ctx: ctx.clone(),
+        problem: dummy_problem,
+        kept: Kept::Paw(Arc::new((crystal, state))),
+        fock: mandacaru_molecular::atom_centered::periodic::solid::StateBlocks::Empty,
+        project_translation,
+        screening: std::sync::Mutex::new(CachedScreening::None),
+        excited: None,
+    };
+    out.set_item("crystal_state", Py::new(py, held_state)?)?;
+    if let Some((mut f, s)) = derivs {
+        if project_translation && !f.is_empty() {
+            let n = f.len() as f64;
+            let mean: [f64; 3] = std::array::from_fn(|x| f.iter().map(|v| v[x]).sum::<f64>() / n);
+            for v in &mut f {
+                for x in 0..3 {
+                    v[x] -= mean[x];
+                }
+            }
+        }
+        out.set_item("forces_hartree_bohr", f)?;
+        if let Some(sigma) = s {
+            out.set_item("stress_hartree_bohr3", sigma)?;
+        }
+    }
+    Ok(out)
+}
+
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyCrystalGuess>()?;
     m.add_class::<PyCrystalState>()?;
     m.add_function(wrap_pyfunction!(nao_reference_functional, m)?)?;
     m.add_function(wrap_pyfunction!(nao_crystal_refusals, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_nao_crystal_refusals, m)?)?;
     m.add_function(wrap_pyfunction!(nao_three_periodic, m)?)?;
     m.add_function(wrap_pyfunction!(nao_warm_start_key, m)?)?;
     m.add_function(wrap_pyfunction!(nao_gradient_request, m)?)?;
     m.add_function(wrap_pyfunction!(nao_crystal, m)?)?;
+    m.add_function(wrap_pyfunction!(paw_nao_crystal, m)?)?;
     m.add_function(wrap_pyfunction!(nao_crystal_hubbard_response, m)?)?;
     m.add_function(wrap_pyfunction!(nao_crystal_model, m)?)?;
     m.add_function(wrap_pyfunction!(nao_crystal_embedded_model, m)?)?;

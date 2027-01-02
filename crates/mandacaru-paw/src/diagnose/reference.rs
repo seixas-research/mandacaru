@@ -22,7 +22,7 @@ use std::collections::HashMap;
 pub(crate) fn recipe_of(ds: &PawDataset) -> Result<Recipe> {
     let treatment = Treatment::parse(&ds.relativity)?;
     match ds.family {
-        Family::PawLcao => Recipe::for_dataset(&ds.symbol, &ds.xc, treatment),
+        Family::PawLcao | Family::PawNao => Recipe::for_dataset(&ds.symbol, &ds.xc, treatment),
     }
 }
 

@@ -172,7 +172,7 @@ pub(super) fn exchange_gradient_on<R: GridReal>(
         let chi_whole = if whole {
             None
         } else {
-            Some(real_product(&xt, &engine.phi))
+            Some(real_product(&xt, engine.phi()))
         };
         let full = chi_whole.as_ref().unwrap_or(&chi);
         let dchi: Vec<DMatrix<R>> = (0..3).map(|a| real_product(&xt, &sweep.dphi[a])).collect();

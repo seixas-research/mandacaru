@@ -24,6 +24,7 @@ const C32A: f64 = 2.890_611_442_640_554; // sqrt(105 / (4 pi))
 const C32H: f64 = 1.445_305_721_320_277; // sqrt(105 / (16 pi))
 const C33: f64 = 0.590_043_589_926_643_5; // sqrt(35 / (32 pi))
 
+#[derive(Clone)]
 enum ShellRadial {
     Numerical(Arc<super::radial::Table>),
     Tabulated(Arc<mandacaru_math::spline::Cubic>),
@@ -31,6 +32,7 @@ enum ShellRadial {
 }
 
 /// One radial shell `(atom, center, l, radial table)` and all orbitals sharing it.
+#[derive(Clone)]
 struct RadialShell {
     l: usize,
     radius_sq: f64,
@@ -40,6 +42,7 @@ struct RadialShell {
 }
 
 /// All shells belonging to one atom, ready for fast simultaneous `(value, gradient)` evaluation.
+#[derive(Clone)]
 pub struct AtomShells {
     pub center: [f64; 3],
     pub max_l: usize,
@@ -311,6 +314,164 @@ fn unit_solid_harmonics<R: Real>(
 }
 
 impl AtomShells {
+    /// Collects the indices of shells whose support radius reaches `min_d2` (`radius_sq >= min_d2`)
+    /// along with all global orbital indices belonging to those active shells.
+    ///
+    /// Lossless: any shell with `radius_sq < min_d2` is identically zero at every point whose
+    /// squared distance to `self.center` is at least `min_d2`.
+    #[inline]
+    pub fn collect_active_shells(
+        &self,
+        min_d2: f64,
+        out_shells: &mut Vec<usize>,
+        out_orbs: &mut Vec<usize>,
+    ) {
+        out_shells.clear();
+        for (si, shell) in self.shells.iter().enumerate() {
+            if min_d2 <= shell.radius_sq {
+                out_shells.push(si);
+                for &(o, _) in &shell.members {
+                    out_orbs.push(o);
+                }
+            }
+        }
+    }
+
+    /// Evaluates only the specified subset `shell_indices` of this atom's shells at shifted point
+    /// `q` (`q - center` has squared distance `d2`), invoking `emit(orb_index, [val, gx, gy, gz])`
+    /// for every active orbital in those shells.
+    ///
+    /// Solid harmonics are computed only up to the maximum angular momentum present in
+    /// `shell_indices`. When `need_grad` is `false`, `gx, gy, gz` are zero.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_shells_into<'a, R: Real>(
+        &self,
+        orbitals: &'a [Orbital],
+        shell_indices: &[usize],
+        q: [f64; 3],
+        d2: f64,
+        need_grad: bool,
+        memo: &mut RadialMemo<'a, R>,
+        mut emit: impl FnMut(usize, [R; 4]),
+    ) {
+        if shell_indices.is_empty() {
+            return;
+        }
+        let dx = R::constant(q[0] - self.center[0]);
+        let dy = R::constant(q[1] - self.center[1]);
+        let dz = R::constant(q[2] - self.center[2]);
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let r = r2.root();
+        let center_lim = center_limit(q.map(R::constant));
+
+        if r <= center_lim {
+            for &si in shell_indices {
+                let shell = &self.shells[si];
+                if d2 > shell.radius_sq {
+                    continue;
+                }
+                for &(o, _) in &shell.members {
+                    let orb = &orbitals[o];
+                    let v = orb.evaluate_from_in(q, memo);
+                    let val = if need_grad {
+                        let gr = orb.gradient_from_in(q, memo);
+                        [v, gr[0], gr[1], gr[2]]
+                    } else {
+                        [v, R::ZERO, R::ZERO, R::ZERO]
+                    };
+                    emit(o, val);
+                }
+            }
+            return;
+        }
+
+        let mut active_max_l = 0usize;
+        let mut any_hit = false;
+        for &si in shell_indices {
+            let shell = &self.shells[si];
+            if d2 <= shell.radius_sq {
+                any_hit = true;
+                if shell.l > active_max_l {
+                    active_max_l = shell.l;
+                }
+            }
+        }
+        if !any_hit {
+            return;
+        }
+
+        let inv_r = R::ONE / r;
+        let ux = dx * inv_r;
+        let uy = dy * inv_r;
+        let uz = dz * inv_r;
+
+        let nlm = (active_max_l + 1) * (active_max_l + 1);
+        let mut y_stack = [R::ZERO; MAX_STACK_LM];
+        let mut g_stack = [[R::ZERO; 3]; MAX_STACK_LM];
+        let mut y_heap = Vec::new();
+        let mut g_heap = Vec::new();
+        let (y_buf, g_buf): (&mut [R], &mut [[R; 3]]) = if active_max_l <= MAX_STACK_L {
+            (&mut y_stack[..nlm], &mut g_stack[..nlm])
+        } else {
+            y_heap.resize(nlm, R::ZERO);
+            g_heap.resize(nlm, [R::ZERO; 3]);
+            (&mut y_heap[..], &mut g_heap[..])
+        };
+        unit_solid_harmonics(active_max_l, [ux, uy, uz], need_grad, y_buf, g_buf);
+
+        for &si in shell_indices {
+            let shell = &self.shells[si];
+            if d2 > shell.radius_sq {
+                continue;
+            }
+            let l = shell.l;
+            let (rv, rd) = match &shell.radial {
+                ShellRadial::Numerical(table) => table.value_slope_in(r),
+                ShellRadial::Tabulated(table) => table.value_slope_regular_in(r, l),
+                ShellRadial::Other => {
+                    for &(o, _) in &shell.members {
+                        let orb = &orbitals[o];
+                        let v = orb.evaluate_from_in(q, memo);
+                        let val = if need_grad {
+                            let gr = orb.gradient_from_in(q, memo);
+                            [v, gr[0], gr[1], gr[2]]
+                        } else {
+                            [v, R::ZERO, R::ZERO, R::ZERO]
+                        };
+                        emit(o, val);
+                    }
+                    continue;
+                }
+            };
+            let base = l * l;
+            if need_grad {
+                let radial_part = rd - R::constant(l as f64) * rv * inv_r;
+                let ang_scale = rv * inv_r;
+                for &(o, m) in &shell.members {
+                    let idx = base + (m + l as i32) as usize;
+                    let y = y_buf[idx];
+                    let g = g_buf[idx];
+                    let coeff = radial_part * y;
+                    emit(
+                        o,
+                        [
+                            rv * y,
+                            ang_scale * g[0] + coeff * ux,
+                            ang_scale * g[1] + coeff * uy,
+                            ang_scale * g[2] + coeff * uz,
+                        ],
+                    );
+                }
+            } else {
+                for &(o, m) in &shell.members {
+                    let idx = base + (m + l as i32) as usize;
+                    emit(o, [rv * y_buf[idx], R::ZERO, R::ZERO, R::ZERO]);
+                }
+            }
+        }
+    }
+
     /// Evaluates all orbitals of this atom at shifted point `q` (`q - center` has squared distance
     /// `d2 <= max_radius^2`), invoking `emit(orb_index, [val, gx, gy, gz])` for every active
     /// orbital.

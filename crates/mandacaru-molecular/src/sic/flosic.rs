@@ -260,7 +260,7 @@ pub fn seed_fods(
     // tetrahedral / bond / lone-pair centroids on Ne, H2O, CH4, etc.
     let c_boys = initial_localize(integrals, engine, c_occ, "boys")?;
     let c_ao = &integrals.lowdin * &c_boys;
-    let phi_occ = real_product(&c_ao.transpose(), &engine.phi);
+    let phi_occ = real_product(&c_ao.transpose(), engine.phi());
     let n_pts = engine.grid.len();
 
     let mut fods = Vec::with_capacity(n);

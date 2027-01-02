@@ -73,9 +73,7 @@ pub(crate) fn check_atomic<R: MolecularReal>(
         );
     }
     if integrals.corrections.is_some() {
-        return unsupported(
-            "excited-state forces of a PAW dataset are not implemented on the all-electron NAO basis",
-        );
+        return unsupported("excited-state forces are not implemented for PAW-NAO yet");
     }
     let Some(name) = reference.functional.as_deref() else {
         return Ok(Kind::Hf);

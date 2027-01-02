@@ -2,9 +2,9 @@
 //! second derivative of the discrete pair-sum energy [`super::nonlocal::evaluate`] sums, so the
 //! response poles of a `+rvv10` functional read the same points, weights and kernel the SCF
 //! minimized (no second, uniform grid).
-use super::engine::{column_scaled, Engine};
+use super::engine::Engine;
 use super::nonlocal::{locals, seconds, Local, Second, SOURCE_FLOOR};
-use mandacaru_math::{gemm::real_product, Real};
+use mandacaru_math::Real;
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::DMatrix;
 use rayon::prelude::*;
@@ -205,15 +205,10 @@ impl<R: GridReal> NonlocalResponse<R> {
         let engine = &*self.engine;
         let n = engine.grid.len();
         let two = R::constant(2.);
-        let c = real_product(change, &engine.phi);
-        let dn: Vec<R> = (0..n)
-            .map(|g| c.column(g).dot(&engine.phi.column(g)))
-            .collect();
-        let dgradient: [Vec<R>; 3] = std::array::from_fn(|a| {
-            (0..n)
-                .map(|g| two * c.column(g).dot(&engine.dphi[a].column(g)))
-                .collect()
-        });
+        let (mut dn_v, mut dg_v, _, _) =
+            engine.eval_density_fields(None, std::slice::from_ref(change), true, false, &[]);
+        let dn = dn_v.remove(0);
+        let dgradient = dg_v.remove(0);
         let dsigma: Vec<R> = (0..n)
             .map(|g| {
                 two * (0..3)
@@ -222,21 +217,30 @@ impl<R: GridReal> NonlocalResponse<R> {
             })
             .collect();
         let (dv, ds) = self.kernel.apply(&dn, &dsigma);
-        let mut f = engine.matrix_of(&dv);
-        for a in 0..3 {
-            let vector: Vec<R> = (0..n)
+        let vec_field: [Vec<R>; 3] = std::array::from_fn(|a| {
+            (0..n)
                 .map(|g| {
                     two * (ds[g] * self.gradient[a][g]
                         + self.kernel.sigma_potential[g] * dgradient[a][g])
-                        * engine.grid.weight[g]
                 })
-                .collect();
-            let part = real_product(
-                &column_scaled(&engine.phi, &vector),
-                &engine.dphi[a].transpose(),
-            );
-            f += &part + part.transpose();
-        }
-        f
+                .collect()
+        });
+        engine
+            .accumulate_weighted_matrices(
+                None,
+                &engine.grid.weight,
+                &[Some(dv.as_slice())],
+                &[Some([
+                    vec_field[0].as_slice(),
+                    vec_field[1].as_slice(),
+                    vec_field[2].as_slice(),
+                ])],
+                &[],
+                &[],
+            )
+            .0
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| DMatrix::zeros(engine.m(), engine.m()))
     }
 }

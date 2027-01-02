@@ -61,9 +61,9 @@ impl<R: GridReal> Engine<R> {
                 .collect()
         };
         let [wx, wy, wz] = [weighted(0), weighted(1), weighted(2)];
-        let phi = &self.phi;
+        let phi = self.phi();
         let part = |w: &[R], axis: usize| {
-            real_product(&column_scaled(phi, w), &self.dphi[axis].transpose())
+            real_product(&column_scaled(phi, w), &self.dphi()[axis].transpose())
         };
         // (grad K x grad phi)_x = K_y d_z phi - K_z d_y phi, and cyclically.
         let channels = [

@@ -542,7 +542,12 @@ fn atomic_hubbard<R: MolecularReal>(
     f: &mut [Matrix<R>],
     energies: &mut mandacaru_models::term::Energies<R>,
 ) -> Result<Option<Vec<crate::hubbard::MolecularHubbardReport>>> {
-    let Some(hubbard) = integrals.atomic_hubbard.as_ref() else {
+    let Some(hubbard) = integrals
+        .corrections
+        .as_ref()
+        .and_then(|c| c.hubbard.as_ref())
+        .or(integrals.atomic_hubbard.as_deref())
+    else {
         return Ok(None);
     };
     let ctx = &integrals.context;
@@ -826,14 +831,43 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         };
         if self.atomic.is_some() {
             // The atom-centered engine forms its own exact exchange: the Fock matrices of its
-            // SCF are built from it, and the response reads the same pair integrals.
-            let eri = if omega == 0. {
-                self.grid_eri()?
+            // SCF are built from it, and the response reads the same pair integrals (augmented
+            // with PAW one-center and compensation exchange pairs on PAW-NAO).
+            let base = if omega == 0. {
+                self.smooth_eri()?
             } else {
                 crate::atom_centered::kohn_sham::short_range_eri(self, omega)?
             };
+            if let Some(setup) = self.paw_setup.as_ref() {
+                if let Some(c) = self
+                    .corrections
+                    .as_ref()
+                    .filter(|c| !c.hybrid_core_supported)
+                {
+                    let reason = c
+                        .core_refusal
+                        .as_deref()
+                        .unwrap_or("missing or open frozen-core states");
+                    return Err(invalid(format!(
+                        "{name} takes {fraction} of exact exchange, which requires closed frozen-core \
+                         states ({reason}); a semilocal functional runs on every element"
+                    )));
+                }
+                let screened = setup.screened_exchange(self, omega, fraction)?;
+                return Ok(Some(Screening {
+                    eri: std::sync::Arc::new(super::integrals::Eri::Augmented {
+                        m: self.m(),
+                        base,
+                        correction: screened.pairs,
+                    }),
+                    fraction,
+                    one_body: Some(screened.one_body),
+                    constant: screened.constant,
+                    spin: Some(screened.spin),
+                }));
+            }
             return Ok(Some(Screening {
-                eri,
+                eri: base,
                 fraction,
                 one_body: None,
                 constant: 0.,
@@ -1375,12 +1409,39 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         width: f64,
         multigrid_scf: crate::MultigridScf,
     ) -> Result<MeanField<R>> {
+        self.kohn_sham_multigrid_framed(
+            functional,
+            particles,
+            unrestricted,
+            options,
+            smearing,
+            width,
+            multigrid_scf,
+            true,
+        )
+    }
+
+    /// Like [`Self::kohn_sham_multigrid`], controlling whether [`MeanField::fix_frame`] runs
+    /// eagerly on completion (pure DFT energy/force runs skip deterministic degenerate-cluster
+    /// gauge fixing unless a quantum solver, active space, or Hamiltonian export needs it).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kohn_sham_multigrid_framed(
+        &self,
+        functional: &str,
+        particles: [usize; 2],
+        unrestricted: bool,
+        options: &ScfOptions,
+        smearing: &str,
+        width: f64,
+        multigrid_scf: crate::MultigridScf,
+        fix_frame: bool,
+    ) -> Result<MeanField<R>> {
         if self.has_spin_orbit() {
             return Err(mandacaru_math::Error::Unsupported(
                 "a molecule with spin-orbit datasets uses spinor_kohn_sham".into(),
             ));
         }
-        self.collinear_kohn_sham_solve(
+        self.collinear_kohn_sham_solve_framed(
             functional,
             particles,
             unrestricted,
@@ -1388,6 +1449,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             (smearing, width),
             (None, None),
             multigrid_scf,
+            fix_frame,
         )
     }
 
@@ -1484,6 +1546,30 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         (smearing, width): (&str, f64),
         (warm_start, shifts): (Option<(Vec<Matrix<R>>, Vec<Vec<R>>)>, Option<&[Matrix<R>]>),
         multigrid_scf: crate::MultigridScf,
+    ) -> Result<MeanField<R>> {
+        self.collinear_kohn_sham_solve_framed(
+            functional,
+            particles,
+            unrestricted,
+            options,
+            (smearing, width),
+            (warm_start, shifts),
+            multigrid_scf,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collinear_kohn_sham_solve_framed(
+        &self,
+        functional: &str,
+        particles: [usize; 2],
+        unrestricted: bool,
+        options: &ScfOptions,
+        (smearing, width): (&str, f64),
+        (warm_start, shifts): (Option<(Vec<Matrix<R>>, Vec<Vec<R>>)>, Option<&[Matrix<R>]>),
+        multigrid_scf: crate::MultigridScf,
+        fix_frame: bool,
     ) -> Result<MeanField<R>> {
         let definition = mandacaru_models::functional(functional)?;
         // On the atom-centered engine `symmetrize` asks for the wedge of the grid's point group,
@@ -1584,13 +1670,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     "invalid Kohn-Sham occupation, iteration budget or tolerance",
                 ));
             }
+            let channels = if unrestricted { 2 } else { 1 };
             let workspace = ctx.reserve(
-                product(&[2 * m, 2 * m, 16, 160])?
+                product(&[m, m, 2 * std::mem::size_of::<R>(), 40 * channels])?
                     .checked_add(product(&[options.max_iterations, 128, 4])?)
                     .ok_or(mandacaru_math::Error::Overflow)?,
             )?;
             let h = self.kohn_sham_core();
-            let channels = if unrestricted { 2 } else { 1 };
             // A cold start (guesses included) runs on the linearized sphere terms until it
             // settles; a warm start has the exact ones from the first iteration.
             let cold = warm_start.is_none();
@@ -1979,7 +2065,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                             aufbau_inversion: None,
                             entropy: cycle.entropy,
                         };
-                        let mut state = self.finish(
+                        let mut state = self.finish_framed(
                             if unrestricted {
                                 SpinRep::Unrestricted
                             } else {
@@ -1993,6 +2079,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                             hubbard_data,
                             projector,
                             None,
+                            fix_frame,
                         )?;
                         state.smearing_width = Some(R::constant(width));
                         state.raised.multigrid = note;
@@ -2100,7 +2187,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 }
             }
             let (candidate, eh, exc, hubbard_data, _) = best;
-            let mut state = self.finish(
+            let mut state = self.finish_framed(
                 if unrestricted {
                     SpinRep::Unrestricted
                 } else {
@@ -2114,6 +2201,7 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                 hubbard_data,
                 projector,
                 None,
+                fix_frame,
             )?;
             state.smearing_width = Some(R::constant(width));
             state.raised.multigrid = note;

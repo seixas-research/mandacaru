@@ -37,7 +37,7 @@ pub(super) fn transition_engine<R: MolecularReal>(
         return Ok(None);
     }
     let level = integrals.basis.atomic_grid.unwrap_or(0);
-    if level >= 2 {
+    if level >= 2 || engine.paw_core.is_some() {
         return Ok(Some(engine.clone()));
     }
     let mut held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,5 +265,46 @@ impl<R: MolecularReal> EngineKernel<R> {
             Self::elements(integrals, channels[0].0, channels[0].1, &fock[0]),
             Self::elements(integrals, channels[1].0, channels[1].1, &fock[1]),
         ])
+    }
+
+    /// Whether the underlying XC kernel is a meta-GGA carrying `v_tau` current weights.
+    pub(super) fn is_meta(&self) -> bool {
+        self.xc.as_ref().is_some_and(|xc| xc.is_meta())
+    }
+
+    /// Antisymmetric transition density matrix in AO basis: `L (C_o y C_v^T - C_v y^T C_o^T) L^T`.
+    fn anti_change(
+        integrals: &MolecularIntegrals<R>,
+        orbitals: &DMatrix<R>,
+        o: usize,
+        y: &DMatrix<R>,
+    ) -> DMatrix<R> {
+        let v = orbitals.ncols() - o;
+        let d = orbitals.columns(0, o) * y * orbitals.columns(o, v).transpose();
+        let orthonormal = &d - d.transpose();
+        let l = &integrals.lowdin;
+        l * orthonormal * l.transpose()
+    }
+
+    /// The meta-GGA paramagnetic current-density contribution to `(A - B) y` for one spin channel.
+    pub(super) fn current_channel(
+        &self,
+        integrals: &MolecularIntegrals<R>,
+        spin: usize,
+        orbitals: &DMatrix<R>,
+        o: usize,
+        y: &DMatrix<R>,
+    ) -> Result<Option<DMatrix<R>>> {
+        let Some(xc) = &self.xc else {
+            return Ok(None);
+        };
+        if !xc.is_meta() {
+            return Ok(None);
+        }
+        let engine = self.engine(integrals)?;
+        let anti = Self::anti_change(integrals, orbitals, o, y);
+        Ok(xc
+            .current_apply(engine, spin, &anti)
+            .map(|f| Self::elements(integrals, orbitals, o, &f)))
     }
 }

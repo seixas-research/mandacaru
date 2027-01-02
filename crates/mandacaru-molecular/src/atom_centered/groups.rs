@@ -19,20 +19,21 @@
 //! The classification of the operations of a magnetic molecule (unitary, antiunitary,
 //! spin-flipping) and the lift of an operation to the spinor (`su2`) are here too, for the
 //! spin-orbit and noncollinear routes.
-use super::engine::{column_scaled, Engine};
+use super::engine::Engine;
 use super::gradient::xc_fields;
 use crate::point_group::PointGroup;
 use crate::symmetry::image_atoms;
 use mandacaru_math::{gemm::real_product, Real, Result};
 use mandacaru_models::grid_xc::GridReal;
 use nalgebra::{DMatrix, Matrix3, Vector3};
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, OnceLock};
 
 /// The tolerance (bohr) at which the operations of the geometry are found.
 pub const GROUP_TOLERANCE: f64 = 1e-6;
 /// The relative size of the invariance defect of a density matrix above which it is swept over the
-/// whole grid.
-const DENSITY_TOLERANCE: f64 = 1e-9;
+/// whole grid (kept comfortably above `cond(S) * eps` eigensolver roundoff on large bases while
+/// staying orders of magnitude below any real symmetry-breaking state).
+const DENSITY_TOLERANCE: f64 = 1e-7;
 /// How many points the representation of an operation is checked on.
 const SAMPLES: usize = 48;
 
@@ -81,9 +82,9 @@ pub struct Wedge<R: GridReal> {
     pub share: Vec<R>,
     /// `w |orbit|` at the wedge points (the energy weight).
     pub orbit_weight: Vec<R>,
-    /// The orbitals and their gradients at the wedge points.
-    pub phi: DMatrix<R>,
-    pub dphi: [DMatrix<R>; 3],
+    /// Lazily materialized dense orbitals/gradients at the wedge points (used only by legacy
+    /// full-wedge callers such as exact-exchange gradients; hot DFT/force sweeps stream instead).
+    dense: OnceLock<(DMatrix<R>, [DMatrix<R>; 3])>,
     /// The real-harmonic rotation `W_l(g)` of every operation and degree up to the engine's
     /// highest multipole: `Y_l(S u) = W_l Y_l(u)`.
     pub harmonic_rotations: Vec<Vec<DMatrix<R>>>,
@@ -92,6 +93,14 @@ pub struct Wedge<R: GridReal> {
 impl<R: GridReal> Wedge<R> {
     pub fn order(&self) -> usize {
         self.ops.len()
+    }
+
+    /// Lazily materialized `(phi, dphi)` on the wedge points.
+    pub(super) fn dense_basis(&self, engine: &Engine<R>) -> &(DMatrix<R>, [DMatrix<R>; 3]) {
+        self.dense.get_or_init(|| {
+            let (phi, dphi) = engine.eval_dense_chunk(&self.rep, true);
+            (phi, dphi.expect("gradients requested"))
+        })
     }
 }
 
@@ -458,37 +467,31 @@ impl<R: GridReal + crate::real::MolecularReal> Engine<R> {
         let kind = mandacaru_models::functional(functional)?.semilocal;
         let (gradient, meta) = (kind.gradient(), kind.meta());
         let fields = self.spinor_xc_fields_in(wedge, functional, ao)?;
-        let shared =
-            |f: &[R]| -> Vec<R> { f.iter().zip(&wedge.share).map(|(v, s)| *v * *s).collect() };
-        let mut raw = vec![];
-        for c in 0..4 {
-            let mut f = real_product(
-                &column_scaled(&wedge.phi, &shared(&fields.potential[c])),
-                &wedge.phi.transpose(),
-            );
-            if gradient {
-                for a in 0..3 {
-                    let part = real_product(
-                        &column_scaled(&wedge.phi, &shared(&fields.flux[c][a])),
-                        &wedge.dphi[a].transpose(),
-                    );
-                    f += &part + part.transpose();
-                }
-            }
-            if meta {
-                let factor: Vec<R> = shared(&fields.tau[c])
-                    .iter()
-                    .map(|v| *v * R::constant(0.5))
-                    .collect();
-                for a in 0..3 {
-                    f += real_product(
-                        &column_scaled(&wedge.dphi[a], &factor),
-                        &wedge.dphi[a].transpose(),
-                    );
-                }
-            }
-            raw.push(f);
-        }
+        let scalar: Vec<Option<&[R]>> = (0..4)
+            .map(|c| Some(fields.potential[c].as_slice()))
+            .collect();
+        let vector: Vec<Option<[&[R]; 3]>> = (0..4)
+            .map(|c| {
+                gradient.then(|| {
+                    [
+                        fields.flux[c][0].as_slice(),
+                        fields.flux[c][1].as_slice(),
+                        fields.flux[c][2].as_slice(),
+                    ]
+                })
+            })
+            .collect();
+        let kinetic: Vec<Option<&[R]>> = (0..4)
+            .map(|c| meta.then_some(fields.tau[c].as_slice()))
+            .collect();
+        let (raw, _) = self.accumulate_weighted_matrices(
+            Some(&wedge.rep),
+            &wedge.share,
+            &scalar,
+            &vector,
+            &kinetic,
+            &[],
+        );
         let mut out: Vec<DMatrix<R>> = (0..4)
             .map(|_| DMatrix::zeros(raw[0].nrows(), raw[0].ncols()))
             .collect();
@@ -525,45 +528,8 @@ impl<R: GridReal + crate::real::MolecularReal> Engine<R> {
     ) -> Result<super::spinor::XcFields<R>> {
         let kind = mandacaru_models::functional(functional)?.semilocal;
         let (gradient, meta) = (kind.gradient(), kind.meta());
-        let nw = wedge.rep.len();
-        let c: Vec<DMatrix<R>> = ao.iter().map(|a| real_product(a, &wedge.phi)).collect();
-        let rho: Vec<Vec<R>> = c
-            .iter()
-            .map(|c| {
-                (0..nw)
-                    .map(|q| c.column(q).dot(&wedge.phi.column(q)))
-                    .collect()
-            })
-            .collect();
-        let slope: Vec<[Vec<R>; 3]> = if gradient {
-            c.iter()
-                .map(|c| {
-                    std::array::from_fn(|a| {
-                        (0..nw)
-                            .map(|q| R::constant(2.) * c.column(q).dot(&wedge.dphi[a].column(q)))
-                            .collect()
-                    })
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        let tau: Vec<Vec<R>> = if meta {
-            ao.iter()
-                .map(|d| {
-                    let mut tau = vec![R::ZERO; nw];
-                    for a in 0..3 {
-                        let c = real_product(d, &wedge.dphi[a]);
-                        for (q, t) in tau.iter_mut().enumerate() {
-                            *t += R::constant(0.5) * c.column(q).dot(&wedge.dphi[a].column(q));
-                        }
-                    }
-                    tau
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        let (rho, slope, tau, _) =
+            self.eval_density_fields(Some(&wedge.rep), ao, gradient, meta, &[]);
         let fields = super::spinor::xc_point_fields_weighted(
             &wedge.orbit_weight,
             functional,
@@ -657,34 +623,39 @@ impl<R: GridReal> Engine<R> {
         out
     }
 
-    /// The density of `d` at every point, from its values on the wedge.
+    /// The density of `d` at every point, from its values on the wedge (streamed in chunks).
     pub(super) fn density_in(&self, wedge: &Wedge<R>, d: &DMatrix<R>) -> Vec<R> {
-        let c = real_product(d, &wedge.phi);
-        let on_wedge: Vec<R> = (0..wedge.rep.len())
-            .map(|q| c.column(q).dot(&wedge.phi.column(q)))
-            .collect();
+        let on_wedge = self
+            .eval_density_fields(Some(&wedge.rep), std::slice::from_ref(d), false, false, &[])
+            .0
+            .into_iter()
+            .next()
+            .unwrap_or_default();
         wedge.orbit.iter().map(|&o| on_wedge[o as usize]).collect()
     }
 
     /// `int f phi_a phi_b` of a function `f` that is invariant under the group, given at every
-    /// point, summed over the wedge and the group.
+    /// point, summed over the wedge and the group (streamed in chunks).
     pub(super) fn matrix_in(&self, wedge: &Wedge<R>, f: &[R]) -> DMatrix<R> {
-        let weighted: Vec<R> = wedge
-            .rep
-            .iter()
-            .zip(&wedge.share)
-            .map(|(&p, s)| f[p] * *s)
-            .collect();
-        let x = real_product(
-            &column_scaled(&wedge.phi, &weighted),
-            &wedge.phi.transpose(),
-        );
+        let vals: Vec<R> = wedge.rep.iter().map(|&p| f[p]).collect();
+        let x = self
+            .accumulate_weighted_matrices(
+                Some(&wedge.rep),
+                &wedge.share,
+                &[Some(vals.as_slice())],
+                &[],
+                &[],
+                &[],
+            )
+            .0
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| DMatrix::zeros(self.m(), self.m()));
         self.group_sum(wedge, &x)
     }
 
     /// The exchange-correlation energy and potential matrices of the invariant spin densities
-    /// `d`, evaluated on the wedge (the sweep of
-    /// [`Engine::exchange_correlation_current`] with no current).
+    /// `d`, evaluated on the wedge (streamed in chunks, zero dense `m x n` allocations).
     pub(super) fn exchange_correlation_in(
         &self,
         wedge: &Wedge<R>,
@@ -694,78 +665,28 @@ impl<R: GridReal> Engine<R> {
     ) -> Result<(R, Vec<DMatrix<R>>)> {
         let kind = mandacaru_models::functional(functional)?.semilocal;
         let gradient = kind.gradient();
-        let nw = wedge.rep.len();
-        let c: Vec<DMatrix<R>> = d.iter().map(|d| real_product(d, &wedge.phi)).collect();
-        let rho: Vec<Vec<R>> = c
-            .iter()
-            .map(|c| {
-                (0..nw)
-                    .map(|q| c.column(q).dot(&wedge.phi.column(q)))
-                    .collect()
-            })
-            .collect();
-        let grho: Vec<[Vec<R>; 3]> = if gradient {
-            c.iter()
-                .map(|c| {
-                    std::array::from_fn(|a| {
-                        (0..nw)
-                            .map(|q| R::constant(2.) * c.column(q).dot(&wedge.dphi[a].column(q)))
-                            .collect()
-                    })
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        let tau: Vec<Vec<R>> = if kind.meta() {
-            d.iter()
-                .map(|d| {
-                    let mut tau = vec![R::ZERO; nw];
-                    for a in 0..3 {
-                        let c = real_product(d, &wedge.dphi[a]);
-                        for (q, t) in tau.iter_mut().enumerate() {
-                            *t += R::constant(0.5) * c.column(q).dot(&wedge.dphi[a].column(q));
-                        }
-                    }
-                    tau
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        let meta = kind.meta();
+        let (rho, grho, tau, _) =
+            self.eval_density_fields(Some(&wedge.rep), d, gradient, meta, &[]);
         let (energy, scalar, vector, slope, _) =
             xc_fields(functional, &wedge.orbit_weight, &rho, &grho, &tau)?;
-        let shared =
-            |f: &[R]| -> Vec<R> { f.iter().zip(&wedge.share).map(|(v, s)| *v * *s).collect() };
-        let mut raw = vec![];
-        for s in 0..d.len() {
-            let mut f = real_product(
-                &column_scaled(&wedge.phi, &shared(&scalar[s])),
-                &wedge.phi.transpose(),
-            );
-            if gradient {
-                for a in 0..3 {
-                    let part = real_product(
-                        &column_scaled(&wedge.phi, &shared(&vector[s][a])),
-                        &wedge.dphi[a].transpose(),
-                    );
-                    f += &part + part.transpose();
-                }
-            }
-            if kind.meta() {
-                let factor: Vec<R> = shared(&slope[s])
-                    .iter()
-                    .map(|v| *v * R::constant(0.5))
-                    .collect();
-                for a in 0..3 {
-                    f += real_product(
-                        &column_scaled(&wedge.dphi[a], &factor),
-                        &wedge.dphi[a].transpose(),
-                    );
-                }
-            }
-            raw.push(f);
-        }
+        let sc: Vec<Option<&[R]>> = (0..d.len()).map(|s| Some(scalar[s].as_slice())).collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..d.len())
+            .map(|s| {
+                gradient.then(|| {
+                    [
+                        vector[s][0].as_slice(),
+                        vector[s][1].as_slice(),
+                        vector[s][2].as_slice(),
+                    ]
+                })
+            })
+            .collect();
+        let kc: Vec<Option<&[R]>> = (0..d.len())
+            .map(|s| meta.then_some(slope[s].as_slice()))
+            .collect();
+        let (raw, _) =
+            self.accumulate_weighted_matrices(Some(&wedge.rep), &wedge.share, &sc, &vc, &kc, &[]);
         // A spin-flipping operation maps the up channel's points onto the down channel's: the
         // potential matrix of one channel takes the other channel's wedge matrix through it.
         let mut out = vec![];
@@ -778,6 +699,84 @@ impl<R: GridReal> Engine<R> {
             out.push(total);
         }
         Ok((energy, out))
+    }
+
+    /// Fused Coulomb + exchange-correlation evaluation on the point-group wedge: evaluates spin
+    /// densities and gradients ONCE on `wedge.rep`, solves the multipole Hartree potential and
+    /// adjoint on the wedge, adds `v_H` directly into the XC scalar potential, and runs ONE
+    /// matrix accumulation + ONE `group_sum` pass per spin channel (2× fewer wedge sweeps than
+    /// calling `coulomb` and `exchange_correlation_in` separately).
+    pub(super) fn coulomb_and_xc_in(
+        &self,
+        wedge: &Wedge<R>,
+        flips: &[bool],
+        functional: &str,
+        d: &[DMatrix<R>],
+    ) -> Result<(R, R, Vec<DMatrix<R>>)> {
+        let kind = mandacaru_models::functional(functional)?.semilocal;
+        let gradient = kind.gradient();
+        let meta = kind.meta();
+        let restricted = d.len() == 1;
+        let (rho, grho, tau, _) =
+            self.eval_density_fields(Some(&wedge.rep), d, gradient, meta, &[]);
+        let n_wedge = wedge.rep.len();
+        let rho_tot_wedge: Vec<R> = if restricted {
+            let two = R::constant(2.);
+            rho[0].iter().map(|&r| two * r).collect()
+        } else {
+            rho[0].iter().zip(&rho[1]).map(|(&a, &b)| a + b).collect()
+        };
+        let rho_total: Vec<R> = wedge
+            .orbit
+            .iter()
+            .map(|&o| rho_tot_wedge[o as usize])
+            .collect();
+        let v_h_wedge = super::hartree::potentials_subset_with(
+            &self.grid, self.lmax, &rho_total, 1, &wedge.rep, None,
+        )?;
+        let e_h = mandacaru_math::projection::long_sum(
+            rho_tot_wedge
+                .iter()
+                .zip(&v_h_wedge)
+                .zip(&wedge.orbit_weight)
+                .map(|((&r, &v), &w)| r * v * w),
+        ) * R::constant(0.5);
+        let u_full = self.adjoint_in(wedge, &rho_total)?;
+        let half = R::constant(0.5);
+        let (e_xc, mut scalar, vector, slope, _) =
+            xc_fields(functional, &wedge.orbit_weight, &rho, &grho, &tau)?;
+        for s in 0..d.len() {
+            for q in 0..n_wedge {
+                scalar[s][q] += half * (v_h_wedge[q] + u_full[wedge.rep[q]]);
+            }
+        }
+        let sc: Vec<Option<&[R]>> = (0..d.len()).map(|s| Some(scalar[s].as_slice())).collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..d.len())
+            .map(|s| {
+                gradient.then(|| {
+                    [
+                        vector[s][0].as_slice(),
+                        vector[s][1].as_slice(),
+                        vector[s][2].as_slice(),
+                    ]
+                })
+            })
+            .collect();
+        let kc: Vec<Option<&[R]>> = (0..d.len())
+            .map(|s| meta.then_some(slope[s].as_slice()))
+            .collect();
+        let (raw, _) =
+            self.accumulate_weighted_matrices(Some(&wedge.rep), &wedge.share, &sc, &vc, &kc, &[]);
+        let mut out = Vec::with_capacity(raw.len());
+        for s in 0..raw.len() {
+            let mut total = raw[s].clone();
+            for (g, &flip) in flips.iter().enumerate().skip(1) {
+                let source = if flip { &raw[1 - s] } else { &raw[s] };
+                total += self.conjugate(wedge, g, source);
+            }
+            out.push(total);
+        }
+        Ok((e_h, e_xc, out))
     }
 
     /// The group the grid keeps, found on the geometry.
@@ -824,37 +823,61 @@ impl<R: GridReal> Engine<R> {
                     continue 'operations;
                 }
             }
-            // The directions of the sphere.
+            // The directions of the sphere (each radial block maps onto itself).
             let mut direction = vec![0u32; angular];
-            for (d, v) in sphere.direction.iter().enumerate() {
-                let moved = s * Vector3::from(*v);
-                let found = sphere
-                    .direction
-                    .iter()
-                    .position(|u| (Vector3::from(*u) - moved).norm() < 1e-9);
-                match found {
-                    Some(e) => direction[d] = e as u32,
-                    None => continue 'operations,
+            let mut block_start = 0usize;
+            for &(_, block_end) in &sphere.blocks {
+                let block = &sphere.direction[block_start..block_end];
+                for (local, v) in block.iter().enumerate() {
+                    let moved = s * Vector3::from(*v);
+                    let found = block
+                        .iter()
+                        .position(|u| (Vector3::from(*u) - moved).norm() < 1e-9);
+                    match found {
+                        Some(e) => direction[block_start + local] = (block_start + e) as u32,
+                        None => continue 'operations,
+                    }
                 }
+                block_start = block_end;
             }
             // The points, their weights and the radial nodes.
             let mut perm = vec![0u32; n];
+            let mut dir_slot = vec![-1i32; angular];
             for (a, atom) in self.grid.atoms.iter().enumerate() {
                 let image = &self.grid.atoms[map[a]];
                 for k in 0..atom.radial.len() {
-                    if (atom.radial.r[k] - image.radial.r[k]).abs() > 1e-12 {
+                    if (atom.radial.r[k] - image.radial.r[k]).abs() > 1e-12
+                        || atom.shells[k].len() != image.shells[k].len()
+                    {
                         continue 'operations;
                     }
-                    for d in 0..angular {
-                        let p = atom.first + k * angular + d;
-                        let q = image.first + k * angular + direction[d] as usize;
-                        let reference = R::constant(atom.radial.weight[k] * sphere.weight[d]);
+                    for q in image.shells[k].clone() {
+                        dir_slot[self.grid.direction[q] as usize] = q as i32;
+                    }
+                    let mut ok = true;
+                    for p in atom.shells[k].clone() {
+                        let dp = self.grid.direction[p] as usize;
+                        let dq = direction[dp] as usize;
+                        let q = dir_slot[dq];
+                        if q < 0 {
+                            ok = false;
+                            break;
+                        }
+                        let q = q as usize;
+                        let reference = R::constant(atom.radial.weight[k] * sphere.weight[dp]);
                         if (self.grid.weight[p] - self.grid.weight[q]).abs()
                             > tol_weight * reference
                         {
-                            continue 'operations;
+                            ok = false;
+                            break;
                         }
                         perm[p] = q as u32;
+                    }
+                    for q in image.shells[k].clone() {
+                        dir_slot[self.grid.direction[q] as usize] = -1;
+                    }
+                    if !ok {
+                        continue 'operations;
                     }
                 }
             }
@@ -878,8 +901,8 @@ impl<R: GridReal> Engine<R> {
             }
             for &p in &samples {
                 let image = perm[p] as usize;
-                let moved = &op * self.phi.column(p);
-                let target = self.phi.column(image);
+                let moved = &op * self.eval_point_column(p);
+                let target = self.eval_point_column(image);
                 let scale = target.amax() + R::ONE;
                 if (moved - target).amax() > tol_phi * scale {
                     continue 'operations;
@@ -964,20 +987,6 @@ impl<R: GridReal> Engine<R> {
             share.push(self.grid.weight[p] / R::constant(stabilizer as f64));
             orbit_weight.push(self.grid.weight[p] * R::constant((order / stabilizer) as f64));
         }
-        let nw = rep.len();
-        let gather = |full: &DMatrix<R>| -> DMatrix<R> {
-            let mut out = DMatrix::<R>::zeros(m, nw);
-            for (q, &p) in rep.iter().enumerate() {
-                out.column_mut(q).copy_from(&full.column(p));
-            }
-            out
-        };
-        let phi = gather(&self.phi);
-        let dphi = [
-            gather(&self.dphi[0]),
-            gather(&self.dphi[1]),
-            gather(&self.dphi[2]),
-        ];
         let rotations: Vec<Matrix3<f64>> = kept.iter().map(|k| group.operations[k.0]).collect();
         let harmonic_rotations: Vec<Vec<DMatrix<R>>> = rotations
             .iter()
@@ -995,8 +1004,7 @@ impl<R: GridReal> Engine<R> {
             orbit,
             share,
             orbit_weight,
-            phi,
-            dphi,
+            dense: OnceLock::new(),
             harmonic_rotations,
         }))
     }

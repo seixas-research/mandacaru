@@ -8,7 +8,7 @@
 use super::engine::Engine;
 use super::kernel::XcFieldSet;
 use super::nonlocal::SOURCE_FLOOR;
-use mandacaru_math::{gemm::real_product, Real};
+use mandacaru_math::Real;
 use mandacaru_models::{
     grid_xc::GridReal,
     nonlocal::{beta, Options},
@@ -185,22 +185,13 @@ pub fn nonlocal_curve<R: GridReal>(
     let atoms = engine.grid.centers.len();
     let two = R::constant(2.);
     let (_, total, gradient, sigma) = engine.nonlocal_terms(b, ground);
-    let c = real_product(change, &engine.phi);
-    let dn: Vec<R> = (0..count)
-        .map(|g| c.column(g).dot(&engine.phi.column(g)))
-        .collect();
-    let dgradient: [Vec<R>; 3] = std::array::from_fn(|a| {
-        (0..count)
-            .map(|g| two * c.column(g).dot(&engine.dphi[a].column(g)))
-            .collect()
-    });
+    let (mut dn_v, mut dg_v, _, _) =
+        engine.eval_density_fields(None, std::slice::from_ref(change), true, false, &[]);
+    let dn = dn_v.remove(0);
+    let dgradient = dg_v.remove(0);
     let mut owner = vec![0usize; count];
     for (index, a) in engine.grid.atoms.iter().enumerate() {
-        for slot in owner
-            .iter_mut()
-            .skip(a.first)
-            .take(a.radial.len() * a.angular)
-        {
+        for slot in owner.iter_mut().skip(a.first).take(a.count) {
             *slot = index;
         }
     }

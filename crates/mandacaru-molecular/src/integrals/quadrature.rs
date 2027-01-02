@@ -127,8 +127,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The raw atomic orbitals at the points `start..start + count` of an all-electron molecule,
     /// `count x m`; `None` for a basis on a uniform grid, whose samples are stored.
     pub fn atomic_values(&self, start: usize, count: usize) -> Option<DMatrix<R>> {
-        self.atomic
-            .as_ref()
-            .map(|engine| engine.phi.columns(start, count).transpose())
+        self.atomic.as_ref().map(|engine| {
+            let pts: Vec<usize> = (start..start + count).collect();
+            engine.eval_dense_chunk(&pts, false).0.transpose()
+        })
     }
 }

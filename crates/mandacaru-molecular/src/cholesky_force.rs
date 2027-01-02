@@ -1548,6 +1548,12 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return R::supercell_pair_action(self, source, action);
         }
         if self.atomic.is_some() {
+            if self.corrections.is_some() {
+                return Err(mandacaru_math::Error::Unsupported(
+                    "analytic forces of a truncated double-factorized model are not implemented on PAW-NAO yet"
+                        .into(),
+                ));
+            }
             return self.atomic_pair_action_gradient(action);
         }
         self.context.run(|| {

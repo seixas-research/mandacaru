@@ -37,7 +37,7 @@ impl<R: GridReal> Engine<R> {
         let Some(Some(wedge)) = self.group.get() else {
             return Ok(None);
         };
-        if wedge.ops.len() < 2 || c.nrows() != self.phi.nrows() || c.nrows() != c.ncols() {
+        if wedge.ops.len() < 2 || c.nrows() != self.m() || c.nrows() != c.ncols() {
             return Ok(None);
         }
         let m = c.ncols();
@@ -65,8 +65,8 @@ impl<R: GridReal> Engine<R> {
         }
         let n = self.grid.len();
         let nw = wedge.rep.len();
-        let orbitals = real_product(&ct, &self.phi);
-        let orbitals_w = real_product(&ct, &wedge.phi);
+        let orbitals = real_product(&ct, self.phi());
+        let orbitals_w = real_product(&ct, &wedge.dense_basis(self).0);
         let pairs: Vec<(usize, usize)> =
             (0..m).flat_map(|p| (0..=p).map(move |q| (p, q))).collect();
         let npair = pairs.len();

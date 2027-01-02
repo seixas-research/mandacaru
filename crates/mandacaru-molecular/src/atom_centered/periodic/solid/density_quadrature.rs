@@ -56,6 +56,9 @@ impl<R: MolecularReal + FiniteReal> DensityQuadrature<R> {
                 sphere: Sphere::single(vec![], vec![]),
                 images: vec![],
                 image_of: vec![],
+                image_numbers: vec![],
+                partition: mandacaru_basis::PartitionKind::Ssf,
+                delley_cutoff: 7.0,
                 points: chunk.to_vec(),
                 weight: vec![],
                 share: vec![],
@@ -163,7 +166,11 @@ impl<R: MolecularReal + FiniteReal> DensityQuadrature<R> {
                 for &high in cuts.iter().chain([&end]) {
                     let (middle, half) = (0.5 * (low + high), 0.5 * (high - low));
                     for &(x, w) in &gauss {
-                        let (r, slope) = Radial::map(middle + half * x, level.scale);
+                        let (r, slope) = Radial::map_with_rule(
+                            level.radial_grid,
+                            middle + half * x,
+                            level.scale,
+                        );
                         ray.r.push(r);
                         ray.drdt.push(slope);
                         ray.weight.push(half * w * r * r * slope);

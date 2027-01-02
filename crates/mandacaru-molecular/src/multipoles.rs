@@ -28,10 +28,10 @@ pub fn position_integrals<R: MolecularReal>(
         ));
     }
     if let Some(engine) = integrals.atomic.as_ref() {
-        // The all-electron atom-centered basis integrates its positions on its own points (the
-        // uniform samples do not resolve the cusps).
+        // The atom-centered basis integrates its smooth positions on its own points; on PAW-NAO
+        // the one-center dipole blocks are added through the projections, matching PAW-LCAO.
         let lowdin = &integrals.lowdin;
-        return Ok(std::array::from_fn(|axis| {
+        let mut out: [DMatrix<R>; 3] = std::array::from_fn(|axis| {
             let field: Vec<R> = engine
                 .grid
                 .points
@@ -39,7 +39,14 @@ pub fn position_integrals<R: MolecularReal>(
                 .map(|p| R::constant(p[axis] - origin[axis]))
                 .collect();
             lowdin.transpose() * engine.matrix_of(&field) * lowdin
-        }));
+        });
+        if let Some(raw) = one_center_positions(integrals, origin)? {
+            for (sum, raw) in out.iter_mut().zip(raw) {
+                let frame = lowdin.transpose() * raw * lowdin;
+                *sum += (&frame + frame.transpose()) * R::constant(0.5);
+            }
+        }
+        return Ok(out);
     }
     let ctx = &integrals.context;
     let m = integrals.m();
@@ -140,18 +147,55 @@ pub fn gradient_integrals<R: MolecularReal>(
         ));
     }
     if let Some(engine) = integrals.atomic.as_ref() {
-        // `int phi_a d phi_b` on the atom-centered points, antisymmetrized (the operator is).
+        // `int phi_a d phi_b` on the atom-centered points, antisymmetrized (the operator is),
+        // plus the PAW one-center gradient blocks on PAW-NAO.
+        let m = integrals.m();
+        let ones = vec![R::ONE; engine.grid.len()];
+        let zeros = vec![R::ZERO; engine.grid.len()];
         let weighted = |axis: usize| -> DMatrix<R> {
-            let scaled: Vec<R> = engine.grid.weight.clone();
-            let raw = mandacaru_math::gemm::real_product(
-                &crate::atom_centered::engine::column_scaled(&engine.phi, &scaled),
-                &engine.dphi[axis].transpose(),
+            let cur_axes: [&[R]; 3] = std::array::from_fn(|a| {
+                if a == axis {
+                    ones.as_slice()
+                } else {
+                    zeros.as_slice()
+                }
+            });
+            let (_, mut mats) = engine.accumulate_weighted_matrices(
+                None,
+                &engine.grid.weight,
+                &[],
+                &[],
+                &[],
+                &[Some(cur_axes)],
             );
-            (&raw - raw.transpose()) * R::constant(0.5)
+            mats.pop().expect("gradient axis") * R::constant(0.5)
         };
-        return Ok(std::array::from_fn(|axis| {
+        let mut out: [DMatrix<R>; 3] = std::array::from_fn(|axis| {
             integrals.lowdin.transpose() * weighted(axis) * &integrals.lowdin
-        }));
+        });
+        if let Some(setup) = integrals.paw_setup.as_ref() {
+            let projections = integrals
+                .corrections
+                .as_ref()
+                .and_then(|c| c.projections.as_ref())
+                .ok_or_else(|| invalid("PAW gradient integrals need the atoms' projections"))?;
+            let atoms = setup.gradient_blocks(&integrals.context)?;
+            if atoms.len() != projections.len() {
+                return Err(invalid("PAW projections and atoms disagree"));
+            }
+            for axis in 0..3 {
+                let mut raw = DMatrix::<R>::zeros(m, m);
+                for (blocks, c) in atoms.iter().zip(projections) {
+                    if c.ncols() != blocks[axis].nrows() {
+                        return Err(invalid("PAW projections and one-center blocks disagree"));
+                    }
+                    let c = c.map(R::constant);
+                    raw += &c * blocks[axis].map(R::constant) * c.transpose();
+                }
+                out[axis] += integrals.lowdin.transpose() * raw * &integrals.lowdin;
+            }
+        }
+        return Ok(out);
     }
     let ctx = &integrals.context;
     let m = integrals.m();

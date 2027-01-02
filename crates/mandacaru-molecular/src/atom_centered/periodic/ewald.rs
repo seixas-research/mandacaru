@@ -678,8 +678,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                             continue;
                         }
                         let row = &ylm[d * nlm..(d + 1) * nlm];
+                        let nlm_eff = count(lmax.min(sphere.degree_of_dir(d)));
                         let dst = &mut acc[a];
-                        for lm in 0..nlm {
+                        for lm in 0..nlm_eff {
                             dst[lm * nr + k] += w * row[lm];
                         }
                     }
@@ -722,8 +723,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                             continue;
                         }
                         let row = &ylm[d * nlm..(d + 1) * nlm];
+                        let nlm_eff = count(lmax.min(sphere.degree_of_dir(d)));
                         let dst = &mut acc[a];
-                        for lm in 0..nlm {
+                        for lm in 0..nlm_eff {
                             dst[lm * nr + k] += w * row[lm];
                         }
                     }
@@ -829,8 +831,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     continue;
                 }
                 let row = &ylm[d * nlm..d * nlm + nmodel];
+                let nlm_eff = count(lmodel.min(sphere.degree_of_dir(d)));
                 let dst = &mut comp[a];
-                for lm in 0..nmodel {
+                for lm in 0..nlm_eff {
                     dst[lm * nr + k] += w * row[lm];
                 }
             }
@@ -852,8 +855,9 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
                     continue;
                 }
                 let row = &ylm[d * nlm..d * nlm + nmodel];
+                let nlm_eff = count(lmodel.min(sphere.degree_of_dir(d)));
                 let dst = &mut comp[a];
-                for lm in 0..nmodel {
+                for lm in 0..nlm_eff {
                     dst[lm * nr + k] += w * row[lm];
                 }
             }
@@ -3215,9 +3219,10 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
             let k = grid.node[g] as usize;
             let d = grid.direction[g] as usize;
             let row = &ylm[d * nlm..(d + 1) * nlm];
+            let nlm_eff = count(lmax.min(sphere.degree_of_dir(d)));
             let ca = &cbar[a];
             let mut sum = R::ZERO;
-            for lm in 0..nlm {
+            for lm in 0..nlm_eff {
                 sum += row[lm] * ca[lm * nr + k];
             }
             sum * grid.share_over_weight(g, sphere.weight[d])

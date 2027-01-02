@@ -243,12 +243,19 @@ def _check_ghosts(value):
     if value is not None and not isinstance(value, (list, tuple)):
         raise ValueError(f"ghosts must be a sequence, got {value!r}")
 
+
+def _check_integration_level(value):
+    if value not in (0, 1, 2) or isinstance(value, bool):
+        raise ValueError(f"integration_level must be 0, 1 or 2, got {value!r}")
+
+
 OPTION_VALIDATORS: dict[str, Callable] = {
     "size": _check_size, "zeta_split": _check_zeta_split, "paw_dataset": _check_paw_dataset,
     "filter_cutoff": _check_filter_cutoff, "projector_basis": _check_projector_basis,
     "energy_shift": _check_energy_shift, "confinement_potential": _check_confinement_potential,
     "polarization_method": _check_polarization_method, "diffuse": _check_diffuse, "polarization_channel": str, "polarization_character": lambda v: [float(x) for x in (v.values() if isinstance(v, dict) else [v])],  # the engine refuses an unknown channel
     "ghosts": _check_ghosts, "semicore_zetas": int,  # the engine refuses < 1
+    "integration_level": _check_integration_level,
 }
 
 #: Registry ``name -> FamilySpec`` (canonical names only; see :func:`resolve_family`).
@@ -318,7 +325,7 @@ def lookup_family(name) -> FamilySpec | None:
         return name
     if not isinstance(name, str):
         return None
-    if _key(name) == "paw-lcao" and _key(name) not in _ALIASES:
+    if _key(name) in ("paw-lcao", "paw-nao") and _key(name) not in _ALIASES:
         # Built-in registration must not depend on which public module a user
         # happened to import first.
         from importlib import import_module

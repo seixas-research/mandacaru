@@ -539,9 +539,14 @@ impl<R: MolecularReal> Spinor<'_, R> {
 
 /// Why the engine's spinor excited-state gradient does not take `reference`, if it does not.
 pub(in crate::excitations) fn check<R: MolecularReal>(
-    _integrals: &MolecularIntegrals<R>,
+    integrals: &MolecularIntegrals<R>,
     reference: &MeanField<R>,
 ) -> Result<()> {
+    if integrals.corrections.is_some() {
+        return Err(unsupported(
+            "excited-state forces are not implemented for PAW-NAO yet",
+        ));
+    }
     let Some(name) = reference.functional.as_deref() else {
         return Err(unsupported(
             "excited-state forces of a Hartree-Fock spinor reference are not implemented on the all-electron NAO basis",

@@ -370,7 +370,7 @@ pub(super) fn derivatives_passes<R: MolecularReal>(
     let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
         .map_init(
-            || WeightScratch::new(grid.images.len()),
+            || WeightScratch::for_grid(grid),
             |weight_scratch, (set_index, block_index)| {
             solid.ctx.check_cancelled()?;
             let set = &sets[set_index];

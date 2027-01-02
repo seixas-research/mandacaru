@@ -10,6 +10,7 @@
 use nalgebra::{Matrix3, Vector3};
 
 mod fine;
+mod pruned;
 
 type OrbitTable = &'static [([f64; 3], f64)];
 
@@ -595,16 +596,29 @@ fn expand(table: OrbitTable, frame: &Matrix3<f64>) -> ([Vec<f64>; 3], Vec<f64>) 
     (directions, weights)
 }
 
-/// The Lebedev rule of degree at least `degree` (the smallest of 17, 23, 29 and 47) on the unit
-/// sphere in the Cartesian frame: the directions and the weights, which sum to `4 pi`. Above
-/// degree 47 only 59 and 95 exactly are stored (the crystal grids); any other degree is `None`.
-/// The public reader of the stored tables, for the atom-centered integration grids.
+/// The Lebedev rule of degree at least `degree` on the unit sphere in the Cartesian frame:
+/// the directions and the weights, which sum to `4 pi`. Stored degrees: 3 (6), 5 (14), 7 (26),
+/// 9 (38), 11 (50), 15 (86), 17 (110), 23 (194), 29 (302), 35 (434), 41 (590), 47 (770),
+/// 59 (1202), and 95 (3074). Any degree above 95 is `None`.
 pub fn sphere_rule(degree: usize) -> Option<(Vec<[f64; 3]>, Vec<f64>)> {
-    let (directions, weights) = match degree {
-        59 => expand(fine::LEBEDEV_59, &Matrix3::identity()),
-        95 => expand(fine::LEBEDEV_95, &Matrix3::identity()),
-        _ => octahedral_rule(degree, &Matrix3::identity())?,
+    let table: OrbitTable = match degree {
+        0..=3 => pruned::LEBEDEV_3,
+        4..=5 => pruned::LEBEDEV_5,
+        6..=7 => pruned::LEBEDEV_7,
+        8..=9 => pruned::LEBEDEV_9,
+        10..=11 => pruned::LEBEDEV_11,
+        12..=15 => pruned::LEBEDEV_15,
+        16..=17 => LEBEDEV_17,
+        18..=23 => LEBEDEV_23,
+        24..=29 => LEBEDEV_29,
+        30..=35 => pruned::LEBEDEV_35,
+        36..=41 => pruned::LEBEDEV_41,
+        42..=47 => LEBEDEV_47,
+        48..=59 => fine::LEBEDEV_59,
+        60..=95 => fine::LEBEDEV_95,
+        _ => return None,
     };
+    let (directions, weights) = expand(table, &Matrix3::identity());
     let points = (0..weights.len())
         .map(|k| [directions[0][k], directions[1][k], directions[2][k]])
         .collect();
@@ -644,6 +658,45 @@ mod tests {
                     "degree {degree} monomial {a} {b} {c}: {sum:e} against {exact:e}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pruned_sphere_rules_integrate_harmonics_and_stay_octahedral() {
+        let cases = [
+            (3, 6),
+            (5, 14),
+            (7, 26),
+            (9, 38),
+            (11, 50),
+            (15, 86),
+            (35, 434),
+            (41, 590),
+        ];
+        for (degree, expected_len) in cases {
+            let (pts, weights) = super::sphere_rule(degree).unwrap();
+            assert_eq!(weights.len(), expected_len, "degree {degree}");
+            let sum_err = (weights.iter().sum::<f64>() - 4.0 * PI).abs() / (4.0 * PI);
+            assert!(
+                sum_err < 1e-13,
+                "degree {degree}: weight sum err {sum_err:e}"
+            );
+            let mut max_err = 0.0f64;
+            for l in 0..=degree {
+                for m in -(l as i32)..=(l as i32) {
+                    let sum: f64 = pts
+                        .iter()
+                        .zip(&weights)
+                        .map(|(&pt, &w)| w * angular::cartesian(l, m, pt))
+                        .sum();
+                    let exact = if l == 0 { (4.0 * PI).sqrt() } else { 0.0 };
+                    max_err = max_err.max((sum - exact).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-13,
+                "degree {degree}: harmonic error {max_err:e}"
+            );
         }
     }
 

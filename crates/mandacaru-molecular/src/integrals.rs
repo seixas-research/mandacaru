@@ -622,26 +622,34 @@ impl MolecularIntegrals {
             return Ok(value.clone());
         }
         if let Some(engine) = &self.atomic {
-            if self.basis.fit.is_some() {
-                let factors = Arc::new(crate::atom_centered::ri::fitted_eri(
+            let base = if self.basis.fit.is_some() {
+                Arc::new(crate::atom_centered::ri::fitted_eri(
                     &self.context,
                     engine,
                     &self.basis,
                     &self.lowdin,
                     0.,
-                )?);
-                *cache = Some(factors.clone());
-                return Ok(factors);
-            }
-            let _stage = self
-                .context
-                .stage("exact-exchange factors (pair-density Cholesky)");
-            let values = engine.pair_matrix(&self.context, &self.lowdin)?;
-            let packed = Eri::Packed {
-                m: self.m(),
-                values,
+                )?)
+            } else {
+                let _stage = self
+                    .context
+                    .stage("exact-exchange factors (pair-density Cholesky)");
+                let values = engine.pair_matrix(&self.context, &self.lowdin)?;
+                let packed = Eri::Packed {
+                    m: self.m(),
+                    values,
+                };
+                Arc::new(packed.cholesky(&self.context, self.cholesky_tolerance)?)
             };
-            let factors = Arc::new(packed.cholesky(&self.context, self.cholesky_tolerance)?);
+            let factors = if let Some(correction) = self.corrections.as_ref() {
+                Arc::new(Eri::Augmented {
+                    m: self.m(),
+                    base,
+                    correction: correction.pairs.clone(),
+                })
+            } else {
+                base
+            };
             *cache = Some(factors.clone());
             return Ok(factors);
         }
@@ -1272,10 +1280,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         mut self,
         model: mandacaru_periodic::solvation::SolventModel,
     ) -> Result<Self> {
-        if self.atomic.is_none() {
-            return Err(mandacaru_math::Error::Unsupported(
-                "molecular implicit solvation is implemented for the NAO basis (use basis='NAO', or a periodic box with PAW-LCAO)".into(),
-            ));
+        if self.atomic.is_none() || self.corrections.is_some() {
+            let msg = if self.corrections.is_some() && self.atomic.is_some() {
+                "molecular implicit solvation is not implemented for PAW-NAO yet; use basis='NAO'"
+            } else {
+                "molecular implicit solvation is implemented for the NAO basis (use basis='NAO', or a periodic box with PAW-LCAO)"
+            };
+            return Err(mandacaru_math::Error::Unsupported(msg.into()));
         }
         let centers = self.geometry.positions();
         let solv =
@@ -1408,26 +1419,34 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return Ok(value.clone());
         }
         if let Some(engine) = &self.atomic {
-            if self.basis.fit.is_some() {
-                let factors = Arc::new(crate::atom_centered::ri::fitted_eri(
+            let base = if self.basis.fit.is_some() {
+                Arc::new(crate::atom_centered::ri::fitted_eri(
                     &self.context,
                     engine,
                     &self.basis,
                     &self.lowdin,
                     0.,
-                )?);
-                *cache = Some(factors.clone());
-                return Ok(factors);
-            }
-            let _stage = self
-                .context
-                .stage("exact-exchange factors (pair-density Cholesky)");
-            let values = engine.pair_matrix(&self.context, &self.lowdin)?;
-            let packed = Eri::Packed {
-                m: self.m(),
-                values,
+                )?)
+            } else {
+                let _stage = self
+                    .context
+                    .stage("exact-exchange factors (pair-density Cholesky)");
+                let values = engine.pair_matrix(&self.context, &self.lowdin)?;
+                let packed = Eri::Packed {
+                    m: self.m(),
+                    values,
+                };
+                Arc::new(packed.cholesky(&self.context, self.cholesky_tolerance)?)
             };
-            let factors = Arc::new(packed.cholesky(&self.context, self.cholesky_tolerance)?);
+            let factors = if let Some(correction) = self.corrections.as_ref() {
+                Arc::new(Eri::Augmented {
+                    m: self.m(),
+                    base,
+                    correction: correction.pairs.clone(),
+                })
+            } else {
+                base
+            };
             *cache = Some(factors.clone());
             return Ok(factors);
         }
@@ -1479,6 +1498,16 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         };
         *cache = Some(factors.clone());
         Ok(factors)
+    }
+
+    /// The smooth (un-augmented) Coulomb factors of [`Self::grid_eri`], without any PAW pair
+    /// corrections: used by hybrid DFT routes that add PAW screened/bare exchange pairs separately.
+    pub(crate) fn smooth_eri(&self) -> Result<Arc<Eri<R>>> {
+        let eri = self.grid_eri()?;
+        match eri.as_ref() {
+            Eri::Augmented { base, .. } => Ok(base.clone()),
+            _ => Ok(eri),
+        }
     }
     /// The integrals of an isolated all-electron molecule in the scalar `R` from its basis
     /// recipe: the orbitals are sampled directly in `R` ([`Self::build`]).

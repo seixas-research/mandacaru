@@ -17,7 +17,7 @@ pub(crate) fn engine_in<S: MolecularReal>(
     let levels = geometry
         .numbers()
         .iter()
-        .map(|&z| Level::preset(level, z))
+        .map(|&z| Level::from_options(level, z, &basis.grid_options))
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(
         Engine::<S>::new_oriented(
@@ -62,14 +62,11 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         let engine = engine_in::<R>(ctx, &basis, &geometry)?;
         let half = R::constant(0.5);
         let symmetric = |a: DMatrix<R>| (&a + a.transpose()) * half;
-        let s = symmetric(engine.overlap());
-        let t = symmetric(engine.kinetic());
-        let plain = if engine.kernel.is_empty() {
-            t.clone()
-        } else {
-            symmetric(engine.kinetic_plain())
-        };
-        let v = symmetric(engine.nuclear_attraction());
+        let (s_raw, t_raw, plain_raw, v_raw) = engine.one_body_matrices();
+        let s = symmetric(s_raw);
+        let t = symmetric(t_raw);
+        let plain = symmetric(plain_raw);
+        let v = symmetric(v_raw);
         let buffer = |a: &DMatrix<R>| -> Result<Buffer<R>> {
             let mut out = ctx.allocate::<R>(m * m)?;
             for i in 0..m {
@@ -149,6 +146,165 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             resolution_ratios,
             corrections: None,
             paw_setup: None,
+            supercell: None,
+            madelung: 0.,
+            paw_supercell: None,
+            atomic: Some(engine),
+            atomic_hubbard: None,
+            spin_orbit: Default::default(),
+            electric_field: None,
+            solvent: None,
+            reaction: None,
+            _matrices: matrices,
+        })
+    }
+
+    /// The integrals of an isolated `PAW-NAO` molecule (float64 only): smooth kinetic, local
+    /// potential, Hartree, and exchange-correlation run on the atom-centered `Engine`, while
+    /// PAW projectors, overlap corrections, compensation leaves, and exact one-center sphere
+    /// terms live in `corrections`.
+    pub(crate) fn build_atomic_paw(
+        ctx: &Context,
+        (geometry, grid, basis): (Geometry, SpatialGrid, Basis),
+        engine: Arc<Engine<R>>,
+        v_grid: DMatrix<R>,
+        (kinetic, cholesky): (&str, Option<f64>),
+        mut corrections: MolecularCorrections,
+        paw_setup: Arc<crate::paw::Setup>,
+    ) -> Result<Self> {
+        if R::precision() != mandacaru_math::storage::Precision::Float64 {
+            return Err(invalid("PAW-NAO is float64 only; float32 is not supported"));
+        }
+        if kinetic != "spectral" && kinetic != "fd" {
+            return Err(invalid("kinetic must be spectral or fd"));
+        }
+        let m = basis.orbitals.len();
+        let width = std::mem::size_of::<R>();
+        let matrices = ctx.reserve(product(&[m, m, width, 12])?)?;
+        let half = R::constant(0.5);
+        let symmetric = |a: DMatrix<R>| (&a + a.transpose()) * half;
+        let s_smooth = symmetric(engine.overlap());
+        let s = DMatrix::from_fn(m, m, |i, j| {
+            s_smooth[(i, j)] + R::constant(corrections.overlap[(i, j)])
+        });
+        let t = symmetric(engine.kinetic_plain());
+        let v_smooth = symmetric(v_grid);
+        let v = DMatrix::from_fn(m, m, |i, j| {
+            v_smooth[(i, j)] + R::constant(corrections.potential[(i, j)])
+        });
+        let buffer = |a: &DMatrix<R>| -> Result<Buffer<R>> {
+            let mut out = ctx.allocate::<R>(m * m)?;
+            for i in 0..m {
+                for j in 0..m {
+                    out.as_mut_slice()[i * m + j] = a[(i, j)];
+                }
+            }
+            Ok(out)
+        };
+        let (overlap, kinetic_matrix, potential) = (buffer(&s)?, buffer(&t)?, buffer(&v)?);
+        let (values, vectors) = real_eigen(DMatrix::from_row_slice(m, m, overlap.as_slice()))?;
+        let overlap_min = values[0];
+        if overlap_min <= R::OVERLAP_FLOOR {
+            return Err(invalid(format!(
+                "PAW-NAO basis is linearly dependent on the atom-centered grid (overlap eigenvalue {:e})",
+                overlap_min.widen()
+            )));
+        }
+        let lowdin = &vectors
+            * DMatrix::from_diagonal(&nalgebra::DVector::from_iterator(
+                m,
+                values.iter().map(|ev| R::ONE / ev.root()),
+            ))
+            * vectors.transpose();
+        let lowdin_f64 = DMatrix::from_fn(m, m, |i, j| lowdin[(i, j)].widen());
+        {
+            let pairs = Arc::get_mut(&mut corrections.pairs)
+                .ok_or_else(|| invalid("setup Coulomb corrections require unique ownership"))?;
+            if let Some(dft) = corrections.dft.as_mut() {
+                dft.one = lowdin_f64.transpose() * &dft.one * &lowdin_f64;
+                mandacaru_paw::pair_leaves::PairCorrection::congruence(
+                    &mut [pairs, &mut dft.pairs],
+                    &lowdin_f64,
+                );
+            } else {
+                mandacaru_paw::pair_leaves::PairCorrection::congruence(&mut [pairs], &lowdin_f64);
+            }
+            if let Some(spheres) = corrections.spheres.as_mut() {
+                spheres.set_frame_in(&lowdin_f64);
+            }
+            if let Some(hubbard) = corrections.hubbard.as_mut() {
+                for shell in &mut hubbard.shells {
+                    let q_raw = lowdin_f64.transpose() * &shell.q_ao;
+                    match hubbard.projector {
+                        mandacaru_models::hubbard::Projector::Raw => {
+                            shell.q = q_raw;
+                            shell.metric = None;
+                        }
+                        mandacaru_models::hubbard::Projector::Orthonormal => {
+                            let gram = q_raw.transpose() * &q_raw;
+                            let metric =
+                                mandacaru_paw::shell::RealOrthonormalMetric::from_gram(&gram)?;
+                            shell.q = &q_raw * &metric.inv_sqrt;
+                            shell.metric = Some(metric);
+                        }
+                    }
+                }
+            }
+        }
+        let h = lowdin.transpose() * (&t + &v) * &lowdin;
+        let mut one = ctx.allocate::<R>(m * m)?;
+        for a in 0..m {
+            for b in 0..m {
+                one.as_mut_slice()[a * m + b] = half * (h[(a, b)] + h[(b, a)]);
+            }
+        }
+        let cholesky_tolerance = cholesky.unwrap_or(DEFAULT_CHOLESKY_TOLERANCE_HA);
+        if !cholesky_tolerance.is_finite() || cholesky_tolerance <= 0. {
+            return Err(invalid("Cholesky tolerance must be finite and positive"));
+        }
+        let positions = geometry.positions();
+        let mut nuclear = R::ZERO;
+        for a in 0..corrections.charges.len() {
+            for b in 0..a {
+                let d = (0..3)
+                    .map(|j| (positions[a][j] - positions[b][j]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if d < 1e-12 {
+                    return Err(invalid("nuclei must not coincide"));
+                }
+                nuclear += R::constant(corrections.charges[a] * corrections.charges[b] / d);
+            }
+        }
+        let resolution_ratios = basis
+            .orbitals
+            .iter()
+            .enumerate()
+            .map(|(a, o)| t[(a, a)] / s_smooth[(a, a)] / R::constant(o.exact_kinetic()))
+            .collect();
+        Ok(Self {
+            context: ctx.clone(),
+            geometry,
+            grid: super::quadrature::no_grid()?,
+            output: Some(grid),
+            basis,
+            samples: Arc::new(RealSamples::zeros(ctx, R::precision(), 0)?),
+            orthonormal_samples: Arc::new(RealSamples::zeros(ctx, R::precision(), 0)?),
+            overlap,
+            kinetic: kinetic_matrix,
+            potential,
+            lowdin,
+            one,
+            eri: Mutex::new(None),
+            cholesky_tolerance,
+            fixed_pivots: None,
+            fixed_kept: None,
+            nuclear,
+            kinetic_method: kinetic.into(),
+            overlap_min,
+            resolution_ratios,
+            corrections: Some(Arc::new(corrections)),
+            paw_setup: Some(paw_setup),
             supercell: None,
             madelung: 0.,
             paw_supercell: None,

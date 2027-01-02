@@ -74,20 +74,23 @@ pub const METADATA_KEY: &str = "mandacaru.pseudopotential";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
     PawLcao,
+    PawNao,
 }
 
 impl Family {
     pub fn name(self) -> &'static str {
         match self {
             Self::PawLcao => "paw-lcao",
+            Self::PawNao => "paw-nao",
         }
     }
 
     pub fn parse(name: &str) -> Result<Self> {
         match name {
             "paw-lcao" => Ok(Self::PawLcao),
+            "paw-nao" => Ok(Self::PawNao),
             other => Err(invalid(format!(
-                "paw record: family {other:?} is not readable; the family is paw-lcao"
+                "paw record: family {other:?} is not readable; expected 'paw-lcao' or 'paw-nao'"
             ))),
         }
     }

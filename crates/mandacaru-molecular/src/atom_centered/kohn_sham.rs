@@ -1,7 +1,7 @@
 //! The Kohn-Sham Fock matrices of an atom-centered all-electron molecule: the evaluation the
 //! uniform-grid term system (`dft::evaluate_with`) hands over when the integrals carry an engine.
 use crate::{invalid, real::MolecularReal, MolecularIntegrals};
-use mandacaru_math::projection::Series;
+use mandacaru_math::{gemm::real_product, projection::Series};
 use mandacaru_models::term::{Energies, EnergySlot};
 use nalgebra::DMatrix;
 use num_complex::Complex;
@@ -15,6 +15,7 @@ pub(crate) struct AtomicFrozen<R: MolecularReal> {
     pub(crate) energy: R,
     pub(crate) potentials: Vec<DMatrix<R>>,
     pub(crate) densities: Vec<DMatrix<R>>,
+    pub(crate) spheres: Option<crate::sphere_terms::FrozenSpheres<R>>,
 }
 
 impl<R: MolecularReal> AtomicFrozen<R> {
@@ -40,10 +41,17 @@ impl<R: MolecularReal> AtomicFrozen<R> {
                 *v += extra;
             }
         }
+        let spheres = integrals
+            .corrections
+            .as_ref()
+            .and_then(|c| c.spheres.as_ref())
+            .map(|s| s.freeze_xc(&integrals.context, name, d))
+            .transpose()?;
         Ok(Self {
             energy,
             potentials,
             densities: spins,
+            spheres,
         })
     }
 }
@@ -102,9 +110,10 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
     }
     let m = integrals.m();
     let l = &integrals.lowdin;
+    let l_t = l.transpose();
     let ao = |density: &Matrix<R>| -> DMatrix<R> {
         let real = density.map(|c| c.re);
-        l * real * l.transpose()
+        real_product(&real_product(l, &real), &l_t)
     };
     let spins: Vec<DMatrix<R>> = d.iter().map(ao).collect();
     let imaginary: Vec<DMatrix<R>> = if definition.requires_tau
@@ -114,7 +123,7 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
         d.iter()
             .map(|density| {
                 let im = density.map(|c| c.im);
-                l * im * l.transpose()
+                real_product(&real_product(l, &im), &l_t)
             })
             .collect()
     } else {
@@ -126,7 +135,7 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
     } else {
         &spins[0] + &spins[1]
     };
-    let (mut e_hartree, e_xc, mut j_plus_v, current) = match frozen {
+    let (mut e_hartree, mut e_xc, mut j_plus_v, current) = match frozen {
         // The reference's potential matrices, to first order in the density change.
         Some(frozen) => {
             let (e_h, coulomb) = engine.coulomb(&total)?;
@@ -159,10 +168,67 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
             *v += &v_solv;
         }
     }
+    // PAW-NAO compensation leaves (smooth-compensation cross term `2 W Q` + `Q U Q`) and exact
+    // one-center atomic sphere remainders (`MolecularSpheres`), both in the orthonormal frame.
+    let mut paw_aug = Matrix::<R>::zeros(m, m);
+    let mut paw_constant = R::ZERO;
+    if let Some(paw) = integrals.corrections.as_ref().and_then(|c| c.dft.as_ref()) {
+        let mut charge_ortho = DMatrix::<f64>::zeros(m, m);
+        for density in d {
+            for a in 0..m {
+                for b in 0..m {
+                    charge_ortho[(a, b)] += density[(a, b)].re.widen();
+                }
+            }
+        }
+        if restricted {
+            charge_ortho *= 2.0;
+        }
+        let mut aug_f64 = DMatrix::<mandacaru_math::C64>::zeros(m, m);
+        for (weight, factor) in paw.pairs.iter() {
+            let moment = factor.trace_with(&charge_ortho);
+            e_hartree += R::constant(0.5 * weight * moment * moment);
+            factor.add_scaled(&mut aug_f64, mandacaru_math::C64::new(weight * moment, 0.0));
+        }
+        for a in 0..m {
+            for b in 0..m {
+                paw_aug[(a, b)] = Complex::new(R::constant(aug_f64[(a, b)].re), R::ZERO);
+            }
+        }
+        paw_constant = R::constant(paw.constant);
+    }
+    let sphere_focks = if let Some(spheres) = integrals
+        .corrections
+        .as_ref()
+        .and_then(|c| c.spheres.as_ref())
+    {
+        let (sp_h, sp_xc, sp_f) = spheres.evaluate_with(
+            &integrals.context,
+            name,
+            d,
+            frozen.and_then(|f| f.spheres.as_ref()),
+        )?;
+        e_hartree += sp_h;
+        e_xc += sp_xc;
+        Some(sp_f)
+    } else {
+        None
+    };
     let eri = match exact {
-        Some((0., _)) => Some(integrals.grid_eri()?),
+        Some((0., _)) => Some(integrals.smooth_eri()?),
         Some((omega, _)) => Some(short_range_eri(integrals, omega)?),
         None => None,
+    };
+    let paw_hybrid = match exact {
+        Some((omega, fraction)) => paw_screened(integrals, name, omega, fraction)?,
+        None => None,
+    };
+    let paw_polarization = match paw_hybrid.as_deref() {
+        Some(screened) if d.len() == 2 => {
+            let (up, down) = (d[0].map(|v| v.re), d[1].map(|v| v.re));
+            Some(screened.spin.polarization(&integrals.context, &up, &down)?)
+        }
+        _ => None,
     };
     let mut f = vec![];
     let mut one_body = Series::<R>::new();
@@ -174,17 +240,28 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
                 one_body.add(weight * density[(a, b)].re * h[(b, a)].re);
             }
         }
-        let g = l.transpose() * &j_plus_v[s] * l;
-        let c = current.get(s).map(|c| l.transpose() * c * l);
+        let g = real_product(&real_product(&l_t, &j_plus_v[s]), l);
+        let c = current
+            .get(s)
+            .map(|c| real_product(&real_product(&l_t, c), l));
         let mut fock = Matrix::<R>::from_fn(m, m, |a, b| {
             Complex::new(
-                h[(a, b)].re + R::constant(0.5) * (g[(a, b)] + g[(b, a)]),
+                h[(a, b)].re + R::constant(0.5) * (g[(a, b)] + g[(b, a)]) + paw_aug[(a, b)].re,
                 c.as_ref().map_or(R::ZERO, |c| c[(a, b)]),
             )
         });
+        if let Some(sp_f) = &sphere_focks {
+            fock += &sp_f[s];
+        }
         if let (Some((_, fraction)), Some(eri)) = (exact, &eri) {
             let fraction = R::constant(fraction);
-            let (_, k) = crate::scf::jk(eri, m, density);
+            let (_, mut k) = crate::scf::jk(eri, m, density);
+            if let Some(screened) = paw_hybrid.as_deref() {
+                let mut dummy_j = Matrix::<R>::zeros(m, m);
+                for (pair_weight, factor) in screened.pairs.iter() {
+                    R::add_pair_jk(factor, pair_weight, density, &mut dummy_j, &mut k);
+                }
+            }
             // `Re tr[D K]` of the (possibly complex, real-time) density and exchange matrix.
             let mut trace = R::ZERO;
             for a in 0..m {
@@ -194,17 +271,91 @@ pub(crate) fn evaluate_on_engine<R: MolecularReal>(
             }
             e_exact -= R::constant(0.5) * fraction * trace * weight;
             fock -= k.map(|v| Complex::new(fraction * v.re, fraction * v.im));
+            if let Some(screened) = paw_hybrid.as_deref() {
+                let frozen = screened
+                    .one_body
+                    .map(|v| Complex::new(R::constant(v), R::ZERO));
+                let mut one_trace = R::ZERO;
+                for a in 0..m {
+                    for b in 0..m {
+                        one_trace += density[(a, b)].re * frozen[(b, a)].re
+                            - density[(a, b)].im * frozen[(b, a)].im;
+                    }
+                }
+                e_exact -= fraction * one_trace * weight;
+                fock -= frozen.map(|v| Complex::new(fraction * v.re, fraction * v.im));
+            }
+            if let Some((_, spheres)) = &paw_polarization {
+                fock -= spheres[s].map(|v| Complex::new(fraction * v, R::ZERO));
+            }
         }
         f.push(fock);
+    }
+    if let (Some((_, frac)), Some(screened)) = (exact, paw_hybrid.as_deref()) {
+        e_exact -= R::constant(frac * screened.constant);
+        if let Some((pol_e, _)) = &paw_polarization {
+            e_exact -= R::constant(frac) * *pol_e;
+        }
     }
     let mut energies = Energies::default();
     energies.add(EnergySlot::OneBody, one_body.value());
     energies.add(EnergySlot::Hartree, e_hartree);
     energies.add(EnergySlot::Xc, e_xc);
+    if paw_constant != R::ZERO {
+        energies.add(EnergySlot::Constant, paw_constant);
+    }
     if exact.is_some() {
         energies.add(EnergySlot::ExactExchange, e_exact);
     }
     Ok((f, energies))
+}
+
+/// The cached PAW screened/bare hybrid exchange data (`Screened`) for `PAW-NAO`, or `None` for
+/// all-electron `NAO` integrals without a PAW setup.
+pub(crate) fn paw_screened<R: MolecularReal>(
+    integrals: &MolecularIntegrals<R>,
+    name: &str,
+    omega: f64,
+    fraction: f64,
+) -> mandacaru_math::Result<Option<std::sync::Arc<crate::paw::Screened>>> {
+    let Some(setup) = integrals.paw_setup.as_ref() else {
+        return Ok(None);
+    };
+    if let Some(c) = integrals
+        .corrections
+        .as_ref()
+        .filter(|c| !c.hybrid_core_supported)
+    {
+        let reason = c
+            .core_refusal
+            .as_deref()
+            .unwrap_or("missing or open frozen-core states");
+        return Err(invalid(format!(
+            "{name} takes {fraction} of exact exchange, which requires closed frozen-core \
+             orbitals in every PAW dataset ({reason})"
+        )));
+    }
+    let engine = integrals
+        .atomic
+        .as_ref()
+        .ok_or_else(|| invalid("PAW-NAO hybrid exchange requires an atom-centered engine"))?;
+    let key = omega.to_bits() ^ fraction.to_bits().rotate_left(17);
+    {
+        let held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, any)) = held
+            .iter()
+            .find(|(k, any)| *k == key && any.is::<crate::paw::Screened>())
+        {
+            if let Ok(screened) = any.clone().downcast::<crate::paw::Screened>() {
+                return Ok(Some(screened));
+            }
+        }
+    }
+    let screened = std::sync::Arc::new(setup.screened_exchange(integrals, omega, fraction)?);
+    let mut held = engine.factors.lock().unwrap_or_else(|e| e.into_inner());
+    held.retain(|(k, any)| !(*k == key && any.is::<crate::paw::Screened>()));
+    held.push((key, screened.clone()));
+    Ok(Some(screened))
 }
 
 /// The Cholesky factors of the short-range interaction `erfc(w r) / r` between the orthonormal
@@ -277,7 +428,7 @@ pub(crate) fn nonlocal_engine<R: MolecularReal>(
     let levels = engine
         .numbers
         .iter()
-        .map(|&z| Level::preset(0, z))
+        .map(|&z| Level::from_options(0, z, &integrals.basis.grid_options))
         .collect::<mandacaru_math::Result<Vec<_>>>()?;
     let coarse = std::sync::Arc::new(
         crate::atom_centered::Engine::<R>::new(
@@ -308,7 +459,7 @@ pub(crate) fn build_coarse_engine<R: MolecularReal>(
     let levels = engine
         .numbers
         .iter()
-        .map(|&z| Level::preset(0, z))
+        .map(|&z| Level::from_options(0, z, &integrals.basis.grid_options))
         .collect::<mandacaru_math::Result<Vec<_>>>()?;
     let coarse = Engine::<R>::new_oriented(
         &integrals.context,

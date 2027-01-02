@@ -21,6 +21,7 @@ pub mod nonlocal_kernel;
 pub(crate) mod pair_classes;
 pub mod partition;
 pub mod periodic;
+pub(crate) mod quadrature;
 pub mod radial;
 pub(crate) mod ri;
 pub(crate) mod ri_gradient;

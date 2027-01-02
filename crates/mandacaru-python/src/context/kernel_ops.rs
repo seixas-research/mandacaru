@@ -250,15 +250,42 @@ impl PyContext {
         &self,
         py: Python<'_>,
         geometry: &PyGeometry,
-        grid: &PySpatialGrid,
+        grid: Option<&PySpatialGrid>,
         metadata: &str,
         arrays: &Bound<'_, PyDict>,
         kinetic: &str,
         cholesky_tolerance: f64,
         precision: &str,
         consume: bool,
+        integration_level: Option<u8>,
     ) -> PyResult<molecular::PyIntegrals> {
         let precision = mandacaru_math::storage::Precision::parse(precision).map_err(error)?;
+        if let Some(level) = integration_level {
+            if level > 2 {
+                return Err(PyValueError::new_err(
+                    "PAW-NAO integration_level must be 0, 1 or 2",
+                ));
+            }
+            if precision != mandacaru_math::storage::Precision::Float64 {
+                return Err(PyValueError::new_err(
+                    "PAW-NAO runs at precision=\"float64\" only",
+                ));
+            }
+        }
+        let grid_inner = match grid {
+            Some(grid) => grid.inner.clone(),
+            None if integration_level.is_some() => mandacaru_molecular::integrals::output_grid_of(
+                &geometry.inner,
+                mandacaru_molecular::integrals::OUTPUT_GRID_SPACING
+                    * mandacaru_math::units::ANGSTROM_TO_BOHR,
+            )
+            .map_err(error)?,
+            None => {
+                return Err(PyValueError::new_err(
+                    "PAW-LCAO molecular integrals require a SpatialGrid",
+                ))
+            }
+        };
         let mut tables = mandacaru_molecular::paw::Arrays::new();
         for py_key in arrays.keys().iter() {
             let key: String = py_key.extract()?;
@@ -277,11 +304,23 @@ impl PyContext {
         }
         let _metadata = self.inner.reserve(metadata.len()).map_err(error)?;
         py.detach(crate::cancel::pooled(&self.inner, || match precision {
+            mandacaru_math::storage::Precision::Float64 if integration_level.is_some() => Ok(
+                molecular::PyIntegrals::wide(mandacaru_molecular::paw::build_atomic(
+                    &self.inner,
+                    geometry.inner.clone(),
+                    grid_inner.clone(),
+                    metadata,
+                    tables,
+                    integration_level.unwrap_or(1),
+                    kinetic,
+                    cholesky_tolerance,
+                )?),
+            ),
             mandacaru_math::storage::Precision::Float32 => Ok(molecular::PyIntegrals::float32(
                 mandacaru_molecular::paw::build_float32(
                     &self.inner,
                     geometry.inner.clone(),
-                    grid.inner.clone(),
+                    grid_inner.clone(),
                     metadata,
                     tables,
                     kinetic,
@@ -292,7 +331,7 @@ impl PyContext {
                 mandacaru_molecular::paw::build(
                     &self.inner,
                     geometry.inner.clone(),
-                    grid.inner.clone(),
+                    grid_inner.clone(),
                     metadata,
                     tables,
                     kinetic,

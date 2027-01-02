@@ -232,7 +232,7 @@ def _paw_dataset_folder(family, xc, paw_dataset, must_exist, relativity,
 
 #: Families whose library is laid out as ``<checkout>/<folder>/``, the folder
 #: a calculation selects with ``Mandacaru(paw_dataset=...)``.
-FOLDER_FAMILIES = ("paw-lcao",)
+FOLDER_FAMILIES = ("paw-lcao", "paw-nao")
 
 
 def library_folder(family: str, folder: str = DEFAULT_XC) -> str:

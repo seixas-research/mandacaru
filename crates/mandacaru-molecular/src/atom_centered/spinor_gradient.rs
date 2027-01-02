@@ -103,38 +103,12 @@ fn spinor_terms_with<R: MolecularReal>(
     } else {
         engine.symmetric_wedge_gradient(ao, &densities.imaginary, &densities.weighted)
     };
-    let channels: Vec<DMatrix<R>> = if wedge.is_some() {
-        vec![]
-    } else {
-        ao.iter().map(|a| real_product(a, &engine.phi)).collect()
-    };
-    let rho: Vec<Vec<R>> = channels
-        .iter()
-        .map(|c| {
-            (0..n)
-                .map(|g| c.column(g).dot(&engine.phi.column(g)))
-                .collect()
-        })
-        .collect();
-    let slope: Vec<[Vec<R>; 3]> = if gradient {
-        channels
-            .iter()
-            .map(|c| {
-                std::array::from_fn(|a| {
-                    (0..n)
-                        .map(|g| two * c.column(g).dot(&engine.dphi[a].column(g)))
-                        .collect()
-                })
-            })
-            .collect()
-    } else {
-        vec![]
-    };
     let meta = definition.meta();
-    let tau: Vec<Vec<R>> = if meta && wedge.is_none() {
-        ao.iter().map(|a| engine.kinetic_density(a)).collect()
+    let (rho, slope, tau) = if wedge.is_some() {
+        (vec![], vec![], vec![])
     } else {
-        vec![]
+        let (r, s, t, _) = engine.eval_density_fields(None, ao, gradient, meta, &[]);
+        (r, s, t)
     };
     let computed = if given.is_some() {
         None
@@ -188,7 +162,7 @@ fn spinor_terms_with<R: MolecularReal>(
     let cancel_own = std::mem::size_of::<R>() == 4;
     let mut owners = vec![0usize; n];
     for (ia, atom) in engine.grid.atoms.iter().enumerate() {
-        let end = (atom.first + atom.radial.len() * atom.angular).min(n);
+        let end = (atom.first + atom.count).min(n);
         owners[atom.first..end].fill(ia);
     }
     let owner_of = |g: usize| -> usize { owners[g] };
@@ -216,13 +190,16 @@ fn spinor_terms_with<R: MolecularReal>(
     // Stream per-atom multipole fields block-by-block instead of materializing an O(N_a * N_g) array.
     let fields =
         super::hartree::AtomFields::new(&engine.grid, engine.lmax, &hartree_density, None)?;
-    let c_total = real_product(&ao[0], &engine.phi);
     let mut moving = vec![[R::ZERO; 3]; m];
     let mut overlap = vec![[R::ZERO; 3]; m];
     let mut so_moving = vec![[R::ZERO; 3]; m];
     let mut grid_term = vec![R::ZERO; 3 * atoms];
     let distances = pair_distances(&engine.grid.centers);
-    let mut w_scratch = super::partition::WeightScratch::new(&distances);
+    let mut w_scratch = super::partition::WeightScratch::with_kind(
+        &distances,
+        &engine.grid.numbers,
+        engine.grid.partition,
+    );
     // G_c[a, b] = Im(P_c)_ba: the spin-orbit energy is `sum_c tr(G_c^T A_c)` of the antisymmetric
     // matrices `A_c` of the operator.
     let g_mats: Vec<DMatrix<R>> = densities.imaginary.iter().map(|i| i.transpose()).collect();
@@ -233,10 +210,9 @@ fn spinor_terms_with<R: MolecularReal>(
     while first < total {
         let count = CHUNK.min(total - first);
         let chunk = &pts[first..first + count];
-        let phi = engine.phi.select_columns(chunk.iter());
-        let dphi: Vec<DMatrix<R>> = (0..3)
-            .map(|a| engine.dphi[a].select_columns(chunk.iter()))
-            .collect();
+        let (phi, dphi_opt) = engine.eval_dense_chunk(chunk, true);
+        let dphi = dphi_opt.expect("gradients requested");
+        let c_total = real_product(&ao[0], &phi);
         let hessian_rows: Vec<Vec<[R; 6]>> = chunk
             .par_iter()
             .map(|&g| {
@@ -556,7 +532,7 @@ fn spinor_terms_with<R: MolecularReal>(
             let mut grad_rho = [R::ZERO; 3];
             for a in 0..m {
                 for k in 0..3 {
-                    grad_rho[k] += two * engine.dphi[k][(a, p)] * c_total[(a, p)];
+                    grad_rho[k] += two * dphi[k][(a, g)] * c_total[(a, g)];
                 }
             }
             let at_point = &block_fields[g * atoms..(g + 1) * atoms];
@@ -866,4 +842,337 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             terms: vec![("grid", grid_buffer)],
         })
     }
+}
+
+/// Atom-centered grid forces `(external/center, grid/pulay, grid/motion_and_partition)` for a
+/// spinor `PAW-NAO` molecule (float64 only). Mirrors [`super::gradient::paw_grid_gradient`] for
+/// the four real Pauli density matrices `ao` (`n`, `m_x`, `m_y`, `m_z`), smooth core fields in the
+/// charge channel, external+compensation potential `u_ext`, multipole Hartree, noncollinear XC,
+/// spin-traced energy-weighted overlap `weighted`, and partition-weight derivatives.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn paw_spinor_grid_gradient<R: MolecularReal>(
+    engine: &Engine<R>,
+    basis: &Basis,
+    functional: &str,
+    ao: &[DMatrix<R>],
+    weighted: &DMatrix<R>,
+    u_ext: &[R],
+    g_ext_atom: &(impl Fn(usize, [f64; 3]) -> [f64; 3] + Sync),
+    core_atom: &(impl Fn(usize, [f64; 3]) -> ([f64; 3], [[f64; 3]; 3], [f64; 3]) + Sync),
+) -> Result<(Vec<R>, Vec<R>, Vec<R>)> {
+    let n = engine.grid.len();
+    let m = basis.orbitals.len();
+    let atoms = engine.grid.centers.len();
+    let two = R::constant(2.0);
+    let half = R::constant(0.5);
+    let weights = &engine.grid.weight;
+    let rho_total = engine.density(&ao[0]);
+
+    // Symmetrized multipole Hartree potential `v_H = 0.5 * (H rho + H^T rho)`.
+    let mut v_map = vec![R::ZERO; n];
+    super::hartree::potentials(&engine.grid, engine.lmax, &rho_total, 1, &mut v_map)?;
+    let v_adj = super::hartree::adjoint_potential(&engine.grid, engine.lmax, &rho_total)?;
+    let hartree: Vec<R> = v_map
+        .iter()
+        .zip(&v_adj)
+        .map(|(&a, &b)| half * (a + b))
+        .collect();
+
+    // Noncollinear XC fields with smooth PAW core added to the total charge channel (`c = 0`).
+    let kind = mandacaru_models::functional(functional)?.semilocal;
+    let gradient = kind.gradient();
+    let meta = kind.meta();
+    let (mut rho, mut slope, mut tau, _) =
+        engine.eval_density_fields(None, ao, gradient, meta, &[]);
+    let mut rel_xc = false;
+    if let Some(core) = &engine.paw_core {
+        rel_xc = core.relativistic_exchange;
+        for (dst, &src) in rho[0].iter_mut().zip(&core.rho) {
+            *dst += src;
+        }
+        if gradient {
+            for a in 0..3 {
+                for (dst, &src) in slope[0][a].iter_mut().zip(&core.grho[a]) {
+                    *dst += src;
+                }
+            }
+        }
+        if meta {
+            for (dst, &src) in tau[0].iter_mut().zip(&core.tau) {
+                *dst += src;
+            }
+        }
+    }
+    let xc = super::spinor::xc_point_fields_with(
+        engine, functional, gradient, &rho, &slope, &tau, rel_xc,
+    )?;
+    let (scalar, vector, eps) = (&xc.potential, &xc.flux, &xc.density);
+
+    let mut owners = vec![0usize; n];
+    for (ia, atom) in engine.grid.atoms.iter().enumerate() {
+        let end = (atom.first + atom.count).min(n);
+        owners[atom.first..end].fill(ia);
+    }
+
+    let hellmann_feynman: Vec<R> = (0..atoms)
+        .into_par_iter()
+        .flat_map_iter(|b| {
+            let mut acc = [R::ZERO; 3];
+            for g in 0..n {
+                let ge = g_ext_atom(b, engine.grid.points[g]);
+                let fac = -rho_total[g] * weights[g];
+                acc[0] += fac * R::constant(ge[0]);
+                acc[1] += fac * R::constant(ge[1]);
+                acc[2] += fac * R::constant(ge[2]);
+            }
+            acc
+        })
+        .collect();
+
+    let fields = super::hartree::AtomFields::new(&engine.grid, engine.lmax, &rho_total, None)?;
+    let mut moving = vec![[R::ZERO; 3]; m];
+    let mut overlap = vec![[R::ZERO; 3]; m];
+    let mut grid_term = vec![R::ZERO; 3 * atoms];
+    let distances = pair_distances(&engine.grid.centers);
+    let mut w_scratch = super::partition::WeightScratch::with_kind(
+        &distances,
+        &engine.grid.numbers,
+        engine.grid.partition,
+    );
+
+    let mut first = 0;
+    while first < n {
+        let count = CHUNK.min(n - first);
+        let pts: Vec<usize> = (first..first + count).collect();
+        let (phi, dphi_opt) = engine.eval_dense_chunk(&pts, true);
+        let dphi = dphi_opt.expect("gradients requested");
+        let c_total = real_product(&ao[0], &phi);
+        let hessian_rows: Vec<Vec<[R; 6]>> = (first..first + count)
+            .into_par_iter()
+            .map(|g| {
+                let point = engine.grid.points[g].map(R::constant);
+                basis
+                    .orbitals
+                    .iter()
+                    .map(|orbital| {
+                        let (_, h) = orbital.derivatives_in(point).ok_or_else(|| {
+                            invalid(
+                                "the second derivatives of this PAW-NAO basis function are not available",
+                            )
+                        })?;
+                        Ok([h[0][0], h[0][1], h[0][2], h[1][1], h[1][2], h[2][2]])
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut hessian: Vec<DMatrix<R>> = (0..6).map(|_| DMatrix::<R>::zeros(m, count)).collect();
+        for (g, row) in hessian_rows.iter().enumerate() {
+            for (a, h) in row.iter().enumerate() {
+                for s in 0..6 {
+                    hessian[s][(a, g)] = h[s];
+                }
+            }
+        }
+        let w_phi = real_product(weighted, &phi);
+        let mut f_value = vec![R::ZERO; count];
+        let mut f_grad = vec![[R::ZERO; 3]; count];
+        let g_ext_total: Vec<[R; 3]> = (0..count)
+            .into_par_iter()
+            .map(|g| {
+                let pt = engine.grid.points[first + g];
+                let mut sum = [0.0_f64; 3];
+                for b in 0..atoms {
+                    let ge = g_ext_atom(b, pt);
+                    sum[0] += ge[0];
+                    sum[1] += ge[1];
+                    sum[2] += ge[2];
+                }
+                sum.map(R::constant)
+            })
+            .collect();
+
+        for c in 0..4 {
+            let cm = real_product(&ao[c], &phi);
+            let cd: Vec<DMatrix<R>> = (0..3).map(|i| real_product(&ao[c], &dphi[i])).collect();
+            let charge = c == 0;
+            for g in 0..count {
+                let point = first + g;
+                let w = weights[point];
+                let u = if charge {
+                    u_ext[point] + hartree[point] + scalar[c][point]
+                } else {
+                    scalar[c][point]
+                };
+                let v = if vector[c][0].is_empty() {
+                    [R::ZERO; 3]
+                } else {
+                    [
+                        vector[c][0][point],
+                        vector[c][1][point],
+                        vector[c][2][point],
+                    ]
+                };
+                let vt = if meta { xc.tau[c][point] } else { R::ZERO };
+                let kg = if charge { R::ONE } else { R::ZERO };
+                let (mut rho_c, mut tau_c) = (R::ZERO, R::ZERO);
+                let mut gtau = [R::ZERO; 3];
+                let mut grho = [R::ZERO; 3];
+                let mut hrho = [[R::ZERO; 3]; 3];
+                for a in 0..m {
+                    let ca = cm[(a, g)];
+                    rho_c += phi[(a, g)] * ca;
+                    for k in 0..3 {
+                        let dk = dphi[k][(a, g)];
+                        let cdk = cd[k][(a, g)];
+                        tau_c += half * dk * cdk;
+                        grho[k] += two * dk * ca;
+                        for i in 0..3 {
+                            let h = hessian[slot(k, i)][(a, g)];
+                            gtau[k] += h * cd[i][(a, g)];
+                            hrho[k][i] += two * (h * ca + dphi[i][(a, g)] * cdk);
+                        }
+                    }
+                }
+                if charge {
+                    let vn = u_ext[point];
+                    let gvn = g_ext_total[g];
+                    f_value[g] += tau_c + vn * rho_c;
+                    for k in 0..3 {
+                        f_grad[g][k] += vn * grho[k] + rho_c * gvn[k];
+                    }
+                }
+                for k in 0..3 {
+                    let mut t = gtau[k] * (kg + vt) + scalar[c][point] * grho[k];
+                    for i in 0..3 {
+                        t += v[i] * hrho[k][i];
+                    }
+                    f_grad[g][k] += t;
+                }
+                for a in 0..m {
+                    let ca = cm[(a, g)];
+                    let cda = [cd[0][(a, g)], cd[1][(a, g)], cd[2][(a, g)]];
+                    let first_part = u * ca + v[0] * cda[0] + v[1] * cda[1] + v[2] * cda[2];
+                    for k in 0..3 {
+                        let mut sum = dphi[k][(a, g)] * first_part;
+                        for i in 0..3 {
+                            sum += hessian[slot(k, i)][(a, g)]
+                                * (v[i] * ca + half * (kg + vt) * cda[i]);
+                        }
+                        moving[a][k] += w * sum;
+                    }
+                }
+            }
+        }
+
+        let mut block_fields = vec![[R::ZERO; 3]; count * atoms];
+        block_fields
+            .par_chunks_mut(atoms)
+            .enumerate()
+            .for_each_init(
+                || fields.scratch(),
+                |scratch, (g, row)| {
+                    for (b, field) in row.iter_mut().enumerate() {
+                        *field = fields.gradient(&engine.grid, b, first + g, scratch);
+                    }
+                },
+            );
+
+        let core_forces: Vec<Vec<[R; 3]>> = (0..count)
+            .into_par_iter()
+            .map(|g| {
+                let p = first + g;
+                let pt = engine.grid.points[p];
+                let v0 = scalar[0][p];
+                let v1 = if gradient {
+                    [vector[0][0][p], vector[0][1][p], vector[0][2][p]]
+                } else {
+                    [R::ZERO; 3]
+                };
+                let vt = if meta { xc.tau[0][p] } else { R::ZERO };
+                (0..atoms)
+                    .map(|b| {
+                        let (gc, hc, gt) = core_atom(b, pt);
+                        let mut dc = [R::ZERO; 3];
+                        for k in 0..3 {
+                            dc[k] = v0 * R::constant(gc[k]) + vt * R::constant(gt[k]);
+                            if gradient {
+                                dc[k] += v1[0] * R::constant(hc[0][k])
+                                    + v1[1] * R::constant(hc[1][k])
+                                    + v1[2] * R::constant(hc[2][k]);
+                            }
+                        }
+                        dc
+                    })
+                    .collect()
+            })
+            .collect();
+
+        for g in 0..count {
+            let p = first + g;
+            let w = weights[p];
+            let owner = owners[p];
+            let (mut rho_w, mut grad_w) = (R::ZERO, [R::ZERO; 3]);
+            for a in 0..m {
+                rho_w += phi[(a, g)] * w_phi[(a, g)];
+                for k in 0..3 {
+                    overlap[a][k] += w * dphi[k][(a, g)] * w_phi[(a, g)];
+                    grad_w[k] += two * dphi[k][(a, g)] * w_phi[(a, g)];
+                }
+            }
+            let cell = engine.grid.cell[p];
+            f_value[g] += eps[p] - rho_w + rho_total[p] * hartree[p];
+            let mut grad_rho = [R::ZERO; 3];
+            for a in 0..m {
+                for k in 0..3 {
+                    grad_rho[k] += two * dphi[k][(a, g)] * c_total[(a, g)];
+                }
+            }
+            let at_point = &block_fields[g * atoms..(g + 1) * atoms];
+            for k in 0..3 {
+                let mut field = R::ZERO;
+                for af in at_point {
+                    field += af[k];
+                }
+                f_grad[g][k] += hartree[p] * grad_rho[k] + half * rho_total[p] * field - grad_w[k];
+                for (b, atom_field) in at_point.iter().enumerate() {
+                    grid_term[3 * b + k] -= half * w * rho_total[p] * atom_field[k];
+                }
+            }
+            for (b, dc) in core_forces[g].iter().enumerate() {
+                for k in 0..3 {
+                    grid_term[3 * b + k] -= w * dc[k];
+                    f_grad[g][k] += dc[k];
+                }
+            }
+            if cell >= R::TINY
+                && super::partition::weight_derivatives_into(
+                    &engine.grid.centers,
+                    &distances,
+                    engine.grid.points[p],
+                    owner,
+                    Some(owner),
+                    &mut w_scratch,
+                )
+            {
+                let w0 = engine.grid.weight_over_cell(p);
+                for (b, d) in w_scratch.values().iter().enumerate() {
+                    for k in 0..3 {
+                        grid_term[3 * b + k] += w0 * R::constant(d[k]) * f_value[g];
+                    }
+                }
+            }
+            for k in 0..3 {
+                grid_term[3 * owner + k] += w * f_grad[g][k];
+            }
+        }
+        first += count;
+    }
+
+    let mut pulay = vec![R::ZERO; 3 * atoms];
+    for (a, orbital) in basis.orbitals.iter().enumerate() {
+        for k in 0..3 {
+            pulay[3 * orbital.atom + k] += two * (overlap[a][k] - moving[a][k]);
+        }
+    }
+    Ok((hellmann_feynman, pulay, grid_term))
 }

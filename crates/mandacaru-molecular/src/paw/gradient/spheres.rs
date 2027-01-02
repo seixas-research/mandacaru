@@ -101,12 +101,12 @@ pub(super) fn local_force<R: MolecularReal>(
     let positions = integrals.geometry.positions();
     let pos: Vec<[R; 3]> = positions.iter().map(|p| p.map(R::constant)).collect();
     let n_atoms = setup.atoms.len();
-    let sigma = setup.ion_width(&integrals.grid);
-    let sigma_r = R::constant(sigma);
 
     let compute_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<R>> {
         let s = setup.atoms[a];
         let species = &setup.species[s];
+        let sigma = setup.species_sigma(s, &integrals.grid);
+        let sigma_r = R::constant(sigma);
         let (radius, _) = local_sphere::<R>(species, sigma);
         // The scratch is reserved before it is allocated; the force is the result, which the
         // window of the run reserves.
@@ -177,7 +177,9 @@ pub(super) fn local_force<R: MolecularReal>(
     let mut total = vec![R::ZERO; 3 * positions.len()];
     let mut running = 0;
     for a in 0..n_atoms {
-        let (radius, _) = local_sphere::<R>(&setup.species[setup.atoms[a]], sigma);
+        let s = setup.atoms[a];
+        let sigma = setup.species_sigma(s, &integrals.grid);
+        let (radius, _) = local_sphere::<R>(&setup.species[s], sigma);
         let reached = reach(integrals, pos[a], R::constant(radius)).count();
         running = running.max(force_scratch::<R>(m, reached)?);
     }
@@ -191,7 +193,10 @@ pub(super) fn local_force<R: MolecularReal>(
             // A result is one force.
             held: size_of::<R>() * total.len(),
         },
-        |a| local_sphere::<R>(&setup.species[setup.atoms[a]], sigma),
+        |a| {
+            let s = setup.atoms[a];
+            local_sphere::<R>(&setup.species[s], setup.species_sigma(s, &integrals.grid))
+        },
         compute_piece,
         |_, part| {
             for (tot, val) in total.iter_mut().zip(part) {

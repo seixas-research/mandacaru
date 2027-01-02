@@ -307,7 +307,6 @@ impl Setup {
         let (geometry, grid, basis) = (&integrals.geometry, &integrals.grid, &integrals.basis);
         let (species, atoms, terms) = (&self.species, &self.atoms, &self.species_terms);
         let m = basis.orbitals.len();
-        let g = grid.index.points();
         let screened = self.screened_atoms::<R>(ctx, omega, fraction)?;
         let c = atoms
             .iter()
@@ -370,7 +369,36 @@ impl Setup {
         }
         // W: the short-range shape potentials on the grid, projected on the pairs.
         let mut ws = vec![DMatrix::<R>::zeros(m, m); nch];
-        {
+        if let Some(engine) = integrals.atomic.as_ref() {
+            let n_pts = engine.grid.len();
+            let mut distances = Vec::with_capacity(n_pts);
+            let mut offsets = Vec::with_capacity(n_pts);
+            let mut field = vec![R::ZERO; n_pts];
+            for (a, ch) in multipoles.iter().enumerate() {
+                let sp = &species[atoms[ch.atom]];
+                let center = pos[ch.atom];
+                distances.clear();
+                offsets.clear();
+                for &pt in &engine.grid.points {
+                    let point = pt.map(R::constant);
+                    let off = std::array::from_fn(|i| point[i] - center[i]);
+                    distances.push(distance(off, [R::ZERO; 3]));
+                    offsets.push(off);
+                }
+                let values = short_range_potential::<R>(
+                    ctx,
+                    &distances,
+                    sp.compensation_radius,
+                    ch.l,
+                    omega,
+                )?;
+                for k in 0..n_pts {
+                    field[k] = values[k] * harmonic(ch.l, ch.m, offsets[k]);
+                }
+                ws[a] = engine.matrix_of(&field);
+            }
+        } else {
+            let g = grid.index.points();
             let mut distances = ctx.allocate::<R>(g)?;
             let mut offsets = vec![[R::ZERO; 3]; g];
             let stored = R::view(&integrals.samples).ok_or_else(|| {

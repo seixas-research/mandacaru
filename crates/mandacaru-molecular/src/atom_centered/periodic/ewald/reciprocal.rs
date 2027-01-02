@@ -11,7 +11,7 @@ const VECTORS: usize = 1024;
 impl<R: GridReal + Erfc> Electrostatics<R> {
     /// `sum_G a_G cos(G.r) - b_G sin(G.r)` using a precomputed [`NufftPlan`] (float64) or direct
     /// plane-wave sum at `points` (float32).
-    pub(super) fn at_points_planned(
+    pub(in super::super) fn at_points_planned(
         &self,
         coefficients: &[(R, R)],
         points: &[usize],
@@ -32,7 +32,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     }
 
     /// `(sum_i w_i cos(G.r_i), -sum_i w_i sin(G.r_i))` using a precomputed [`NufftPlan`] (float64).
-    pub(super) fn to_vectors_planned(
+    pub(in super::super) fn to_vectors_planned(
         &self,
         plan: &NufftPlan,
         weight: impl Fn(usize) -> R + Sync,
@@ -45,7 +45,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     }
 
     /// The gradient of `sum_G a_G cos(G.r) - b_G sin(G.r)` using a precomputed [`NufftPlan`].
-    pub(super) fn gradient_at_points_planned(
+    pub(in super::super) fn gradient_at_points_planned(
         &self,
         coefficients: &[(R, R)],
         points: &[usize],
@@ -145,7 +145,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
     /// The reciprocal coefficients of the model density of the moments `[atom][lm]`:
     /// `sum_a sum_lm model(G, lm) (-i)^l q_a,lm e^(-i G . R_a)`, as a matrix product over the
     /// atoms in float64.
-    pub(super) fn model_density(&self, moments: &[Vec<R>]) -> Vec<(R, R)> {
+    pub(in super::super) fn model_density(&self, moments: &[Vec<R>]) -> Vec<(R, R)> {
         let nmodel = count(self.lmodel);
         let (atoms, ng) = (moments.len(), self.gvectors.len());
         let of = orders(nmodel);
@@ -200,7 +200,7 @@ impl<R: GridReal + Erfc> Electrostatics<R> {
 
     /// The transpose of [`Self::model_density`]: the moments' adjoint `[atom][lm]` from the
     /// reciprocal coefficients of the adjoint.
-    pub(super) fn model_adjoint(&self, recip: &[(R, R)]) -> Vec<Vec<R>> {
+    pub(in super::super) fn model_adjoint(&self, recip: &[(R, R)]) -> Vec<Vec<R>> {
         let nmodel = count(self.lmodel);
         let ng = self.gvectors.len();
         let atoms = self.phase.len() / ng.max(1);

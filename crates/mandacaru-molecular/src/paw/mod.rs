@@ -2,6 +2,7 @@
 //! Dataset decoding and basis recipes are outside this numerical boundary.
 pub mod gradient;
 pub(super) mod hubbard;
+pub mod nao_gate;
 mod pieces;
 mod response_terms;
 mod screened;
@@ -444,6 +445,9 @@ pub struct Setup {
     /// The Gaussian ion width (Bohr) the input pins (`"ion_width"`); `None`: the grid's default
     /// ([`mandacaru_paw::local_split::ion_width`]).
     ion_width: Option<f64>,
+    /// Atom-centered integration level (`0`, `1`, or `2`) when this setup runs on the `PAW-NAO`
+    /// radial-Lebedev grids; `None` for uniform-grid `PAW-LCAO`.
+    pub(crate) atomic_grid: Option<u8>,
 }
 
 /// A function whose norm on the real-space grid falls below `1 - BOX_TOL` of its radial norm is
@@ -772,9 +776,41 @@ pub fn build(
     kinetic: &str,
     tolerance: f64,
 ) -> Result<MolecularIntegrals> {
-    let (setup, geometry) = parse_setup::<f64>(ctx, geometry, &grid, metadata, arrays)?;
+    let (setup, geometry) = parse_setup::<f64>(ctx, geometry, &grid, metadata, arrays, None)?;
     setup.at_geometry(ctx, geometry, grid, kinetic, tolerance)
 }
+
+/// Build an isolated `PAW-NAO` molecular calculation (float64 only) using the atom-centered
+/// radial-Lebedev integration grid at `integration_level` (`0`, `1`, or `2`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_atomic(
+    ctx: &Context,
+    geometry: Geometry,
+    output_grid: SpatialGrid,
+    metadata: &str,
+    arrays: Arrays,
+    integration_level: u8,
+    kinetic: &str,
+    tolerance: f64,
+) -> Result<MolecularIntegrals> {
+    let (setup, geometry) = parse_setup::<f64>(
+        ctx,
+        geometry,
+        &output_grid,
+        metadata,
+        arrays,
+        Some(integration_level),
+    )?;
+    setup.at_geometry_atomic(
+        ctx,
+        geometry,
+        output_grid,
+        integration_level,
+        kinetic,
+        tolerance,
+    )
+}
+
 /// [`build`] in float32 arithmetic: the integrals of the generic scalar `f32`, whose orbital
 /// samples, one-body matrices and Cholesky factors are float32, and the reference atom's one-center
 /// terms (xc blocks, core exchange, `core_offset`) are formed in float32 (the rest of the species is
@@ -789,7 +825,7 @@ pub fn build_float32(
     kinetic: &str,
     tolerance: f64,
 ) -> Result<MolecularIntegrals<f32>> {
-    let (setup, geometry) = parse_setup::<f32>(ctx, geometry, &grid, metadata, arrays)?;
+    let (setup, geometry) = parse_setup::<f32>(ctx, geometry, &grid, metadata, arrays, None)?;
     setup.at_geometry_float32(ctx, geometry, grid, kinetic, tolerance)
 }
 /// The setup of a molecular PAW input, and the geometry it was read against. The reference atom's
@@ -801,6 +837,7 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
     grid: &SpatialGrid,
     metadata: &str,
     mut arrays: Arrays,
+    atomic_grid: Option<u8>,
 ) -> Result<(Arc<Setup>, Geometry)> {
     let metadata: serde_json::Value =
         serde_json::from_str(metadata).map_err(|e| invalid(e.to_string()))?;
@@ -979,16 +1016,136 @@ fn parse_setup<R: mandacaru_math::Real + mandacaru_models::xc::Scalar>(
         hubbard,
         diffuse,
         ion_width,
+        atomic_grid,
     });
     Ok((setup, geometry))
 }
 impl Setup {
+    /// Construct a `PAW-NAO` setup directly from loaded `PawDataset` records and basis recipes
+    /// (unfiltered PAO shells when `recipe.cutoff` is `None`), without JSON serialization.
+    pub fn from_datasets(
+        ctx: &Context,
+        geometry: &Geometry,
+        datasets: &[mandacaru_paw::record::PawDataset],
+        atoms: Vec<usize>,
+        recipes: &[mandacaru_paw::basis_recipe::Recipe],
+        functional: Option<&str>,
+        atomic_grid: Option<u8>,
+    ) -> Result<Arc<Self>> {
+        Self::from_datasets_with_hubbard(
+            ctx,
+            geometry,
+            datasets,
+            atoms,
+            recipes,
+            functional,
+            atomic_grid,
+            None,
+        )
+    }
+
+    /// Like [`Self::from_datasets`], with an optional `hubbard_u` request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_datasets_with_hubbard(
+        ctx: &Context,
+        geometry: &Geometry,
+        datasets: &[mandacaru_paw::record::PawDataset],
+        atoms: Vec<usize>,
+        recipes: &[mandacaru_paw::basis_recipe::Recipe],
+        functional: Option<&str>,
+        atomic_grid: Option<u8>,
+        hubbard: Option<mandacaru_models::hubbard_request::Request>,
+    ) -> Result<Arc<Self>> {
+        if atoms.len() != geometry.numbers().len() || datasets.len() != recipes.len() {
+            return Err(invalid("PAW-NAO dataset/recipe/atom count mismatch"));
+        }
+        let mut species = Vec::with_capacity(datasets.len());
+        let mut sphere_xc = Vec::with_capacity(datasets.len());
+        let mut species_shells = Vec::with_capacity(datasets.len());
+        for (ds, recipe) in datasets.iter().zip(recipes) {
+            let sp = Species::from_dataset_in::<f64>(ctx, ds, true, functional)?;
+            let xc = Arc::new(crate::sphere_terms::SpeciesXc::new::<f64>(ctx, ds, true)?);
+            let (shells, _) = mandacaru_paw::basis_recipe::species(ctx, ds, recipe)?;
+            let mut splines = Vec::with_capacity(shells.len());
+            for sh in shells {
+                let mut r_buf = ctx.allocate::<f64>(sh.r.len())?;
+                r_buf.as_mut_slice().copy_from_slice(&sh.r);
+                let mut v_buf = ctx.allocate::<f64>(sh.values.len())?;
+                v_buf.as_mut_slice().copy_from_slice(&sh.values);
+                let cubic = Arc::new(Cubic::new_in::<f64>(ctx, r_buf, v_buf)?);
+                splines.push((sh.l, sh.diffuse, cubic));
+            }
+            species.push(sp);
+            sphere_xc.push(Some(xc));
+            species_shells.push(splines);
+        }
+        let mut orbitals = Vec::new();
+        let mut diffuse = Vec::new();
+        for (a, &s) in atoms.iter().enumerate() {
+            if s >= species.len() || species[s].atomic_number != geometry.numbers()[a] {
+                return Err(invalid(
+                    "PAW-NAO dataset atomic numbers disagree with geometry",
+                ));
+            }
+            let center = geometry.positions()[a];
+            for (l, is_diff, cubic) in &species_shells[s] {
+                for m in -(*l as i32)..=(*l as i32) {
+                    if *is_diff {
+                        diffuse.push(orbitals.len());
+                    }
+                    orbitals.push(Orbital {
+                        atom: a,
+                        l: *l,
+                        m,
+                        center,
+                        radial: Radial::Tabulated(cubic.clone()),
+                    });
+                }
+            }
+        }
+        let basis = Basis::from_orbitals(ctx, orbitals)?;
+        let species_terms = species
+            .iter()
+            .map(|s| atom_terms::build(ctx, s))
+            .collect::<Result<Vec<_>>>()?;
+        let sphere_species = species
+            .iter()
+            .zip(&species_terms)
+            .zip(sphere_xc)
+            .map(|((sp, terms), xc)| {
+                Arc::new(crate::sphere_terms::SphereSpecies::new(sp, terms, xc))
+            })
+            .collect();
+        Ok(Arc::new(Self {
+            species,
+            atoms,
+            basis,
+            species_terms,
+            sphere_species,
+            screened: std::sync::Mutex::new(Vec::new()),
+            hubbard,
+            diffuse,
+            ion_width: None,
+            atomic_grid,
+        }))
+    }
+
     /// The width (Bohr) of the Gaussian ions that split the ionic potential on `grid`: the one the
     /// input pins, else the default of the grid's coarsest spacing.
     pub(crate) fn ion_width(&self, grid: &SpatialGrid) -> f64 {
         self.ion_width.unwrap_or_else(|| {
             mandacaru_paw::local_split::ion_width(grid.spacings().into_iter().fold(0., f64::max))
         })
+    }
+
+    /// Per-species Gaussian-ion split width (Bohr): dataset-intrinsic (`0.5 * compensation_radius`)
+    /// for atom-centered `PAW-NAO`, or `ion_width(grid)` for uniform-grid `PAW-LCAO`.
+    pub(crate) fn species_sigma(&self, s: usize, grid: &SpatialGrid) -> f64 {
+        if self.atomic_grid.is_some() {
+            (0.5 * self.species[s].compensation_radius).max(0.35)
+        } else {
+            self.ion_width(grid)
+        }
     }
     pub fn at_geometry(
         self: &Arc<Self>,
@@ -998,6 +1155,9 @@ impl Setup {
         kinetic: &str,
         tolerance: f64,
     ) -> Result<MolecularIntegrals> {
+        if let Some(level) = self.atomic_grid {
+            return self.at_geometry_atomic(ctx, geometry, grid, level, kinetic, tolerance);
+        }
         let (geometry, grid, basis, samples, corrections) =
             self.corrections_at::<f64>(ctx, geometry, grid)?;
         let mut integrals = MolecularIntegrals::from_basis(
@@ -1013,6 +1173,397 @@ impl Setup {
         integrals.paw_setup = Some(self.clone());
         Ok(integrals)
     }
+
+    /// Build `PAW-NAO` molecular integrals at `geometry` on the atom-centered radial-Lebedev
+    /// grid (`integration_level` in `0..=2`, float64 only).
+    pub fn at_geometry_atomic(
+        self: &Arc<Self>,
+        ctx: &Context,
+        geometry: Geometry,
+        output_grid: SpatialGrid,
+        integration_level: u8,
+        kinetic: &str,
+        tolerance: f64,
+    ) -> Result<MolecularIntegrals> {
+        if geometry.numbers().len() != self.atoms.len()
+            || self
+                .atoms
+                .iter()
+                .enumerate()
+                .any(|(a, &s)| self.species[s].atomic_number != geometry.numbers()[a])
+            || geometry.pbc().iter().any(|v| *v)
+        {
+            return Err(invalid(
+                "PAW-NAO setup needs the same isolated atomic composition",
+            ));
+        }
+        let mut basis = self.basis_at(ctx, geometry.positions())?;
+        basis.atomic_grid = Some(integration_level);
+        let species = &self.species;
+        let atoms = &self.atoms;
+        let species_terms = &self.species_terms;
+        let m = basis.orbitals.len();
+        let pos: Vec<[f64; 3]> = geometry.positions().to_vec();
+        let charges: Vec<f64> = atoms.iter().map(|&s| species[s].charge).collect();
+        let levels = geometry
+            .numbers()
+            .iter()
+            .map(|&z| crate::atom_centered::Level::preset(integration_level, z))
+            .collect::<Result<Vec<_>>>()?;
+        let mut engine = crate::atom_centered::Engine::<f64>::new_oriented(
+            ctx,
+            &basis,
+            geometry.numbers(),
+            &pos,
+            &levels,
+            false,
+        )?
+        .with_charges(charges.clone());
+        let n_pts = engine.grid.len();
+        let sigma_of = |s: usize| self.species_sigma(s, &output_grid);
+        // Superpose smooth core density `n~_c`, its gradient `grad n~_c`, smooth core kinetic
+        // density `tau~_c`, and the C^inf long-range Gaussian-ion potential `v_lr` (dataset-intrinsic
+        // width `sigma_a = 0.5 * compensation_radius`, independent of any uniform grid spacing).
+        use rayon::prelude::*;
+        let core_pts: Vec<(f64, [f64; 3], f64, f64)> = engine
+            .grid
+            .points
+            .par_iter()
+            .map(|&pt| {
+                let mut rho_c = 0.0_f64;
+                let mut grho_c = [0.0_f64; 3];
+                let mut tau_c = 0.0_f64;
+                let mut v_lr = 0.0_f64;
+                for (a, &s) in atoms.iter().enumerate() {
+                    let sp = &species[s];
+                    let delta = [pt[0] - pos[a][0], pt[1] - pos[a][1], pt[2] - pos[a][2]];
+                    let r =
+                        (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+                    v_lr += long_range_in(sp.charge, sigma_of(s), r);
+                    let r_core = *sp.xc_core.knots.as_slice().last().unwrap_or(&0.0);
+                    if r_core > 0.0 && r <= r_core {
+                        let (val, slope) = sp.xc_core.value_slope_regular_in(r, 0);
+                        if val > 0.0 {
+                            rho_c += val;
+                            if r > 1e-14 {
+                                let fac = slope / r;
+                                grho_c[0] += fac * delta[0];
+                                grho_c[1] += fac * delta[1];
+                                grho_c[2] += fac * delta[2];
+                            }
+                        }
+                    }
+                    let r_tau = *sp.xc_core_tau.knots.as_slice().last().unwrap_or(&0.0);
+                    if r_tau > 0.0 && r <= r_tau {
+                        let val = sp.xc_core_tau.value_slope_regular_in(r, 0).0;
+                        if val > 0.0 {
+                            tau_c += val;
+                        }
+                    }
+                }
+                (rho_c, grho_c, tau_c, v_lr)
+            })
+            .collect();
+        let mut core_rho = Vec::with_capacity(n_pts);
+        let mut core_grho: [Vec<f64>; 3] = std::array::from_fn(|_| Vec::with_capacity(n_pts));
+        let mut core_tau = Vec::with_capacity(n_pts);
+        let mut v_lr_grid = Vec::with_capacity(n_pts);
+        for (rc, gc, tc, vl) in core_pts {
+            core_rho.push(rc);
+            core_grho[0].push(gc[0]);
+            core_grho[1].push(gc[1]);
+            core_grho[2].push(gc[2]);
+            core_tau.push(tc);
+            v_lr_grid.push(vl);
+        }
+        engine = engine.with_paw_core(Arc::new(crate::atom_centered::engine::PawCoreFields {
+            rho: core_rho,
+            grho: core_grho,
+            tau: core_tau,
+            relativistic_exchange: species.iter().any(|s| s.relativistic_exchange),
+        }));
+        let mut v_grid = engine.matrix_of(&v_lr_grid);
+        // Short-range local potential `v_local - v_lr` integrated on exact panel-split atom
+        // spheres (resolving piecewise corners at `r_local`, `r_cut`, `r_comp`, and `r_nlcc`).
+        {
+            let local_piece = |a: usize, nodes: &SphereNodes, piece: usize| -> Result<Vec<f64>> {
+                let s = atoms[a];
+                let sp = &species[s];
+                let sigma = sigma_of(s);
+                let at = pos[a];
+                let active_orbitals =
+                    active_orbitals_in(&basis, at, local_sphere::<f64>(sp, sigma).0);
+                let mut phi = vec![0.0_f64; m];
+                let mut weighted = vec![0.0_f64; m];
+                let mut local = PointAccumulator::<f64>::new(ctx, m, m)?;
+                let mut memo = RadialMemo::<f64>::default();
+                let mut radial = (f64::NAN, 0.0_f64);
+                nodes.visit_in(piece, |offset: [f64; 3], r: f64, weight: f64| {
+                    if r != radial.0 {
+                        radial = (r, sp.local_in(r) - long_range_in(sp.charge, sigma, r));
+                    }
+                    let g_r = radial.1;
+                    if g_r.abs() < 1e-15 {
+                        return Ok(());
+                    }
+                    let w = weight * g_r;
+                    let point = [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]];
+                    phi.fill(0.0);
+                    for &(i, support2) in &active_orbitals {
+                        let orbital = &basis.orbitals[i];
+                        if squared_from(point, orbital) <= support2 {
+                            phi[i] = orbital.evaluate_with_in(point, &mut memo);
+                        }
+                    }
+                    for &(i, _) in &active_orbitals {
+                        weighted[i] = w * phi[i];
+                    }
+                    local.push(&phi, &weighted)
+                })?;
+                Ok(local.finish()?.into_parts().0)
+            };
+            let mut sr_values = ctx.allocate::<f64>(m * m)?;
+            sphere_pieces(
+                ctx,
+                "PAW-NAO short-range local",
+                atoms.len(),
+                LOCAL,
+                PieceBytes {
+                    running: PointAccumulator::<f64>::bytes(m, m)?,
+                    held: product(&[m, m, size_of::<f64>()])?,
+                },
+                |a| local_sphere::<f64>(&species[atoms[a]], sigma_of(atoms[a])),
+                local_piece,
+                |_, partial| {
+                    for (tot, val) in sr_values.as_mut_slice().iter_mut().zip(&partial) {
+                        *tot += *val;
+                    }
+                    Ok(())
+                },
+            )?;
+            v_grid += DMatrix::from_column_slice(m, m, sr_values.as_slice());
+        }
+
+        // Atom-centered projector overlaps `C_a = <chi_mu | p^a_i>` on exact atom spheres.
+        let c = {
+            let basis_ref = &basis;
+            let pos_ref = &pos;
+            ctx.run(|| {
+                mandacaru_kernels::runtime::run_tasks(atoms.iter().enumerate().map(|(a, &s)| {
+                    let sp = &species[s];
+                    let st = &species_terms[s];
+                    let pa = pos_ref[a];
+                    move || projection::<f64>(ctx, basis_ref, sp, st, pa)
+                }))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()
+            })?
+        };
+        let mut multipoles = Vec::new();
+        let mut q_r: Vec<DMatrix<f64>> = Vec::new();
+        for (a, &s) in atoms.iter().enumerate() {
+            for ch in &species_terms[s].multipoles {
+                let q = &c[a] * &ch.block * c[a].transpose();
+                multipoles.push(GlobalMultipole {
+                    atom: a,
+                    l: ch.l,
+                    m: ch.m,
+                });
+                q_r.push(q);
+            }
+        }
+        let nch = multipoles.len();
+        let mut held = product(&[2 * nch + 4, m, m, 8])?;
+        for (a, &s) in atoms.iter().enumerate() {
+            let r = c[a].ncols();
+            held = held
+                .checked_add(product(&[
+                    m * r + species_terms[s].factors.len() * r * r,
+                    8,
+                ])?)
+                .ok_or(mandacaru_math::Error::Overflow)?;
+        }
+        let memory = ctx.reserve(held)?;
+        let mut overlap = DMatrix::<f64>::zeros(m, m);
+        let mut v = DMatrix::<f64>::zeros(m, m);
+        let mut ks_difference = DMatrix::<f64>::zeros(m, m);
+        let frames: Vec<Arc<DMatrix<f64>>> = c.iter().map(|mat| Arc::new(mat.clone())).collect();
+        let mut leaves: Vec<(f64, Leaf)> = Vec::new();
+        for (a, &s) in atoms.iter().enumerate() {
+            let terms = &species_terms[s];
+            overlap += &c[a] * &terms.overlap * c[a].transpose();
+            v += &c[a] * &terms.coupling * c[a].transpose();
+            ks_difference += &c[a] * &terms.ks_difference * c[a].transpose();
+            for (factor, &weight) in terms.factors.iter().zip(&terms.weights) {
+                leaves.push((weight, Leaf::centered(frames[a].clone(), factor.clone())?));
+            }
+        }
+        // Smooth-compensation cross term `W_i = int chi_mu(r) chi_nu(r) V_{g_i}(r - R_a) dr`
+        // evaluated directly on the atom-centered grid (zero uniform-grid egg-box).
+        let mut ws = Vec::with_capacity(nch);
+        for ch in &multipoles {
+            let sp = &species[atoms[ch.atom]];
+            let pa = pos[ch.atom];
+            let radius = sp.compensation_radius;
+            let field: Vec<f64> = engine
+                .grid
+                .points
+                .par_iter()
+                .map(|&pt| {
+                    let offset = [pt[0] - pa[0], pt[1] - pa[1], pt[2] - pa[2]];
+                    let r = (offset[0] * offset[0] + offset[1] * offset[1] + offset[2] * offset[2])
+                        .sqrt();
+                    shape_potential_at_in(r, radius, ch.l) * harmonic(ch.l, ch.m, offset)
+                })
+                .collect();
+            ws.push(engine.matrix_of(&field));
+        }
+        // Exact compensation-compensation `U` and compensation-ionic `ionic` on atom spheres.
+        let mut total_ionic = vec![0.0_f64; nch];
+        let electrostatic_of = |b: usize| -> Result<(mandacaru_math::Buffer<f64>, Vec<f64>)> {
+            let sp = &species[atoms[b]];
+            let at = pos[b];
+            let radius = sp.compensation_radius;
+            let mut electrostatic = PointAccumulator::<f64>::new(ctx, nch, nch)?;
+            let mut potentials = vec![0.0_f64; nch];
+            let mut densities = vec![0.0_f64; nch];
+            let mut ionic = vec![Series::<f64>::new(); nch];
+            sphere(
+                sp.compensation_radius,
+                0.,
+                ELECTROSTATIC[0],
+                ELECTROSTATIC[1],
+                ELECTROSTATIC[2],
+                |offset: [f64; 3], r: f64, weight: f64| {
+                    let point = [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]];
+                    for (i, ci) in multipoles.iter().enumerate() {
+                        let delta = [
+                            point[0] - pos[ci.atom][0],
+                            point[1] - pos[ci.atom][1],
+                            point[2] - pos[ci.atom][2],
+                        ];
+                        potentials[i] = shape_potential_at_in(
+                            distance(delta, [0.0; 3]),
+                            species[atoms[ci.atom]].compensation_radius,
+                            ci.l,
+                        ) * harmonic(ci.l, ci.m, delta);
+                    }
+                    densities.fill(0.0);
+                    for (j, cj) in multipoles.iter().enumerate().filter(|(_, ch)| ch.atom == b) {
+                        densities[j] =
+                            shape_at(r, radius, cj.l) * harmonic(cj.l, cj.m, offset) * weight;
+                    }
+                    electrostatic.push(&potentials, &densities)
+                },
+            )?;
+            sphere(
+                sp.compensation_radius,
+                0.,
+                IONIC[0],
+                IONIC[1],
+                IONIC[2],
+                |offset: [f64; 3], r: f64, weight: f64| {
+                    let point = [at[0] + offset[0], at[1] + offset[1], at[2] + offset[2]];
+                    let value: f64 = atoms
+                        .iter()
+                        .enumerate()
+                        .filter(|(a, _)| *a != b)
+                        .map(|(a, &s)| species[s].local_in(distance(point, pos[a])))
+                        .sum();
+                    for (i, ch) in multipoles.iter().enumerate().filter(|(_, ch)| ch.atom == b) {
+                        ionic[i].add(
+                            weight
+                                * value
+                                * shape_at(r, radius, ch.l)
+                                * harmonic(ch.l, ch.m, offset),
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+            Ok((
+                electrostatic.finish()?,
+                ionic.iter().map(|series| series.value()).collect(),
+            ))
+        };
+        let partials: Vec<Result<(mandacaru_math::Buffer<f64>, Vec<f64>)>> = {
+            let electrostatic_of = &electrostatic_of;
+            ctx.run(|| {
+                mandacaru_kernels::runtime::run_tasks(
+                    (0..atoms.len()).map(|b| move || electrostatic_of(b)),
+                )
+            })
+        };
+        let mut u = DMatrix::<f64>::zeros(nch, nch);
+        let mut ionic = vec![0.0_f64; nch];
+        for partial in partials {
+            let (values, ion) = partial?;
+            u += DMatrix::from_column_slice(nch, nch, values.as_slice());
+            for (tot, val) in ionic.iter_mut().zip(&ion) {
+                *tot += *val;
+            }
+        }
+        for (i, &value) in ionic.iter().enumerate() {
+            v += &q_r[i] * value;
+            total_ionic[i] += value;
+        }
+        if nch > 0 {
+            for (weight, factor) in coupled_leaves(&u, &q_r, &ws, m)? {
+                leaves.push((weight, Leaf::dense(factor)));
+            }
+        }
+        let pairs = PairCorrection::new(leaves, memory)?;
+        let count: f64 = charges.iter().sum();
+        if count.fract().abs() > 1e-8 || count > usize::MAX as f64 {
+            return Err(invalid("PAW-NAO valence electron count must be integral"));
+        }
+        let hubbard = self
+            .hubbard
+            .as_ref()
+            .map(|request| hubbard::build(request, species, species_terms, atoms, &geometry, &c, m))
+            .transpose()?;
+        let spheres = crate::sphere_terms::MolecularSpheres::new(
+            atoms
+                .iter()
+                .zip(&c)
+                .map(|(&s, mat)| (self.sphere_species[s].clone(), mat.clone()))
+                .collect(),
+        );
+        let corrections = MolecularCorrections {
+            spheres: Some(spheres),
+            dft: Some(PawKohnSham {
+                one: ks_difference,
+                pairs: pairs.dense_part(ctx.reserve(0)?),
+                core: ctx.allocate::<f64>(0)?,
+                core_tau: ctx.allocate::<f64>(0)?,
+                constant: atoms.iter().map(|&s| species[s].dft_constant).sum(),
+                relativistic_exchange: species.iter().any(|s| s.relativistic_exchange),
+                memory: ctx.reserve(product(&[m, m, 8])?)?,
+            }),
+            external: ctx.allocate::<f64>(0)?,
+            overlap,
+            potential: v,
+            pairs: Arc::new(pairs),
+            charges,
+            electrons: count.round() as usize,
+            core_refusal: species.iter().find_map(|s| s.core_refusal.clone()),
+            hybrid_core_supported: species.iter().all(|s| s.hybrid_core_supported),
+            hubbard,
+            projections: Some(c),
+            electrostatic: Some(u),
+            ionic: Some(total_ionic),
+        };
+        MolecularIntegrals::build_atomic_paw(
+            ctx,
+            (geometry, output_grid, basis),
+            Arc::new(engine),
+            v_grid,
+            (kinetic, Some(tolerance)),
+            corrections,
+            self.clone(),
+        )
+    }
+
     /// [`Self::at_geometry`] in float32 arithmetic ([`build_float32`]).
     pub fn at_geometry_float32(
         self: &Arc<Self>,
@@ -1022,6 +1573,9 @@ impl Setup {
         kinetic: &str,
         tolerance: f64,
     ) -> Result<MolecularIntegrals<f32>> {
+        if self.atomic_grid.is_some() {
+            return Err(invalid("PAW-NAO is float64 only; float32 is not supported"));
+        }
         let (geometry, grid, basis, samples, corrections) =
             self.corrections_at::<f32>(ctx, geometry, grid)?;
         let mut integrals = MolecularIntegrals::<f32>::build_with(

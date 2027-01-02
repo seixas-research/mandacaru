@@ -259,14 +259,16 @@ fn scaled_zora_factors<R: MolecularReal>(
         })
         .collect();
 
-    // Build AO gradient metric matrix G_zora = sum_a dphi_a * diag(factor_g) * dphi_a^T
-    let mut g_ao = DMatrix::<R>::zeros(m, m);
-    for ax in 0..3 {
-        let mut scaled = DMatrix::<R>::from_fn(m, n, |i, g| engine.dphi[ax][(i, g)] * factor_g[g]);
-        let dphi_t = DMatrix::<R>::from_fn(n, m, |g, i| engine.dphi[ax][(i, g)]);
-        g_ao += &scaled * dphi_t;
-        scaled.fill(R::ZERO);
-    }
+    // Build AO gradient metric matrix G_zora = sum_a dphi_a * diag(factor_g) * dphi_a^T (streamed).
+    let two = R::constant(2.0);
+    let twice: Vec<R> = factor_g.iter().map(|&f| two * f).collect();
+    let ones = vec![R::ONE; n];
+    let g_ao = engine
+        .accumulate_weighted_matrices(None, &twice, &[], &[], &[Some(ones.as_slice())], &[])
+        .0
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| DMatrix::zeros(m, m));
     let g_ortho = integrals.lowdin.transpose() * g_ao * &integrals.lowdin;
 
     let mut out = Vec::with_capacity(ncols);

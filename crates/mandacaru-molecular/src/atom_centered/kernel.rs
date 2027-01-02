@@ -5,9 +5,9 @@
 //! its response is the matrix of the changed density; the exchange-correlation response is the
 //! second derivative of the point function ([`GridReal::point_hessian`]) applied to the change of
 //! the density and of its gradient, both analytic in the orbitals.
-use super::engine::{column_scaled, Engine};
+use super::engine::Engine;
 use crate::invalid;
-use mandacaru_math::{gemm::real_product, Result};
+use mandacaru_math::Result;
 use mandacaru_models::{grid_xc::GridReal, noncollinear_gga};
 use nalgebra::DMatrix;
 
@@ -82,34 +82,48 @@ impl<R: GridReal> Engine<R> {
         }
         let gradient = kind.gradient();
         let n = self.grid.len();
-        let kinetic: Vec<Vec<R>> = if meta {
-            ground.iter().map(|d| self.kinetic_density(d)).collect()
-        } else {
-            vec![]
-        };
         let spin = |s: usize| if ground.len() == 1 { 0 } else { s };
-        let c: Vec<DMatrix<R>> = ground.iter().map(|d| real_product(d, &self.phi)).collect();
-        let rho: Vec<Vec<R>> = c
-            .iter()
-            .map(|c| {
-                (0..n)
-                    .map(|g| c.column(g).dot(&self.phi.column(g)))
-                    .collect()
-            })
-            .collect();
-        let two = R::constant(2.);
-        let slopes: Vec<Vec<R>> = if gradient {
+        let (mut rho, grho_s, mut kinetic, _) =
+            self.eval_density_fields(None, ground, gradient, meta, &[]);
+        let mut slopes: Vec<Vec<R>> = if gradient {
             (0..6)
                 .map(|k| {
                     let (s, a) = (k / 3, k % 3);
-                    (0..n)
-                        .map(|g| two * c[spin(s)].column(g).dot(&self.dphi[a].column(g)))
-                        .collect()
+                    grho_s[spin(s)][a].clone()
                 })
                 .collect()
         } else {
             vec![]
         };
+        let half = R::constant(0.5);
+        if let Some(core) = &self.paw_core {
+            for r_s in &mut rho {
+                for (val, &rc) in r_s.iter_mut().zip(&core.rho) {
+                    *val += half * rc;
+                }
+            }
+            if gradient {
+                for s in 0..2 {
+                    for a in 0..3 {
+                        for (val, &gc) in slopes[s * 3 + a].iter_mut().zip(&core.grho[a]) {
+                            *val += half * gc;
+                        }
+                    }
+                }
+            }
+            if meta {
+                for t_s in &mut kinetic {
+                    for (val, &tc) in t_s.iter_mut().zip(&core.tau) {
+                        *val += half * tc;
+                    }
+                }
+            }
+        }
+        let relativistic = self
+            .paw_core
+            .as_ref()
+            .is_some_and(|c| c.relativistic_exchange)
+            && kind.relativistic_exchange();
         let mut second = vec![R::ZERO; n * packed_len];
         let mut first = vec![R::ZERO; if gradient { 3 * n } else { 0 }];
         let mut first5 = vec![R::ZERO; nv * n];
@@ -133,8 +147,10 @@ impl<R: GridReal> Engine<R> {
             let row = &mut second[g * packed_len..(g + 1) * packed_len];
             if meta {
                 let (tu, td) = (kinetic[spin(0)][g], kinetic[spin(1)][g]);
-                let (_, partials, hessian) =
-                    R::point_hessian_meta([up, dn, sigma[0], sigma[1], sigma[2], tu, td], false)?;
+                let (_, partials, hessian) = R::point_hessian_meta(
+                    [up, dn, sigma[0], sigma[1], sigma[2], tu, td],
+                    relativistic,
+                )?;
                 for i in 0..7 {
                     for j in i..7 {
                         row[packed(7, i, j)] = hessian[i][j];
@@ -144,7 +160,7 @@ impl<R: GridReal> Engine<R> {
                 first5[g * 7..g * 7 + 7].copy_from_slice(&partials);
             } else {
                 let (_, partials, hessian) =
-                    R::point_hessian(kind, [up, dn, sigma[0], sigma[1], sigma[2]], false)?;
+                    R::point_hessian(kind, [up, dn, sigma[0], sigma[1], sigma[2]], relativistic)?;
                 first5[g * 5..g * 5 + 5].copy_from_slice(&partials);
                 for i in 0..5 {
                     for j in i..5 {
@@ -188,33 +204,11 @@ impl<R: GridReal> XcKernel<R> {
             return Err(invalid("the kernel and the grid disagree in size"));
         }
         let two = R::constant(2.);
-        let c: Vec<DMatrix<R>> = change
-            .iter()
-            .map(|d| real_product(*d, &engine.phi))
-            .collect();
-        let dn: Vec<Vec<R>> = c
-            .iter()
-            .map(|c| {
-                (0..n)
-                    .map(|g| c.column(g).dot(&engine.phi.column(g)))
-                    .collect()
-            })
-            .collect();
+        let change_owned = [change[0].clone(), change[1].clone()];
+        let (dn, dslope_s, dtau, _) =
+            engine.eval_density_fields(None, &change_owned, self.gradient, self.meta, &[]);
         let dslope: Vec<Vec<R>> = if self.gradient {
-            (0..6)
-                .map(|k| {
-                    let (s, a) = (k / 3, k % 3);
-                    (0..n)
-                        .map(|g| two * c[s].column(g).dot(&engine.dphi[a].column(g)))
-                        .collect()
-                })
-                .collect()
-        } else {
-            vec![]
-        };
-        // The change of the kinetic densities, `1/2 sum_a (dD grad_a phi) . grad_a phi`.
-        let dtau: Vec<Vec<R>> = if self.meta {
-            change.iter().map(|d| engine.kinetic_density(d)).collect()
+            (0..6).map(|k| dslope_s[k / 3][k % 3].clone()).collect()
         } else {
             vec![]
         };
@@ -266,38 +260,78 @@ impl<R: GridReal> XcKernel<R> {
                 }
             }
         }
-        let weighted = |f: &[R]| -> Vec<R> {
-            f.iter()
-                .zip(&engine.grid.weight)
-                .map(|(v, w)| *v * *w)
-                .collect()
-        };
-        let build = |s: usize| -> DMatrix<R> {
-            let mut f = engine.matrix_of(&scalar[s]);
-            if self.gradient {
-                for a in 0..3 {
-                    let part = real_product(
-                        &column_scaled(&engine.phi, &weighted(&vector[s][a])),
-                        &engine.dphi[a].transpose(),
-                    );
-                    f += &part + part.transpose();
-                }
+        let sc: Vec<Option<&[R]>> = (0..2).map(|s| Some(scalar[s].as_slice())).collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..2)
+            .map(|s| {
+                self.gradient.then(|| {
+                    [
+                        vector[s][0].as_slice(),
+                        vector[s][1].as_slice(),
+                        vector[s][2].as_slice(),
+                    ]
+                })
+            })
+            .collect();
+        let kc: Vec<Option<&[R]>> = (0..2)
+            .map(|s| self.meta.then_some(kinetic[s].as_slice()))
+            .collect();
+        let (mut mats, _) =
+            engine.accumulate_weighted_matrices(None, &engine.grid.weight, &sc, &vc, &kc, &[]);
+        let second = mats.pop().expect("spin 1");
+        let first = mats.pop().expect("spin 0");
+        Ok([first, second])
+    }
+
+    /// Whether this kernel is a meta-GGA (carrying `v_tau` partials and spin densities).
+    pub fn is_meta(&self) -> bool {
+        self.meta
+    }
+
+    /// The antisymmetric meta-GGA paramagnetic current-density AO Fock matrix for one spin
+    /// channel `spin` (`0` or `1`) and antisymmetric AO transition matrix
+    /// `anti_ao = L (C_o y C_v^T - C_v y^T C_o^T) L^T`:
+    /// `<i| L^T F_ao L |a> = -2 int (v_tau,s / n_s) j^{ia} . J[y] dr`.
+    pub fn current_apply(
+        &self,
+        engine: &Engine<R>,
+        spin: usize,
+        anti_ao: &DMatrix<R>,
+    ) -> Option<DMatrix<R>> {
+        if !self.meta {
+            return None;
+        }
+        let n = engine.grid.len();
+        let half = R::constant(0.5);
+        let (_, _, _, cur_vec) =
+            engine.eval_density_fields(None, &[], false, false, std::slice::from_ref(anti_ao));
+        let cur = &cur_vec[0];
+        let mut cur_field: [Vec<R>; 3] = std::array::from_fn(|_| vec![R::ZERO; n]);
+        for g in 0..n {
+            let rho_s = self.densities[spin][g];
+            if rho_s <= R::WEIGHT_CUTOFF {
+                continue;
             }
-            if self.meta {
-                let factor: Vec<R> = weighted(&kinetic[s])
-                    .iter()
-                    .map(|v| *v * R::constant(0.5))
-                    .collect();
-                for a in 0..3 {
-                    f += real_product(
-                        &column_scaled(&engine.dphi[a], &factor),
-                        &engine.dphi[a].transpose(),
-                    );
-                }
+            let v_tau = self.partials[g * 7 + 5 + spin];
+            let scale = -(v_tau / rho_s) * half;
+            for axis in 0..3 {
+                // `(A phi) . dphi = -2 J`, so `-0.5 * (v_tau / rho_s) * ((A phi) . dphi)` matches `scale * j_val`.
+                cur_field[axis][g] = scale * cur[axis][g];
             }
-            f
-        };
-        Ok([build(0), build(1)])
+        }
+        let (_, mut mats) = engine.accumulate_weighted_matrices(
+            None,
+            &engine.grid.weight,
+            &[],
+            &[],
+            &[],
+            &[Some([
+                cur_field[0].as_slice(),
+                cur_field[1].as_slice(),
+                cur_field[2].as_slice(),
+            ])],
+        );
+        // `accumulate_weighted_matrices` returns `M - M^T`; negate for `M^T - M`.
+        Some(-mats.pop().expect("current matrix"))
     }
 }
 
@@ -535,37 +569,26 @@ impl<R: GridReal> Engine<R> {
     /// assembles its potential matrices: the density slope against the products of two
     /// functions, the flux against the product of a function and a gradient.
     pub fn matrices_of_fields(&self, fields: &XcFieldSet<R>) -> [DMatrix<R>; 2] {
-        let weighted = |f: &[R]| -> Vec<R> {
-            f.iter()
-                .zip(&self.grid.weight)
-                .map(|(v, w)| *v * *w)
-                .collect()
-        };
-        std::array::from_fn(|s| {
-            let mut f = self.matrix_of(&fields.scalar[s]);
-            if !fields.vector[s][0].is_empty() {
-                for a in 0..3 {
-                    let part = real_product(
-                        &column_scaled(&self.phi, &weighted(&fields.vector[s][a])),
-                        &self.dphi[a].transpose(),
-                    );
-                    f += &part + part.transpose();
-                }
-            }
-            if !fields.kinetic[s].is_empty() {
-                let factor: Vec<R> = weighted(&fields.kinetic[s])
-                    .iter()
-                    .map(|v| *v * R::constant(0.5))
-                    .collect();
-                for a in 0..3 {
-                    f += real_product(
-                        &column_scaled(&self.dphi[a], &factor),
-                        &self.dphi[a].transpose(),
-                    );
-                }
-            }
-            f
-        })
+        let sc: Vec<Option<&[R]>> = (0..2).map(|s| Some(fields.scalar[s].as_slice())).collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..2)
+            .map(|s| {
+                (!fields.vector[s][0].is_empty()).then(|| {
+                    [
+                        fields.vector[s][0].as_slice(),
+                        fields.vector[s][1].as_slice(),
+                        fields.vector[s][2].as_slice(),
+                    ]
+                })
+            })
+            .collect();
+        let kc: Vec<Option<&[R]>> = (0..2)
+            .map(|s| (!fields.kinetic[s].is_empty()).then_some(fields.kinetic[s].as_slice()))
+            .collect();
+        let (mut mats, _) =
+            self.accumulate_weighted_matrices(None, &self.grid.weight, &sc, &vc, &kc, &[]);
+        let second = mats.pop().expect("spin 1");
+        let first = mats.pop().expect("spin 0");
+        [first, second]
     }
 }
 
@@ -596,8 +619,25 @@ impl<R: GridReal> Engine<R> {
         }
         let gradient = kind.gradient();
         let n = self.grid.len();
-        let (rho, slope) = self.channel_fields(ao, gradient);
-        let point = noncollinear_gga::Semilocal::new(functional, false)?;
+        let (mut rho, mut slope) = self.channel_fields(ao, gradient);
+        if let Some(core) = &self.paw_core {
+            for (val, &rc) in rho[0].iter_mut().zip(&core.rho) {
+                *val += rc;
+            }
+            if gradient {
+                for i in 0..3 {
+                    for (val, &gc) in slope[0][i].iter_mut().zip(&core.grho[i]) {
+                        *val += gc;
+                    }
+                }
+            }
+        }
+        let relativistic = self
+            .paw_core
+            .as_ref()
+            .is_some_and(|c| c.relativistic_exchange)
+            && kind.relativistic_exchange();
+        let point = noncollinear_gga::Semilocal::new(functional, relativistic)?;
         let points = (0..n)
             .map(|g| {
                 if rho[0][g] <= R::WEIGHT_CUTOFF {
@@ -615,36 +655,14 @@ impl<R: GridReal> Engine<R> {
         })
     }
 
-    /// The densities and (for a gradient functional) density gradients of AO matrices.
+    /// The densities and (for a gradient functional) density gradients of AO matrices (streamed).
     #[allow(clippy::type_complexity)]
     pub(super) fn channel_fields(
         &self,
         ao: &[DMatrix<R>],
         gradient: bool,
     ) -> (Vec<Vec<R>>, Vec<[Vec<R>; 3]>) {
-        let n = self.grid.len();
-        let c: Vec<DMatrix<R>> = ao.iter().map(|d| real_product(d, &self.phi)).collect();
-        let rho: Vec<Vec<R>> = c
-            .iter()
-            .map(|c| {
-                (0..n)
-                    .map(|g| c.column(g).dot(&self.phi.column(g)))
-                    .collect()
-            })
-            .collect();
-        let slope: Vec<[Vec<R>; 3]> = if gradient {
-            c.iter()
-                .map(|c| {
-                    std::array::from_fn(|a| {
-                        (0..n)
-                            .map(|g| R::constant(2.) * c.column(g).dot(&self.dphi[a].column(g)))
-                            .collect()
-                    })
-                })
-                .collect()
-        } else {
-            vec![]
-        };
+        let (rho, slope, _, _) = self.eval_density_fields(None, ao, gradient, false, &[]);
         (rho, slope)
     }
 }
@@ -704,26 +722,20 @@ impl<R: GridReal> SpinorXcKernel<R> {
                 }
             }
         }
-        let weighted = |f: &[R]| -> Vec<R> {
-            f.iter()
-                .zip(&engine.grid.weight)
-                .map(|(v, w)| *v * *w)
-                .collect()
-        };
-        let mut out = Vec::with_capacity(4);
-        for c in 0..4 {
-            let mut v = engine.matrix_of(&potential[c]);
-            if self.gradient {
-                for i in 0..3 {
-                    let part = real_product(
-                        &column_scaled(&engine.phi, &weighted(&flux[c][i])),
-                        &engine.dphi[i].transpose(),
-                    );
-                    v += &part + part.transpose();
-                }
-            }
-            out.push(v);
-        }
+        let sc: Vec<Option<&[R]>> = (0..4).map(|c| Some(potential[c].as_slice())).collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..4)
+            .map(|c| {
+                self.gradient.then(|| {
+                    [
+                        flux[c][0].as_slice(),
+                        flux[c][1].as_slice(),
+                        flux[c][2].as_slice(),
+                    ]
+                })
+            })
+            .collect();
+        let (out, _) =
+            engine.accumulate_weighted_matrices(None, &engine.grid.weight, &sc, &vc, &[], &[]);
         Ok(out)
     }
 }

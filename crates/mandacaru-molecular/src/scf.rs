@@ -1270,11 +1270,30 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         particles: [usize; 2],
         options: &ScfOptions,
         best: Candidate<R>,
+        workspace: Reservation,
+        xc: Option<(&str, R, R)>,
+        hubbard: Option<(R, Vec<crate::hubbard::MolecularHubbardReport>)>,
+        projector: Option<&Arc<DensityProjector<R>>>,
+        two_body: Option<&dyn TwoBody<R>>,
+    ) -> Result<MeanField<R>> {
+        self.finish_framed(
+            method, particles, options, best, workspace, xc, hubbard, projector, two_body, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_framed(
+        &self,
+        method: SpinRep,
+        particles: [usize; 2],
+        options: &ScfOptions,
+        best: Candidate<R>,
         mut workspace: Reservation,
         xc: Option<(&str, R, R)>,
         hubbard: Option<(R, Vec<crate::hubbard::MolecularHubbardReport>)>,
         projector: Option<&Arc<DensityProjector<R>>>,
         two_body: Option<&dyn TwoBody<R>>,
+        fix_frame: bool,
     ) -> Result<MeanField<R>> {
         let m = self.m();
         let h = self.core_operator(method)?;
@@ -1333,10 +1352,21 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
                     .collect()
             }
         };
+        let mat_dim = if method == SpinRep::Spinor { 2 * m } else { m };
+        let mat_channels = if method == SpinRep::Unrestricted {
+            2
+        } else {
+            1
+        };
         workspace.shrink_to(
-            product(&[2 * m, 2 * m, 16, 24])?
-                .checked_add(product(&[options.max_iterations, 128])?)
-                .ok_or(mandacaru_math::Error::Overflow)?,
+            product(&[
+                mat_dim,
+                mat_dim,
+                2 * std::mem::size_of::<R>(),
+                6 * mat_channels,
+            ])?
+            .checked_add(product(&[options.max_iterations, 128])?)
+            .ok_or(mandacaru_math::Error::Overflow)?,
         )?;
         let mut state = MeanField {
             method,
@@ -1382,7 +1412,9 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             sic: None,
             _memory: workspace,
         };
-        state.fix_frame(self)?;
+        if fix_frame {
+            state.fix_frame(self)?;
+        }
         Ok(state)
     }
 }

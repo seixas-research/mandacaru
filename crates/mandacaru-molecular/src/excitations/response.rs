@@ -972,6 +972,22 @@ impl<'a, R: MolecularReal> Response<'a, R> {
                 out.set_column(c, &total);
             }
         }
+        // On PAW-NAO (atom-centered engine + PAW corrections), include the gauge-invariant
+        // meta-GGA current-density term of `tau~` in `A - B` (matching PAW-LCAO and real time).
+        if self.integrals.corrections.is_some() {
+            if let Some(engine) = self.engine.as_ref().filter(|e| e.is_meta()) {
+                for c in 0..block.ncols() {
+                    let y = self.matrix(block.column(c).as_slice());
+                    if let Some(k) =
+                        engine.current_channel(self.integrals, 0, &self.orbitals, self.o, &y)?
+                    {
+                        let column = nalgebra::DVector::from_vec(self.flat(&k));
+                        let total = out.column(c) + column;
+                        out.set_column(c, &total);
+                    }
+                }
+            }
+        }
         Ok(out)
     }
     fn hubbard_mode(&self) -> super::hubbard::Mode {

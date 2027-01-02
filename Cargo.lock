@@ -105,7 +105,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "mandacaru-algebra"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "mandacaru-math",
  "num-complex",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-basis"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-kernels",
@@ -127,14 +127,14 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-communications"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "mandacaru-math",
 ]
 
 [[package]]
 name = "mandacaru-core"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-algebra",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-engine"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-basis",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-gpu"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libc",
  "num-complex",
@@ -186,11 +186,11 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-kernels"
-version = "27.1.1"
+version = "27.1.2"
 
 [[package]]
 name = "mandacaru-math"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-gpu",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-models"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-math",
@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-molecular"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-algebra",
@@ -234,7 +234,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-parquet"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "mandacaru-math",
  "ruzstd",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-paw"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-basis",
@@ -257,7 +257,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-periodic"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libm",
  "mandacaru-basis",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-python"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "libc",
  "mandacaru-algebra",
@@ -300,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "mandacaru-quantum"
-version = "27.1.1"
+version = "27.1.2"
 dependencies = [
  "mandacaru-algebra",
  "mandacaru-basis",

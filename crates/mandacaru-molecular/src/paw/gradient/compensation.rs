@@ -59,30 +59,60 @@ pub(super) fn channels<R: MolecularReal>(setup: &Setup) -> Vec<Channel<'_, R>> {
     }
     out
 }
-/// The channels of a screened hybrid: the shape potentials under `erfc(omega r) / r`.
+/// The channels of a screened hybrid: the shape potentials under `erfc(omega r) / r`
+/// (at `omega == 0`, the bare Coulomb channels).
 pub(super) fn screened_channels<'a, R: MolecularReal>(
     setup: &'a Setup,
     integrals: &MolecularIntegrals<R>,
     omega: f64,
 ) -> Result<Vec<Channel<'a, R>>> {
     let mut out = channels(setup);
+    if omega == 0.0 {
+        return Ok(out);
+    }
     let positions = integrals.geometry.positions();
-    // The table reaches the farthest grid point of any atom, as the setup's own
-    // (per atom) does; one spline per distinct shape. Convexity of Euclidean distance
-    // guarantees the maximum occurs at one of the eight grid corners.
+    // The table reaches the farthest grid point (or sphere quadrature node) of any atom;
+    // one spline per distinct shape.
     let mut largest = R::ZERO;
-    let [nx, ny, nz] = integrals.grid.index.shape();
-    for ix in [0, nx.saturating_sub(1)] {
-        for iy in [0, ny.saturating_sub(1)] {
-            for iz in [0, nz.saturating_sub(1)] {
-                let k = (ix * ny + iy) * nz + iz;
-                let point = integrals.grid.point(k);
-                for center in positions {
-                    let far = distance(
-                        std::array::from_fn(|i| R::constant(point[i] - center[i])),
-                        [R::ZERO; 3],
-                    );
-                    largest = nalgebra::RealField::max(largest, far);
+    if let Some(engine) = integrals.atomic.as_ref() {
+        for &point in &engine.grid.points {
+            for center in positions {
+                let far = distance(
+                    std::array::from_fn(|i| R::constant(point[i] - center[i])),
+                    [R::ZERO; 3],
+                );
+                largest = nalgebra::RealField::max(largest, far);
+            }
+        }
+        let max_rc = setup
+            .species
+            .iter()
+            .map(|s| s.compensation_radius)
+            .fold(0.0_f64, f64::max);
+        for a in positions {
+            for b in positions {
+                let far = distance(
+                    std::array::from_fn(|i| R::constant(a[i] - b[i])),
+                    [R::ZERO; 3],
+                ) + R::constant(max_rc + 0.5);
+                largest = nalgebra::RealField::max(largest, far);
+            }
+        }
+    } else {
+        // Convexity of Euclidean distance guarantees the maximum occurs at one of the eight grid corners.
+        let [nx, ny, nz] = integrals.grid.index.shape();
+        for ix in [0, nx.saturating_sub(1)] {
+            for iy in [0, ny.saturating_sub(1)] {
+                for iz in [0, nz.saturating_sub(1)] {
+                    let k = (ix * ny + iy) * nz + iz;
+                    let point = integrals.grid.point(k);
+                    for center in positions {
+                        let far = distance(
+                            std::array::from_fn(|i| R::constant(point[i] - center[i])),
+                            [R::ZERO; 3],
+                        );
+                        largest = nalgebra::RealField::max(largest, far);
+                    }
                 }
             }
         }

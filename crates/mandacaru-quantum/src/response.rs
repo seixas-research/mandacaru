@@ -535,7 +535,7 @@ fn explicit_gradient<R: MolecularReal>(
         }
     }
     if let Some(density) = relaxed.spin_orbit.as_ref().filter(|_| !supercell) {
-        let values: Vec<R> = if integrals.atomic.is_some() {
+        let values: Vec<R> = if integrals.atomic.is_some() && integrals.corrections.is_none() {
             integrals.atomic_spin_orbit_gradient(density)?
         } else {
             let setup = integrals

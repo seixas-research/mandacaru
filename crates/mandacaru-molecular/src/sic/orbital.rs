@@ -60,9 +60,9 @@ pub fn iso_orbital_indicator(
         return (vec![1.0_f64; n_pts], 1.0);
     }
     let c_ao = lowdin * c_occ;
-    let phi_occ = real_product(&c_ao.transpose(), &engine.phi);
+    let phi_occ = real_product(&c_ao.transpose(), engine.phi());
     let dphi_occ: [DMatrix<f64>; 3] =
-        std::array::from_fn(|a| real_product(&c_ao.transpose(), &engine.dphi[a]));
+        std::array::from_fn(|a| real_product(&c_ao.transpose(), &engine.dphi()[a]));
 
     let unit_power = (power - 1.0).abs() < 1e-12;
     let mut z_grid = vec![1.0_f64; n_pts];
@@ -144,10 +144,10 @@ pub fn evaluate_spin_sic(
     // AO-frame localized orbital coefficients `C_ao = S^{-1/2} C_loc` (`m x n_occ`).
     let c_ao = lowdin * c_loc;
     // Orbital values `Phi = C_ao^T phi` (`n_occ x n_pts`) and spatial gradients if needed.
-    let phi_occ = real_product(&c_ao.transpose(), &engine.phi);
+    let phi_occ = real_product(&c_ao.transpose(), engine.phi());
     let dphi_occ: Option<[DMatrix<f64>; 3]> = if gradient || meta {
         Some(std::array::from_fn(|a| {
-            real_product(&c_ao.transpose(), &engine.dphi[a])
+            real_product(&c_ao.transpose(), &engine.dphi()[a])
         }))
     } else {
         None
@@ -324,8 +324,8 @@ pub fn evaluate_spin_sic(
                 for a in 0..3 {
                     let wv = weighted_scaled(&vector[0][a], neg_scale);
                     let part = real_product(
-                        &column_scaled(&engine.phi, &wv),
-                        &engine.dphi[a].transpose(),
+                        &column_scaled(engine.phi(), &wv),
+                        &engine.dphi()[a].transpose(),
                     );
                     v_ao += &part + part.transpose();
                 }
@@ -334,8 +334,8 @@ pub fn evaluate_spin_sic(
                 let wtau = weighted_scaled(&slope[0], 0.5 * neg_scale);
                 for a in 0..3 {
                     v_ao += real_product(
-                        &column_scaled(&engine.dphi[a], &wtau),
-                        &engine.dphi[a].transpose(),
+                        &column_scaled(&engine.dphi()[a], &wtau),
+                        &engine.dphi()[a].transpose(),
                     );
                 }
             }

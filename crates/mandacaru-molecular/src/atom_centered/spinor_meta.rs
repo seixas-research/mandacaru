@@ -5,10 +5,10 @@
 //! `grid_spacing`. The fields of the curve `D + t change` are linear in `t`, so the first and the
 //! second coefficients of the potentials, fluxes and kinetic potentials are the kernel's action
 //! and half the third derivative of the reduction ([`noncollinear_meta::second_change_on_series`]).
-use super::engine::{column_scaled, Engine};
+use super::engine::Engine;
 use super::spinor::XcFields;
 use crate::invalid;
-use mandacaru_math::{gemm::real_product, Result};
+use mandacaru_math::Result;
 use mandacaru_models::grid_xc::GridReal;
 use mandacaru_models::noncollinear_meta::{self, MetaFields, MetaPartials, R2scanRelativistic, K};
 use nalgebra::DMatrix;
@@ -66,9 +66,25 @@ impl<R: GridReal> Engine<R> {
             return Err(invalid("the spinor meta-GGA kernel has four channels"));
         }
         let n = self.grid.len();
-        let (rho, slope) = self.channel_fields(ao, true);
-        let tau: Vec<Vec<R>> = ao.iter().map(|a| self.kinetic_density(a)).collect();
-        let functional = R2scanRelativistic(false);
+        let (mut rho, mut slope) = self.channel_fields(ao, true);
+        let mut tau: Vec<Vec<R>> = ao.iter().map(|a| self.kinetic_density(a)).collect();
+        let relativistic = if let Some(core) = &self.paw_core {
+            for (val, &rc) in rho[0].iter_mut().zip(&core.rho) {
+                *val += rc;
+            }
+            for i in 0..3 {
+                for (val, &gc) in slope[0][i].iter_mut().zip(&core.grho[i]) {
+                    *val += gc;
+                }
+            }
+            for (val, &tc) in tau[0].iter_mut().zip(&core.tau) {
+                *val += tc;
+            }
+            core.relativistic_exchange
+        } else {
+            false
+        };
+        let functional = R2scanRelativistic(relativistic);
         let points = (0..n)
             .map(|g| {
                 if rho[0][g] <= R::WEIGHT_CUTOFF {
@@ -230,35 +246,22 @@ impl<R: GridReal> SpinorMetaXc<R> {
         engine: &Engine<R>,
         fields: &XcFields<R>,
     ) -> Vec<DMatrix<R>> {
-        let weighted = |f: &[R]| -> Vec<R> {
-            f.iter()
-                .zip(&engine.grid.weight)
-                .map(|(v, w)| *v * *w)
-                .collect()
-        };
-        (0..4)
+        let sc: Vec<Option<&[R]>> = (0..4)
+            .map(|c| Some(fields.potential[c].as_slice()))
+            .collect();
+        let vc: Vec<Option<[&[R]; 3]>> = (0..4)
             .map(|c| {
-                let mut v = engine.matrix_of(&fields.potential[c]);
-                for i in 0..3 {
-                    let part = real_product(
-                        &column_scaled(&engine.phi, &weighted(&fields.flux[c][i])),
-                        &engine.dphi[i].transpose(),
-                    );
-                    v += &part + part.transpose();
-                }
-                let factor: Vec<R> = weighted(&fields.tau[c])
-                    .iter()
-                    .map(|t| *t * R::constant(0.5))
-                    .collect();
-                for i in 0..3 {
-                    v += real_product(
-                        &column_scaled(&engine.dphi[i], &factor),
-                        &engine.dphi[i].transpose(),
-                    );
-                }
-                v
+                Some([
+                    fields.flux[c][0].as_slice(),
+                    fields.flux[c][1].as_slice(),
+                    fields.flux[c][2].as_slice(),
+                ])
             })
-            .collect()
+            .collect();
+        let kc: Vec<Option<&[R]>> = (0..4).map(|c| Some(fields.tau[c].as_slice())).collect();
+        engine
+            .accumulate_weighted_matrices(None, &engine.grid.weight, &sc, &vc, &kc, &[])
+            .0
     }
 
     /// The change of the four channel potential matrices (AO frame) under `change`.

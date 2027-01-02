@@ -1,13 +1,18 @@
-//! Real-space periodic density and Fock assembly on the space-group irreducible wedge.
+//! Real-space periodic density, one-body, kinetic, and Fock assembly built on the shared
+//! [`crate::atom_centered::quadrature`] active-shell engine.
 //!
-//! Instead of streaming `nk` complex Bloch matrices across the entire unit-cell grid on every SCF
-//! iteration, this module transforms the IBZ density matrices `P(k)` into a real, space-group
-//! symmetrized real-space density matrix `D_sym(a, b, R)` over the finite closed set of
-//! overlapping `(atom_a, atom_b, lattice_offset R)` pairs, evaluates `rho`, `grad rho`, `tau`,
-//! and the real-space Fock blocks `F_wedge(a, b, R)` exclusively on the space-group irreducible
-//! grid points `sym.irr` (cached in compact spatially grouped BLAS-ready blocks), completes
-//! `F = sum_{g in G} U_g[F_wedge]`, and Fourier-transforms `F(k) = sum_R exp(i k . R) F(R)` for
-//! every irreducible k-point in `O(1)` grid work with respect to `nk`.
+//! Instead of streaming `nk` complex Bloch matrices across the unit-cell grid on every SCF
+//! iteration, this module:
+//! 1. Groups grid points (either `sym.irr` or the full P1 grid) into spatially compact octant
+//!    chunks via `quadrature::octant_chunks` and screens every periodic atom image at **per-shell
+//!    granularity** (using bounding-sphere rejection + `AtomShells::collect_active_shells`).
+//! 2. Keeps chunk basis tables resident in RAM when within `CACHE_RAM_CAP`, or seamlessly streams
+//!    active shells on the fly into per-worker scratch buffers for large supercells (zero disk
+//!    spill, zero OOM, zero fallback to dense complex loops).
+//! 3. Uses a direct Gamma-plain real `m x m` representation (identical to molecular `Engine`) when
+//!    `order == 1 && nk == 1 && k == 0` — folding periodic images of each orbital into one row —
+//!    and compact space-group-symmetrized `(a, b, R)` pair blocks for general multi-k / symmetric
+//!    crystals (`O(1)` grid work with respect to `nk`).
 use super::{
     bloch::BlochTable,
     grid::{PeriodicGrid, Symmetric},
@@ -15,43 +20,43 @@ use super::{
     solid::{hermitian, Matrix},
     symmetry::{wigner, Operation},
 };
-use crate::real::MolecularReal;
-use mandacaru_basis::RadialMemo;
-use mandacaru_math::{
-    gemm::{quadrature_product, real_product_into},
-    Context, SpillBuffer,
+use crate::atom_centered::quadrature::{
+    chunk_bounding_sphere, chunk_density_into, chunk_gga_fused_op_into, chunk_scalar_op_into,
+    gather_slice_submatrix_into, min_dist2_to_point, octant_chunks, parallel_range_reduce,
+    scatter_submatrix_into, BasisChunkScratch, CACHE_RAM_CAP, STREAM_BLOCK_SIZE,
 };
+use crate::real::MolecularReal;
+use mandacaru_basis::{shell::AtomShells, Orbital, RadialMemo};
+use mandacaru_math::Context;
 use nalgebra::{DMatrix, DMatrixView};
 use num_complex::Complex;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
-/// Maximum RAM budget (bytes) for keeping real-space basis values and gradients resident in RAM;
-/// larger tables up to [`WEDGE_DISK_CAP`] automatically spill to an RAII temporary scratch file.
-const WEDGE_RAM_CAP: usize = 128 << 20;
-
-/// Maximum temporary scratch disk budget (bytes) for spilling real-space basis chunks.
-const WEDGE_DISK_CAP: usize = 4usize << 30;
-
-/// Target number of spatially tight irreducible grid points per BLAS chunk.
-const BLOCK_SIZE: usize = 64;
-
-struct Image {
+struct ActiveImage {
     atom: usize,
-    offset: usize,
+    t_idx: usize,
     t_n: [i32; 3],
+    /// Row offset inside the chunk's `(k_rows x b_len)` basis matrix (pair-block mode).
+    offset: usize,
+    /// Indices into `atom_shells[atom].shells` active on this chunk.
+    shells: Vec<usize>,
+    /// Local orbital indices `0..atom_orbs[atom].len()` of the active shells (pair-block mode).
+    local_orbs: Vec<u16>,
 }
 
 struct WedgeChunkMeta {
     irr_idx: Vec<usize>,
     grid_pts: Vec<usize>,
-    images: Vec<Image>,
-    /// Precomputed block index into `pairs` for `(im1.atom, im2.atom, im2.t_n - im1.t_n)`.
+    images: Vec<ActiveImage>,
+    /// Precomputed block index into `pairs` for `(im1.atom, im2.atom, im2.t_n - im1.t_n)`
+    /// (empty in `gamma_plain` mode).
     pair_block: Vec<u32>,
+    /// Deduplicated global orbital indices for each row `0..k_rows` in `gamma_plain` mode
+    /// (empty in pair-block mode).
+    glob_orbs: Vec<usize>,
     k_rows: usize,
-    /// Element offset of this chunk's `[phi, dx, dy, dz]` inside `ChunkStore::Archived`.
-    spill_offset: usize,
 }
 
 struct ResidentChunk<R: MolecularReal> {
@@ -59,23 +64,21 @@ struct ResidentChunk<R: MolecularReal> {
     dphi: [DMatrix<R>; 3],
 }
 
+/// Lightweight metadata for on-the-fly active-shell streaming when the full basis table exceeds
+/// [`CACHE_RAM_CAP`].
+struct StreamedBasis {
+    orbitals: Vec<Orbital>,
+    atom_shells: Vec<AtomShells>,
+    /// Translation vectors `atom_translations[at][ti]`.
+    atom_t_vecs: Vec<Vec<[f64; 3]>>,
+    grid_points: Vec<[f64; 3]>,
+    local_pos: Vec<usize>,
+    max_atom_orbs: usize,
+}
+
 enum ChunkStore<R: MolecularReal> {
     Resident(Vec<ResidentChunk<R>>),
-    Archived(SpillBuffer<R>),
-}
-
-struct ChunkScratch<R: MolecularReal> {
-    phi: DMatrix<R>,
-    dphi: [DMatrix<R>; 3],
-}
-
-impl<R: MolecularReal> Default for ChunkScratch<R> {
-    fn default() -> Self {
-        Self {
-            phi: DMatrix::zeros(0, 0),
-            dphi: std::array::from_fn(|_| DMatrix::zeros(0, 0)),
-        }
-    }
+    Streamed(Box<StreamedBasis>),
 }
 
 #[derive(Clone, Copy)]
@@ -104,18 +107,19 @@ enum AtomRot<R: MolecularReal> {
 }
 
 struct RealSymOp<R: MolecularReal> {
-    /// Per-atom real orthogonal Wigner rotation mapping local orbitals of atom `a` to local
-    /// orbitals of `partner[a]`, stored in block-diagonal shell form when contiguous.
     rot: Vec<AtomRot<R>>,
-    /// Target block index in `pairs` for every `idx in 0..pairs.len()`.
     block_target: Vec<u32>,
 }
 
-/// Cached real-space basis and symmetry machinery on the space-group irreducible wedge `sym.irr`.
+/// Cached or on-the-fly streamed real-space active-shell quadrature engine for periodic systems.
 pub(in crate::atom_centered::periodic) struct RealSpaceWedge<R: MolecularReal> {
     m: usize,
     n_irr: usize,
     order: usize,
+    /// True when `order == 1 && nk == 1 && k == [0, 0, 0]`: periodic images fold directly into a
+    /// single real `m x m` matrix representation identical to molecular `Engine`.
+    gamma_plain: bool,
+    memory_limit: usize,
     atom_orbs: Vec<Vec<usize>>,
     /// `weight[sym.irr[ip]] * mult[ip] / |G|`.
     share: Vec<R>,
@@ -157,8 +161,139 @@ fn mat_mul_i32(s: &[[i32; 3]; 3], v: [i32; 3]) -> [i32; 3] {
     ]
 }
 
+/// Evaluates active shells of one chunk into `(phi, dphi)` (either folding periodic images into
+/// deduplicated global rows when `gamma_plain`, or placing each active image at `im.offset`).
+#[allow(clippy::too_many_arguments)]
+fn eval_chunk_basis<R: MolecularReal>(
+    chunk: &WedgeChunkMeta,
+    gamma_plain: bool,
+    orbitals: &[Orbital],
+    atom_shells: &[AtomShells],
+    atom_t_vecs: &[Vec<[f64; 3]>],
+    grid_points: &[[f64; 3]],
+    local_pos: &[usize],
+    need_grad: bool,
+    row_lookup: &mut [usize],
+    phi: &mut DMatrix<R>,
+    dphi: &mut [DMatrix<R>; 3],
+) {
+    let b_len = chunk.grid_pts.len();
+    let k_rows = chunk.k_rows;
+    if k_rows == 0 || b_len == 0 {
+        return;
+    }
+    let mut memo = RadialMemo::<R>::default();
+    let phi_s = phi.as_mut_slice();
+    let [dx, dy, dz] = dphi;
+    let (dx_s, dy_s, dz_s) = if need_grad {
+        (dx.as_mut_slice(), dy.as_mut_slice(), dz.as_mut_slice())
+    } else {
+        (&mut [][..], &mut [][..], &mut [][..])
+    };
+    if gamma_plain {
+        for (row, &glob_o) in chunk.glob_orbs.iter().enumerate() {
+            row_lookup[glob_o] = row;
+        }
+        for (col, &g) in chunk.grid_pts.iter().enumerate() {
+            let p = grid_points[g];
+            let col_base = col * k_rows;
+            for im in &chunk.images {
+                let shells = &atom_shells[im.atom];
+                let tv = atom_t_vecs[im.atom][im.t_idx];
+                let q = [p[0] - tv[0], p[1] - tv[1], p[2] - tv[2]];
+                let center = shells.center;
+                let d2 = (q[0] - center[0]).powi(2)
+                    + (q[1] - center[1]).powi(2)
+                    + (q[2] - center[2]).powi(2);
+                if d2 > shells.max_radius * shells.max_radius {
+                    continue;
+                }
+                if need_grad {
+                    shells.evaluate_shells_into(
+                        orbitals,
+                        &im.shells,
+                        q,
+                        d2,
+                        true,
+                        &mut memo,
+                        |o, val| {
+                            let idx = col_base + row_lookup[o];
+                            phi_s[idx] += val[0];
+                            dx_s[idx] += val[1];
+                            dy_s[idx] += val[2];
+                            dz_s[idx] += val[3];
+                        },
+                    );
+                } else {
+                    shells.evaluate_shells_into(
+                        orbitals,
+                        &im.shells,
+                        q,
+                        d2,
+                        false,
+                        &mut memo,
+                        |o, val| {
+                            phi_s[col_base + row_lookup[o]] += val[0];
+                        },
+                    );
+                }
+            }
+        }
+    } else {
+        for (col, &g) in chunk.grid_pts.iter().enumerate() {
+            let p = grid_points[g];
+            let col_base = col * k_rows;
+            for im in &chunk.images {
+                let shells = &atom_shells[im.atom];
+                let tv = atom_t_vecs[im.atom][im.t_idx];
+                let q = [p[0] - tv[0], p[1] - tv[1], p[2] - tv[2]];
+                let center = shells.center;
+                let d2 = (q[0] - center[0]).powi(2)
+                    + (q[1] - center[1]).powi(2)
+                    + (q[2] - center[2]).powi(2);
+                if d2 > shells.max_radius * shells.max_radius {
+                    continue;
+                }
+                for (r, &loc) in im.local_orbs.iter().enumerate() {
+                    row_lookup[loc as usize] = r;
+                }
+                let row_off = col_base + im.offset;
+                if need_grad {
+                    shells.evaluate_shells_into(
+                        orbitals,
+                        &im.shells,
+                        q,
+                        d2,
+                        true,
+                        &mut memo,
+                        |o, val| {
+                            let idx = row_off + row_lookup[local_pos[o]];
+                            phi_s[idx] = val[0];
+                            dx_s[idx] = val[1];
+                            dy_s[idx] = val[2];
+                            dz_s[idx] = val[3];
+                        },
+                    );
+                } else {
+                    shells.evaluate_shells_into(
+                        orbitals,
+                        &im.shells,
+                        q,
+                        d2,
+                        false,
+                        &mut memo,
+                        |o, val| {
+                            phi_s[row_off + row_lookup[local_pos[o]]] = val[0];
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl<R: MolecularReal> RealSpaceWedge<R> {
-    /// True when this cache covers all grid points with trivial P1 symmetry (`order == 1`).
+    /// True when this engine covers all grid points with trivial P1 symmetry (`order == 1`).
     pub fn is_plain(&self) -> bool {
         self.order == 1
     }
@@ -167,38 +302,43 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         &'a self,
         idx: usize,
         need_grad: bool,
-        scratch: &'a mut ChunkScratch<R>,
+        scratch: &'a mut BasisChunkScratch<R>,
+        row_lookup: &mut Vec<usize>,
     ) -> (&'a DMatrix<R>, &'a [DMatrix<R>; 3]) {
         match &self.store {
             ChunkStore::Resident(list) => (&list[idx].phi, &list[idx].dphi),
-            ChunkStore::Archived(buf) => {
-                let meta = &self.chunks[idx];
-                let k_rows = meta.k_rows;
-                let b_len = meta.irr_idx.len();
-                let plane = k_rows * b_len;
-                if scratch.phi.nrows() != k_rows || scratch.phi.ncols() != b_len {
-                    scratch.phi = DMatrix::zeros(k_rows, b_len);
+            ChunkStore::Streamed(sb) => {
+                let chunk = &self.chunks[idx];
+                let need_len = if self.gamma_plain {
+                    self.m
+                } else {
+                    sb.max_atom_orbs
+                };
+                if row_lookup.len() < need_len {
+                    row_lookup.resize(need_len, 0);
                 }
-                let _ = buf.read_range_into(meta.spill_offset, scratch.phi.as_mut_slice());
-                if need_grad {
-                    for ax in 0..3 {
-                        if scratch.dphi[ax].nrows() != k_rows || scratch.dphi[ax].ncols() != b_len {
-                            scratch.dphi[ax] = DMatrix::zeros(k_rows, b_len);
-                        }
-                        let _ = buf.read_range_into(
-                            meta.spill_offset + (ax + 1) * plane,
-                            scratch.dphi[ax].as_mut_slice(),
-                        );
-                    }
-                }
+                scratch.reset_basis(chunk.k_rows, chunk.grid_pts.len(), need_grad);
+                eval_chunk_basis(
+                    chunk,
+                    self.gamma_plain,
+                    &sb.orbitals,
+                    &sb.atom_shells,
+                    &sb.atom_t_vecs,
+                    &sb.grid_points,
+                    &sb.local_pos,
+                    need_grad,
+                    row_lookup,
+                    &mut scratch.phi,
+                    &mut scratch.dphi,
+                );
                 (&scratch.phi, &scratch.dphi)
             }
         }
     }
 
-    /// Builds the real-space wedge cache for a crystal with unitary space group `sym` and shell
-    /// layout `lift_shells`, automatically spilling to an RAII temporary scratch file when larger
-    /// than [`WEDGE_RAM_CAP`] (up to [`WEDGE_DISK_CAP`]).
+    /// Builds the real-space wedge engine for a crystal with unitary space group `sym` and shell
+    /// layout `lift_shells`, automatically streaming active shells on the fly when larger than
+    /// [`CACHE_RAM_CAP`].
     #[allow(clippy::too_many_arguments)]
     pub fn build(
         ctx: &Context,
@@ -224,8 +364,9 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         )
     }
 
-    /// Builds a plain P1 (`order == 1`) spillable real-space basis cache over all grid points,
-    /// avoiding repeated basis evaluation across SCF iterations on large low-symmetry supercells.
+    /// Builds a plain P1 (`order == 1`) real-space active-shell engine over all grid points.
+    /// When `kpoints` is Gamma-only, activates the molecular-equivalent real `m x m` folded-image
+    /// representation (`gamma_plain`).
     pub fn build_plain(
         ctx: &Context,
         bloch: &BlochTable<R>,
@@ -254,6 +395,9 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         if bloch.atom_shells.iter().any(|s| !s.max_radius.is_finite()) {
             return None;
         }
+        let gamma_plain = order == 1
+            && kpoints.len() == 1
+            && kpoints[0].fraction.iter().all(|f| f.abs() <= 1e-12);
 
         // Per-atom orbital lists and global -> local lookup.
         let mut atom_orbs: Vec<Vec<usize>> = vec![vec![]; n_atoms];
@@ -263,6 +407,7 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
             local_pos[o] = pos;
             atom_orbs[orb.atom].push(o);
         }
+        let max_atom_orbs = atom_orbs.iter().map(Vec::len).max().unwrap_or(0);
 
         // Precompute integer lattice rotations `S_int` and atom offsets `n_a` for every op.
         let cell = &grid.cell;
@@ -297,391 +442,382 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
                 None => ip,
             }
         };
+        let atom_centers: Vec<[f64; 3]> = grid.rules.iter().map(|r| r.center).collect();
+        let raw_slices = octant_chunks(
+            n_atoms,
+            n_irr,
+            grid_of,
+            |g| grid.owner[g] as usize,
+            |g| grid.node[g] as usize,
+            &grid.points,
+            &atom_centers,
+            STREAM_BLOCK_SIZE,
+        );
 
-        // Group irreducible points by `(owner_atom, octant)` and sort monotonically by radial
-        // node within each octant, never merging across `(owner_atom, octant)` boundaries.
-        let mut by_octant: Vec<Vec<(usize, usize)>> = vec![vec![]; n_atoms * 8];
-        for ip in 0..n_irr {
-            let g = grid_of(ip);
-            let owner = grid.owner[g] as usize;
-            let p = grid.points[g];
-            let c = grid.rules[owner].center;
-            let oct = usize::from(p[0] >= c[0])
-                | (usize::from(p[1] >= c[1]) << 1)
-                | (usize::from(p[2] >= c[2]) << 2);
-            by_octant[owner * 8 + oct].push((grid.node[g] as usize, ip));
-        }
-        let mut raw_slices: Vec<Vec<usize>> = Vec::with_capacity(n_irr.div_ceil(BLOCK_SIZE) + 16);
-        for mut bucket in by_octant {
-            if bucket.is_empty() {
-                continue;
-            }
-            bucket.sort_unstable();
-            for chunk in bucket.chunks(BLOCK_SIZE) {
-                raw_slices.push(chunk.iter().map(|&(_, ip)| ip).collect());
-            }
-        }
+        // Discover per-shell active `(atom, t_idx)` images per chunk in parallel using O(1)
+        // bounding-sphere rejection + exact per-shell radius screening.
+        let mut chunks: Vec<WedgeChunkMeta> = raw_slices
+            .into_par_iter()
+            .map(|slice| {
+                let grid_pts: Vec<usize> = slice.iter().map(|&ip| grid_of(ip)).collect();
+                let (chunk_center, chunk_r) = chunk_bounding_sphere(&grid.points, &grid_pts);
+                let mut images: Vec<ActiveImage> = Vec::new();
+                let mut sh_buf = Vec::new();
+                let mut orb_buf = Vec::new();
+                let mut glob_orbs: Vec<usize> = Vec::new();
+                let mut seen = if gamma_plain { vec![false; m] } else { vec![] };
+                let mut k_rows = 0usize;
 
-        // Discover active `(atom, t_idx)` images per chunk and estimate total cache memory first.
-        struct ChunkPlan {
-            irr_idx: Vec<usize>,
-            grid_pts: Vec<usize>,
-            active: Vec<(usize, usize)>,
-            k_rows: usize,
-            spill_offset: usize,
-        }
-        let mut plans: Vec<ChunkPlan> = Vec::with_capacity(raw_slices.len());
-        let mut total_floats = 0usize;
-        for slice in raw_slices {
-            let grid_pts: Vec<usize> = slice.iter().map(|&ip| grid_of(ip)).collect();
-            let mut active: Vec<(usize, usize)> = Vec::new();
-            let mut k_rows = 0usize;
-            for (at, shells) in bloch.atom_shells.iter().enumerate() {
-                if atom_orbs[at].is_empty() {
-                    continue;
-                }
-                let center = shells.center;
-                let max_r2 = shells.max_radius * shells.max_radius;
-                for (ti, t) in bloch.atom_translations[at].iter().enumerate() {
-                    let hit = grid_pts.iter().any(|&g| {
-                        let p = grid.points[g];
-                        let dx = p[0] - t.vector[0] - center[0];
-                        let dy = p[1] - t.vector[1] - center[1];
-                        let dz = p[2] - t.vector[2] - center[2];
-                        dx * dx + dy * dy + dz * dz <= max_r2
-                    });
-                    if hit {
-                        active.push((at, ti));
-                        k_rows += atom_orbs[at].len();
+                for (at, shells) in bloch.atom_shells.iter().enumerate() {
+                    if atom_orbs[at].is_empty() {
+                        continue;
                     }
-                }
-            }
-            let spill_offset = total_floats;
-            total_floats = total_floats.saturating_add(4 * k_rows * slice.len());
-            plans.push(ChunkPlan {
-                irr_idx: slice,
-                grid_pts,
-                active,
-                k_rows,
-                spill_offset,
-            });
-        }
-        let bytes = total_floats.saturating_mul(std::mem::size_of::<R>());
-        if bytes > WEDGE_DISK_CAP {
-            return None;
-        }
-        let ram_cap = WEDGE_RAM_CAP.min(ctx.memory_limit() / 4);
-        let spill = bytes > ram_cap;
-
-        // Collect all overlapping `(a, b, R)` pairs from chunks and close in ONE pass over `G`.
-        let mut pair_map: HashMap<(usize, usize, [i32; 3]), usize> = HashMap::new();
-        let mut pairs: Vec<PairKey> = Vec::new();
-        let mut seed_pairs: Vec<(usize, usize, [i32; 3])> = Vec::new();
-        for plan in &plans {
-            for &(a1, t1) in &plan.active {
-                let n1 = bloch.atom_translations[a1][t1].n;
-                for &(a2, t2) in &plan.active {
-                    let n2 = bloch.atom_translations[a2][t2].n;
-                    let diff = [n2[0] - n1[0], n2[1] - n1[1], n2[2] - n1[2]];
-                    let key = (a1, a2, diff);
-                    if let std::collections::hash_map::Entry::Vacant(e) = pair_map.entry(key) {
-                        let id = pairs.len();
-                        e.insert(id);
-                        pairs.push(PairKey {
-                            a: a1,
-                            b: a2,
-                            r: diff,
-                        });
-                        seed_pairs.push(key);
-                    }
-                }
-            }
-        }
-        if let Some((_, operations, _)) = symmetry {
-            for &(a, b, r) in &seed_pairs {
-                for g in 0..order {
-                    let pa = operations[g].partner[a];
-                    let pb = operations[g].partner[b];
-                    let na = offset_ns[g][a];
-                    let nb = offset_ns[g][b];
-                    let sr = mat_mul_i32(&s_ints[g], r);
-                    let rp = [
-                        sr[0] + nb[0] - na[0],
-                        sr[1] + nb[1] - na[1],
-                        sr[2] + nb[2] - na[2],
-                    ];
-                    for &(ka, kb, kr) in &[(pa, pb, rp), (pb, pa, [-rp[0], -rp[1], -rp[2]])] {
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            pair_map.entry((ka, kb, kr))
-                        {
-                            let id = pairs.len();
-                            e.insert(id);
-                            pairs.push(PairKey {
-                                a: ka,
-                                b: kb,
-                                r: kr,
-                            });
+                    let center = shells.center;
+                    let max_r = shells.max_radius;
+                    let max_r2 = max_r * max_r;
+                    let sphere_lim2 = (chunk_r + max_r) * (chunk_r + max_r);
+                    for (ti, t) in bloch.atom_translations[at].iter().enumerate() {
+                        let img_c = [
+                            center[0] + t.vector[0],
+                            center[1] + t.vector[1],
+                            center[2] + t.vector[2],
+                        ];
+                        let cdx = chunk_center[0] - img_c[0];
+                        let cdy = chunk_center[1] - img_c[1];
+                        let cdz = chunk_center[2] - img_c[2];
+                        if cdx * cdx + cdy * cdy + cdz * cdz > sphere_lim2 {
+                            continue;
                         }
-                    }
-                }
-            }
-        } else {
-            for &(a, b, r) in &seed_pairs {
-                let tr = (b, a, [-r[0], -r[1], -r[2]]);
-                if let std::collections::hash_map::Entry::Vacant(e) = pair_map.entry(tr) {
-                    let id = pairs.len();
-                    e.insert(id);
-                    pairs.push(PairKey {
-                        a: b,
-                        b: a,
-                        r: [-r[0], -r[1], -r[2]],
-                    });
-                }
-            }
-        }
-
-        // Compute flat block offsets, transpose map, and deduplicated lattice-vector table.
-        let mut block_offset = Vec::with_capacity(pairs.len());
-        let mut total_block_len = 0usize;
-        let mut pair_transpose = Vec::with_capacity(pairs.len());
-        let mut r_map: HashMap<[i32; 3], usize> = HashMap::new();
-        let mut r_list: Vec<[i32; 3]> = Vec::new();
-        let mut pair_r_idx = Vec::with_capacity(pairs.len());
-        for pk in &pairs {
-            block_offset.push(total_block_len);
-            total_block_len += atom_orbs[pk.a].len() * atom_orbs[pk.b].len();
-            let tr = *pair_map.get(&(pk.b, pk.a, [-pk.r[0], -pk.r[1], -pk.r[2]]))?;
-            pair_transpose.push(tr);
-            let ir = *r_map.entry(pk.r).or_insert_with(|| {
-                let id = r_list.len();
-                r_list.push(pk.r);
-                id
-            });
-            pair_r_idx.push(ir);
-        }
-
-        // Build per-operation real-space symmetry tables over `pairs`.
-        let mut sym_ops = Vec::new();
-        if let Some((_, operations, lift_shells)) = symmetry {
-            sym_ops.reserve(order);
-            for (g, op) in operations.iter().enumerate() {
-                let mut rot = Vec::with_capacity(n_atoms);
-                for a in 0..n_atoms {
-                    let pa = op.partner[a];
-                    let ma = atom_orbs[a].len();
-                    if atom_orbs[pa].len() != ma {
-                        return None;
-                    }
-                    let mut blocks = Vec::with_capacity(lift_shells[a].len());
-                    let mut contiguous = true;
-                    for (from_shell, to_shell) in lift_shells[a].iter().zip(&lift_shells[pa]) {
-                        let len = from_shell.len();
-                        if len == 0 || to_shell.len() != len {
-                            contiguous = false;
-                            break;
+                        let min_d2 = min_dist2_to_point(&grid.points, &grid_pts, img_c);
+                        if min_d2 > max_r2 {
+                            continue;
                         }
-                        let src_start = local_pos[from_shell[0]];
-                        let dst_start = local_pos[to_shell[0]];
-                        let ok = from_shell
-                            .iter()
-                            .enumerate()
-                            .all(|(i, &o)| local_pos[o] == src_start + i)
-                            && to_shell
-                                .iter()
-                                .enumerate()
-                                .all(|(i, &o)| local_pos[o] == dst_start + i);
-                        if !ok {
-                            contiguous = false;
-                            break;
+                        orb_buf.clear();
+                        shells.collect_active_shells(min_d2, &mut sh_buf, &mut orb_buf);
+                        if sh_buf.is_empty() {
+                            continue;
                         }
-                        let ell = (len - 1) / 2;
-                        let w = wigner(&op.rotation, ell);
-                        let mut flat = Vec::with_capacity(len * len);
-                        for row in &w {
-                            for &val in row {
-                                flat.push(R::constant(val));
-                            }
-                        }
-                        let identity = len == 1 && (w[0][0] - 1.0).abs() < 1e-14;
-                        blocks.push(ShellRotBlock {
-                            src_start,
-                            dst_start,
-                            len,
-                            w: flat,
-                            identity,
-                        });
-                    }
-                    if contiguous {
-                        rot.push(AtomRot::Blocks(blocks));
-                    } else {
-                        let mut mat = DMatrix::<R>::zeros(ma, ma);
-                        for (from_shell, to_shell) in lift_shells[a].iter().zip(&lift_shells[pa]) {
-                            let ell = (from_shell.len() - 1) / 2;
-                            let w = wigner(&op.rotation, ell);
-                            for (mp, &to_orb) in to_shell.iter().enumerate() {
-                                for (mm, &from_orb) in from_shell.iter().enumerate() {
-                                    mat[(local_pos[to_orb], local_pos[from_orb])] =
-                                        R::constant(w[mp][mm]);
+                        if gamma_plain {
+                            for &o in &orb_buf {
+                                if !seen[o] {
+                                    seen[o] = true;
+                                    glob_orbs.push(o);
                                 }
                             }
+                            images.push(ActiveImage {
+                                atom: at,
+                                t_idx: ti,
+                                t_n: t.n,
+                                offset: 0,
+                                shells: sh_buf.clone(),
+                                local_orbs: Vec::new(),
+                            });
+                        } else {
+                            let local_orbs: Vec<u16> =
+                                orb_buf.iter().map(|&o| local_pos[o] as u16).collect();
+                            let count = local_orbs.len();
+                            images.push(ActiveImage {
+                                atom: at,
+                                t_idx: ti,
+                                t_n: t.n,
+                                offset: k_rows,
+                                shells: sh_buf.clone(),
+                                local_orbs,
+                            });
+                            k_rows += count;
                         }
-                        let d_rot_t = mat.transpose();
-                        rot.push(AtomRot::Dense {
-                            d_rot: mat,
-                            d_rot_t,
-                        });
                     }
                 }
-                let mut block_target = Vec::with_capacity(pairs.len());
-                for pk in &pairs {
-                    let pa = op.partner[pk.a];
-                    let pb = op.partner[pk.b];
-                    let na = offset_ns[g][pk.a];
-                    let nb = offset_ns[g][pk.b];
-                    let sr = mat_mul_i32(&s_ints[g], pk.r);
-                    let rp = [
-                        sr[0] + nb[0] - na[0],
-                        sr[1] + nb[1] - na[1],
-                        sr[2] + nb[2] - na[2],
-                    ];
-                    let target = *pair_map.get(&(pa, pb, rp))?;
-                    block_target.push(target as u32);
+                if gamma_plain {
+                    glob_orbs.sort_unstable();
+                    k_rows = glob_orbs.len();
                 }
-                sym_ops.push(RealSymOp { rot, block_target });
-            }
-        }
-
-        // Precompute k-point Fourier phases `exp(+i 2 pi k . R)`.
-        let k_phases: Vec<Vec<Complex<R>>> = kpoints
-            .iter()
-            .map(|kp| {
-                let f = kp.fraction;
-                r_list
-                    .iter()
-                    .map(|r| {
-                        let angle = 2.
-                            * PI
-                            * (f[0] * r[0] as f64 + f[1] * r[1] as f64 + f[2] * r[2] as f64);
-                        Complex::new(R::constant(angle.cos()), R::constant(angle.sin()))
-                    })
-                    .collect()
+                WedgeChunkMeta {
+                    irr_idx: slice,
+                    grid_pts,
+                    images,
+                    pair_block: Vec::new(),
+                    glob_orbs,
+                    k_rows,
+                }
             })
             .collect();
 
-        // Build per-chunk metadata once.
-        let eval_chunk = |plan: &ChunkPlan| -> (WedgeChunkMeta, ResidentChunk<R>) {
-            let b_len = plan.grid_pts.len();
-            let k_rows = plan.k_rows;
-            let mut images = Vec::with_capacity(plan.active.len());
-            let mut offset = 0usize;
-            for &(at, ti) in &plan.active {
-                let count = atom_orbs[at].len();
-                images.push(Image {
-                    atom: at,
-                    offset,
-                    t_n: bloch.atom_translations[at][ti].n,
-                });
-                offset += count;
-            }
-            let n_img = images.len();
-            let mut pair_block = vec![0u32; n_img * n_img];
-            for i1 in 0..n_img {
-                let a1 = images[i1].atom;
-                let n1 = images[i1].t_n;
-                for i2 in 0..n_img {
-                    let a2 = images[i2].atom;
-                    let n2 = images[i2].t_n;
-                    let diff = [n2[0] - n1[0], n2[1] - n1[1], n2[2] - n1[2]];
-                    pair_block[i1 * n_img + i2] = pair_map[&(a1, a2, diff)] as u32;
-                }
-            }
-            let mut phi = DMatrix::<R>::zeros(k_rows, b_len);
-            let mut dphi = [
-                DMatrix::<R>::zeros(k_rows, b_len),
-                DMatrix::<R>::zeros(k_rows, b_len),
-                DMatrix::<R>::zeros(k_rows, b_len),
-            ];
-            let mut memo = RadialMemo::<R>::default();
-            let phi_s = phi.as_mut_slice();
-            let [dx, dy, dz] = &mut dphi;
-            let (dx_s, dy_s, dz_s) = (dx.as_mut_slice(), dy.as_mut_slice(), dz.as_mut_slice());
-            for (col, &g) in plan.grid_pts.iter().enumerate() {
-                let p = grid.points[g];
-                let col_base = col * k_rows;
-                for (im_idx, &(at, ti)) in plan.active.iter().enumerate() {
-                    let shells = &bloch.atom_shells[at];
-                    let t = &bloch.atom_translations[at][ti];
-                    let q = [p[0] - t.vector[0], p[1] - t.vector[1], p[2] - t.vector[2]];
-                    let center = shells.center;
-                    let d2 = (q[0] - center[0]).powi(2)
-                        + (q[1] - center[1]).powi(2)
-                        + (q[2] - center[2]).powi(2);
-                    if d2 > shells.max_radius * shells.max_radius {
-                        continue;
-                    }
-                    let row_off = col_base + images[im_idx].offset;
-                    shells.evaluate_into(&bloch.orbitals, q, d2, true, &mut memo, |o, val| {
-                        let idx = row_off + local_pos[o];
-                        phi_s[idx] = val[0];
-                        dx_s[idx] = val[1];
-                        dy_s[idx] = val[2];
-                        dz_s[idx] = val[3];
-                    });
-                }
-            }
-            (
-                WedgeChunkMeta {
-                    irr_idx: plan.irr_idx.clone(),
-                    grid_pts: plan.grid_pts.clone(),
-                    images,
-                    pair_block,
-                    k_rows,
-                    spill_offset: plan.spill_offset,
-                },
-                ResidentChunk { phi, dphi },
-            )
-        };
+        let total_floats: usize = chunks.iter().fold(0usize, |acc, c| {
+            acc.saturating_add(4 * c.k_rows * c.irr_idx.len())
+        });
+        let bytes = total_floats.saturating_mul(std::mem::size_of::<R>());
+        let ram_cap = CACHE_RAM_CAP.min(ctx.memory_limit() / 4);
+        let resident = bytes <= ram_cap;
 
-        let (chunks, store, reported_bytes) = if !spill {
-            let built: Vec<(WedgeChunkMeta, ResidentChunk<R>)> =
-                plans.par_iter().map(eval_chunk).collect();
-            let mut metas = Vec::with_capacity(built.len());
-            let mut res = Vec::with_capacity(built.len());
-            for (meta, data) in built {
-                metas.push(meta);
-                res.push(data);
-            }
-            (metas, ChunkStore::Resident(res), bytes)
-        } else {
-            // Stream chunks in bounded batches directly into a preallocated RAII scratch file so
-            // peak RAM stays tiny even for multi-gigabyte supercell tables.
-            let mut writer =
-                SpillBuffer::<R>::create_empty_with_ram_cap(ctx, total_floats, ram_cap).ok()?;
-            let mut metas = Vec::with_capacity(plans.len());
-            const STREAM_BATCH: usize = 64;
-            for batch in plans.chunks(STREAM_BATCH) {
-                let built: Vec<(WedgeChunkMeta, ResidentChunk<R>)> =
-                    batch.par_iter().map(eval_chunk).collect();
-                for (meta, data) in built {
-                    let plane = meta.k_rows * meta.irr_idx.len();
-                    if plane > 0 {
-                        writer
-                            .write_range(meta.spill_offset, data.phi.as_slice())
-                            .ok()?;
-                        for ax in 0..3 {
-                            writer
-                                .write_range(
-                                    meta.spill_offset + (ax + 1) * plane,
-                                    data.dphi[ax].as_slice(),
-                                )
-                                .ok()?;
+        // Build pair-block + symmetry + Fourier tables only when `!gamma_plain`.
+        let mut pairs: Vec<PairKey> = Vec::new();
+        let mut block_offset: Vec<usize> = Vec::new();
+        let mut total_block_len = if gamma_plain { m * m } else { 0 };
+        let mut pair_transpose: Vec<usize> = Vec::new();
+        let mut pair_r_idx: Vec<usize> = Vec::new();
+        let mut k_phases: Vec<Vec<Complex<R>>> = Vec::new();
+        let mut sym_ops: Vec<RealSymOp<R>> = Vec::new();
+
+        if !gamma_plain {
+            let mut pair_map: HashMap<(usize, usize, [i32; 3]), usize> = HashMap::new();
+            let mut seed_pairs: Vec<(usize, usize, [i32; 3])> = Vec::new();
+            for chunk in &chunks {
+                for im1 in &chunk.images {
+                    for im2 in &chunk.images {
+                        let diff = [
+                            im2.t_n[0] - im1.t_n[0],
+                            im2.t_n[1] - im1.t_n[1],
+                            im2.t_n[2] - im1.t_n[2],
+                        ];
+                        let key = (im1.atom, im2.atom, diff);
+                        if let std::collections::hash_map::Entry::Vacant(e) = pair_map.entry(key) {
+                            let id = pairs.len();
+                            e.insert(id);
+                            pairs.push(PairKey {
+                                a: im1.atom,
+                                b: im2.atom,
+                                r: diff,
+                            });
+                            seed_pairs.push(key);
                         }
                     }
-                    metas.push(meta);
                 }
             }
-            let buf = writer.finish().ok()?;
-            (metas, ChunkStore::Archived(buf), 0)
+            if let Some((_, operations, _)) = symmetry {
+                for &(a, b, r) in &seed_pairs {
+                    for g in 0..order {
+                        let pa = operations[g].partner[a];
+                        let pb = operations[g].partner[b];
+                        let na = offset_ns[g][a];
+                        let nb = offset_ns[g][b];
+                        let sr = mat_mul_i32(&s_ints[g], r);
+                        let rp = [
+                            sr[0] + nb[0] - na[0],
+                            sr[1] + nb[1] - na[1],
+                            sr[2] + nb[2] - na[2],
+                        ];
+                        for &(ka, kb, kr) in &[(pa, pb, rp), (pb, pa, [-rp[0], -rp[1], -rp[2]])] {
+                            if let std::collections::hash_map::Entry::Vacant(e) =
+                                pair_map.entry((ka, kb, kr))
+                            {
+                                let id = pairs.len();
+                                e.insert(id);
+                                pairs.push(PairKey {
+                                    a: ka,
+                                    b: kb,
+                                    r: kr,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &(a, b, r) in &seed_pairs {
+                    let tr = (b, a, [-r[0], -r[1], -r[2]]);
+                    if let std::collections::hash_map::Entry::Vacant(e) = pair_map.entry(tr) {
+                        let id = pairs.len();
+                        e.insert(id);
+                        pairs.push(PairKey {
+                            a: b,
+                            b: a,
+                            r: [-r[0], -r[1], -r[2]],
+                        });
+                    }
+                }
+            }
+
+            block_offset.reserve(pairs.len());
+            pair_transpose.reserve(pairs.len());
+            pair_r_idx.reserve(pairs.len());
+            let mut r_map: HashMap<[i32; 3], usize> = HashMap::new();
+            let mut r_list: Vec<[i32; 3]> = Vec::new();
+            for pk in &pairs {
+                block_offset.push(total_block_len);
+                total_block_len += atom_orbs[pk.a].len() * atom_orbs[pk.b].len();
+                let tr = *pair_map.get(&(pk.b, pk.a, [-pk.r[0], -pk.r[1], -pk.r[2]]))?;
+                pair_transpose.push(tr);
+                let ir = *r_map.entry(pk.r).or_insert_with(|| {
+                    let id = r_list.len();
+                    r_list.push(pk.r);
+                    id
+                });
+                pair_r_idx.push(ir);
+            }
+
+            for chunk in &mut chunks {
+                let n_img = chunk.images.len();
+                let mut pb = vec![0u32; n_img * n_img];
+                for i1 in 0..n_img {
+                    let a1 = chunk.images[i1].atom;
+                    let n1 = chunk.images[i1].t_n;
+                    for i2 in 0..n_img {
+                        let a2 = chunk.images[i2].atom;
+                        let n2 = chunk.images[i2].t_n;
+                        let diff = [n2[0] - n1[0], n2[1] - n1[1], n2[2] - n1[2]];
+                        pb[i1 * n_img + i2] = pair_map[&(a1, a2, diff)] as u32;
+                    }
+                }
+                chunk.pair_block = pb;
+            }
+
+            if let Some((_, operations, lift_shells)) = symmetry {
+                sym_ops.reserve(order);
+                for (g, op) in operations.iter().enumerate() {
+                    let mut rot = Vec::with_capacity(n_atoms);
+                    for a in 0..n_atoms {
+                        let pa = op.partner[a];
+                        let ma = atom_orbs[a].len();
+                        if atom_orbs[pa].len() != ma {
+                            return None;
+                        }
+                        let mut blocks = Vec::with_capacity(lift_shells[a].len());
+                        let mut contiguous = true;
+                        for (from_shell, to_shell) in lift_shells[a].iter().zip(&lift_shells[pa]) {
+                            let len = from_shell.len();
+                            if len == 0 || to_shell.len() != len {
+                                contiguous = false;
+                                break;
+                            }
+                            let src_start = local_pos[from_shell[0]];
+                            let dst_start = local_pos[to_shell[0]];
+                            let ok = from_shell
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &o)| local_pos[o] == src_start + i)
+                                && to_shell
+                                    .iter()
+                                    .enumerate()
+                                    .all(|(i, &o)| local_pos[o] == dst_start + i);
+                            if !ok {
+                                contiguous = false;
+                                break;
+                            }
+                            let ell = (len - 1) / 2;
+                            let w = wigner(&op.rotation, ell);
+                            let mut flat = Vec::with_capacity(len * len);
+                            for row in &w {
+                                for &val in row {
+                                    flat.push(R::constant(val));
+                                }
+                            }
+                            let identity = len == 1 && (w[0][0] - 1.0).abs() < 1e-14;
+                            blocks.push(ShellRotBlock {
+                                src_start,
+                                dst_start,
+                                len,
+                                w: flat,
+                                identity,
+                            });
+                        }
+                        if contiguous {
+                            rot.push(AtomRot::Blocks(blocks));
+                        } else {
+                            let mut mat = DMatrix::<R>::zeros(ma, ma);
+                            for (from_shell, to_shell) in
+                                lift_shells[a].iter().zip(&lift_shells[pa])
+                            {
+                                let ell = (from_shell.len() - 1) / 2;
+                                let w = wigner(&op.rotation, ell);
+                                for (mp, &to_orb) in to_shell.iter().enumerate() {
+                                    for (mm, &from_orb) in from_shell.iter().enumerate() {
+                                        mat[(local_pos[to_orb], local_pos[from_orb])] =
+                                            R::constant(w[mp][mm]);
+                                    }
+                                }
+                            }
+                            let d_rot_t = mat.transpose();
+                            rot.push(AtomRot::Dense {
+                                d_rot: mat,
+                                d_rot_t,
+                            });
+                        }
+                    }
+                    let mut block_target = Vec::with_capacity(pairs.len());
+                    for pk in &pairs {
+                        let pa = op.partner[pk.a];
+                        let pb = op.partner[pk.b];
+                        let na = offset_ns[g][pk.a];
+                        let nb = offset_ns[g][pk.b];
+                        let sr = mat_mul_i32(&s_ints[g], pk.r);
+                        let rp = [
+                            sr[0] + nb[0] - na[0],
+                            sr[1] + nb[1] - na[1],
+                            sr[2] + nb[2] - na[2],
+                        ];
+                        let target = *pair_map.get(&(pa, pb, rp))?;
+                        block_target.push(target as u32);
+                    }
+                    sym_ops.push(RealSymOp { rot, block_target });
+                }
+            }
+
+            k_phases = kpoints
+                .iter()
+                .map(|kp| {
+                    let f = kp.fraction;
+                    r_list
+                        .iter()
+                        .map(|r| {
+                            let angle = 2.
+                                * PI
+                                * (f[0] * r[0] as f64 + f[1] * r[1] as f64 + f[2] * r[2] as f64);
+                            Complex::new(R::constant(angle.cos()), R::constant(angle.sin()))
+                        })
+                        .collect()
+                })
+                .collect();
+        }
+
+        let atom_t_vecs: Vec<Vec<[f64; 3]>> = bloch
+            .atom_translations
+            .iter()
+            .map(|list| list.iter().map(|t| t.vector).collect())
+            .collect();
+
+        let (store, reported_bytes) = if resident {
+            let lookup_len = if gamma_plain { m } else { max_atom_orbs };
+            let res: Vec<ResidentChunk<R>> = chunks
+                .par_iter()
+                .map_init(
+                    || vec![0usize; lookup_len],
+                    |row_lookup, chunk| {
+                        let b_len = chunk.grid_pts.len();
+                        let k_rows = chunk.k_rows;
+                        let mut phi = DMatrix::<R>::zeros(k_rows, b_len);
+                        let mut dphi = [
+                            DMatrix::<R>::zeros(k_rows, b_len),
+                            DMatrix::<R>::zeros(k_rows, b_len),
+                            DMatrix::<R>::zeros(k_rows, b_len),
+                        ];
+                        eval_chunk_basis(
+                            chunk,
+                            gamma_plain,
+                            &bloch.orbitals,
+                            &bloch.atom_shells,
+                            &atom_t_vecs,
+                            &grid.points,
+                            &local_pos,
+                            true,
+                            row_lookup,
+                            &mut phi,
+                            &mut dphi,
+                        );
+                        ResidentChunk { phi, dphi }
+                    },
+                )
+                .collect();
+            (ChunkStore::Resident(res), bytes)
+        } else {
+            let sb = StreamedBasis {
+                orbitals: bloch.orbitals.clone(),
+                atom_shells: bloch.atom_shells.clone(),
+                atom_t_vecs,
+                grid_points: grid.points.clone(),
+                local_pos,
+                max_atom_orbs,
+            };
+            (ChunkStore::Streamed(Box::new(sb)), 0)
         };
 
         let (mult_over_order, share) = match symmetry {
@@ -702,6 +838,8 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
             m,
             n_irr,
             order,
+            gamma_plain,
+            memory_limit: ctx.memory_limit(),
             atom_orbs,
             share,
             mult_over_order,
@@ -718,9 +856,7 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         })
     }
 
-    /// Applies `scale * sum_{g in G} U_g[m_in]` to a flat real-space block table `m_in` (length
-    /// `total_block_len`), using block-diagonal shell Wigner rotations and zero inner-loop heap
-    /// allocations.
+    /// Applies `scale * sum_{g in G} U_g[m_in]` to a flat real-space block table `m_in`.
     pub fn symmetrize(&self, m_in: &[R], scale: R) -> Vec<R> {
         if self.order == 1 {
             if scale == R::ONE {
@@ -737,129 +873,131 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
             })
             .collect();
         let max_ma = self.atom_orbs.iter().map(Vec::len).max().unwrap_or(0);
-        let n_threads = rayon::current_num_threads().max(1);
-        let group_size = self.sym_ops.len().div_ceil(n_threads).max(1);
-        let partials: Vec<Vec<R>> = self
-            .sym_ops
-            .par_chunks(group_size)
-            .map(|ops| {
-                let mut acc = vec![R::ZERO; self.total_block_len];
-                let mut tmp_buf = vec![R::ZERO; max_ma * max_ma];
-                let mut tmp_mat = DMatrix::<R>::zeros(max_ma, max_ma);
-                let mut rot_mat = DMatrix::<R>::zeros(max_ma, max_ma);
-                for op in ops {
-                    for &idx in &nonzero {
-                        let pk = self.pairs[idx];
-                        let ma = self.atom_orbs[pk.a].len();
-                        let mb = self.atom_orbs[pk.b].len();
-                        let off = self.block_offset[idx];
-                        let dst_off = self.block_offset[op.block_target[idx] as usize];
-                        let src = &m_in[off..off + ma * mb];
-                        let dst = &mut acc[dst_off..dst_off + ma * mb];
-                        match (&op.rot[pk.a], &op.rot[pk.b]) {
-                            (AtomRot::Blocks(left), AtomRot::Blocks(right)) => {
-                                let tmp = &mut tmp_buf[..ma * mb];
-                                for blk in left {
-                                    if blk.identity {
-                                        for col in 0..mb {
-                                            tmp[col * ma + blk.dst_start] =
-                                                src[col * ma + blk.src_start];
-                                        }
-                                    } else {
-                                        let len = blk.len;
-                                        for col in 0..mb {
-                                            let s_base = col * ma + blk.src_start;
-                                            let t_base = col * ma + blk.dst_start;
-                                            for mp in 0..len {
-                                                let w_row = &blk.w[mp * len..(mp + 1) * len];
-                                                let mut sum = R::ZERO;
-                                                for mm in 0..len {
-                                                    sum += w_row[mm] * src[s_base + mm];
-                                                }
-                                                tmp[t_base + mp] = sum;
+        let acc_bytes = self.total_block_len * std::mem::size_of::<R>();
+        let mut out = parallel_range_reduce(
+            self.sym_ops.len(),
+            acc_bytes,
+            self.memory_limit,
+            || {
+                (
+                    vec![R::ZERO; self.total_block_len],
+                    (
+                        vec![R::ZERO; max_ma * max_ma],
+                        DMatrix::<R>::zeros(max_ma, max_ma),
+                        DMatrix::<R>::zeros(max_ma, max_ma),
+                    ),
+                )
+            },
+            |acc, (tmp_buf, tmp_mat, rot_mat), oi| {
+                let op = &self.sym_ops[oi];
+                for &idx in &nonzero {
+                    let pk = self.pairs[idx];
+                    let ma = self.atom_orbs[pk.a].len();
+                    let mb = self.atom_orbs[pk.b].len();
+                    let off = self.block_offset[idx];
+                    let dst_off = self.block_offset[op.block_target[idx] as usize];
+                    let src = &m_in[off..off + ma * mb];
+                    let dst = &mut acc[dst_off..dst_off + ma * mb];
+                    match (&op.rot[pk.a], &op.rot[pk.b]) {
+                        (AtomRot::Blocks(left), AtomRot::Blocks(right)) => {
+                            let tmp = &mut tmp_buf[..ma * mb];
+                            for blk in left {
+                                if blk.identity {
+                                    for col in 0..mb {
+                                        tmp[col * ma + blk.dst_start] =
+                                            src[col * ma + blk.src_start];
+                                    }
+                                } else {
+                                    let len = blk.len;
+                                    for col in 0..mb {
+                                        let s_base = col * ma + blk.src_start;
+                                        let t_base = col * ma + blk.dst_start;
+                                        for mp in 0..len {
+                                            let w_row = &blk.w[mp * len..(mp + 1) * len];
+                                            let mut sum = R::ZERO;
+                                            for mm in 0..len {
+                                                sum += w_row[mm] * src[s_base + mm];
                                             }
+                                            tmp[t_base + mp] = sum;
                                         }
                                     }
                                 }
-                                for blk in right {
-                                    if blk.identity {
-                                        let t_col =
-                                            &tmp[blk.src_start * ma..(blk.src_start + 1) * ma];
-                                        let d_col =
-                                            &mut dst[blk.dst_start * ma..(blk.dst_start + 1) * ma];
-                                        for row in 0..ma {
-                                            d_col[row] += t_col[row];
-                                        }
-                                    } else {
-                                        let len = blk.len;
-                                        for mp in 0..len {
-                                            let w_row = &blk.w[mp * len..(mp + 1) * len];
-                                            let d_col = &mut dst[(blk.dst_start + mp) * ma
-                                                ..(blk.dst_start + mp + 1) * ma];
-                                            for mm in 0..len {
-                                                let coeff = w_row[mm];
-                                                let t_col = &tmp[(blk.src_start + mm) * ma
-                                                    ..(blk.src_start + mm + 1) * ma];
-                                                for row in 0..ma {
-                                                    d_col[row] += coeff * t_col[row];
-                                                }
+                            }
+                            for blk in right {
+                                if blk.identity {
+                                    let t_col = &tmp[blk.src_start * ma..(blk.src_start + 1) * ma];
+                                    let d_col =
+                                        &mut dst[blk.dst_start * ma..(blk.dst_start + 1) * ma];
+                                    for row in 0..ma {
+                                        d_col[row] += t_col[row];
+                                    }
+                                } else {
+                                    let len = blk.len;
+                                    for mp in 0..len {
+                                        let w_row = &blk.w[mp * len..(mp + 1) * len];
+                                        let d_col = &mut dst[(blk.dst_start + mp) * ma
+                                            ..(blk.dst_start + mp + 1) * ma];
+                                        for mm in 0..len {
+                                            let coeff = w_row[mm];
+                                            let t_col = &tmp[(blk.src_start + mm) * ma
+                                                ..(blk.src_start + mm + 1) * ma];
+                                            for row in 0..ma {
+                                                d_col[row] += coeff * t_col[row];
                                             }
                                         }
                                     }
                                 }
                             }
-                            _ => {
-                                let src_v = DMatrixView::from_slice(src, ma, mb);
-                                tmp_mat.resize_mut(ma, mb, R::ZERO);
-                                rot_mat.resize_mut(ma, mb, R::ZERO);
-                                let d_a = match &op.rot[pk.a] {
-                                    AtomRot::Dense { d_rot, .. } => d_rot.clone(),
-                                    AtomRot::Blocks(blks) => {
-                                        let mut m_dense = DMatrix::<R>::zeros(ma, ma);
-                                        for b in blks {
-                                            for mp in 0..b.len {
-                                                for mm in 0..b.len {
-                                                    m_dense[(b.dst_start + mp, b.src_start + mm)] =
-                                                        b.w[mp * b.len + mm];
-                                                }
+                        }
+                        _ => {
+                            let src_v = DMatrixView::from_slice(src, ma, mb);
+                            tmp_mat.resize_mut(ma, mb, R::ZERO);
+                            rot_mat.resize_mut(ma, mb, R::ZERO);
+                            let d_a = match &op.rot[pk.a] {
+                                AtomRot::Dense { d_rot, .. } => d_rot.clone(),
+                                AtomRot::Blocks(blks) => {
+                                    let mut m_dense = DMatrix::<R>::zeros(ma, ma);
+                                    for b in blks {
+                                        for mp in 0..b.len {
+                                            for mm in 0..b.len {
+                                                m_dense[(b.dst_start + mp, b.src_start + mm)] =
+                                                    b.w[mp * b.len + mm];
                                             }
                                         }
-                                        m_dense
                                     }
-                                };
-                                let d_bt = match &op.rot[pk.b] {
-                                    AtomRot::Dense { d_rot_t, .. } => d_rot_t.clone(),
-                                    AtomRot::Blocks(blks) => {
-                                        let mut m_dense = DMatrix::<R>::zeros(mb, mb);
-                                        for b in blks {
-                                            for mp in 0..b.len {
-                                                for mm in 0..b.len {
-                                                    m_dense[(b.src_start + mm, b.dst_start + mp)] =
-                                                        b.w[mp * b.len + mm];
-                                                }
-                                            }
-                                        }
-                                        m_dense
-                                    }
-                                };
-                                d_a.mul_to(&src_v, &mut tmp_mat);
-                                tmp_mat.mul_to(&d_bt, &mut rot_mat);
-                                for (d, &s) in dst.iter_mut().zip(rot_mat.as_slice()) {
-                                    *d += s;
+                                    m_dense
                                 }
+                            };
+                            let d_bt = match &op.rot[pk.b] {
+                                AtomRot::Dense { d_rot_t, .. } => d_rot_t.clone(),
+                                AtomRot::Blocks(blks) => {
+                                    let mut m_dense = DMatrix::<R>::zeros(mb, mb);
+                                    for b in blks {
+                                        for mp in 0..b.len {
+                                            for mm in 0..b.len {
+                                                m_dense[(b.src_start + mm, b.dst_start + mp)] =
+                                                    b.w[mp * b.len + mm];
+                                            }
+                                        }
+                                    }
+                                    m_dense
+                                }
+                            };
+                            d_a.mul_to(&src_v, tmp_mat);
+                            tmp_mat.mul_to(&d_bt, rot_mat);
+                            for (d, &s) in dst.iter_mut().zip(rot_mat.as_slice()) {
+                                *d += s;
                             }
                         }
                     }
                 }
-                acc
-            })
-            .collect();
-        let mut out = vec![R::ZERO; self.total_block_len];
-        for part in partials {
-            for (d, s) in out.iter_mut().zip(part) {
-                *d += s;
-            }
-        }
+            },
+            |dst, src| {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d += s;
+                }
+            },
+        );
         if scale != R::ONE {
             for v in &mut out {
                 *v *= scale;
@@ -868,8 +1006,8 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         out
     }
 
-    /// Builds the space-group-symmetrized flat real-space density blocks `D_sym(a, b, R)` of one
-    /// spin channel from its IBZ Bloch orbitals `coefficients[0..nk]` and `occupations[0..nk]`.
+    /// Builds the space-group-symmetrized real-space density representation of one spin channel
+    /// from its IBZ Bloch orbitals `coefficients[0..nk]` and `occupations[0..nk]`.
     pub fn density_from_k(
         &self,
         coefficients: &[Matrix<R>],
@@ -877,6 +1015,44 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         kpoints: &[KPoint],
     ) -> Vec<R> {
         let m = self.m;
+        if self.gamma_plain {
+            let c = &coefficients[0];
+            let occ = &occupations[0];
+            let wk = R::constant(kpoints[0].weight);
+            let mut d_mat = DMatrix::<R>::zeros(m, m);
+            let used: Vec<usize> = occ
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &f)| (f.mag() > R::constant(1e-14)).then_some(i))
+                .collect();
+            if !used.is_empty() {
+                let mut c_re = DMatrix::<R>::zeros(m, used.len());
+                let mut c_im = DMatrix::<R>::zeros(m, used.len());
+                let mut w_re = DMatrix::<R>::zeros(used.len(), m);
+                let mut w_im = DMatrix::<R>::zeros(used.len(), m);
+                let mut any_im = false;
+                for (u, &i) in used.iter().enumerate() {
+                    let f = wk * occ[i];
+                    for a in 0..m {
+                        let z = c[(a, i)];
+                        c_re[(a, u)] = z.re;
+                        w_re[(u, a)] = f * z.re;
+                        if z.im != R::ZERO {
+                            any_im = true;
+                            c_im[(a, u)] = z.im;
+                            w_im[(u, a)] = f * z.im;
+                        }
+                    }
+                }
+                mandacaru_math::gemm::real_product_into(&c_re, &w_re, &mut d_mat);
+                if any_im {
+                    let mut tmp = DMatrix::<R>::zeros(m, m);
+                    mandacaru_math::gemm::real_product_into(&c_im, &w_im, &mut tmp);
+                    d_mat += tmp;
+                }
+            }
+            return d_mat.data.into();
+        }
         let mut p_ks: Vec<Option<Matrix<R>>> = Vec::with_capacity(kpoints.len());
         for (k, kp) in kpoints.iter().enumerate() {
             let c = &coefficients[k];
@@ -916,8 +1092,56 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         self.symmetrize(&d_ibz, R::constant(1.0 / self.order as f64))
     }
 
-    /// Evaluates `(rho, grad_rho, tau)` on the irreducible wedge `sym.irr` from flat real-space
-    /// density blocks `d_sym` in `O(1)` work with respect to `nk`.
+    /// Builds the real-space density representation from a Gamma-point real AO density matrix `p`
+    /// (used by PEXSI, which works directly on AO density matrices without eigenvectors).
+    pub fn density_from_real_gamma(&self, p: &DMatrix<R>) -> Vec<R> {
+        if self.gamma_plain {
+            return p.as_slice().to_vec();
+        }
+        let mut d_ibz = vec![R::ZERO; self.total_block_len];
+        for (idx, pk) in self.pairs.iter().enumerate() {
+            let oa = &self.atom_orbs[pk.a];
+            let ob = &self.atom_orbs[pk.b];
+            let ma = oa.len();
+            let off = self.block_offset[idx];
+            let dst = &mut d_ibz[off..off + ma * ob.len()];
+            for (lb, &gb) in ob.iter().enumerate() {
+                let col_off = lb * ma;
+                for (la, &ga) in oa.iter().enumerate() {
+                    dst[col_off + la] = p[(ga, gb)];
+                }
+            }
+        }
+        self.symmetrize(&d_ibz, R::constant(1.0 / self.order as f64))
+    }
+
+    fn gather_pair_d_local(&self, chunk: &WedgeChunkMeta, d_sym: &[R], d_local: &mut DMatrix<R>) {
+        let k_rows = chunk.k_rows;
+        if d_local.nrows() != k_rows || d_local.ncols() != k_rows {
+            *d_local = DMatrix::zeros(k_rows, k_rows);
+        }
+        let n_img = chunk.images.len();
+        let d_slice = d_local.as_mut_slice();
+        for i2 in 0..n_img {
+            let im2 = &chunk.images[i2];
+            for i1 in 0..n_img {
+                let im1 = &chunk.images[i1];
+                let ma_full = self.atom_orbs[im1.atom].len();
+                let blk = chunk.pair_block[i1 * n_img + i2] as usize;
+                let src = &d_sym[self.block_offset[blk]..];
+                for (r2, &l2) in im2.local_orbs.iter().enumerate() {
+                    let s_col = &src[l2 as usize * ma_full..];
+                    let d_col = &mut d_slice[(im2.offset + r2) * k_rows + im1.offset..];
+                    for (r1, &l1) in im1.local_orbs.iter().enumerate() {
+                        d_col[r1] = s_col[l1 as usize];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates `(rho, grad_rho, tau)` on the irreducible wedge (or full P1 grid) using the
+    /// shared [`chunk_density_into`] BLAS kernel.
     pub fn eval_density_wedge(
         &self,
         d_sym: &[R],
@@ -928,71 +1152,48 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         let parts: Vec<(&[usize], Vec<R>, [Vec<R>; 3], Vec<R>)> = (0..self.chunks.len())
             .into_par_iter()
             .map_init(
-                || {
-                    (
-                        DMatrix::<R>::zeros(0, 0),
-                        DMatrix::<R>::zeros(0, 0),
-                        ChunkScratch::<R>::default(),
-                    )
-                },
-                |(d_local, c_mat, scratch), ci| {
+                || (BasisChunkScratch::<R>::default(), Vec::<usize>::new()),
+                |(scratch, row_lookup), ci| {
                     let chunk = &self.chunks[ci];
-                    let (phi, dphi) = self.load_chunk(ci, need_grad, scratch);
                     let b_len = chunk.irr_idx.len();
-                    let k_rows = chunk.k_rows;
-                    let n_img = chunk.images.len();
-                    if d_local.nrows() != k_rows || d_local.ncols() != k_rows {
-                        *d_local = DMatrix::<R>::zeros(k_rows, k_rows);
-                    }
-                    let d_slice = d_local.as_mut_slice();
-                    for i2 in 0..n_img {
-                        let im2 = &chunk.images[i2];
-                        let mb = self.atom_orbs[im2.atom].len();
-                        for i1 in 0..n_img {
-                            let im1 = &chunk.images[i1];
-                            let ma = self.atom_orbs[im1.atom].len();
-                            let blk = chunk.pair_block[i1 * n_img + i2] as usize;
-                            let src =
-                                &d_sym[self.block_offset[blk]..self.block_offset[blk] + ma * mb];
-                            for l2 in 0..mb {
-                                let dst_start = (im2.offset + l2) * k_rows + im1.offset;
-                                let src_start = l2 * ma;
-                                d_slice[dst_start..dst_start + ma]
-                                    .copy_from_slice(&src[src_start..src_start + ma]);
-                            }
-                        }
-                    }
-                    if c_mat.nrows() != k_rows || c_mat.ncols() != b_len {
-                        *c_mat = DMatrix::<R>::zeros(k_rows, b_len);
-                    }
-                    real_product_into(d_local, phi, c_mat);
                     let mut rho = vec![R::ZERO; b_len];
-                    for loc in 0..b_len {
-                        rho[loc] = phi.column(loc).dot(&c_mat.column(loc));
-                    }
                     let mut grho: [Vec<R>; 3] = if gradient {
                         std::array::from_fn(|_| vec![R::ZERO; b_len])
                     } else {
                         std::array::from_fn(|_| vec![])
                     };
-                    if gradient {
-                        let two = R::constant(2.);
-                        for ax in 0..3 {
-                            for loc in 0..b_len {
-                                grho[ax][loc] = two * dphi[ax].column(loc).dot(&c_mat.column(loc));
-                            }
-                        }
-                    }
                     let mut tau = if meta { vec![R::ZERO; b_len] } else { vec![] };
-                    if meta {
-                        let half = R::constant(0.5);
-                        for ax in 0..3 {
-                            real_product_into(d_local, &dphi[ax], c_mat);
-                            for loc in 0..b_len {
-                                tau[loc] += half * dphi[ax].column(loc).dot(&c_mat.column(loc));
-                            }
-                        }
+                    if chunk.k_rows == 0 || b_len == 0 {
+                        return (chunk.irr_idx.as_slice(), rho, grho, tau);
                     }
+                    if self.gamma_plain {
+                        gather_slice_submatrix_into(
+                            d_sym,
+                            self.m,
+                            &chunk.glob_orbs,
+                            &mut scratch.d_local,
+                        );
+                    } else {
+                        self.gather_pair_d_local(chunk, d_sym, &mut scratch.d_local);
+                    }
+                    let d_local = std::mem::replace(&mut scratch.d_local, DMatrix::zeros(0, 0));
+                    let mut c_mat = std::mem::replace(&mut scratch.c_mat, DMatrix::zeros(0, 0));
+                    {
+                        let (phi, dphi) = self.load_chunk(ci, need_grad, scratch, row_lookup);
+                        chunk_density_into(
+                            phi,
+                            need_grad.then_some(dphi),
+                            &d_local,
+                            &mut c_mat,
+                            gradient,
+                            meta,
+                            &mut rho,
+                            &mut grho,
+                            &mut tau,
+                        );
+                    }
+                    scratch.d_local = d_local;
+                    scratch.c_mat = c_mat;
                     (chunk.irr_idx.as_slice(), rho, grho, tau)
                 },
             )
@@ -1025,34 +1226,28 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         (rho, grho, tau)
     }
 
-    /// Pure contiguous column-major slice scatter of `local` (`k_rows x k_rows`) into flat `out`.
-    fn scatter_local(&self, chunk: &WedgeChunkMeta, local: &DMatrix<R>, out: &mut [R]) {
+    fn scatter_pair_local(&self, chunk: &WedgeChunkMeta, local: &DMatrix<R>, out: &mut [R]) {
         let n_img = chunk.images.len();
         let k_rows = local.nrows();
         let src = local.as_slice();
         for i2 in 0..n_img {
             let im2 = &chunk.images[i2];
-            let mb = self.atom_orbs[im2.atom].len();
             for i1 in 0..n_img {
                 let im1 = &chunk.images[i1];
-                let ma = self.atom_orbs[im1.atom].len();
+                let ma_full = self.atom_orbs[im1.atom].len();
                 let blk = chunk.pair_block[i1 * n_img + i2] as usize;
-                let dst = &mut out[self.block_offset[blk]..self.block_offset[blk] + ma * mb];
-                for l2 in 0..mb {
-                    let src_start = (im2.offset + l2) * k_rows + im1.offset;
-                    let dst_start = l2 * ma;
-                    let d_col = &mut dst[dst_start..dst_start + ma];
-                    let s_col = &src[src_start..src_start + ma];
-                    for l1 in 0..ma {
-                        d_col[l1] += s_col[l1];
+                let dst = &mut out[self.block_offset[blk]..];
+                for (r2, &l2) in im2.local_orbs.iter().enumerate() {
+                    let d_col = &mut dst[l2 as usize * ma_full..];
+                    let s_col = &src[(im2.offset + r2) * k_rows + im1.offset..];
+                    for (r1, &l1) in im1.local_orbs.iter().enumerate() {
+                        d_col[l1 as usize] += s_col[r1];
                     }
                 }
             }
         }
     }
 
-    /// Adds `m[(b, a, -R)]^T` to `m[(a, b, R)]` on the compact flat block table, completing
-    /// `M + M^T` without any strided transpose reads inside the chunk scatter loop.
     fn add_transpose(&self, m_in: &[R]) -> Vec<R> {
         let mut out = m_in.to_vec();
         for (idx, pk) in self.pairs.iter().enumerate() {
@@ -1072,8 +1267,19 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         out
     }
 
+    fn real_to_gamma_k(&self, mat: &DMatrix<R>) -> Vec<Matrix<R>> {
+        let m = self.m;
+        let fk = Matrix::<R>::from_fn(m, m, |i, j| Complex::new(mat[(i, j)], R::ZERO));
+        vec![hermitian(&fk)]
+    }
+
     fn fourier_to_k(&self, real_blocks: &[R]) -> Vec<Matrix<R>> {
         let m = self.m;
+        if self.gamma_plain {
+            let fk =
+                Matrix::<R>::from_fn(m, m, |i, j| Complex::new(real_blocks[j * m + i], R::ZERO));
+            return vec![hermitian(&fk)];
+        }
         let nk = self.k_phases.len();
         (0..nk)
             .map(|ik| {
@@ -1101,129 +1307,217 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
             .collect()
     }
 
-    /// Integrates one spin channel's semilocal Fock matrices for all irreducible k-points from
-    /// wedge-indexed weighted potentials `v_eff_irr` (`(v_h + v_xc) * share`), `u_irr`
-    /// (`vector * share`), and `tau_w_irr` (`0.5 * tau_slope * share`).
-    ///
-    /// Uses the algebraic fusion `Phi diag(v) Phi^T + Phi G^T + G Phi^T = M + M^T` with
-    /// `M = Phi (0.5 Phi diag(v) + G)^T` so LDA + Hartree + GGA take a single `K x K` DGEMM
-    /// into one reused per-thread workspace buffer, with contiguous column-major scatter and
-    /// `M + M^T` completed on the compact block table.
+    /// Integrates one spin channel's semilocal Fock matrices AND an optional scalar shift matrix
+    /// (such as Kerker/Resta/Thomas-Fermi/Herbst-Levitt `dv_damp * share`) in **ONE** chunk pass,
+    /// evaluating/loading `phi` once per chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fock_matrices_and_shift_from_wedge(
+        &self,
+        v_eff_irr: &[R],
+        u_irr: Option<&[Vec<R>; 3]>,
+        tau_w_irr: Option<&[R]>,
+        shift_irr: Option<&[R]>,
+    ) -> (Vec<Matrix<R>>, Option<Vec<Matrix<R>>>) {
+        let half = R::constant(0.5);
+        let need_grad = u_irr.is_some() || tau_w_irr.is_some();
+        let has_shift = shift_irr.is_some();
+        let n_accs = 1 + usize::from(has_shift);
+        let acc_bytes = n_accs * self.total_block_len * std::mem::size_of::<R>();
+
+        if self.gamma_plain {
+            let m = self.m;
+            let (f_mat, s_mat) = parallel_range_reduce(
+                self.chunks.len(),
+                acc_bytes,
+                self.memory_limit,
+                || {
+                    (
+                        (
+                            DMatrix::<R>::zeros(m, m),
+                            has_shift.then(|| DMatrix::<R>::zeros(m, m)),
+                        ),
+                        (
+                            BasisChunkScratch::<R>::default(),
+                            Vec::<usize>::new(),
+                            Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                            std::array::from_fn::<Vec<R>, 3, _>(|_| {
+                                Vec::with_capacity(STREAM_BLOCK_SIZE)
+                            }),
+                        ),
+                    )
+                },
+                |(f_acc, s_acc), (scratch, row_lookup, w_buf, u_buf), ci| {
+                    let chunk = &self.chunks[ci];
+                    if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
+                        return;
+                    }
+                    let b_len = chunk.irr_idx.len();
+                    let mut h_t = std::mem::replace(&mut scratch.h_t, DMatrix::zeros(0, 0));
+                    let mut buf = std::mem::replace(&mut scratch.buf, DMatrix::zeros(0, 0));
+                    {
+                        let (phi, dphi) = self.load_chunk(ci, need_grad, scratch, row_lookup);
+                        w_buf.resize(b_len, R::ZERO);
+                        for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                            w_buf[col] = v_eff_irr[ip];
+                        }
+                        if let Some(u) = u_irr {
+                            for ax in 0..3 {
+                                u_buf[ax].resize(b_len, R::ZERO);
+                                for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                                    u_buf[ax][col] = u[ax][ip];
+                                }
+                            }
+                            let u_refs = [
+                                u_buf[0].as_slice(),
+                                u_buf[1].as_slice(),
+                                u_buf[2].as_slice(),
+                            ];
+                            chunk_gga_fused_op_into(phi, dphi, w_buf, u_refs, &mut h_t, &mut buf);
+                            scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, true);
+                        } else {
+                            chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                            scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, false);
+                        }
+                        if let Some(tw) = tau_w_irr {
+                            for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                                w_buf[col] = tw[ip];
+                            }
+                            for ax in 0..3 {
+                                chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
+                                scatter_submatrix_into(f_acc, &buf, &chunk.glob_orbs, false);
+                            }
+                        }
+                        if let (Some(sh_w), Some(sh_acc)) = (shift_irr, s_acc.as_mut()) {
+                            for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                                w_buf[col] = sh_w[ip];
+                            }
+                            chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                            scatter_submatrix_into(sh_acc, &buf, &chunk.glob_orbs, false);
+                        }
+                    }
+                    scratch.h_t = h_t;
+                    scratch.buf = buf;
+                },
+                |(fa, sa), (fb, sb)| {
+                    *fa += fb;
+                    if let (Some(a), Some(b)) = (sa.as_mut(), sb) {
+                        *a += b;
+                    }
+                },
+            );
+            return (
+                self.real_to_gamma_k(&f_mat),
+                s_mat.map(|sm| self.real_to_gamma_k(&sm)),
+            );
+        }
+
+        let (f_wedge, s_wedge) = parallel_range_reduce(
+            self.chunks.len(),
+            acc_bytes,
+            self.memory_limit,
+            || {
+                (
+                    (
+                        vec![R::ZERO; self.total_block_len],
+                        has_shift.then(|| vec![R::ZERO; self.total_block_len]),
+                    ),
+                    (
+                        BasisChunkScratch::<R>::default(),
+                        Vec::<usize>::new(),
+                        Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                        std::array::from_fn::<Vec<R>, 3, _>(|_| {
+                            Vec::with_capacity(STREAM_BLOCK_SIZE)
+                        }),
+                    ),
+                )
+            },
+            |(f_acc, s_acc), (scratch, row_lookup, w_buf, u_buf), ci| {
+                let chunk = &self.chunks[ci];
+                if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
+                    return;
+                }
+                let b_len = chunk.irr_idx.len();
+                let mut h_t = std::mem::replace(&mut scratch.h_t, DMatrix::zeros(0, 0));
+                let mut buf = std::mem::replace(&mut scratch.buf, DMatrix::zeros(0, 0));
+                {
+                    let (phi, dphi) = self.load_chunk(ci, need_grad, scratch, row_lookup);
+                    w_buf.resize(b_len, R::ZERO);
+                    for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                        w_buf[col] = v_eff_irr[ip];
+                    }
+                    if let Some(u) = u_irr {
+                        for ax in 0..3 {
+                            u_buf[ax].resize(b_len, R::ZERO);
+                            for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                                u_buf[ax][col] = u[ax][ip];
+                            }
+                        }
+                        let u_refs = [
+                            u_buf[0].as_slice(),
+                            u_buf[1].as_slice(),
+                            u_buf[2].as_slice(),
+                        ];
+                        chunk_gga_fused_op_into(phi, dphi, w_buf, u_refs, &mut h_t, &mut buf);
+                    } else {
+                        chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                    }
+                    self.scatter_pair_local(chunk, &buf, f_acc);
+
+                    if let Some(tw) = tau_w_irr {
+                        let scale = if u_irr.is_some() { half } else { R::ONE };
+                        for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                            w_buf[col] = tw[ip] * scale;
+                        }
+                        for ax in 0..3 {
+                            chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
+                            self.scatter_pair_local(chunk, &buf, f_acc);
+                        }
+                    }
+                    if let (Some(sh_w), Some(sh_acc)) = (shift_irr, s_acc.as_mut()) {
+                        for (col, &ip) in chunk.irr_idx.iter().enumerate() {
+                            w_buf[col] = sh_w[ip];
+                        }
+                        chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                        self.scatter_pair_local(chunk, &buf, sh_acc);
+                    }
+                }
+                scratch.h_t = h_t;
+                scratch.buf = buf;
+            },
+            |(fa, sa), (fb, sb)| {
+                for (d, s) in fa.iter_mut().zip(fb) {
+                    *d += s;
+                }
+                if let (Some(a), Some(b)) = (sa.as_mut(), sb) {
+                    for (d, s) in a.iter_mut().zip(b) {
+                        *d += s;
+                    }
+                }
+            },
+        );
+        let f_completed = if u_irr.is_some() {
+            self.add_transpose(&f_wedge)
+        } else {
+            f_wedge
+        };
+        let f_k = self.fourier_to_k(&self.symmetrize(&f_completed, R::ONE));
+        let s_k = s_wedge.map(|sw| self.fourier_to_k(&self.symmetrize(&sw, R::ONE)));
+        (f_k, s_k)
+    }
+
+    /// Integrates one spin channel's semilocal Fock matrices for all irreducible k-points.
     pub fn fock_matrices_from_wedge(
         &self,
         v_eff_irr: &[R],
         u_irr: Option<&[Vec<R>; 3]>,
         tau_w_irr: Option<&[R]>,
     ) -> Vec<Matrix<R>> {
-        let half = R::constant(0.5);
-        let need_grad = u_irr.is_some() || tau_w_irr.is_some();
-        let n_threads = rayon::current_num_threads().max(1);
-        let slice_len = self.chunks.len().div_ceil(n_threads).max(1);
-        let n_groups = self.chunks.len().div_ceil(slice_len);
-        let partials: Vec<Vec<R>> = (0..n_groups)
-            .into_par_iter()
-            .map(|gi| {
-                let start = gi * slice_len;
-                let end = (start + slice_len).min(self.chunks.len());
-                let mut acc = vec![R::ZERO; self.total_block_len];
-                let mut buf = DMatrix::<R>::zeros(0, 0);
-                let mut h_t = DMatrix::<R>::zeros(0, 0);
-                let mut scratch = ChunkScratch::<R>::default();
-                for ci in start..end {
-                    let chunk = &self.chunks[ci];
-                    let (phi, dphi) = self.load_chunk(ci, need_grad, &mut scratch);
-                    let k_rows = phi.nrows();
-                    let b_len = phi.ncols();
-                    if buf.nrows() != k_rows || buf.ncols() != k_rows {
-                        buf = DMatrix::<R>::zeros(k_rows, k_rows);
-                    }
-                    if h_t.nrows() != b_len || h_t.ncols() != k_rows {
-                        h_t = DMatrix::<R>::zeros(b_len, k_rows);
-                    }
-                    let phi_s = phi.as_slice();
-                    if let Some(u) = u_irr {
-                        let dx_s = dphi[0].as_slice();
-                        let dy_s = dphi[1].as_slice();
-                        let dz_s = dphi[2].as_slice();
-                        let ht_s = h_t.as_mut_slice();
-                        for (col, &ip) in chunk.irr_idx.iter().enumerate() {
-                            let vh = half * v_eff_irr[ip];
-                            let u0 = u[0][ip];
-                            let u1 = u[1][ip];
-                            let u2 = u[2][ip];
-                            let src_col = col * k_rows;
-                            for row in 0..k_rows {
-                                let idx = src_col + row;
-                                ht_s[row * b_len + col] = vh * phi_s[idx]
-                                    + u0 * dx_s[idx]
-                                    + u1 * dy_s[idx]
-                                    + u2 * dz_s[idx];
-                            }
-                        }
-                        if R::COMPENSATED_SERIES {
-                            buf = quadrature_product(phi, &h_t);
-                        } else {
-                            real_product_into(phi, &h_t, &mut buf);
-                        }
-                        self.scatter_local(chunk, &buf, &mut acc);
-                    } else {
-                        let ht_s = h_t.as_mut_slice();
-                        for (col, &ip) in chunk.irr_idx.iter().enumerate() {
-                            let vc = v_eff_irr[ip];
-                            let src_col = col * k_rows;
-                            for row in 0..k_rows {
-                                ht_s[row * b_len + col] = vc * phi_s[src_col + row];
-                            }
-                        }
-                        if R::COMPENSATED_SERIES {
-                            buf = quadrature_product(phi, &h_t);
-                        } else {
-                            real_product_into(phi, &h_t, &mut buf);
-                        }
-                        self.scatter_local(chunk, &buf, &mut acc);
-                    }
-                    if let Some(tw) = tau_w_irr {
-                        let scale = if u_irr.is_some() { half } else { R::ONE };
-                        for ax in 0..3 {
-                            let d_s = dphi[ax].as_slice();
-                            let ht_s = h_t.as_mut_slice();
-                            for (col, &ip) in chunk.irr_idx.iter().enumerate() {
-                                let ws = tw[ip] * scale;
-                                let src_col = col * k_rows;
-                                for row in 0..k_rows {
-                                    ht_s[row * b_len + col] = ws * d_s[src_col + row];
-                                }
-                            }
-                            if R::COMPENSATED_SERIES {
-                                buf = quadrature_product(&dphi[ax], &h_t);
-                            } else {
-                                real_product_into(&dphi[ax], &h_t, &mut buf);
-                            }
-                            self.scatter_local(chunk, &buf, &mut acc);
-                        }
-                    }
-                }
-                acc
-            })
-            .collect();
-        let mut f_wedge = vec![R::ZERO; self.total_block_len];
-        for part in partials {
-            for (d, s) in f_wedge.iter_mut().zip(part) {
-                *d += s;
-            }
-        }
-        let f_completed = if u_irr.is_some() {
-            self.add_transpose(&f_wedge)
-        } else {
-            f_wedge
-        };
-        let f_sym = self.symmetrize(&f_completed, R::ONE);
-        self.fourier_to_k(&f_sym)
+        self.fock_matrices_and_shift_from_wedge(v_eff_irr, u_irr, tau_w_irr, None)
+            .0
     }
 
     /// Projects a full-grid potential `v_grid` onto all irreducible k-points
-    /// `<phi_k | v_grid | phi_k>` (using the space-group wedge when `sym` is `Some`, or all
-    /// points when `self.is_plain()`).
+    /// `<phi_k | v_grid | phi_k>`.
     pub fn potential_matrices(&self, v_grid: &[R], sym: Option<&Symmetric>) -> Vec<Matrix<R>> {
         let v_irr: Vec<R> = match sym {
             Some(s) => (0..self.n_irr)
@@ -1236,113 +1530,254 @@ impl<R: MolecularReal> RealSpaceWedge<R> {
         self.fock_matrices_from_wedge(&v_irr, None, None)
     }
 
+    /// Computes a gradient-gradient operator `1/2 int w_kin_grid(r) grad phi* . grad phi` for all
+    /// irreducible k-points (`w_kin_grid` already includes `grid.weight`, e.g. for scaled ZORA).
+    pub fn kinetic_operator(&self, w_kin_grid: &[R]) -> Vec<Matrix<R>> {
+        let acc_bytes = self.total_block_len * std::mem::size_of::<R>();
+        let half = Complex::new(R::constant(0.5), R::ZERO);
+        if self.gamma_plain {
+            let m = self.m;
+            let k_mat = parallel_range_reduce(
+                self.chunks.len(),
+                acc_bytes,
+                self.memory_limit,
+                || {
+                    (
+                        DMatrix::<R>::zeros(m, m),
+                        (
+                            BasisChunkScratch::<R>::default(),
+                            Vec::<usize>::new(),
+                            Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                        ),
+                    )
+                },
+                |k_acc, (scratch, row_lookup, w_buf), ci| {
+                    let chunk = &self.chunks[ci];
+                    if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
+                        return;
+                    }
+                    let b_len = chunk.irr_idx.len();
+                    let mut h_t = std::mem::replace(&mut scratch.h_t, DMatrix::zeros(0, 0));
+                    let mut buf = std::mem::replace(&mut scratch.buf, DMatrix::zeros(0, 0));
+                    {
+                        let (_, dphi) = self.load_chunk(ci, true, scratch, row_lookup);
+                        w_buf.resize(b_len, R::ZERO);
+                        for (col, (&ip, &g)) in
+                            chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
+                        {
+                            w_buf[col] = w_kin_grid[g] * self.mult_over_order[ip];
+                        }
+                        for ax in 0..3 {
+                            chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
+                            scatter_submatrix_into(k_acc, &buf, &chunk.glob_orbs, false);
+                        }
+                    }
+                    scratch.h_t = h_t;
+                    scratch.buf = buf;
+                },
+                |a, b| *a += b,
+            );
+            let mut ks = self.real_to_gamma_k(&k_mat);
+            for mat in &mut ks {
+                *mat = hermitian(&mat.map(|z| z * half));
+            }
+            return ks;
+        }
+        let k_wedge = parallel_range_reduce(
+            self.chunks.len(),
+            acc_bytes,
+            self.memory_limit,
+            || {
+                (
+                    vec![R::ZERO; self.total_block_len],
+                    (
+                        BasisChunkScratch::<R>::default(),
+                        Vec::<usize>::new(),
+                        Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                    ),
+                )
+            },
+            |k_acc, (scratch, row_lookup, w_buf), ci| {
+                let chunk = &self.chunks[ci];
+                if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
+                    return;
+                }
+                let b_len = chunk.irr_idx.len();
+                let mut h_t = std::mem::replace(&mut scratch.h_t, DMatrix::zeros(0, 0));
+                let mut buf = std::mem::replace(&mut scratch.buf, DMatrix::zeros(0, 0));
+                {
+                    let (_, dphi) = self.load_chunk(ci, true, scratch, row_lookup);
+                    w_buf.resize(b_len, R::ZERO);
+                    for (col, (&ip, &g)) in chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate() {
+                        w_buf[col] = w_kin_grid[g] * self.mult_over_order[ip];
+                    }
+                    for ax in 0..3 {
+                        chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
+                        self.scatter_pair_local(chunk, &buf, k_acc);
+                    }
+                }
+                scratch.h_t = h_t;
+                scratch.buf = buf;
+            },
+            |a, b| {
+                for (d, s) in a.iter_mut().zip(b) {
+                    *d += s;
+                }
+            },
+        );
+        let mut ks = self.fourier_to_k(&self.symmetrize(&k_wedge, R::ONE));
+        for mat in &mut ks {
+            *mat = hermitian(&mat.map(|z| z * half));
+        }
+        ks
+    }
+
     /// Builds the one-body matrices `(overlap, kinetic_raw, nuclear)` for all irreducible k-points
-    /// on the wedge (`w_one`, `w_kin`, `w_nuc` already include `grid.weight`).
+    /// (`w_one`, `w_kin`, `w_nuc` already include `grid.weight`).
     pub fn one_body_matrices(
         &self,
         w_one: &[R],
         w_kin: &[R],
         w_nuc: &[R],
     ) -> (Vec<Matrix<R>>, Vec<Matrix<R>>, Vec<Matrix<R>>) {
-        let n_threads = rayon::current_num_threads().max(1);
-        let slice_len = self.chunks.len().div_ceil(n_threads).max(1);
-        let n_groups = self.chunks.len().div_ceil(slice_len);
-        let partials: Vec<(Vec<R>, Vec<R>, Vec<R>)> = (0..n_groups)
-            .into_par_iter()
-            .map(|gi| {
-                let start = gi * slice_len;
-                let end = (start + slice_len).min(self.chunks.len());
-                let mut o_acc = vec![R::ZERO; self.total_block_len];
-                let mut k_acc = vec![R::ZERO; self.total_block_len];
-                let mut n_acc = vec![R::ZERO; self.total_block_len];
-                let mut buf = DMatrix::<R>::zeros(0, 0);
-                let mut h_t = DMatrix::<R>::zeros(0, 0);
-                let mut scratch = ChunkScratch::<R>::default();
-                for ci in start..end {
+        let acc_bytes = 3 * self.total_block_len * std::mem::size_of::<R>();
+        if self.gamma_plain {
+            let m = self.m;
+            let (o_mat, k_mat, n_mat) = parallel_range_reduce(
+                self.chunks.len(),
+                acc_bytes,
+                self.memory_limit,
+                || {
+                    (
+                        (
+                            DMatrix::<R>::zeros(m, m),
+                            DMatrix::<R>::zeros(m, m),
+                            DMatrix::<R>::zeros(m, m),
+                        ),
+                        (
+                            BasisChunkScratch::<R>::default(),
+                            Vec::<usize>::new(),
+                            Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                        ),
+                    )
+                },
+                |(o_acc, k_acc, n_acc), (scratch, row_lookup, w_buf), ci| {
                     let chunk = &self.chunks[ci];
-                    let (phi, dphi) = self.load_chunk(ci, true, &mut scratch);
-                    let k_rows = phi.nrows();
-                    let b_len = phi.ncols();
-                    if buf.nrows() != k_rows || buf.ncols() != k_rows {
-                        buf = DMatrix::<R>::zeros(k_rows, k_rows);
+                    if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
+                        return;
                     }
-                    if h_t.nrows() != b_len || h_t.ncols() != k_rows {
-                        h_t = DMatrix::<R>::zeros(b_len, k_rows);
-                    }
-                    let phi_s = phi.as_slice();
+                    let b_len = chunk.irr_idx.len();
+                    let mut h_t = std::mem::replace(&mut scratch.h_t, DMatrix::zeros(0, 0));
+                    let mut buf = std::mem::replace(&mut scratch.buf, DMatrix::zeros(0, 0));
                     {
-                        let ht_s = h_t.as_mut_slice();
+                        let (phi, dphi) = self.load_chunk(ci, true, scratch, row_lookup);
+                        w_buf.resize(b_len, R::ZERO);
                         for (col, (&ip, &g)) in
                             chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
                         {
-                            let w = w_one[g] * self.mult_over_order[ip];
-                            let src_col = col * k_rows;
-                            for row in 0..k_rows {
-                                ht_s[row * b_len + col] = w * phi_s[src_col + row];
-                            }
+                            w_buf[col] = w_one[g] * self.mult_over_order[ip];
                         }
-                        if R::COMPENSATED_SERIES {
-                            buf = quadrature_product(phi, &h_t);
-                        } else {
-                            real_product_into(phi, &h_t, &mut buf);
-                        }
-                        self.scatter_local(chunk, &buf, &mut o_acc);
-                    }
-                    {
-                        let ht_s = h_t.as_mut_slice();
+                        chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                        scatter_submatrix_into(o_acc, &buf, &chunk.glob_orbs, false);
+
                         for (col, (&ip, &g)) in
                             chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
                         {
-                            let w = w_nuc[g] * self.mult_over_order[ip];
-                            let src_col = col * k_rows;
-                            for row in 0..k_rows {
-                                ht_s[row * b_len + col] = w * phi_s[src_col + row];
-                            }
+                            w_buf[col] = w_nuc[g] * self.mult_over_order[ip];
                         }
-                        if R::COMPENSATED_SERIES {
-                            buf = quadrature_product(phi, &h_t);
-                        } else {
-                            real_product_into(phi, &h_t, &mut buf);
+                        chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                        scatter_submatrix_into(n_acc, &buf, &chunk.glob_orbs, false);
+
+                        for (col, (&ip, &g)) in
+                            chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
+                        {
+                            w_buf[col] = w_kin[g] * self.mult_over_order[ip];
                         }
-                        self.scatter_local(chunk, &buf, &mut n_acc);
+                        for ax in 0..3 {
+                            chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
+                            scatter_submatrix_into(k_acc, &buf, &chunk.glob_orbs, false);
+                        }
+                    }
+                    scratch.h_t = h_t;
+                    scratch.buf = buf;
+                },
+                |(oa, ka, na), (ob, kb, nb)| {
+                    *oa += ob;
+                    *ka += kb;
+                    *na += nb;
+                },
+            );
+            return (
+                self.real_to_gamma_k(&o_mat),
+                self.real_to_gamma_k(&k_mat),
+                self.real_to_gamma_k(&n_mat),
+            );
+        }
+
+        let (ovl_w, kin_w, nuc_w) = parallel_range_reduce(
+            self.chunks.len(),
+            acc_bytes,
+            self.memory_limit,
+            || {
+                (
+                    (
+                        vec![R::ZERO; self.total_block_len],
+                        vec![R::ZERO; self.total_block_len],
+                        vec![R::ZERO; self.total_block_len],
+                    ),
+                    (
+                        BasisChunkScratch::<R>::default(),
+                        Vec::<usize>::new(),
+                        Vec::<R>::with_capacity(STREAM_BLOCK_SIZE),
+                    ),
+                )
+            },
+            |(o_acc, k_acc, n_acc), (scratch, row_lookup, w_buf), ci| {
+                let chunk = &self.chunks[ci];
+                if chunk.k_rows == 0 || chunk.irr_idx.is_empty() {
+                    return;
+                }
+                let b_len = chunk.irr_idx.len();
+                let mut h_t = std::mem::replace(&mut scratch.h_t, DMatrix::zeros(0, 0));
+                let mut buf = std::mem::replace(&mut scratch.buf, DMatrix::zeros(0, 0));
+                {
+                    let (phi, dphi) = self.load_chunk(ci, true, scratch, row_lookup);
+                    w_buf.resize(b_len, R::ZERO);
+                    for (col, (&ip, &g)) in chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate() {
+                        w_buf[col] = w_one[g] * self.mult_over_order[ip];
+                    }
+                    chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                    self.scatter_pair_local(chunk, &buf, o_acc);
+
+                    for (col, (&ip, &g)) in chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate() {
+                        w_buf[col] = w_nuc[g] * self.mult_over_order[ip];
+                    }
+                    chunk_scalar_op_into(phi, w_buf, &mut h_t, &mut buf);
+                    self.scatter_pair_local(chunk, &buf, n_acc);
+
+                    for (col, (&ip, &g)) in chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate() {
+                        w_buf[col] = w_kin[g] * self.mult_over_order[ip];
                     }
                     for ax in 0..3 {
-                        let d_s = dphi[ax].as_slice();
-                        let ht_s = h_t.as_mut_slice();
-                        for (col, (&ip, &g)) in
-                            chunk.irr_idx.iter().zip(&chunk.grid_pts).enumerate()
-                        {
-                            let w = w_kin[g] * self.mult_over_order[ip];
-                            let src_col = col * k_rows;
-                            for row in 0..k_rows {
-                                ht_s[row * b_len + col] = w * d_s[src_col + row];
-                            }
-                        }
-                        if R::COMPENSATED_SERIES {
-                            buf = quadrature_product(&dphi[ax], &h_t);
-                        } else {
-                            real_product_into(&dphi[ax], &h_t, &mut buf);
-                        }
-                        self.scatter_local(chunk, &buf, &mut k_acc);
+                        chunk_scalar_op_into(&dphi[ax], w_buf, &mut h_t, &mut buf);
+                        self.scatter_pair_local(chunk, &buf, k_acc);
                     }
                 }
-                (o_acc, k_acc, n_acc)
-            })
-            .collect();
-        let mut ovl_w = vec![R::ZERO; self.total_block_len];
-        let mut kin_w = vec![R::ZERO; self.total_block_len];
-        let mut nuc_w = vec![R::ZERO; self.total_block_len];
-        for (o, k, n) in partials {
-            for (d, s) in ovl_w.iter_mut().zip(o) {
-                *d += s;
-            }
-            for (d, s) in kin_w.iter_mut().zip(k) {
-                *d += s;
-            }
-            for (d, s) in nuc_w.iter_mut().zip(n) {
-                *d += s;
-            }
-        }
+                scratch.h_t = h_t;
+                scratch.buf = buf;
+            },
+            |(oa, ka, na), (ob, kb, nb)| {
+                for (d, s) in oa.iter_mut().zip(ob) {
+                    *d += s;
+                }
+                for (d, s) in ka.iter_mut().zip(kb) {
+                    *d += s;
+                }
+                for (d, s) in na.iter_mut().zip(nb) {
+                    *d += s;
+                }
+            },
+        );
         let ovl = self.fourier_to_k(&self.symmetrize(&ovl_w, R::ONE));
         let kin = self.fourier_to_k(&self.symmetrize(&kin_w, R::ONE));
         let nuc = self.fourier_to_k(&self.symmetrize(&nuc_w, R::ONE));

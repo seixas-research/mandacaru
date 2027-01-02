@@ -369,8 +369,8 @@ pub(crate) fn ov_three_center<R: MolecularReal>(
             * std::mem::size_of::<R>(),
     )?;
     let root = fit_root(streamed_metric(engine, &densities, &potentials))?;
-    let occ_vals = real_product(&c_occ_ao.transpose(), &engine.phi);
-    let virt_vals = real_product(&c_virt_ao.transpose(), &engine.phi);
+    let occ_vals = real_product(&c_occ_ao.transpose(), engine.phi());
+    let virt_vals = real_product(&c_virt_ao.transpose(), engine.phi());
     let mut three = DMatrix::<R>::zeros(nov, naux);
     for first in (0..n).step_by(POINT_CHUNK) {
         let last = (first + POINT_CHUNK).min(n);
@@ -436,7 +436,7 @@ pub(crate) fn fitted_eri<R: MolecularReal>(
     )?;
     let root = fit_root(streamed_metric(engine, &densities, &potentials))?;
     let rank = root.ncols();
-    let orbitals = real_product(&c.transpose(), &engine.phi);
+    let orbitals = real_product(&c.transpose(), engine.phi());
     let pairs: Vec<(usize, usize)> = (0..m).flat_map(|p| (0..=p).map(move |q| (p, q))).collect();
     // `three[pair, P] = (ij|P)`.
     let mut three = DMatrix::<R>::zeros(npair, naux);

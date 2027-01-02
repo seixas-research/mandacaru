@@ -260,7 +260,7 @@ impl<R: MolecularReal> Local<R> {
                 }
                 let mut pair_density = DMatrix::<R>::zeros(block.pairs.len(), hi - lo);
                 for (column, &g) in block.points[lo..hi].iter().enumerate() {
-                    let values = engine.phi.column(g);
+                    let values = engine.phi().column(g);
                     for (slot, &(mu, nu)) in
                         pair_density.column_mut(column).iter_mut().zip(&block.pairs)
                     {
@@ -735,7 +735,7 @@ pub(crate) fn local_exchange_gradient<R: MolecularReal>(
         let s_eff = -z;
         // The pair sweep: the coefficients `Y` against the pair densities at the points, over
         // chunks of the grid (no array of the size `naux x points` is held).
-        let chi = &engine.phi;
+        let chi = engine.phi();
         let pairs: Vec<(usize, usize)> = (0..nao)
             .flat_map(|i| (0..=i).map(move |j| (i, j)))
             .collect();
@@ -773,7 +773,7 @@ pub(crate) fn local_exchange_gradient<R: MolecularReal>(
                 }
             }
             let dphi_here: Vec<DMatrix<R>> = engine
-                .dphi
+                .dphi()
                 .iter()
                 .map(|d| d.columns(first, count).into_owned())
                 .collect();

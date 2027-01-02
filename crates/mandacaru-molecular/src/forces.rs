@@ -41,6 +41,13 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         if state.method == SpinRep::Spinor {
             return self.spinor_state_gradient(state);
         }
+        if self.corrections.is_some() && self.atomic.is_some() {
+            let setup = self
+                .paw_setup
+                .as_ref()
+                .ok_or_else(|| invalid("PAW-NAO forces need a PAW setup"))?;
+            return crate::paw::gradient::atomic_paw_gradient(setup, self, state);
+        }
         if self.corrections.is_some() {
             return self.paw_gradient(state);
         }
@@ -53,6 +60,16 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
     /// The gradient of a spinor Kohn-Sham state (`spinor_kohn_sham`) or a spinor Hartree-Fock
     /// state, in the scalar of the calculation.
     fn spinor_state_gradient(&self, state: &MeanField<R>) -> Result<Gradient<R>> {
+        if self.corrections.is_some() && self.atomic.is_some() {
+            let setup = self
+                .paw_setup
+                .as_ref()
+                .ok_or_else(|| invalid("PAW-NAO spinor forces need a PAW setup"))?;
+            if state.functional.is_some() {
+                return crate::paw::gradient::atomic_paw_spinor_gradient(setup, self, state);
+            }
+            return crate::paw::gradient::atomic_paw_ghf_gradient(setup, self, state);
+        }
         if self.corrections.is_none() {
             if self.atomic.is_some() {
                 return self.atomic_spinor_gradient(state);

@@ -11,13 +11,17 @@ use super::{
     solid::{Solid, State},
 };
 use crate::{
-    atom_centered::partition::step, atom_centered::partition::step_slope, real::MolecularReal,
+    atom_centered::partition::{
+        becke_shift, effective_ssf_reach, free_atom_density, shifted_step, shifted_step_and_slope,
+        FreeAtomDensity, DELLEY_PERIODIC_CUTOFF,
+    },
+    real::MolecularReal,
 };
-use mandacaru_basis::Basis;
+use mandacaru_basis::{Basis, PartitionKind};
 use mandacaru_math::Result;
 use num_complex::Complex;
 use rayon::prelude::*;
-use std::f64::consts::PI;
+use std::{f64::consts::PI, sync::Arc};
 
 const SKIP: f64 = 4.56;
 
@@ -139,6 +143,11 @@ fn others_of(factors: &[Factor], steps: &mut Vec<f64>, others: &mut Vec<f64>) {
 /// Per-thread scratch space reused across grid points in [`weight_derivatives_into`],
 /// avoiding repeated `O(images.len())` slot-table allocations per point.
 pub(super) struct WeightScratch {
+    partition: PartitionKind,
+    reach: f64,
+    delley_cutoff: f64,
+    image_numbers: Vec<u8>,
+    densities_by_z: Vec<Option<Arc<FreeAtomDensity>>>,
     dtotal: Sparse,
     slope: Sparse,
     local: Sparse,
@@ -154,8 +163,49 @@ pub(super) struct WeightScratch {
 }
 
 impl WeightScratch {
+    pub(super) fn for_grid<R: MolecularReal>(grid: &PeriodicGrid<R>) -> Self {
+        let cell_numbers: Vec<u8> = grid.rules.iter().map(|r| r.z).collect();
+        let reach = effective_ssf_reach(&cell_numbers, grid.partition);
+        let mut densities_by_z: Vec<Option<Arc<FreeAtomDensity>>> = vec![None; 128];
+        if matches!(
+            grid.partition,
+            PartitionKind::Delley | PartitionKind::DelleyR2
+        ) {
+            for &z in &cell_numbers {
+                if densities_by_z[usize::from(z)].is_none() {
+                    densities_by_z[usize::from(z)] = Some(free_atom_density(z));
+                }
+            }
+        }
+        Self {
+            partition: grid.partition,
+            reach,
+            delley_cutoff: grid.delley_cutoff,
+            image_numbers: grid.image_numbers.clone(),
+            densities_by_z,
+            dtotal: Sparse::new(grid.images.len()),
+            slope: Sparse::new(grid.images.len()),
+            local: Sparse::new(grid.images.len()),
+            r_own: Vec::new(),
+            active: Vec::new(),
+            cand_r: Vec::new(),
+            nearest: Vec::new(),
+            factors: Vec::new(),
+            steps: Vec::new(),
+            products: Vec::new(),
+            keys: Vec::new(),
+            out: Vec::new(),
+        }
+    }
+
+    #[allow(dead_code)]
     pub(super) fn new(images: usize) -> Self {
         Self {
+            partition: PartitionKind::Ssf,
+            reach: SKIP,
+            delley_cutoff: DELLEY_PERIODIC_CUTOFF,
+            image_numbers: vec![1u8; images],
+            densities_by_z: vec![None; 128],
             dtotal: Sparse::new(images),
             slope: Sparse::new(images),
             local: Sparse::new(images),
@@ -184,14 +234,95 @@ pub(super) fn weight_derivatives_into<'a>(
 ) -> &'a [(usize, [f64; 3])] {
     scratch.out.clear();
     let rr = distance(point, images[own]);
+
+    if matches!(
+        scratch.partition,
+        PartitionKind::Delley | PartitionKind::DelleyR2
+    ) {
+        let power = if scratch.partition == PartitionKind::DelleyR2 {
+            2
+        } else {
+            0
+        };
+        let r_cut = scratch.delley_cutoff;
+        if rr >= r_cut || (power > 0 && rr < 1e-8) {
+            return &scratch.out;
+        }
+        let end = sorted_own.partition_point(|&(dist, _)| dist < rr + r_cut);
+        let cands = &sorted_own[..end];
+        let mut total = 0.0_f64;
+        let mut own_g = 0.0_f64;
+        let mut own_dp_move = [0.0_f64; 3];
+        let mut sum_dp_move = [0.0_f64; 3];
+        scratch.dtotal.clear();
+        scratch.slope.clear();
+        for &(_, j) in cands {
+            let d: [f64; 3] = std::array::from_fn(|k| point[k] - images[j][k]);
+            let rj = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if rj >= r_cut {
+                continue;
+            }
+            if power > 0 && rj < 1e-8 {
+                return &scratch.out;
+            }
+            let zj = scratch.image_numbers[j];
+            let dens = scratch.densities_by_z[usize::from(zj)]
+                .as_ref()
+                .expect("Delley density");
+            let (g, dg) = dens.weight_and_slope(rj, power, Some(r_cut));
+            if g <= 0.0 && dg == 0.0 {
+                continue;
+            }
+            let inv_r = 1.0 / rj.max(1e-300);
+            let u = [d[0] * inv_r, d[1] * inv_r, d[2] * inv_r];
+            let dp_rj = [-dg * u[0], -dg * u[1], -dg * u[2]];
+            total += g;
+            let dt = scratch.dtotal.entry(j);
+            for k in 0..3 {
+                dt[k] += dp_rj[k];
+                sum_dp_move[k] += dg * u[k];
+            }
+            if j == own {
+                own_g = g;
+                let s = scratch.slope.entry(j);
+                for k in 0..3 {
+                    s[k] += dp_rj[k];
+                    own_dp_move[k] = dg * u[k];
+                }
+            }
+        }
+        if total <= 0.0 {
+            return &scratch.out;
+        }
+        // Point moves with `own`: add d/d(point) terms to `own`.
+        let dt_own = scratch.dtotal.entry(own);
+        let s_own = scratch.slope.entry(own);
+        for k in 0..3 {
+            dt_own[k] += sum_dp_move[k];
+            s_own[k] += own_dp_move[k];
+        }
+        let inv_t = 1.0 / total;
+        let inv_t2 = own_g / (total * total);
+        for &(j, dt) in &scratch.dtotal.entries {
+            let sp = scratch.slope.get(j);
+            let grad: [f64; 3] = std::array::from_fn(|k| sp[k] * inv_t - dt[k] * inv_t2);
+            if grad[0] != 0.0 || grad[1] != 0.0 || grad[2] != 0.0 {
+                scratch.out.push((j, grad));
+            }
+        }
+        return &scratch.out;
+    }
+
+    let reach = scratch.reach;
+    let kind = scratch.partition;
     let d_nearest = sorted_own
         .iter()
         .find(|&&(_, j)| j != own)
         .map_or(f64::INFINITY, |&(d, _)| d);
-    if d_nearest >= (1. + SKIP) * rr {
+    if d_nearest >= (1. + reach) * rr {
         return &scratch.out;
     }
-    let own_end = sorted_own.partition_point(|&(dist, _)| dist < (1. + SKIP) * rr);
+    let own_end = sorted_own.partition_point(|&(dist, _)| dist < (1. + reach) * rr);
     let own_cands = &sorted_own[..own_end];
     scratch.r_own.clear();
     scratch.r_own.reserve(own_cands.len());
@@ -208,30 +339,28 @@ pub(super) fn weight_derivatives_into<'a>(
     scratch.active.clear();
     let mut rfar = 0.0_f64;
     for (idx, &(_, j)) in own_cands.iter().enumerate() {
-        if scratch.r_own[idx] < SKIP * rmin {
+        if scratch.r_own[idx] < reach * rmin {
             scratch.active.push((j, scratch.r_own[idx]));
             rfar = rfar.max(scratch.r_own[idx]);
         }
     }
-    let comp_end = sorted_own.partition_point(|&(dist, _)| dist < rr + SKIP * rfar);
+    let comp_end = sorted_own.partition_point(|&(dist, _)| dist < rr + reach * rfar);
     scratch.cand_r.clear();
     scratch.cand_r.reserve(comp_end);
     for (idx, &(_, j)) in own_cands.iter().enumerate() {
-        if scratch.r_own[idx] < SKIP * rfar {
+        if scratch.r_own[idx] < reach * rfar {
             scratch.cand_r.push((j, scratch.r_own[idx]));
         }
     }
     for &(_, j) in &sorted_own[own_end..comp_end] {
         let d = distance(point, images[j]);
-        if d < SKIP * rfar {
+        if d < reach * rfar {
             scratch.cand_r.push((j, d));
         }
     }
     let unit = |j: usize, rj: f64| -> [f64; 3] {
         std::array::from_fn(|k| (point[k] - images[j][k]) / rj.max(1e-300))
     };
-    // The candidates nearest to the point: one of them zeroes the cell function of most images,
-    // found here before the whole candidate list is walked (a zero is a zero in any order).
     scratch.nearest.clear();
     scratch.nearest.extend_from_slice(&scratch.cand_r);
     if scratch.nearest.len() > NEAREST {
@@ -248,18 +377,20 @@ pub(super) fn weight_derivatives_into<'a>(
     let active_len = scratch.active.len();
     for idx in 0..active_len {
         let (j, rj) = scratch.active[idx];
+        let zj = scratch.image_numbers[j];
         scratch.local.clear();
         scratch.factors.clear();
         let mut zeroed = false;
         for &(c, rc) in &scratch.nearest {
-            if c == j || rc >= SKIP * rj {
+            if c == j || rc >= reach * rj {
                 continue;
             }
             let d = distance(images[j], images[c]);
             if d <= 1e-300 {
                 continue;
             }
-            if step((rj - rc) / d) == 0. {
+            let a_jc = becke_shift(zj, scratch.image_numbers[c], kind);
+            if shifted_step((rj - rc) / d, a_jc) == 0. {
                 zeroed = true;
                 break;
             }
@@ -269,7 +400,7 @@ pub(super) fn weight_derivatives_into<'a>(
         } else {
             let mut factor_zero = false;
             for &(c, rc) in &scratch.cand_r {
-                if c == j || rc >= SKIP * rj {
+                if c == j || rc >= reach * rj {
                     continue;
                 }
                 let d = distance(images[j], images[c]);
@@ -277,13 +408,12 @@ pub(super) fn weight_derivatives_into<'a>(
                     continue;
                 }
                 let u = (rj - rc) / d;
-                let value = step(u);
+                let a_jc = becke_shift(zj, scratch.image_numbers[c], kind);
+                let (value, slope) = shifted_step_and_slope(u, a_jc);
                 if value == 0. {
-                    // One vanishing factor zeroes the cell function and its derivative.
                     factor_zero = true;
                     break;
                 }
-                let slope = step_slope(u);
                 if value != 1. || slope != 0. {
                     scratch.factors.push(Factor {
                         image: c,
@@ -784,6 +914,9 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
         .iter()
         .map(|o| match &o.radial {
             mandacaru_basis::Radial::Numerical(t) => t.radius(),
+            mandacaru_basis::Radial::Tabulated(t) => {
+                t.knots.as_slice().last().copied().unwrap_or(0.)
+            }
             _ => f64::INFINITY,
         })
         .collect();
@@ -969,7 +1102,7 @@ pub(super) fn derivatives_sweep_given<R: MolecularReal>(
     let parts: Vec<Result<Out<R>>> = tasks
         .into_par_iter()
         .map_init(
-            || WeightScratch::new(grid.images.len()),
+            || WeightScratch::for_grid(grid),
             |weight_scratch, (set_index, block_index)| {
             solid.ctx.check_cancelled()?;
             let set = &sets[set_index];

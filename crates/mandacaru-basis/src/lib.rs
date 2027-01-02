@@ -22,6 +22,7 @@ mod zora;
 use mandacaru_math::spline::Cubic;
 use mandacaru_math::Real;
 use mandacaru_math::SpatialGrid;
+pub use nao::{bragg_slater_bohr, AngularPruningKind, GridOptions, PartitionKind, RadialGridKind};
 pub use zora::{
     kernel as zora_kernel, kernel_slope as zora_kernel_slope, source as zora_source,
     source_hessian as zora_source_hessian, AtomPotential, TWO_C2,
@@ -100,6 +101,8 @@ pub struct Basis {
     /// numerical-orbital basis (`NAO`), which no uniform grid integrates: `None` for every
     /// other basis.
     pub atomic_grid: Option<u8>,
+    /// Resolved numerical integration grid options (radial map, angular pruning, partition).
+    pub grid_options: GridOptions,
     /// The angular rules of the atom-centered grid are turned into the frame of the molecule's
     /// point group (`"oriented_grid": true` in the `NAO` specification).
     pub oriented_grid: bool,
@@ -375,6 +378,7 @@ impl Basis {
         Ok(Self {
             orbitals,
             atomic_grid: None,
+            grid_options: GridOptions::default(),
             oriented_grid: false,
             zora: vec![],
             atomic_potential: vec![],
@@ -407,6 +411,7 @@ impl Basis {
         };
         let mut guards = Vec::new();
         let mut atomic_grid: Option<u8> = None;
+        let mut grid_options: Option<GridOptions> = None;
         let mut oriented_grid = false;
         let mut fit = None;
         let mut nao_orbitals = 0;
@@ -458,12 +463,18 @@ impl Basis {
                     spec
                 };
                 let level = nao::integration_level(spec)?;
+                let parsed_grid = GridOptions::parse(spec)?;
                 oriented_grid |= spec.get("oriented_grid") == Some(&Value::Bool(true));
                 if fit.is_none() {
                     fit = auxiliary::Fit::from_spec(spec)?;
                 }
                 if *atomic_grid.get_or_insert(level) != level {
                     return Err(invalid("every NAO atom needs the same integration_level"));
+                }
+                if *grid_options.get_or_insert_with(|| parsed_grid.clone()) != parsed_grid {
+                    return Err(invalid(
+                        "every NAO atom needs the same integration grid options",
+                    ));
                 }
                 let cache_key = (z, spec.to_string());
                 let (tables, potential, sap) = if let Some(cached) = species_cache.get(&cache_key) {
@@ -540,6 +551,7 @@ impl Basis {
         Ok(Self {
             orbitals,
             atomic_grid,
+            grid_options: grid_options.unwrap_or_default(),
             oriented_grid,
             zora,
             atomic_potential,

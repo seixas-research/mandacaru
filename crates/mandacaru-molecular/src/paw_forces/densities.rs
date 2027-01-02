@@ -276,6 +276,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
         densities: &FixedDensities<R>,
     ) -> Result<Gradient<R>> {
         if self.atomic.is_some() {
+            if let Some(setup) = self
+                .paw_setup
+                .as_ref()
+                .filter(|_| self.corrections.is_some())
+            {
+                return crate::paw::gradient::atomic_paw_fixed_density_gradient(
+                    setup, self, densities,
+                );
+            }
             return self.atomic_fixed_density_gradient(densities);
         }
         if let Some(supercell) = prepared.supercell.as_ref() {
@@ -319,6 +328,15 @@ impl<R: MolecularReal> MolecularIntegrals<R> {
             return R::supercell_weighted_density_gradient(self, weighted);
         }
         if self.atomic.is_some() {
+            if let Some(setup) = self
+                .paw_setup
+                .as_ref()
+                .filter(|_| self.corrections.is_some())
+            {
+                return crate::paw::gradient::atomic_paw_weighted_density_gradient(
+                    setup, self, weighted,
+                );
+            }
             return self.atomic_weighted_density_gradient(weighted);
         }
         let m = self.m();

@@ -800,7 +800,10 @@ where
         let record = |h: &EmbeddedHamiltonian<R>, model: &mut Model<R>| -> Result<()> {
             // Only a molecule's model carries the embedding's orbitals to its force (MP2-compressed
             // embedded spaces have no analytic orbital response yet).
-            if self.atomic.is_some() && self.paw_supercell.is_none() && spec.active_space.is_none()
+            if self.atomic.is_some()
+                && self.corrections.is_none()
+                && self.paw_supercell.is_none()
+                && spec.active_space.is_none()
             {
                 model.embedded = Some(std::sync::Arc::new(super::EmbeddedResponse::new(
                     &embedding,

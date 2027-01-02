@@ -14,7 +14,7 @@
 use super::engine::Engine;
 use super::groups::Wedge;
 use super::hartree;
-use super::partition::{pair_distances, weight_derivatives};
+use super::partition::{pair_distances, weight_derivatives_with_kind};
 use super::screened::Screened;
 use mandacaru_math::Result;
 use mandacaru_models::grid_xc::GridReal;
@@ -38,19 +38,22 @@ impl<'a, R: GridReal> Sweep<'a, R> {
     /// The sweep of the wedge when given, of the whole grid otherwise.
     pub fn new(engine: &'a Engine<R>, wedge: Option<&'a Wedge<R>>) -> Self {
         match wedge {
-            Some(w) => Self {
-                wedge,
-                points: w.rep.clone(),
-                weight: w.orbit_weight.clone(),
-                phi: &w.phi,
-                dphi: &w.dphi,
-            },
+            Some(w) => {
+                let (phi, dphi) = w.dense_basis(engine);
+                Self {
+                    wedge,
+                    points: w.rep.clone(),
+                    weight: w.orbit_weight.clone(),
+                    phi,
+                    dphi,
+                }
+            }
             None => Self {
                 wedge,
                 points: (0..engine.grid.len()).collect(),
                 weight: engine.grid.weight.clone(),
-                phi: &engine.phi,
-                dphi: &engine.dphi,
+                phi: engine.phi(),
+                dphi: engine.dphi(),
             },
         }
     }
@@ -116,11 +119,7 @@ impl<'a, R: GridReal> Sweep<'a, R> {
         let distances = pair_distances(&engine.grid.centers);
         let mut owner = vec![0usize; n];
         for (index, atom) in engine.grid.atoms.iter().enumerate() {
-            for slot in owner
-                .iter_mut()
-                .skip(atom.first)
-                .take(atom.radial.len() * atom.angular)
-            {
+            for slot in owner.iter_mut().skip(atom.first).take(atom.count) {
                 *slot = index;
             }
         }
@@ -143,12 +142,14 @@ impl<'a, R: GridReal> Sweep<'a, R> {
             .zip(own.iter())
             .map(|(&p, &o)| {
                 if engine.grid.cell[p] >= R::TINY {
-                    weight_derivatives(
+                    weight_derivatives_with_kind(
                         &engine.grid.centers,
                         &distances,
+                        &engine.grid.numbers,
                         engine.grid.points[p],
                         o,
                         Some(o),
+                        engine.grid.partition,
                     )
                 } else {
                     vec![]

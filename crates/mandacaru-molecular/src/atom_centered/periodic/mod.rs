@@ -17,6 +17,7 @@ pub mod gw;
 pub mod lattice;
 pub mod nlo;
 pub mod nonlocal;
+pub mod paw;
 pub mod phonon_dispersion;
 pub mod phonons;
 mod realspace;

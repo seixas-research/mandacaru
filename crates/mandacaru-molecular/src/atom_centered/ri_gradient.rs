@@ -9,7 +9,7 @@
 //! exactly as for the Hartree energy in [`super::gradient`].
 use super::{
     engine::Engine,
-    partition::{pair_distances, weight_derivatives},
+    partition::{pair_distances, weight_derivatives_with_kind},
     ri::{at_points, auxiliary, fit_root, short_range_auxiliary, streamed_metric},
 };
 use crate::real::MolecularReal;
@@ -90,8 +90,10 @@ pub(crate) fn fitted_exchange_gradient<R: MolecularReal>(
             continue;
         }
         let xt = x.transpose();
-        let chi = real_product(&xt, &engine.phi);
-        let dchi: Vec<DMatrix<R>> = (0..3).map(|a| real_product(&xt, &engine.dphi[a])).collect();
+        let chi = real_product(&xt, engine.phi());
+        let dchi: Vec<DMatrix<R>> = (0..3)
+            .map(|a| real_product(&xt, &engine.dphi()[a]))
+            .collect();
         let pairs: Vec<(usize, usize)> =
             (0..k).flat_map(|i| (0..=i).map(move |j| (i, j))).collect();
         let npair = pairs.len();
@@ -322,7 +324,7 @@ pub(super) fn pair_sweep<R: MolecularReal>(
     (pulay, grid_term): (&mut [R], &mut [R]),
 ) {
     let (nao, n) = (basis.orbitals.len(), engine.grid.len());
-    let chi = &engine.phi;
+    let chi = engine.phi();
     let identity = DMatrix::<R>::identity(nao, nao);
     let pairs: Vec<(usize, usize)> = (0..nao)
         .flat_map(|i| (0..=i).map(move |j| (i, j)))
@@ -362,7 +364,7 @@ pub(super) fn pair_sweep<R: MolecularReal>(
             }
         }
         let dphi_here: Vec<DMatrix<R>> = engine
-            .dphi
+            .dphi()
             .iter()
             .map(|d| d.columns(first, count).into_owned())
             .collect();
@@ -405,7 +407,7 @@ fn three_center<R: MolecularReal>(
             .enumerate()
             .for_each(|(g, column)| {
                 for (slot, &(i, j)) in column.iter_mut().zip(&pairs) {
-                    *slot = engine.phi[(i, first + g)] * engine.phi[(j, first + g)];
+                    *slot = engine.phi()[(i, first + g)] * engine.phi()[(j, first + g)];
                 }
             });
         three += real_product(&rho, &v.transpose());
@@ -719,11 +721,7 @@ pub(super) fn grid_geometry<R: MolecularReal>(engine: &Engine<R>) -> GridGeometr
     let distances = pair_distances(&engine.grid.centers);
     let mut owner = vec![0usize; n];
     for (index, atom) in engine.grid.atoms.iter().enumerate() {
-        for slot in owner
-            .iter_mut()
-            .skip(atom.first)
-            .take(atom.radial.len() * atom.angular)
-        {
+        for slot in owner.iter_mut().skip(atom.first).take(atom.count) {
             *slot = index;
         }
     }
@@ -739,12 +737,14 @@ pub(super) fn grid_geometry<R: MolecularReal>(engine: &Engine<R>) -> GridGeometr
     let slopes: Vec<Vec<[f64; 3]>> = (0..n)
         .map(|p| {
             if engine.grid.cell[p] >= R::TINY {
-                weight_derivatives(
+                weight_derivatives_with_kind(
                     &engine.grid.centers,
                     &distances,
+                    &engine.grid.numbers,
                     engine.grid.points[p],
                     owner[p],
                     Some(owner[p]),
+                    engine.grid.partition,
                 )
             } else {
                 vec![]
@@ -805,7 +805,7 @@ pub(super) fn finish<R: MolecularReal>(
                     if owner[first + g] == orbital.atom {
                         continue;
                     }
-                    let term = two * c0 * engine.dphi[a][(index, first + g)] * q[(index, g)];
+                    let term = two * c0 * engine.dphi()[a][(index, first + g)] * q[(index, g)];
                     at[a] += term;
                     sum.add(weights[first + g] * term);
                 }
@@ -828,7 +828,7 @@ pub(super) fn finish<R: MolecularReal>(
         }
         let wt = weighted_t_orbitals.transpose();
         for a in 0..3 {
-            let gradient_here = engine.dphi[a].columns(first, count).into_owned();
+            let gradient_here = engine.dphi()[a].columns(first, count).into_owned();
             let product = real_product(&gradient_here, &wt);
             for (index, orbital) in basis.orbitals.iter().enumerate() {
                 let mut sum = R::ZERO;

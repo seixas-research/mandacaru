@@ -979,18 +979,19 @@ impl PyContext {
         )
     }
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_HA, precision="float64", consume=false))]
+    #[pyo3(signature=(geometry, grid, metadata, arrays, *, kinetic="spectral", cholesky_tolerance=mandacaru_molecular::integrals::DEFAULT_CHOLESKY_TOLERANCE_HA, precision="float64", consume=false, integration_level=None))]
     fn paw_molecular_integrals(
         &self,
         py: Python<'_>,
         geometry: &PyGeometry,
-        grid: &PySpatialGrid,
+        grid: Option<&PySpatialGrid>,
         metadata: &str,
         arrays: &Bound<'_, PyDict>,
         kinetic: &str,
         cholesky_tolerance: f64,
         precision: &str,
         consume: bool,
+        integration_level: Option<u8>,
     ) -> PyResult<molecular::PyIntegrals> {
         self.paw_molecular_integrals_impl(
             py,
@@ -1002,6 +1003,7 @@ impl PyContext {
             cholesky_tolerance,
             precision,
             consume,
+            integration_level,
         )
     }
     #[pyo3(signature=(grid,density,*,periodic=false,slab_axis=None))]

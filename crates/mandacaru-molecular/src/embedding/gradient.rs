@@ -229,12 +229,17 @@ pub fn relaxed_embedded_densities<R: MolecularReal>(
                 .into(),
         ));
     }
-    if integrals.atomic.is_none() || integrals.paw_supercell.is_some() {
-        return Err(Error::Unsupported(
+    if integrals.atomic.is_none()
+        || integrals.corrections.is_some()
+        || integrals.paw_supercell.is_some()
+    {
+        let msg = if integrals.atomic.is_some() && integrals.corrections.is_some() {
+            "analytic forces of a projection-based embedded quantum state are not implemented for PAW-NAO yet"
+        } else {
             "analytic forces of a projection-based embedded quantum state of a molecule are built \
              for the all-electron NAO basis"
-                .into(),
-        ));
+        };
+        return Err(Error::Unsupported(msg.into()));
     }
     if data.kind == SpinKind::RestrictedOpenShell {
         return Err(Error::Unsupported(

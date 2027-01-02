@@ -118,10 +118,13 @@ impl PyIntegrals {
                     "molecular integrals are shared and cannot attach implicit solvent in place",
                 )
             })?;
-            if integrals.atomic.is_none() {
-                return Err(pyo3::exceptions::PyNotImplementedError::new_err(
-                    "molecular implicit solvation is implemented for the NAO basis (use basis='NAO', or a periodic box with PAW-LCAO)",
-                ));
+            if integrals.atomic.is_none() || integrals.corrections.is_some() {
+                let msg = if integrals.atomic.is_some() && integrals.corrections.is_some() {
+                    "molecular implicit solvation is not implemented for PAW-NAO yet; use basis='NAO'"
+                } else {
+                    "molecular implicit solvation is implemented for the NAO basis (use basis='NAO', or a periodic box with PAW-LCAO)"
+                };
+                return Err(pyo3::exceptions::PyNotImplementedError::new_err(msg));
             }
             let centers = integrals.geometry.positions();
             let solv = mandacaru_molecular::solvation::MolecularSolvation::new(
@@ -341,7 +344,7 @@ impl PyIntegrals {
                 let use_sap = match guess_mode {
                     2 => true,
                     1 => false,
-                    _ => std::mem::size_of::<R>() == 8 && integrals.atomic.is_some(),
+                    _ => std::mem::size_of::<R>() == 8 && integrals.atomic.is_some() && integrals.corrections.is_none(),
                 };
                 if let Some(engine) = integrals.atomic.as_ref() {
                     engine.set_sap_guess(use_sap);
@@ -379,7 +382,7 @@ impl PyIntegrals {
     /// gradient of one excited state of the converged reference. `spinor=True` solves the
     /// spinor problem of `spinor_kohn_sham` with the same number of electrons (the reference of
     /// a spin-orbit embedding).
-    #[pyo3(signature = (functional, num_particles, *, spinor=false, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto", initial_guess=None, sic=None))]
+    #[pyo3(signature = (functional, num_particles, *, spinor=false, unrestricted=false, max_iterations=300, tolerance=1e-9, diis=true, guesses=3, symmetrize=false, smearing="fermi-dirac", width=mandacaru_molecular::occupation::DEFAULT_WIDTH, excited_state=None, multigrid_scf="auto", initial_guess=None, sic=None, fix_frame=true))]
     #[allow(clippy::too_many_arguments)]
     fn kohn_sham(
         &self,
@@ -399,6 +402,7 @@ impl PyIntegrals {
         multigrid_scf: &str,
         initial_guess: Option<&str>,
         sic: Option<Bound<'_, PyAny>>,
+        fix_frame: bool,
     ) -> PyResult<PyMeanField> {
         let sic_options = match sic {
             None => None,
@@ -471,7 +475,7 @@ impl PyIntegrals {
                     let use_sap = match guess_mode {
                         2 => true,
                         1 => false,
-                        _ => integrals.atomic.is_some(),
+                        _ => integrals.atomic.is_some() && integrals.corrections.is_none(),
                     };
                     if let Some(engine) = integrals.atomic.as_ref() {
                         engine.set_sap_guess(use_sap);
@@ -510,31 +514,26 @@ impl PyIntegrals {
                 let use_sap = match guess_mode {
                     2 => true,
                     1 => false,
-                    _ => std::mem::size_of::<R>() == 8 && integrals.atomic.is_some(),
+                    _ => std::mem::size_of::<R>() == 8 && integrals.atomic.is_some() && integrals.corrections.is_none(),
                 };
                 if let Some(engine) = integrals.atomic.as_ref() {
                     engine.set_sap_guess(use_sap);
                 }
-                let mut state = if mg_mode != mandacaru_molecular::MultigridScf::Off && target.is_none() {
-                    integrals.kohn_sham_multigrid(
-                        functional,
-                        num_particles,
-                        unrestricted,
-                        &options,
-                        smearing,
-                        width,
-                        mg_mode,
-                    )?
+                let mg_for_solve = if target.is_none() {
+                    mg_mode
                 } else {
-                    integrals.kohn_sham_smeared(
-                        functional,
-                        num_particles,
-                        unrestricted,
-                        &options,
-                        smearing,
-                        width,
-                    )?
+                    mandacaru_molecular::MultigridScf::Off
                 };
+                let mut state = integrals.kohn_sham_multigrid_framed(
+                    functional,
+                    num_particles,
+                    unrestricted,
+                    &options,
+                    smearing,
+                    width,
+                    mg_for_solve,
+                    fix_frame || target.is_some(),
+                )?;
                 if target.is_some() {
                     state.raised.multigrid = unused_multigrid(
                         mg_mode,

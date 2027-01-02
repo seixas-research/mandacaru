@@ -76,11 +76,11 @@ def paw_basis(spec, basis):
 
     name, options = resolve_basis(basis)
     family = pseudopotential_family(name)
-    if name != "NAO" and (family is None or family.name != "paw-lcao"):
+    if name != "NAO" and (family is None or family.name not in ("paw-lcao", "paw-nao")):
         raise ValueError(
-            "hubbard_u needs a PAW-LCAO basis: the correlated shell is the "
+            "hubbard_u needs a PAW-LCAO, PAW-NAO or NAO basis: the correlated shell is the "
             f"projection on a PAW partial wave of the dataset, and basis {name!r} has none; "
-            "give basis='PAW-LCAO'"
+            "give basis='PAW-LCAO', 'PAW-NAO' or 'NAO'"
         )
     return None if name == "NAO" else (family.name, dict(options))
 

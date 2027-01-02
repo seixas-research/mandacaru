@@ -151,6 +151,13 @@ pub fn resolve(
             Recipe::tabulated(symbol, functional, treatment, overrides.extra_l.is_none())?
                 .hardened()
         }
+        Family::PawNao => {
+            let mut r =
+                Recipe::tabulated(symbol, functional, treatment, overrides.extra_l.is_none())?
+                    .hardened();
+            r.family = Family::PawNao;
+            r
+        }
     };
     let named = overrides.pinned();
     overrides.apply(&mut recipe);

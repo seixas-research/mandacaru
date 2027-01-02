@@ -20,7 +20,7 @@
 version = 2
 
 [tier_total]
-zero_sloc = 2959
+zero_sloc = 2974
 
 [module]
 "__init__.py" = { sloc = 21 }
@@ -94,7 +94,7 @@ zero_sloc = 2959
 "integrations/nlo.py" = { sloc = 72 }
 "integrations/orbital_fields.py" = { sloc = 42 }
 "integrations/paw.py" = { cmp = 1, nloops = 1, sloc = 47, category = "validation" }
-"integrations/paw_molecular.py" = { sloc = 76, category = "hand-off" }
+"integrations/paw_molecular.py" = { sloc = 80, category = "hand-off" }
 "integrations/plane_wave_analysis.py" = { sloc = 97 }
 "integrations/plane_waves.py" = { sloc = 140 }
 "integrations/quasiparticle.py" = { sloc = 54 }
@@ -121,14 +121,14 @@ zero_sloc = 2959
 "pseudopotentials/diagnostics.py" = { cmp = 1, sloc = 75, category = "hand-off" }
 "pseudopotentials/diffuse.py" = { cmp = 7, tern = 1, nloops = 1, sloc = 207, category = "validation" }
 "pseudopotentials/environment.py" = { sloc = 172, category = "hand-off" }
-"pseudopotentials/families.py" = { sloc = 151, category = "validation" }
+"pseudopotentials/families.py" = { sloc = 155, category = "validation" }
 "pseudopotentials/generation.py" = { cmp = 1, nloops = 1, sloc = 101, category = "validation" }
 "pseudopotentials/io.py" = { addsub = 1, nloops = 1, sloc = 137, category = "hand-off" }
 "pseudopotentials/library_cli.py" = { acomp = 1, arith = 1, arithmax = 1, addsub = 2, cmp = 2, tern = 1, nloops = 1, sloc = 167, category = "hand-off" }
 "pseudopotentials/multipoles.py" = { sloc = 26, category = "hand-off" }
 "pseudopotentials/native_context.py" = { sloc = 5, category = "hand-off" }
 "pseudopotentials/orbitals.py" = { cmp = 1, sloc = 155, category = "hand-off" }
-"pseudopotentials/paw.py" = { addsub = 1, cmp = 1, tern = 1, sloc = 148, category = "hand-off" }
+"pseudopotentials/paw.py" = { addsub = 2, cmp = 1, tern = 1, sloc = 155, category = "hand-off" }
 "pseudopotentials/record.py" = { addsub = 1, nloops = 1, sloc = 199, category = "hand-off" }
 "resources.py" = { bi = 2, cmp = 3, nloops = 1, sloc = 118 }
 "results.py" = { cmp = 6, tern = 1, nloops = 1, sloc = 587 }

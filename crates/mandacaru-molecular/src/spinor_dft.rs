@@ -300,7 +300,7 @@ pub(crate) fn current_matrix<R: MolecularReal>(
 pub fn spin_orbit_term<R: MolecularReal>(
     integrals: &MolecularIntegrals<R>,
 ) -> Result<Option<DMatrix<Complex<R>>>> {
-    if integrals.atomic.is_some() {
+    if integrals.atomic.is_some() && integrals.paw_setup.is_none() {
         if let Some(term) = integrals.spin_orbit.get() {
             return Ok(term.clone());
         }

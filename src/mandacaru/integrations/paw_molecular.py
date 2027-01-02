@@ -21,6 +21,9 @@ def build(driver, geometry):
 
     spec = {"name": driver.basis} if isinstance(driver.basis, str) else driver.basis
     family = lookup_family(spec["name"])
+    atomic = family.name == "paw-nao"
+    if atomic and driver._precision != "float64":
+        raise ValueError("PAW-NAO runs at precision=\"float64\" only")
     options = family.resolved_options({k: v for k, v in spec.items() if k != "name"})
     if driver.method == "dft":
         from ..pseudopotentials.environment import with_functional_set
@@ -42,14 +45,14 @@ def build(driver, geometry):
 
         _warn_functional_mismatch(species.values(), driver.xc)
     grid = driver._grid(geometry)
-    if grid is None:
+    if grid is None and not atomic:
         # The box every molecular route uses (the all-electron one too): a zero or
         # degenerate cell raises "molecular integration requires a nondegenerate cell or
         # an explicit grid" instead of becoming a 2 x 2 x 2 box.
         # grid_spacing is in Angstrom whatever the geometry's units.
         spacing = _native.length_to_bohr(float(driver._grid_spacing), "angstrom")
         grid = _native.SpatialGrid.from_geometry(geometry.native(), [spacing, spacing, spacing])
-    cutoff, _, capped = resolve_filter(options.get("filter_cutoff"), _native.grid_step_max_norm(grid.step_bohr))
+    cutoff, _, capped = (None, None, False) if atomic else resolve_filter(options.get("filter_cutoff"), _native.grid_step_max_norm(grid.step_bohr))
     driver._basis_report = report = dict(confinement={}, polarization={}, diffuse={}, options=options, capped=capped, cutoff=cutoff, species=species)
     tables_of = basis_tables(driver.context, family, options, species, cutoff, report, driver._precision)
     arrays = {}
@@ -83,6 +86,7 @@ def build(driver, geometry):
         geometry.native(), grid, json.dumps(metadata, allow_nan=False), arrays,
         kinetic=driver._kinetic, cholesky_tolerance=driver._cholesky_tolerance,
         precision=driver._precision, consume=True,
+        integration_level=options["integration_level"] if atomic else None,
     )
     cuts = [[s.r_cut for s in report["diffuse"].get(symbol, ()) if s.accepted] for symbol in symbols]
     box = _native.paw_diffuse_box(integrals, cuts)

@@ -1371,11 +1371,13 @@ impl MolecularSolvation {
         weighted: &[R],
         on_box: &[f64],
     ) -> DMatrix<R> {
-        let mut scaled_phi = engine.phi.clone();
-        for (mut col, &w) in scaled_phi.column_iter_mut().zip(weighted) {
-            col *= w;
-        }
-        let mut v_mat = mandacaru_math::gemm::real_product(&scaled_phi, &engine.phi.transpose());
+        let ones = vec![R::ONE; weighted.len()];
+        let mut v_mat = engine
+            .accumulate_weighted_matrices(None, weighted, &[Some(ones.as_slice())], &[], &[], &[])
+            .0
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| DMatrix::zeros(engine.m(), engine.m()));
         let mut scaled_box = self.ao_box.clone();
         for (mut col, &v) in scaled_box.column_iter_mut().zip(on_box) {
             col *= v;

@@ -8,13 +8,14 @@ use std::f64::consts::PI;
 
 impl Orbital {
     /// The gradient and the Hessian `d_i d_j phi` of the orbital at `point`, in the scalar `R`,
-    /// for an orbital of a numerical radial table (the all-electron numerical basis); `None` for
-    /// the other radial kinds. On the center the radial derivatives are dropped, as
+    /// for a numerical or tabulated radial table (`NAO` and `PAW-NAO` bases); `None` for
+    /// Gaussian orbitals. On the center the radial derivatives are dropped, as
     /// [`Self::gradient_with_in`] drops them.
     pub fn derivatives_in<R: Real>(&self, point: [R; 3]) -> Option<([R; 3], [[R; 3]; 3])> {
-        let Radial::Numerical(table) = &self.radial else {
+        let is_supported = matches!(self.radial, Radial::Numerical(_) | Radial::Tabulated(_));
+        if !is_supported {
             return None;
-        };
+        }
         type C<R> = Complex<R>;
         let c64 = |re: R, im: R| Complex::new(re, im);
         let zero: C<R> = c64(R::ZERO, R::ZERO);
@@ -112,16 +113,67 @@ impl Orbital {
         let a0 = angular(value);
         let a1: [R; 3] = std::array::from_fn(|i| angular(grad[i]));
         let a2: [[R; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| angular(hess[i][j])));
-        let safe = at_least(r, R::constant(1e-15));
-        let (v, d) = table.value_slope_in(safe);
-        let c = table.curvature_in(safe);
-        let l = R::constant(self.l as f64);
-        let power = safe.powi(self.l as i32);
-        let f0 = v / power;
-        let f1 = (d - l * v / safe) / power;
-        let f2 =
-            (c - R::constant(2.) * l * d / safe + l * (l + R::ONE) * v / (safe * safe)) / power;
         let on_axis = r > center_limit(point);
+        let (f0, f1, f2) = match &self.radial {
+            Radial::Numerical(table) => {
+                let safe = at_least(r, R::constant(1e-15));
+                let (v, d) = table.value_slope_in(safe);
+                let c = table.curvature_in(safe);
+                let l = R::constant(self.l as f64);
+                let power = safe.powi(self.l as i32);
+                (
+                    v / power,
+                    (d - l * v / safe) / power,
+                    (c - R::constant(2.) * l * d / safe + l * (l + R::ONE) * v / (safe * safe))
+                        / power,
+                )
+            }
+            Radial::Tabulated(table) => {
+                let knots = table.knots.as_slice();
+                let (first, last) = (R::constant(knots[0]), R::constant(knots[knots.len() - 1]));
+                if r > last {
+                    (R::ZERO, R::ZERO, R::ZERO)
+                } else if r < first && first > R::ZERO {
+                    let (y0, y0p) = table.value_slope_in(first);
+                    let lf = R::constant(self.l as f64);
+                    let (half, two) = (R::constant(0.5), R::constant(2.));
+                    let c0 = half * ((lf + two) * y0 - first * y0p);
+                    let c2 = y0 - c0;
+                    let rl = first.powi(self.l as i32);
+                    let t = r / first;
+                    let f0 = (c0 + c2 * t * t) / rl;
+                    let f2 = two * c2 / (rl * first * first);
+                    let f1 = f2 * r;
+                    (f0, f1, f2)
+                } else if !on_axis {
+                    let (v, d) = table.value_slope_in(r);
+                    let f0 = if self.l == 0 {
+                        v
+                    } else if self.l == 1 {
+                        d
+                    } else {
+                        R::ZERO
+                    };
+                    (f0, R::ZERO, R::ZERO)
+                } else {
+                    let (v, d) = table.value_slope_in(r);
+                    let i = mandacaru_math::spline::interval_in(knots, r);
+                    let (xi, xj) = (R::constant(knots[i]), R::constant(knots[i + 1]));
+                    let curv = table.curvature();
+                    let (si, sj) = (R::constant(curv[i]), R::constant(curv[i + 1]));
+                    let b = (r - xi) / (xj - xi);
+                    let c = (R::ONE - b) * si + b * sj;
+                    let l = R::constant(self.l as f64);
+                    let power = r.powi(self.l as i32);
+                    (
+                        v / power,
+                        (d - l * v / r) / power,
+                        (c - R::constant(2.) * l * d / r + l * (l + R::ONE) * v / (r * r)) / power,
+                    )
+                }
+            }
+            Radial::Gaussian { .. } => return None,
+        };
         let gradient = std::array::from_fn(|i| {
             f0 * a1[i]
                 + if on_axis {

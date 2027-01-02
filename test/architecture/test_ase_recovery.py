@@ -168,3 +168,81 @@ def test_existing_ase_basis_examples_run_without_modifying_their_model(
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "eV" in completed.stdout
+
+
+def test_bfgs_irun_clearing_native_state_preserves_cache_and_avoids_duplicate_scf():
+    from ase.optimize import BFGS
+
+    def stretched_h2():
+        return Atoms("H2", positions=[[2.5, 2.5, 2.0], [2.5, 2.5, 3.0]], cell=[5] * 3)
+
+    a_plain = stretched_h2()
+    with Mandacaru(
+        method="dft", xc="lda", atoms=a_plain,
+        basis={**BASIS, "integration_level": 0}, parallelization={"threads": 1},
+    ) as calc_plain:
+        plain_runs = 0
+        orig_plain = calc_plain.run
+
+        def count_plain(*args, **kwargs):
+            nonlocal plain_runs
+            plain_runs += 1
+            return orig_plain(*args, **kwargs)
+
+        calc_plain.run = count_plain
+        BFGS(a_plain, logfile=None).run(fmax=0.05)
+        e_plain = a_plain.get_potential_energy()
+
+    a_clear = stretched_h2()
+    with Mandacaru(
+        method="dft", xc="lda", atoms=a_clear,
+        basis={**BASIS, "integration_level": 0}, parallelization={"threads": 1},
+    ) as calc_clear:
+        clear_runs = 0
+        orig_clear = calc_clear.run
+
+        def count_clear(*args, **kwargs):
+            nonlocal clear_runs
+            clear_runs += 1
+            return orig_clear(*args, **kwargs)
+
+        calc_clear.run = count_clear
+        opt = BFGS(a_clear, logfile=None)
+        for _ in opt.irun(fmax=0.05):
+            calc_clear.integrals = calc_clear.native_reference = calc_clear.result = None
+            calc_clear.context.release_freed_memory()
+        e_clear = a_clear.get_potential_energy()
+        assert clear_runs == plain_runs
+        assert e_clear == pytest.approx(e_plain, abs=1e-10)
+        assert np.allclose(a_clear.positions, a_plain.positions, atol=1e-8)
+
+
+def test_geometry_step_releases_previous_native_integrals_before_allocating_next():
+    import weakref
+
+    atoms = Atoms("H2", positions=[[2.5, 2.5, 2.05], [2.5, 2.5, 2.95]], cell=[5] * 3)
+    with Mandacaru(
+        method="dft", xc="lda", atoms=atoms,
+        basis={**BASIS, "integration_level": 0}, parallelization={"threads": 1},
+    ) as calc:
+        atoms.get_forces()
+        mem_after_step0 = calc.context.memory_used_bytes
+        assert mem_after_step0 > 0
+        prev_result_ref = weakref.ref(calc.result)
+        seen_before_alloc = []
+        orig_build = calc._molecular_integrals
+
+        def spy_build(*args, **kwargs):
+            seen_before_alloc.append((
+                calc.result is None,
+                calc.integrals is None,
+                calc.native_reference is None,
+                prev_result_ref() is None,
+                calc.context.memory_used_bytes < mem_after_step0,
+            ))
+            return orig_build(*args, **kwargs)
+
+        calc._molecular_integrals = spy_build
+        atoms.positions[1, 2] += 0.05
+        atoms.get_forces()
+        assert seen_before_alloc == [(True, True, True, True, True)]

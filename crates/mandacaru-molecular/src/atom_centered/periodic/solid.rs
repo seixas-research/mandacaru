@@ -1073,21 +1073,13 @@ impl<R: MolecularReal> Solid<R> {
                     shells,
                     &stars.points,
                 ),
-                (None, _) => {
-                    // Build a plain P1 spillable real-space basis cache when streaming would
-                    // otherwise re-evaluate basis functions twice per SCF iteration.
-                    if !bloch.fast_cache() {
-                        super::realspace::RealSpaceWedge::build_plain(
-                            ctx,
-                            &bloch,
-                            &grid,
-                            &weight,
-                            &stars.points,
-                        )
-                    } else {
-                        None
-                    }
-                }
+                (None, _) => super::realspace::RealSpaceWedge::build_plain(
+                    ctx,
+                    &bloch,
+                    &grid,
+                    &weight,
+                    &stars.points,
+                ),
                 _ => None,
             }
         };
@@ -1123,39 +1115,37 @@ impl<R: MolecularReal> Solid<R> {
                 let n_chunks = n.div_ceil(CHUNK);
                 let pts: Vec<usize> = (0..n).collect();
                 let all_ks: Vec<usize> = (0..nk).collect();
-                let (ovl_sum, kin_sum, nuc_sum) = (0..n_chunks)
-                    .into_par_iter()
-                    .fold(
+                let acc_bytes = 3 * nk * m * m * std::mem::size_of::<Complex<R>>();
+                let (ovl_sum, kin_sum, nuc_sum) =
+                    crate::atom_centered::quadrature::parallel_range_try_reduce(
+                        n_chunks,
+                        acc_bytes,
+                        ctx.memory_limit(),
                         || {
                             (
-                                (0..nk)
-                                    .map(|_| Matrix::<R>::zeros(m, m))
-                                    .collect::<Vec<_>>(),
-                                (0..nk)
-                                    .map(|_| Matrix::<R>::zeros(m, m))
-                                    .collect::<Vec<_>>(),
-                                (0..nk)
-                                    .map(|_| Matrix::<R>::zeros(m, m))
-                                    .collect::<Vec<_>>(),
-                                Vec::<Bloch<R>>::new(),
-                                Vec::<(usize, [R; 4])>::with_capacity(m),
+                                (
+                                    (0..nk)
+                                        .map(|_| Matrix::<R>::zeros(m, m))
+                                        .collect::<Vec<_>>(),
+                                    (0..nk)
+                                        .map(|_| Matrix::<R>::zeros(m, m))
+                                        .collect::<Vec<_>>(),
+                                    (0..nk)
+                                        .map(|_| Matrix::<R>::zeros(m, m))
+                                        .collect::<Vec<_>>(),
+                                ),
+                                (
+                                    Vec::<Bloch<R>>::new(),
+                                    Vec::<(usize, [R; 4])>::with_capacity(m),
+                                ),
                             )
                         },
-                        |(mut ovl, mut kin, mut nuc, mut bufs, mut scratch), ci| {
-                            if ctx.check_cancelled().is_err() {
-                                return (ovl, kin, nuc, bufs, scratch);
-                            }
+                        |(ovl, kin, nuc), (bufs, scratch), ci| {
+                            ctx.check_cancelled()?;
                             let first = ci * CHUNK;
                             let end = (first + CHUNK).min(n);
                             let slice = &pts[first..end];
-                            bloch.eval_k_subset(
-                                &grid,
-                                slice,
-                                &all_ks,
-                                true,
-                                &mut bufs,
-                                &mut scratch,
-                            );
+                            bloch.eval_k_subset(&grid, slice, &all_ks, true, bufs, scratch);
                             let wo = &w_one[first..end];
                             let wk = &w_kin[first..end];
                             let wn = &w_nuc[first..end];
@@ -1166,28 +1156,16 @@ impl<R: MolecularReal> Solid<R> {
                                 }
                                 nuc[ik] += Cx::cross(&buf.value, &buf.value, wn);
                             }
-                            (ovl, kin, nuc, bufs, scratch)
+                            Ok(())
                         },
-                    )
-                    .map(|(ovl, kin, nuc, _, _)| (ovl, kin, nuc))
-                    .reduce(
-                        || {
-                            (
-                                (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect(),
-                                (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect(),
-                                (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect(),
-                            )
-                        },
-                        |(mut o1, mut k1, mut n1), (o2, k2, n2)| {
+                        |(o1, k1, n1), (o2, k2, n2)| {
                             for ik in 0..nk {
                                 o1[ik] += &o2[ik];
                                 k1[ik] += &k2[ik];
                                 n1[ik] += &n2[ik];
                             }
-                            (o1, k1, n1)
                         },
-                    );
-                ctx.check_cancelled()?;
+                    )?;
                 overlap = ovl_sum;
                 kinetic = kin_sum;
                 nuclear = nuc_sum;
@@ -2211,8 +2189,23 @@ impl<R: MolecularReal> Solid<R> {
                 }
                 mu = mus[0];
             }
+            let precond_req = if has_precond
+                && (warm_started || iteration > 0 || !(has_explicit_beta || use_sap))
+            {
+                rho_in.as_deref().map(|old_rho| fock::PrecondRequest {
+                    kind: precond_kind,
+                    old_rho,
+                    kerker_q0,
+                    eigenvalues: &eigenvalues,
+                    mus: &mus,
+                    is_pexsi: pexsi_ao_densities.is_some(),
+                })
+            } else {
+                None
+            };
             let Pass {
                 next,
+                kerker_shift,
                 rho,
                 v_h,
                 scalar,
@@ -2231,15 +2224,16 @@ impl<R: MolecularReal> Solid<R> {
                 e_solvation,
                 solvation_eval,
             } = if let Some(ref ao_ps) = pexsi_ao_densities {
-                self.fock_pass_from_density(options, ao_ps, channels)?
+                self.fock_pass_from_density(options, ao_ps, channels, precond_req.as_ref())?
             } else {
-                self.fock_pass_scf(
+                self.fock_pass_scf_precond(
                     options,
                     (exact, omega),
                     &coefficients,
                     &occupations,
                     (channels, degeneracy),
                     flip,
+                    precond_req.as_ref(),
                 )?
             };
             out.grid_electrons = grid_electrons;
@@ -2566,69 +2560,6 @@ impl<R: MolecularReal> Solid<R> {
             best_res_norm = best_res_norm.min(res_now);
             let f_in = f_in_ref.clone();
             previous = Some(fock.clone());
-
-            // Optional charge-channel SCF preconditioning (Kerker, Resta, or inhomogeneous
-            // Thomas-Fermi) on the exact charge residual `delta_rho = rho_out - rho_in` (matching
-            // `F_out - F_in` in the Pulay subspace), leaving magnetization untouched.
-            let damp_sym = self.sym.as_ref().filter(|_| flip.is_none());
-            let kerker_shift: Option<Vec<Matrix<R>>> = {
-                let _stage = self.ctx.stage("crystal scf: preconditioner");
-                match (precond_kind, &rho_in) {
-                    (Preconditioner::Kerker(q0), Some(old_rho)) => {
-                        let delta_rho: Vec<R> =
-                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                        let dv_damp = self
-                            .es
-                            .kerker_damping_potential(&self.grid, &delta_rho, q0, damp_sym);
-                        Some(self.potential_matrices(&dv_damp))
-                    }
-                    (Preconditioner::Resta { q0, eps0 }, Some(old_rho)) => {
-                        let delta_rho: Vec<R> =
-                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                        let dv_damp = self
-                            .es
-                            .resta_damping_potential(&self.grid, &delta_rho, q0, eps0, damp_sym);
-                        Some(self.potential_matrices(&dv_damp))
-                    }
-                    (Preconditioner::ThomasFermi(q_max), Some(old_rho)) => {
-                        let delta_rho: Vec<R> =
-                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                        let dv_damp = self.es.thomas_fermi_damping_potential(
-                            &self.grid, &rho, &delta_rho, q_max, damp_sym,
-                        );
-                        Some(self.potential_matrices(&dv_damp))
-                    }
-                    (Preconditioner::HerbstLevitt { eps_r }, Some(old_rho)) => {
-                        let delta_rho: Vec<R> =
-                            rho.iter().zip(old_rho).map(|(a, b)| *a - *b).collect();
-                        let dv_damp = if pexsi_ao_densities.is_some() {
-                            // PEXSI holds no eigenvectors; fall back to Thomas-Fermi screening.
-                            self.es.thomas_fermi_damping_potential(
-                                &self.grid,
-                                &rho,
-                                &delta_rho,
-                                kerker_q0.unwrap_or(1.5),
-                                damp_sym,
-                            )
-                        } else {
-                            let ldos = self.ldos_grid(
-                                &coefficients,
-                                &eigenvalues,
-                                &mus,
-                                options.scheme,
-                                options.smearing,
-                                degeneracy,
-                                channels,
-                            );
-                            self.es.herbst_levitt_damping_potential(
-                                &self.grid, &rho, &ldos, &delta_rho, eps_r, damp_sym,
-                            )
-                        };
-                        Some(self.potential_matrices(&dv_damp))
-                    }
-                    _ => None,
-                }
-            };
 
             let mut target_next = next.clone();
             if let Some(ref kshift) = kerker_shift {
@@ -3040,6 +2971,7 @@ impl<R: MolecularReal> Solid<R> {
             let (coefficients, eigenvalues, occupations, mus) = diag_and_fill(&fock)?;
             let Pass {
                 next: f_fine,
+                kerker_shift: _,
                 rho,
                 v_h,
                 scalar,
@@ -3371,45 +3303,54 @@ impl<R: MolecularReal> Solid<R> {
             .zip(&self.weight)
             .map(|(k, w)| *k * *k * scale * *w)
             .collect();
-        let half = Complex::new(R::constant(0.5), R::ZERO);
-        let n_chunks = n.div_ceil(CHUNK);
-        let batch = (rayon::current_num_threads() * 2).clamp(4, 32);
-        let mut operator: Vec<Matrix<R>> = (0..nk).map(|_| Matrix::<R>::zeros(m, m)).collect();
-        for base in (0..n_chunks).step_by(batch) {
-            if self.ctx.is_cancelled() {
-                return None;
-            }
-            let stop = (base + batch).min(n_chunks);
-            let partials: Vec<Vec<Matrix<R>>> = (base..stop)
-                .into_par_iter()
-                .map(|ci| {
+        let operator: Vec<Matrix<R>> = if let Some(rs) = &self.realspace {
+            rs.kinetic_operator(&w_sq)
+        } else {
+            let half = Complex::new(R::constant(0.5), R::ZERO);
+            let n_chunks = n.div_ceil(CHUNK);
+            let acc_bytes = nk * m * m * std::mem::size_of::<Complex<R>>();
+            let mut op = crate::atom_centered::quadrature::parallel_range_reduce(
+                n_chunks,
+                acc_bytes,
+                self.ctx.memory_limit(),
+                || {
+                    (
+                        (0..nk)
+                            .map(|_| Matrix::<R>::zeros(m, m))
+                            .collect::<Vec<_>>(),
+                        Bloch::<R>::zeros([0.; 3], 0, 0, false, false),
+                    )
+                },
+                |acc, buf, ci| {
+                    if self.ctx.is_cancelled() {
+                        return;
+                    }
                     let first = ci * CHUNK;
                     let end = (first + CHUNK).min(n);
                     let pts: Vec<usize> = (first..end).collect();
                     let real = self.bloch.eval_real(&self.grid, &pts, true);
-                    let mut buf = Bloch::zeros([0.; 3], 0, 0, false, false);
                     let w = &w_sq[first..end];
-                    (0..nk)
-                        .map(|ik| {
-                            self.bloch.project_k(&real, ik, &mut buf);
-                            let mut t = Matrix::<R>::zeros(m, m);
-                            for c in 0..3 {
-                                t += Cx::cross(&buf.gradient[c], &buf.gradient[c], w);
-                            }
-                            t
-                        })
-                        .collect()
-                })
-                .collect();
-            for part in partials {
-                for ik in 0..nk {
-                    operator[ik] += &part[ik];
-                }
+                    for ik in 0..nk {
+                        self.bloch.project_k(&real, ik, buf);
+                        for c in 0..3 {
+                            acc[ik] += Cx::cross(&buf.gradient[c], &buf.gradient[c], w);
+                        }
+                    }
+                },
+                |a, b| {
+                    for ik in 0..nk {
+                        a[ik] += &b[ik];
+                    }
+                },
+            );
+            if self.ctx.is_cancelled() {
+                return None;
             }
-        }
-        for op in &mut operator {
-            *op = hermitian(&op.map(|z| z * half));
-        }
+            for mat in &mut op {
+                *mat = hermitian(&mat.map(|z| z * half));
+            }
+            op
+        };
         let mut correction = R::ZERO;
         let mut levels = vec![];
         for (b, values) in state.eigenvalues.iter().enumerate() {
@@ -3505,7 +3446,7 @@ pub(super) fn pulay_crystal_weights<R: MolecularReal>(
 /// RMM-DIIS in `NAO` crystals: `apply_s` is a zero-GEMM copy and the diagonal preconditioner
 /// uses `1 / (H_ii - e)` clamped away from zero.
 #[derive(Clone, Copy, Debug)]
-enum Preconditioner {
+pub(super) enum Preconditioner {
     None,
     Kerker(f64),
     Resta { q0: f64, eps0: f64 },

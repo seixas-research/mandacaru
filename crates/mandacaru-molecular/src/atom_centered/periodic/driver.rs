@@ -476,7 +476,7 @@ fn solid_from_basis<R: MolecularReal>(
     let levels = problem
         .numbers
         .iter()
-        .map(|&z| Level::preset(level, z))
+        .map(|&z| Level::from_options(level, z, &basis.grid_options))
         .collect::<Result<Vec<_>>>()?;
     let charges = geometry.charges();
     let magnetic = problem.options.spinor
@@ -579,12 +579,21 @@ fn report_crystal_setup<R: MolecularReal>(
     let m = problem.options.mesh;
     let bloch_mib = solid.bloch.working_bytes() as f64 / (1024. * 1024.);
     ctx.report(|| {
-        mandacaru_math::progress::Progress::new("setup")
+        let mut p = mandacaru_math::progress::Progress::new("setup")
             .text("section", "BASIS")
             .text("name", "NAO")
             .text("size", &size)
             .count("integration_level", usize::from(level))
-            .count("m_orbitals", m_orbitals)
+            .text("radial_grid", basis.grid_options.radial_grid.as_str())
+            .text(
+                "angular_pruning",
+                basis.grid_options.angular_pruning.as_str(),
+            )
+            .text("partition", basis.grid_options.partition.as_str());
+        if let Some(d) = basis.grid_options.angular_degree {
+            p = p.count("angular_degree", d);
+        }
+        p.count("m_orbitals", m_orbitals)
             .count("n_points", n_points)
             .text("precision", precision)
             .text(
@@ -857,7 +866,7 @@ fn built_along<R: MolecularReal>(
     let levels = problem
         .numbers
         .iter()
-        .map(|&z| Level::preset(level, z))
+        .map(|&z| Level::from_options(level, z, &basis.grid_options))
         .collect::<Result<Vec<_>>>()?;
     let charges = geometry.charges();
     let kpoints = if merged && field.is_none() {
@@ -1421,7 +1430,7 @@ fn fold_solid<R: MolecularReal>(ctx: &Context, problem: &Problem) -> Result<Supe
     let levels = problem
         .numbers
         .iter()
-        .map(|&z| Level::preset(level, z))
+        .map(|&z| Level::from_options(level, z, &basis.grid_options))
         .collect::<Result<Vec<_>>>()?;
     let solid = Solid::<R>::with_charges(
         ctx,

@@ -39,6 +39,7 @@ pub mod recipe;
 pub mod reference;
 pub mod request;
 pub mod search;
+pub mod search_nao;
 pub mod shells;
 pub mod spin_orbit;
 pub mod spin_orbit_scale;

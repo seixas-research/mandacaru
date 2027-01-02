@@ -62,7 +62,7 @@ pub fn spinor_exchange_gradient<R: GridReal>(
     let chi_whole: Option<Vec<DMatrix<R>>> = (!whole).then(|| {
         transposed
             .iter()
-            .map(|xt| real_product(xt, &engine.phi))
+            .map(|xt| real_product(xt, engine.phi()))
             .collect()
     });
     let full = chi_whole.as_ref().unwrap_or(&chi);

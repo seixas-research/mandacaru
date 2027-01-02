@@ -148,7 +148,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
         # The plane-wave basis is a PAW basis (no all-electron specification): its own option parser.
         self._plane_waves = plane_waves.parse(basis, opts["grid"] is not None or opts["grid_spacing"] != inspect.signature(Mandacaru.__init__).parameters["grid_spacing"].default)
         family = None if self._plane_waves is not None else lookup_family(basis if isinstance(basis, str) else basis.get("name"))
-        self._basis_spec = None if (family is not None or self._plane_waves is not None) else basis_specification(basis)
+        self._basis_spec, self._is_paw_nao = (None if (family is not None or self._plane_waves is not None) else basis_specification(basis)), (family is not None and family.name == "paw-nao")
         if opts["paw_dataset"] is not None:
             if self._basis_spec is not None:
                 raise ValueError("paw_dataset applies to a PAW-LCAO basis")
@@ -448,7 +448,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             elif route == "spinor_ks":
                 self.native_reference = self.integrals.spinor_kohn_sham(self.xc, int(sum(particles)), **wedge, **self._molecular_smearing)
             elif route == "kohn_sham":
-                self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), sic=self._sic, **wedge, **self._molecular_smearing)
+                self.native_reference = self.integrals.kohn_sham(self.xc, particles, unrestricted=(arg == "true"), sic=self._sic, fix_frame=(self.method != "dft" or self._active_spec is not None or bool(self._save_hamiltonian)), **wedge, **self._molecular_smearing)
             else:
                 extra = {"moment_vectors": geometry.moment_vectors.tolist(), "charge": self._charge, "n_electrons": self._n_electrons} if arg == "ghf" and geometry.moment_vectors is not None else {}
                 self.native_reference = self.integrals.mean_field(arg, particles, **self._scf_options, **extra, **self._scf_checkpoint)
@@ -470,7 +470,7 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
 
     def _molecular_integrals(self, geometry):
         if (
-            self._basis_spec is None and self.integrals is not None and self._force_grid is not None
+            self._basis_spec is None and self.integrals is not None and (self._force_grid is not None or self._is_paw_nao)
             and self._geometry is not None and geometry.numbers == self._geometry.numbers
             and geometry.pbc == self._geometry.pbc and geometry.ghosts == self._geometry.ghosts
             and np.array_equal(geometry.cell, self._geometry.cell)
@@ -480,6 +480,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             del old
             self.context.release_freed_memory()
             return rebuilt
+        self.integrals = None
+        self.context.release_freed_memory()
         if self._basis_spec is None:
             from .integrations.paw_molecular import build
 
@@ -792,6 +794,11 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
             xfer.capture(self)
             self.result = self.solver = self.checkpoint = self.native_reference = self.problem = self._resume_lineage = None
             self._supplied_model, self._embedded, self._nao_bloch, self._finite_size = self._user_supplied_model, None, None, None
+            self.__dict__.pop("_bloch_reference", None)
+            self.__dict__.pop("_held", None)
+            if self._basis_spec is not None:
+                self.integrals = None
+            self._drop_crystal()
             self._unrestricted = self._requested_unrestricted or (
                 self.method == "dft" and value is not None and any(value.pbc) and any(value.magnetic_moments)
             )
@@ -924,23 +931,15 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 and (geometry is None if self._geometry is None else geometry.same_as(self._geometry))
             )
             if not reusable:
-                if (
-                    self._force_grid is not None and geometry is not None and self._geometry is not None
-                    and (
-                        geometry.numbers != self._geometry.numbers
-                        or geometry.pbc != self._geometry.pbc
-                        or geometry.ghosts != self._geometry.ghosts
-                        or not np.array_equal(geometry.cell, self._geometry.cell)
-                    )
-                ):
+                if self._force_grid is not None and geometry is not None and self._geometry is not None and (geometry.numbers != self._geometry.numbers or geometry.pbc != self._geometry.pbc or geometry.ghosts != self._geometry.ghosts or not np.array_equal(geometry.cell, self._geometry.cell)):
                     self._force_grid = None
-                self._drop_crystal()
                 self.solver = self.problem = self.native_reference = None
-                self.results.clear()
-                self.context.release_freed_memory()
+                if not self._transfer: self.result = None
+                if self._basis_spec is not None: self.integrals = None
+                self.results.clear(); self._drop_crystal()
             # Forces on a uniform-grid basis stay on one grid across geometries. The points of
             # NAO move with its atoms: no uniform grid is built for it.
-            if plan["need_force_grid"] and self._force_grid is None and (
+            if plan["need_force_grid"] and self._force_grid is None and not self._is_paw_nao and (
                 self._basis_spec is None or self._basis_spec.get("name") != "NAO"
             ):
                 self._force_grid = (
@@ -1047,7 +1046,8 @@ class Mandacaru(EmbeddingMixin, ASEProperties, Calculator):
                 raise PropertyNotImplementedError(f"{name} is not implemented for {self.method}")
             target = atoms if atoms is not None else self._attached_atoms
             geometry = None if target is None else geometry_value(target)
-            if self.result is None or (geometry is not None and not geometry.same_as(self._geometry)) or name not in self.results:
+            same_geom = geometry is None or geometry.same_as(self._geometry)
+            if not same_geom or name not in self.results:
                 if not allow_calculation:
                     return None
                 self.calculate(target, properties=(name,))

@@ -325,6 +325,12 @@ pub fn hardness_and_grid(ctx: &Context, ds: &PawDataset) -> Result<Vec<Row>> {
         hardness_row.status = Status::Fail;
         hardness_row.detail = format!("hard channels {hard:?}");
     }
+    // PAW-NAO integrates on atom-centered radial/angular grids rather than a uniform mesh or
+    // plane-wave basis, so Fourier hardness above `q_cut` is reported (never a refusal) and
+    // replaced by the integration-level convergence gate (`G7-NAO`).
+    if ds.family == crate::record::Family::PawNao {
+        hardness_row = hardness_row.advisory();
+    }
     // Every partial wave, the scattering references too: a projector's wave enters the plane-wave
     // expansion of every valence state whether its reference holds an electron or not.
     let tails = partial_wave_tails(ctx, ds)?;

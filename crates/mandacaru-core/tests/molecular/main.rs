@@ -158,6 +158,8 @@ mod paw_molecular;
 mod paw_molecular_screened;
 mod paw_molecular_spin;
 mod paw_molecular_sum_rule;
+mod paw_nao;
+mod paw_nao_crystal;
 mod paw_supercell_bits;
 mod paw_supercell_columns;
 mod paw_supercell_memory;
